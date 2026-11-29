@@ -2,7 +2,7 @@
 
 Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++. The QtBase builds run Qt Widgets programs on X11 and Wayland.
 
-See the [project wiki on GitLab](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) for a desktop support overview. The wiki page source is in [docs/wiki/Home.md](docs/wiki/Home.md).
+The project wiki gives a desktop support overview. [GitHub Wiki](https://github.com/Slighting4275/qt6-filc/wiki) · [GitLab Wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) · [Wiki source](docs/wiki/Home.md)
 
 The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
 
