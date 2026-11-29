@@ -1,6 +1,6 @@
 # Qt 6 on Fil-C
 
-Build scripts and patches that compile **Qt 6.12.1 (qtbase)** with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++, and run real Qt Widgets programs on an X11 desktop.
+Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++. The QtBase builds run Qt Widgets programs on X11 and Wayland.
 
 Every line of Qt, its X11/D-Bus helper libraries and the application is compiled with `filcc`/`fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
 
@@ -46,7 +46,7 @@ For the static profile, link the plugins your app uses with `qt_import_plugins(a
 
 ## Shared QtBase build
 
-The shared profile enables X11, Wayland client support, Qt PrintSupport with CUPS, ICU, and GLib. It uses the same Fil-C QtBase patches as the static build. Run the source and dependency steps above before configuring this profile.
+The shared profile enables X11, Wayland client support, OpenGL ES through EGL, Qt PrintSupport with CUPS, ICU, and GLib. It uses the same Fil-C QtBase patches as the static build. Run the source and dependency steps above before configuring this profile.
 
 ```bash
 export FILC_SOURCE_DIR="$HOME/src/fil-c"
@@ -59,6 +59,8 @@ cmake --install build/qt-desktop-build
 The dependency script uses Fil-C's Wayland 1.24.0 port, Wayland Protocols 1.45, and the Mesa port from the Fil-C source checkout. Build `filc/projeny` in that checkout and install Python Mako for Mesa's generators. The script also builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
 
 When linking shared plugins, the Fil-C toolchain restores Qt's on-disk metadata section. Qt can then identify the plugin before loading its library.
+
+The Fil-C Mesa build provides software rendering through `softpipe`. To select it explicitly, set `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=softpipe`. On X11, `QT_XCB_GL_INTEGRATION=xcb_egl` selects the EGL integration.
 
 ## Test property bindings
 
@@ -112,6 +114,7 @@ Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exp
 ## Known limits
 
 - QML and Qt Quick are provided by the separate Qt Declarative submodule.
+- The shared desktop profile currently uses Mesa software rendering over EGL. GLX, Vulkan, and hardware drivers are outside this build profile.
 - Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
 
 ## License

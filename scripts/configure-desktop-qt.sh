@@ -12,4 +12,5 @@ exec "$root/scripts/configure-qt.sh" \
     -DBUILD_SHARED_LIBS=ON \
     -DFEATURE_wayland=ON -DFEATURE_printsupport=ON -DFEATURE_cups=ON \
     -DFEATURE_glib=ON -DFEATURE_icu=ON \
+    -DINPUT_opengl=es2 -DFEATURE_opengl=ON -DFEATURE_egl=ON \
     "$@"

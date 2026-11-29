@@ -7,6 +7,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 filc_source=${FILC_SOURCE_DIR:-$HOME/src/fil-c}
 prefix=${QT_FILC_DESKTOP_DEPS_PREFIX:-$root/build/desktop-deps}
 export PKG_CONFIG_LIBDIR="$prefix/lib/pkgconfig:$prefix/share/pkgconfig:$PKG_CONFIG_LIBDIR"
+export LDFLAGS="-Wl,-rpath,$prefix/lib $LDFLAGS"
 
 fetch_archive() {
     local archive="$root/src/$1"
@@ -37,7 +38,8 @@ build_meson() {
         setup_options+=(--reconfigure)
     fi
     meson setup "${setup_options[@]}" "$build" "$source" \
-        --prefix "$prefix" --libdir lib --buildtype release "$@"
+        --prefix "$prefix" --libdir lib --buildtype release \
+        "-Dc_link_args=$LDFLAGS" "-Dcpp_link_args=$LDFLAGS" "$@"
     meson compile -C "$build" -j "$JOBS"
     meson install -C "$build" --no-rebuild
 }
