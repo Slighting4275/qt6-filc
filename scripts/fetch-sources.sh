@@ -5,6 +5,7 @@ mkdir -p "$ROOT/src"
 cd "$ROOT/src" || exit 1
 X=https://xorg.freedesktop.org/archive/individual/lib
 URLS="https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtbase-everywhere-src-6.12.1.tar.xz
+https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/qtdeclarative-everywhere-src-6.12.1.tar.xz
 https://dbus.freedesktop.org/releases/dbus/dbus-1.16.4.tar.xz
 https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-1.13.2.tar.gz
 $X/xcb-util-0.4.1.tar.xz

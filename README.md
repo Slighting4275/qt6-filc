@@ -2,7 +2,7 @@
 
 Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++. The QtBase builds run Qt Widgets programs on X11 and Wayland.
 
-Every line of Qt, its X11/D-Bus helper libraries and the application is compiled with `filcc`/`fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
+The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
 
 ## Default static build
 
@@ -62,6 +62,31 @@ When linking shared plugins, the Fil-C toolchain restores Qt's on-disk metadata 
 
 The Fil-C Mesa build provides software rendering through `softpipe`. To select it explicitly, set `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=softpipe`. On X11, `QT_XCB_GL_INTEGRATION=xcb_egl` selects the EGL integration.
 
+## Qt Declarative build
+
+Build shared QtBase first. Install the matching native Qt Declarative and Qt Shader Tools packages for build-time tools such as `qmlcachegen` and `qsb`.
+
+```bash
+./scripts/prepare-qt.sh qtdeclarative
+./scripts/configure-qtdeclarative.sh
+cmake --build build/qtdeclarative-desktop-build -j5
+cmake --install build/qtdeclarative-desktop-build
+```
+
+`QTBASE_BUILD_DIR` selects an alternate shared QtBase build tree. Keep `QT_FILC_DESKTOP_INSTALL_PREFIX` the same for both modules to install them together. Fil-C runs QML and JavaScript through the QV4 interpreter. The QV4 native JIT is disabled in this configuration.
+
+Run the JavaScript and QML binding regression tests against the shared build trees.
+
+```bash
+cmake -S tests/declarative -B build/port-tests/declarative -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
+  -DQTBASE_BUILD_DIR="$PWD/build/qt-desktop-build" \
+  -DQTDECLARATIVE_BUILD_DIR="$PWD/build/qtdeclarative-desktop-build" \
+  -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
+cmake --build build/port-tests/declarative
+ctest --test-dir build/port-tests/declarative --output-on-failure
+```
+
 ## Test property bindings
 
 Build QtBase, then run its upstream `QProperty` tests against the Fil-C build tree.
@@ -113,7 +138,6 @@ Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exp
 
 ## Known limits
 
-- QML and Qt Quick are provided by the separate Qt Declarative submodule.
 - The shared desktop profile currently uses Mesa software rendering over EGL. GLX, Vulkan, and hardware drivers are outside this build profile.
 - Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
 
