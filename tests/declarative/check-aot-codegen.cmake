@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.24)
+
+if(NOT EXISTS "${AOTSTATS}")
+    message(FATAL_ERROR "qmlcachegen did not produce AOT statistics")
+endif()
+
+file(READ "${AOTSTATS}" stats)
+set(entries modules 0 moduleFiles 0 entries)
+string(JSON count LENGTH "${stats}" ${entries})
+if(count EQUAL 0)
+    message(FATAL_ERROR "qmlcachegen did not report any AOT entries")
+endif()
+
+math(EXPR last "${count} - 1")
+set(expected outputValue doubleValue)
+foreach(index RANGE 0 ${last})
+    string(JSON name GET "${stats}" ${entries} ${index} functionName)
+    string(JSON result GET "${stats}" ${entries} ${index} codegenResult)
+    # Qt 6.12 records CodegenResult::Success as zero.
+    if(result EQUAL 0)
+        list(REMOVE_ITEM expected "${name}")
+    endif()
+endforeach()
+if(expected)
+    message(FATAL_ERROR "C++ generation did not succeed for ${expected}")
+endif()

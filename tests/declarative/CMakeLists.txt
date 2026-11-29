@@ -30,6 +30,9 @@ if(QT_FILC_TEST_QML_AOT)
     qt_add_qml_module(tst_aotbinding URI FilcAot VERSION 1.0 QML_FILES AotRecord.qml)
     target_link_libraries(tst_aotbinding PRIVATE Qt6::Qml)
     add_test(NAME qtdeclarative.aotbinding COMMAND tst_aotbinding)
+    add_test(NAME qtdeclarative.aotcodegen COMMAND "${CMAKE_COMMAND}"
+        "-DAOTSTATS=$<TARGET_PROPERTY:tst_aotbinding,QT_QML_MODULE_AOTSTATS_FILES>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/check-aot-codegen.cmake")
     if(QTDECLARATIVE_BUILD_DIR)
         set_property(TEST qtdeclarative.aotbinding PROPERTY ENVIRONMENT
             "QML_IMPORT_PATH=${QTDECLARATIVE_BUILD_DIR}/qml")

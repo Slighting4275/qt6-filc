@@ -130,7 +130,7 @@ cmake --build build/port-tests/declarative
 ctest --test-dir build/port-tests/declarative --output-on-failure
 ```
 
-Add `-DQT_FILC_TEST_QUICK=ON` to include the Qt Quick software-rendering, object model, and animation regression. Add `-DQT_FILC_TEST_QML_AOT=ON` to build an application with `qmlcachegen` and test a compiled binding.
+Add `-DQT_FILC_TEST_QUICK=ON` to include the Qt Quick software-rendering, object model, and animation regression. Add `-DQT_FILC_TEST_QML_AOT=ON` to check that `qmlcachegen` generated C++ for the binding and typed function and that the binding updates at runtime.
 
 ## Vulkan loader
 
