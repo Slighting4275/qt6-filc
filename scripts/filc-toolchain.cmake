@@ -32,12 +32,28 @@ set(CMAKE_AR ${FILC_ROOT}/bin/ar)
 set(CMAKE_RANLIB ${FILC_ROOT}/bin/ranlib)
 set(CMAKE_NM ${FILC_ROOT}/bin/nm)
 
-set(_qt_filc_linker_launcher "${CMAKE_CURRENT_LIST_DIR}/link-qt-filc.py")
-if(NOT _qt_filc_linker_launcher IN_LIST CMAKE_CXX_LINKER_LAUNCHER)
-    find_program(_qt_filc_python NAMES python3 REQUIRED)
-    list(PREPEND CMAKE_CXX_LINKER_LAUNCHER "${_qt_filc_python}" "${_qt_filc_linker_launcher}")
+# The launcher runs on the Linux build machine using Fil-C. Compiler feature
+# probes do not need the launcher because they do not produce Qt plugins.
+get_property(_qt_filc_try_compile GLOBAL PROPERTY IN_TRY_COMPILE)
+if(NOT _qt_filc_try_compile)
+    set(_qt_filc_launcher "${CMAKE_BINARY_DIR}/CMakeFiles/link-qt-filc")
+    set(_qt_filc_launcher_source "${CMAKE_CURRENT_LIST_DIR}/link-qt-filc.c")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_qt_filc_launcher_source}")
+    if(NOT EXISTS "${_qt_filc_launcher}" OR "${_qt_filc_launcher_source}" IS_NEWER_THAN "${_qt_filc_launcher}")
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/CMakeFiles")
+        execute_process(
+            COMMAND "${CMAKE_C_COMPILER}" -std=c11 -O2 "${_qt_filc_launcher_source}" -o "${_qt_filc_launcher}.tmp"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+        file(RENAME "${_qt_filc_launcher}.tmp" "${_qt_filc_launcher}")
+    endif()
+    if(NOT _qt_filc_launcher IN_LIST CMAKE_CXX_LINKER_LAUNCHER)
+        list(PREPEND CMAKE_CXX_LINKER_LAUNCHER "${_qt_filc_launcher}" "${FILC_ROOT}/bin/objcopy")
+    endif()
+    unset(_qt_filc_launcher)
+    unset(_qt_filc_launcher_source)
 endif()
-unset(_qt_filc_linker_launcher)
+unset(_qt_filc_try_compile)
 
 list(APPEND CMAKE_FIND_ROOT_PATH ${QT_FILC_PREFIX} ${QT_FILC_PREFIX}/qt6 ${QT_FILC_DEPS_PREFIX} ${FILC_ROOT})
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

@@ -18,5 +18,9 @@ add_executable(tst_qproperty
     "${QTBASE_SOURCE_DIR}/tests/auto/corelib/kernel/qproperty/tst_qproperty.cpp")
 target_link_libraries(tst_qproperty PRIVATE Qt6::CorePrivate Qt6::TestPrivate)
 
+add_executable(tst_qversionnumber_storage versionnumber.cpp)
+target_link_libraries(tst_qversionnumber_storage PRIVATE Qt6::Core)
+
 enable_testing()
 add_test(NAME qtbase.qproperty COMMAND tst_qproperty)
+add_test(NAME qtbase.qversionnumber_storage COMMAND tst_qversionnumber_storage)

@@ -17,9 +17,12 @@ int main(int argc, char **argv)
     QQmlComponent component(&engine);
     component.setData(R"(
         import FilcTest 1.0
+        import QtQml.Models
         Record {
             property int inputValue: 21
             readonly property int outputValue: inputValue * 2
+            property ObjectModel testModel: ObjectModel { Record {} }
+            readonly property bool hasModelItem: testModel.count === 1 && testModel.get(0) != null
         }
     )", QUrl());
 
@@ -31,8 +34,9 @@ int main(int argc, char **argv)
     }
 
     const int before = object->property("outputValue").toInt();
+    const bool hasModelItem = object->property("hasModelItem").toBool();
     object->setProperty("inputValue", 7);
     const int after = object->property("outputValue").toInt();
     std::printf("QML binding before=%d after=%d\n", before, after);
-    return before == 42 && after == 14 ? 0 : 2;
+    return before == 42 && after == 14 && hasModelItem ? 0 : 2;
 }

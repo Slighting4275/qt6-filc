@@ -4,7 +4,7 @@ Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.
 
 The project wiki gives a desktop support overview. [GitHub Wiki](https://github.com/Slighting4275/qt6-filc/wiki) · [GitLab Wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) · [Wiki source](docs/wiki/Home.md)
 
-The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
+The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. The build driver and linker helper in this repository also run under Fil-C. CMake describes the build and invokes external build tools. The QML compiler and interpreter tests supply short QML inputs to exercise those Qt features.
 
 ## Verified desktop support
 
@@ -33,12 +33,15 @@ The default static profile disables OpenGL, Vulkan, Wayland, ICU, GLib, and Prin
 ## Build
 
 ```bash
+mkdir -p build
+"${FILC_ROOT:-/opt/fil}/bin/fil++" -std=c++20 -O2 scripts/build.cpp -o build/qt-filc
+
 export QT_FILC_PREFIX=/opt/qt6-filc          # where everything is installed
 export QT_FILC_DEPS_PREFIX=/path/to/filc/deps
-./scripts/fetch-sources.sh                  # downloads and checks SHA256SUMS
-./scripts/build-deps.sh                     # xcb-util*, xkbcommon, libdbus
-./scripts/prepare-qt.sh                     # extract qtbase, apply patches/qtbase/*.patch
-./scripts/configure-qt.sh
+build/qt-filc fetch-sources                  # downloads and checks SHA256SUMS
+build/qt-filc build-deps                     # xcb-util*, xkbcommon, libdbus
+build/qt-filc prepare-qt                     # extract qtbase, apply patches/qtbase/*.patch
+build/qt-filc configure-qt
 cmake --build build/qt-build -j5 && cmake --install build/qt-build
 ```
 
@@ -58,8 +61,8 @@ The shared profile enables X11, Wayland client support, OpenGL ES through EGL, Q
 
 ```bash
 export FILC_SOURCE_DIR="$HOME/src/fil-c"
-./scripts/build-desktop-deps.sh
-./scripts/configure-desktop-qt.sh
+build/qt-filc build-desktop-deps
+build/qt-filc configure-desktop-qt
 cmake --build build/qt-desktop-build -j5
 cmake --install build/qt-desktop-build
 ```
@@ -86,10 +89,10 @@ The Fil-C Mesa build provides software rendering through `softpipe`. To select i
 The Mesa Xlib GLX profile and Qt's XCB GLX plugin both rendered and read back a pixel through desktop OpenGL on Xvfb. Mesa installs this profile in its own prefix because the Xlib GLX build disables EGL. Use `QT_FILC_GLX_PREFIX` to change the default `build/glx-deps` location.
 
 ```bash
-QT_FILC_BUILD_GLX=1 ./scripts/build-desktop-deps.sh
+QT_FILC_BUILD_GLX=1 build/qt-filc build-desktop-deps
 glx_prefix="$PWD/build/glx-deps"
 qt_glx_build="$PWD/build/qt-glx-build"
-QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" ./scripts/configure-qt.sh \
+QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" build/qt-filc configure-qt \
   -B "$qt_glx_build" -DBUILD_SHARED_LIBS=ON -DINPUT_opengl=desktop \
   -DFEATURE_opengl=ON -DFEATURE_glx=ON
 cmake --build "$qt_glx_build" --target Gui QXcbIntegrationPlugin QXcbGlxIntegrationPlugin -j5
@@ -105,13 +108,37 @@ ctest --test-dir build/port-tests/glx --output-on-failure
 
 Install Xvfb and `xvfb-run` on the host for these tests. On X11, `QT_XCB_GL_INTEGRATION=xcb_glx` selects the GLX plugin.
 
+## Experimental Intel hardware OpenGL
+
+The Mesa 24.3.4 Iris build rendered and read back pixels through Qt's XCB EGL and GLX plugins on Intel Lunar Lake (8086:64a0). Qt Quick also rendered and animated its regression scene through OpenGL ES 3.2 on the same GPU on X11 and Wayland.
+
+Build the desktop dependencies first. Put a host `intel_clc` built from Mesa 24.3.4 on `PATH`. Mesa uses this tool to generate its embedded shaders at build time. The Iris driver and the target EGL, GLX, and GBM libraries are built with Fil-C. [Mesa 24.3.4 release and checksum](https://docs.mesa3d.org/relnotes/24.3.4.html)
+
+```bash
+build/qt-filc build-intel-mesa
+iris_stage="$PWD/build/mesa-intel-24.3.4/iris-support/stage"
+```
+
+Run the Qt Quick regression built with `QT_FILC_TEST_QUICK=ON` from a hardware-backed X11 session. Its final line reports the binding result, pixel check, and animation position. In the render log, check that `RENDERER` names the Intel GPU.
+
+```bash
+env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u QT_QUICK_BACKEND \
+  LD_LIBRARY_PATH="$iris_stage/lib:$PWD/build/desktop-deps/lib" \
+  QT_QPA_PLATFORM=xcb QT_XCB_GL_INTEGRATION=xcb_egl QSG_RHI_BACKEND=opengl QSG_INFO=1 \
+  build/port-tests/declarative/tst_quickbehavior
+```
+
+Gallium's export list includes Fil-C's DRI entry point names. The shader compiler also uses the shared patches for aligned freelist pointers, red-black tree parent pointers, and ELF build IDs. [Gallium export patch](patches/mesa/0005-export-gallium-dri-filc-symbols.patch)
+
+The Intel performance-counter library builds at `-O0` to keep compile time down for its generated metrics source. [Intel metrics build patch](patches/mesa/0006-use-o0-for-intel-perf-with-filc.patch)
+
 ## Qt Declarative build
 
 Build shared QtBase first. Install the matching native Qt Declarative and Qt Shader Tools packages for build-time tools such as `qmlcachegen` and `qsb`.
 
 ```bash
-./scripts/prepare-qt.sh qtdeclarative
-./scripts/configure-qtdeclarative.sh
+build/qt-filc prepare-qt qtdeclarative
+build/qt-filc configure-qtdeclarative
 cmake --build build/qtdeclarative-desktop-build -j5
 cmake --install build/qtdeclarative-desktop-build
 ```
@@ -130,15 +157,15 @@ cmake --build build/port-tests/declarative
 ctest --test-dir build/port-tests/declarative --output-on-failure
 ```
 
-Add `-DQT_FILC_TEST_QUICK=ON` to include the Qt Quick software-rendering, object model, and animation regression. Add `-DQT_FILC_TEST_QML_AOT=ON` to check that `qmlcachegen` generated C++ for the binding and typed function and that the binding updates at runtime.
+The QML binding regression also checks the QML object model. Add `-DQT_FILC_TEST_QUICK=ON` to render and animate a Qt Quick scene written in C++ and compiled with `fil++`. Add `-DQT_FILC_TEST_QML_AOT=ON` to generate QML test input, check that `qmlcachegen` emits C++ for the binding and typed function, and compare the result with the Fil-C-compiled C++ binding.
 
 ## Vulkan loader
 
-The Khronos Vulkan Loader builds with Fil-C using its C implementations for the loader entry points. The loader test checks API version and extension enumeration in an isolated, driverless environment. Physical-device enumeration and Vulkan rendering still require a Fil-C driver.
+The Khronos Vulkan Loader builds with Fil-C using its C implementations for the loader entry points. The loader regression checks API version and extension enumeration in an isolated, driverless environment. An experimental Mesa 24.3.4 ANV build submitted a Vulkan buffer fill and read it back on Intel Lunar Lake (8086:64a0). Qt's `QVulkanInstance` enumerated the same GPU through the Fil-C loader.
 
 ```bash
-./scripts/fetch-sources.sh
-./scripts/build-vulkan-loader.sh
+build/qt-filc fetch-sources
+build/qt-filc build-vulkan-loader
 vulkan_prefix="$PWD/build/vulkan-deps"
 cmake -S tests/vulkan-loader -B build/port-tests/vulkan -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
@@ -153,15 +180,15 @@ Build the desktop dependencies before the loader. Use `QT_FILC_VULKAN_PREFIX` to
 To configure a separate QtBase build with Vulkan support, point CMake at the loader prefix.
 
 ```bash
-./scripts/configure-desktop-qt.sh -B build/qt-vulkan-build -DFEATURE_vulkan=ON \
+build/qt-filc configure-desktop-qt -B build/qt-vulkan-build -DFEATURE_vulkan=ON \
   -DCMAKE_FIND_ROOT_PATH="$vulkan_prefix" -DCMAKE_PREFIX_PATH="$vulkan_prefix"
 ```
 
-The installed Fil-C runtime lacks `dl_iterate_phdr`. The experimental [Mesa Intel Vulkan patch](patches/mesa/0003-read-intel-elf-build-id.patch) uses `dladdr` and ELF program headers from the named file to retrieve GNU build IDs. The lookup matched `readelf` for a Fil-C executable and shared library. The Intel driver still needs a hardware test.
+The installed Fil-C runtime lacks `dl_iterate_phdr`. The experimental [Mesa Intel build-ID patch](patches/mesa/0003-read-intel-elf-build-id.patch) uses `dladdr` and ELF program headers from the named file to retrieve GNU build IDs for ANV and Iris. The lookup matched `readelf` for a Fil-C executable and shared library. The [Mesa red-black tree patch](patches/mesa/0004-preserve-rb-tree-parent-pointer.patch) preserves parent pointers used by the Intel shader compiler.
 
-## Test property bindings
+## Test QtCore
 
-Build QtBase, then run its upstream `QProperty` tests against the Fil-C build tree.
+Build QtBase, then run its upstream `QProperty` tests and the `QVersionNumber` storage regression against the Fil-C build tree.
 
 ```bash
 cmake -S tests -B build/port-tests/property -G Ninja \
@@ -185,6 +212,7 @@ Fil-C gives every pointer an invisible capability. A pointer turned into an inte
 - `QReadLocker` / `QWriteLocker` keep the lock pointer and the "locked" flag separately.
 - `QtPrivate::BindingStatusOrList` (per-thread binding status, touched by every new `QObject`) keeps a tagged `char *` in an `std::atomic<char *>`.
 - `QPropertyBindingData`, its delayed-notification proxies, and observer backlinks preserve the pointer capability when updating a binding or changing its observer list.
+- `QVersionNumber` moves heap-backed segments as a real pointer, preserving the compact storage for small versions.
 - `qReallocAligned()` rounds to the alignment with pointer arithmetic instead of integer masking.
 - `qt_initial_random_value()` and the seed code read `getauxval(AT_RANDOM)`, an address returned as an integer; Qt's `getrandom()` path is used instead.
 
@@ -206,11 +234,11 @@ Fil-C gives every pointer an invisible capability. A pointer turned into an inte
 
 **Linking:** a static link against the Fil-C Qt with `-g` takes 4 to 8 GB of RAM in GNU ld. Parallel links ran a 30 GB machine out of memory. The toolchain file therefore puts every link in a Ninja job pool of depth 1 (`filc_link`) and passes `-Wl,--no-keep-memory`; compiles stay parallel.
 
-Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exports C functions as `pizlonated_<name>`, so linker version scripts and libtool export filters that list plain names are extended, and `-fvisibility=hidden` is dropped for libdbus.
+The `build-deps` command adjusts linker version scripts and libtool export filters for Fil-C's `pizlonated_<name>` C symbols. It also drops `-fvisibility=hidden` for libdbus so its version script controls exports.
 
 ## Known limits
 
-- The shared desktop profile uses Mesa software rendering over EGL. X11 software GLX has a separate profile. Hardware acceleration and Vulkan device rendering remain unverified.
+- The default shared desktop profile uses Mesa software rendering over EGL. X11 software GLX and experimental Intel hardware OpenGL have separate build profiles. Intel Vulkan hardware verification covers device enumeration and buffer readback on Lunar Lake.
 - Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
 
 ## License

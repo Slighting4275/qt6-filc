@@ -27,12 +27,28 @@ option(QT_FILC_TEST_QML_AOT "Test an application compiled with qmlcachegen" OFF)
 if(QT_FILC_TEST_QML_AOT)
     qt_standard_project_setup(REQUIRES 6.12)
     qt_add_executable(tst_aotbinding aotbinding.cpp)
-    qt_add_qml_module(tst_aotbinding URI FilcAot VERSION 1.0 QML_FILES AotRecord.qml)
+    # The test feeds QML to qmlcachegen to check its generated C++.
+    set(aot_fixture "${CMAKE_CURRENT_BINARY_DIR}/AotRecord.qml")
+    file(CONFIGURE OUTPUT "${aot_fixture}" CONTENT [=[
+import QtQml
+
+QtObject {
+    property int inputValue: 21
+    readonly property int outputValue: doubleValue(inputValue)
+
+    function doubleValue(value: int): int {
+        return value * 2
+    }
+}
+]=] @ONLY)
+    set_source_files_properties("${aot_fixture}" PROPERTIES QT_RESOURCE_ALIAS AotRecord.qml)
+    qt_add_qml_module(tst_aotbinding URI FilcAot VERSION 1.0 QML_FILES "${aot_fixture}")
     target_link_libraries(tst_aotbinding PRIVATE Qt6::Qml)
     add_test(NAME qtdeclarative.aotbinding COMMAND tst_aotbinding)
-    add_test(NAME qtdeclarative.aotcodegen COMMAND "${CMAKE_COMMAND}"
-        "-DAOTSTATS=$<TARGET_PROPERTY:tst_aotbinding,QT_QML_MODULE_AOTSTATS_FILES>"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/check-aot-codegen.cmake")
+    add_executable(tst_aotcodegen aotcodegen.cpp)
+    target_link_libraries(tst_aotcodegen PRIVATE Qt6::Core)
+    add_test(NAME qtdeclarative.aotcodegen COMMAND tst_aotcodegen
+        "$<TARGET_PROPERTY:tst_aotbinding,QT_QML_MODULE_AOTSTATS_FILES>")
     if(QTDECLARATIVE_BUILD_DIR)
         set_property(TEST qtdeclarative.aotbinding PROPERTY ENVIRONMENT
             "QML_IMPORT_PATH=${QTDECLARATIVE_BUILD_DIR}/qml")
@@ -44,12 +60,12 @@ if(QT_FILC_TEST_QUICK)
     find_package(Qt6 6.12.1 EXACT REQUIRED COMPONENTS Quick)
     add_executable(tst_quickbehavior quickbehavior.cpp)
     target_link_libraries(tst_quickbehavior PRIVATE Qt6::Quick)
-    add_test(NAME qtdeclarative.quickbehavior COMMAND tst_quickbehavior
-        "${CMAKE_CURRENT_SOURCE_DIR}/QuickBehavior.qml")
+    add_test(NAME qtdeclarative.quickbehavior COMMAND tst_quickbehavior)
     set_property(TEST qtdeclarative.quickbehavior PROPERTY ENVIRONMENT
         "QT_QPA_PLATFORM=offscreen" "QT_QUICK_BACKEND=software")
-    if(QTDECLARATIVE_BUILD_DIR)
-        set_property(TEST qtdeclarative.quickbehavior APPEND PROPERTY ENVIRONMENT
-            "QML_IMPORT_PATH=${QTDECLARATIVE_BUILD_DIR}/qml")
-    endif()
+endif()
+
+if(QTDECLARATIVE_BUILD_DIR)
+    set_property(TEST qtdeclarative.qmlbinding PROPERTY ENVIRONMENT
+        "QML_IMPORT_PATH=${QTDECLARATIVE_BUILD_DIR}/qml")
 endif()
