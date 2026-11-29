@@ -87,6 +87,8 @@ cmake --build build/port-tests/declarative
 ctest --test-dir build/port-tests/declarative --output-on-failure
 ```
 
+Add `-DQT_FILC_TEST_QUICK=ON` to include the Qt Quick software-rendering, object model, and animation regression.
+
 ## Test property bindings
 
 Build QtBase, then run its upstream `QProperty` tests against the Fil-C build tree.
