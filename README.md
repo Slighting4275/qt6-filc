@@ -13,14 +13,14 @@ Every line of Qt, its X11/D-Bus helper libraries and the application is compiled
 | libxkbcommon (+ x11) | 1.13.2 | keyboard handling |
 | libdbus | 1.16.4 | client library only, for QtDBus (BlueZ, notifications) |
 
-Not built: OpenGL/Vulkan (no Fil-C Mesa here, so `-DINPUT_opengl=no`), Wayland, ICU, glib integration, print support.
+The default static profile disables OpenGL, Vulkan, Wayland, ICU, GLib, and PrintSupport.
 
 ## Requirements
 
 - Fil-C 0.687 or later at `/opt/fil` (`FILC_ROOT`), from the [Fil-C releases](https://github.com/pizlonator/fil-c/releases).
 - A Fil-C prefix with libX11/xcb, freetype, fontconfig, harfbuzz, libpng, libjpeg and expat (`QT_FILC_DEPS_PREFIX`). Fil-C's own ports under `projects/` build these.
 - The host's Qt **6.12.1** (`qt6-base`) for `moc`, `rcc` and `uic`; Qt is cross-built with `QT_HOST_PATH=/usr`.
-- CMake 3.24+, Ninja, Meson, a POSIX shell.
+- CMake 3.24+, Ninja, Meson, Python 3, GNU binutils, and a POSIX shell.
 
 ## Build
 
@@ -56,7 +56,9 @@ cmake --build build/qt-desktop-build -j5
 cmake --install build/qt-desktop-build
 ```
 
-The dependency script uses Fil-C's Wayland 1.24.0 port and Wayland Protocols 1.45 from the Fil-C source checkout. It builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
+The dependency script uses Fil-C's Wayland 1.24.0 port, Wayland Protocols 1.45, and the Mesa port from the Fil-C source checkout. Build `filc/projeny` in that checkout and install Python Mako for Mesa's generators. The script also builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
+
+When linking shared plugins, the Fil-C toolchain restores Qt's on-disk metadata section. Qt can then identify the plugin before loading its library.
 
 ## Test property bindings
 
@@ -109,7 +111,7 @@ Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exp
 
 ## Known limits
 
-- This QtBase build omits OpenGL and `QOpenGLWidget`. QML and Qt Quick are provided by the separate Qt Declarative submodule.
+- QML and Qt Quick are provided by the separate Qt Declarative submodule.
 - Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
 
 ## License
