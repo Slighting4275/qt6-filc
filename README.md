@@ -2,7 +2,15 @@
 
 Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++. The QtBase builds run Qt Widgets programs on X11 and Wayland.
 
+See the [project wiki on GitLab](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) for a desktop support overview. The wiki page source is in [docs/wiki/Home.md](docs/wiki/Home.md).
+
 The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
+
+## Verified desktop support
+
+The shared x86-64 Linux build runs Qt Widgets, QML, and Qt Quick on X11 and Wayland. Qt Quick rendered and animated a test scene through OpenGL ES 3.1 over EGL with Mesa `softpipe`. The staged build also passed SQLite, D-Bus, TLS, and PDF printing through CUPS checks.
+
+The upstream `QProperty` suite recorded 75 passes. The `QJSValue` suite recorded 185 passes and 157 skips, matching native Qt's results for that suite.
 
 ## Default static build
 
@@ -160,4 +168,4 @@ The QtBase library port uses `LGPL-3.0-only` where Qt offers that option. The pa
 
 The Qt build tools `moc`, `uic`, and `rcc` retain their upstream open-source terms under `GPL-3.0-only WITH Qt-GPL-exception-1.0`. Third-party components keep their own licenses. [Qt 6.12 licensing](https://doc.qt.io/qt-6.12/licensing.html)
 
-Copies of the LGPL, GPL, and Qt GPL exception are in [LICENSES](LICENSES/). The QtBase source archive contains Qt's full set of license texts.
+The repository includes the [LGPL 3.0 text](LICENSES/LGPL-3.0-only.txt), the [GPL 3.0 text](LICENSES/GPL-3.0-only.txt), and the [Qt GPL exception](LICENSES/Qt-GPL-exception-1.0.txt). The QtBase source archive contains Qt's full set of license texts.
