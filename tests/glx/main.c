@@ -27,9 +27,12 @@ int main(void)
     if (!context || !glXMakeCurrent(display, window, context))
         return 3;
 
+    glDrawBuffer(GL_FRONT);
+    glReadBuffer(GL_FRONT);
     glViewport(0, 0, 32, 32);
     glClearColor(1, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
+    glFinish();
     GLubyte pixel[4] = {0};
     glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
 
