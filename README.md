@@ -100,4 +100,8 @@ Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exp
 
 ## License
 
-Qt is used under the LGPL 3 / GPL; these scripts and patches are offered under the same terms as the Qt files they modify. Each dependency keeps its own license.
+The QtBase library port uses `LGPL-3.0-only` where Qt offers that option. The patches preserve the upstream copyright and SPDX notices, including the license alternatives in those notices.
+
+The Qt build tools `moc`, `uic`, and `rcc` retain their upstream open-source terms under `GPL-3.0-only WITH Qt-GPL-exception-1.0`. Third-party components keep their own licenses. [Qt 6.12 licensing](https://doc.qt.io/qt-6.12/licensing.html)
+
+Copies of the LGPL, GPL, and Qt GPL exception are in [LICENSES](LICENSES/). The QtBase source archive contains Qt's full set of license texts.
