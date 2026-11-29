@@ -1,0 +1,656 @@
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/global/qmalloc.cpp qtbase-everywhere-src-6.12.1/src/corelib/global/qmalloc.cpp
+--- a/src/corelib/global/qmalloc.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/global/qmalloc.cpp	2026-11-27 10:29:59.369197097 -0800
+@@ -51,9 +51,16 @@
+     if (!real)
+         return nullptr;
+ 
++#ifdef __FILC__
++    // Fil-C: round with pointer arithmetic so the pointer keeps its capability.
++    char *faked = static_cast<char *>(real) + alignment;
++    faked -= reinterpret_cast<quintptr>(faked) & (alignment - 1);
++    void **faked_ptr = reinterpret_cast<void **>(faked);
++#else
+     quintptr faked = reinterpret_cast<quintptr>(real) + alignment;
+     faked &= ~(alignment - 1);
+     void **faked_ptr = reinterpret_cast<void **>(faked);
++#endif
+ 
+     if (oldptr) {
+         qptrdiff newoffset = reinterpret_cast<char *>(faked_ptr) - static_cast<char *>(real);
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/global/qnumeric_p.h qtbase-everywhere-src-6.12.1/src/corelib/global/qnumeric_p.h
+--- a/src/corelib/global/qnumeric_p.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/global/qnumeric_p.h	2026-11-27 10:37:24.750183909 -0800
+@@ -302,7 +302,7 @@
+         return true;
+     }
+ 
+-#if defined(__SSE2__) && (defined(Q_CC_GNU) || __has_extension(gnu_asm))
++#if defined(__SSE2__) && (defined(Q_CC_GNU) || __has_extension(gnu_asm)) && !defined(__FILC__)  // Fil-C: no inline asm
+     // The x86 CVTSD2SH instruction from SSE2 does what we want:
+     // - converts out-of-range doubles to ±infinity and sets #O
+     // - converts underflows to zero and sets #U
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/global/qrandom.cpp qtbase-everywhere-src-6.12.1/src/corelib/global/qrandom.cpp
+--- a/src/corelib/global/qrandom.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/global/qrandom.cpp	2026-11-27 09:51:01.271578878 -0800
+@@ -282,7 +282,7 @@
+ 
+ #if QT_CONFIG(getauxval)
+     // works on Linux -- all modern libc have getauxval
+-#  ifdef AT_RANDOM
++#  if defined(AT_RANDOM) && !defined(__FILC__)
+     // ELF's auxv AT_RANDOM has 16 random bytes
+     // (other ELF-based systems don't seem to have AT_RANDOM)
+     ulong auxvSeed = getauxval(AT_RANDOM);
+@@ -1332,7 +1332,9 @@
+  */
+ QRandomGenerator::InitialRandomData qt_initial_random_value() noexcept
+ {
+-#if QT_CONFIG(getauxval) && defined(AT_RANDOM)
++#if QT_CONFIG(getauxval) && defined(AT_RANDOM) && !defined(__FILC__)
++    // Fil-C: getauxval() returns an address as an integer, which carries no
++    // capability, so it cannot be read. The getrandom() path below is used.
+     auto at_random_ptr = reinterpret_cast<size_t *>(getauxval(AT_RANDOM));
+     if (at_random_ptr)
+         return qFromUnaligned<QRandomGenerator::InitialRandomData>(at_random_ptr);
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/global/qsimd.cpp qtbase-everywhere-src-6.12.1/src/corelib/global/qsimd.cpp
+--- a/src/corelib/global/qsimd.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/global/qsimd.cpp	2026-11-27 09:48:35.562945811 -0800
+@@ -19,7 +19,8 @@
+ #endif
+ #include <assert.h>
+ 
+-#ifdef Q_OS_LINUX
++#if defined(Q_OS_LINUX) && !defined(__FILC__)
++// Fil-C refuses inline assembly, and Valgrind cannot run Fil-C programs anyway.
+ #  include "../testlib/3rdparty/valgrind/valgrind_p.h"
+ #endif
+ 
+@@ -423,6 +424,11 @@
+ QT_FUNCTION_TARGET_BASELINE
+ static quint64 detectProcessorFeatures()
+ {
++#ifdef __FILC__
++    // Fil-C has no inline assembly, so cpuid is unavailable. Report the
++    // features the compiler was told it may use.
++    return qCompilerCpuFeatures;
++#endif
+     quint64 features = 0;
+     int cpuidLevel = maxBasicCpuidSupported();
+ #if Q_PROCESSOR_X86 < 5
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/io/qprocess_unix.cpp qtbase-everywhere-src-6.12.1/src/corelib/io/qprocess_unix.cpp
+--- a/src/corelib/io/qprocess_unix.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/io/qprocess_unix.cpp	2026-11-27 09:32:12.400987074 -0800
+@@ -359,7 +359,11 @@
+     {
+         pid_t pid;
+         if (isUsingVfork) {
++#ifdef __FILC__
++            pid = fork();  // Fil-C's libc has no vfork(); globalUsingVfork() is false there anyway
++#else
+             QT_IGNORE_DEPRECATIONS(pid = vfork();)
++#endif
+         } else {
+             pid = fork();
+         }
+@@ -702,6 +706,10 @@
+     // Fails to link Qt6Core, so we avoid that..
+     return false;
+ #endif
++#if defined(__FILC__)
++    // Fil-C has no vfork(); its garbage-collected runtime needs a real fork().
++    return false;
++#endif
+ #if defined(__MUSL__)
+     // MUSL's sigaction() is not vfork-safe (locks a mutex for SIGABRT), and the
+     // internal __libc_sigaction symbol has been hidden since v1.1.21.
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/itemmodels/qabstractitemmodel.h qtbase-everywhere-src-6.12.1/src/corelib/itemmodels/qabstractitemmodel.h
+--- a/src/corelib/itemmodels/qabstractitemmodel.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/itemmodels/qabstractitemmodel.h	2026-11-27 10:09:07.767048677 -0800
+@@ -133,8 +133,13 @@
+     constexpr inline int row() const noexcept { return r; }
+     constexpr inline int column() const noexcept { return c; }
+     constexpr inline quintptr internalId() const noexcept { return i; }
++#ifdef __FILC__
++    inline void *internalPointer() const noexcept { return const_cast<void *>(p); }
++    inline const void *constInternalPointer() const noexcept { return p; }
++#else
+     inline void *internalPointer() const noexcept { return reinterpret_cast<void*>(i); }
+     inline const void *constInternalPointer() const noexcept { return reinterpret_cast<const void *>(i); }
++#endif
+     inline QModelIndex parent() const;
+     inline QModelIndex sibling(int row, int column) const;
+     inline QModelIndex siblingAtColumn(int column) const;
+@@ -164,12 +169,26 @@
+     }
+     Q_DECLARE_STRONGLY_ORDERED_LITERAL_TYPE(QModelIndex)
+ private:
++#ifdef __FILC__
++    inline QModelIndex(int arow, int acolumn, const void *ptr, const QAbstractItemModel *amodel) noexcept
++        : r(arow), c(acolumn), p(ptr), m(amodel) {}
++#else
+     inline QModelIndex(int arow, int acolumn, const void *ptr, const QAbstractItemModel *amodel) noexcept
+         : r(arow), c(acolumn), i(reinterpret_cast<quintptr>(ptr)), m(amodel) {}
++#endif
+     constexpr inline QModelIndex(int arow, int acolumn, quintptr id, const QAbstractItemModel *amodel) noexcept
+         : r(arow), c(acolumn), i(id), m(amodel) {}
+     int r, c;
++#ifdef __FILC__
++    // Fil-C: a pointer written as an integer loses its capability. Models that
++    // pass a pointer write it as a pointer; internalId() reads the address.
++    union {
++        quintptr i;
++        const void *p;
++    };
++#else
+     quintptr i;
++#endif
+     Qt::totally_ordered_wrapper<const QAbstractItemModel *> m;
+ };
+ Q_DECLARE_TYPEINFO(QModelIndex, Q_RELOCATABLE_TYPE);
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qeventloop.cpp qtbase-everywhere-src-6.12.1/src/corelib/kernel/qeventloop.cpp
+--- a/src/corelib/kernel/qeventloop.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/kernel/qeventloop.cpp	2026-11-27 10:09:23.024175644 -0800
+@@ -441,7 +441,11 @@
+     \internal
+ */
+ QEventLoopLocker::QEventLoopLocker(void *ptr, Type t) noexcept
++#ifdef __FILC__
++    : p{static_cast<char *>(ptr) + quintptr(t)}
++#else
+     : p{quintptr(ptr) | quintptr(t)}
++#endif
+ {
+     visit([](auto p) { p->d_func()->ref(); });
+ }
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qeventloop.h qtbase-everywhere-src-6.12.1/src/corelib/kernel/qeventloop.h
+--- a/src/corelib/kernel/qeventloop.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/kernel/qeventloop.h	2026-11-27 10:10:38.671794780 -0800
+@@ -65,7 +65,7 @@
+     Q_CORE_EXPORT ~QEventLoopLocker();
+ 
+     Q_NODISCARD_CTOR QEventLoopLocker(QEventLoopLocker &&other) noexcept
+-        : p{std::exchange(other.p, quintptr(0))} {}
++        : p{std::exchange(other.p, {})} {}
+     QT_MOVE_ASSIGNMENT_OPERATOR_IMPL_VIA_MOVE_AND_SWAP(QEventLoopLocker)
+ 
+     void swap(QEventLoopLocker &other) noexcept { std::swap(p, other.p); }
+@@ -85,10 +85,17 @@
+         Application,
+     };
+     explicit QEventLoopLocker(void *ptr, Type t) noexcept;
+-    quintptr p;
+     static constexpr quintptr TypeMask = 0x3;
++#ifdef __FILC__
++    // Fil-C: keep a real pointer; the type tag is added with pointer arithmetic.
++    char *p;
++    Type type() const { return Type(reinterpret_cast<quintptr>(p) & TypeMask); }
++    void *pointer() const { return p - (reinterpret_cast<quintptr>(p) & TypeMask); }
++#else
++    quintptr p;
+     Type type() const { return Type(p & TypeMask); }
+     void *pointer() const { return reinterpret_cast<void *>(p & ~TypeMask); }
++#endif
+     template <typename Func>
+     void visit(Func func) const;
+ };
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qobject_p_p.h qtbase-everywhere-src-6.12.1/src/corelib/kernel/qobject_p_p.h
+--- a/src/corelib/kernel/qobject_p_p.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/kernel/qobject_p_p.h	2026-11-27 10:08:36.122849925 -0800
+@@ -38,6 +38,27 @@
+ 
+ struct QObjectPrivate::TaggedSignalVector
+ {
++#ifdef __FILC__
++    // Fil-C: a pointer stored in an integer loses its capability. Keep a real
++    // pointer and add the tag bit with pointer arithmetic.
++    char *c;
++
++    TaggedSignalVector() = default;
++    TaggedSignalVector(std::nullptr_t) noexcept : c(nullptr) {}
++    TaggedSignalVector(Connection *v) noexcept : c(reinterpret_cast<char *>(v)) { Q_ASSERT(v && (reinterpret_cast<quintptr>(v) & 0x1) == 0); }
++    TaggedSignalVector(SignalVector *v) noexcept : c(reinterpret_cast<char *>(v) + 1) { Q_ASSERT(v); }
++    explicit operator SignalVector *() const noexcept
++    {
++        if (reinterpret_cast<quintptr>(c) & 0x1)
++            return reinterpret_cast<SignalVector *>(c - 1);
++        return nullptr;
++    }
++    explicit operator Connection *() const noexcept
++    {
++        return reinterpret_cast<Connection *>(c);
++    }
++    operator uintptr_t() const noexcept { return reinterpret_cast<quintptr>(c); }
++#else
+     quintptr c;
+ 
+     TaggedSignalVector() = default;
+@@ -55,7 +76,35 @@
+         return reinterpret_cast<Connection *>(c);
+     }
+     operator uintptr_t() const noexcept { return c; }
++#endif
++};
++
++#ifdef __FILC__
++// std::atomic of a struct is lowered to integer atomics, which would strip the
++// capability again; wrap an atomic pointer instead.
++struct QObjectPrivate_AtomicTaggedSignalVector
++{
++    using TSV = QObjectPrivate::TaggedSignalVector;
++    std::atomic<char *> a;
++    QObjectPrivate_AtomicTaggedSignalVector(std::nullptr_t) noexcept : a(nullptr) {}
++    TSV load(std::memory_order order) const noexcept
++    {
++        TSV t;
++        t.c = a.load(order);
++        return t;
++    }
++    TSV exchange(TSV v, std::memory_order order) noexcept
++    {
++        TSV t;
++        t.c = a.exchange(v.c, order);
++        return t;
++    }
++    bool compare_exchange_strong(TSV &expected, TSV desired, std::memory_order order) noexcept
++    {
++        return a.compare_exchange_strong(expected.c, desired.c, order);
++    }
+ };
++#endif
+ 
+ struct QObjectPrivate::ConnectionOrSignalVector
+ {
+@@ -144,7 +193,11 @@
+     QAtomicPointer<SignalVector> signalVector;
+     Connection *senders = nullptr;
+     Sender *currentSender = nullptr; // object currently activating the object
++#ifdef __FILC__
++    QObjectPrivate_AtomicTaggedSignalVector orphaned = {nullptr};
++#else
+     std::atomic<TaggedSignalVector> orphaned = {nullptr};
++#endif
+ 
+     ~ConnectionData()
+     {
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant.cpp qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant.cpp
+--- a/src/corelib/kernel/qvariant.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/kernel/qvariant.cpp	2026-11-27 10:07:03.727748148 -0800
+@@ -644,7 +644,7 @@
+     };
+     if (Private::canUseInternalSpace(type.iface())) { // (1)
+         clear();
+-        d.packedType = quintptr(type.iface()) >> 2;
++        d.setTypeInterface(type.iface());
+         return d.data.data;
+     } else if (d.is_shared && isDetached() && typeFits()) { // (2)
+         QtMetaTypePrivate::destruct(d.typeInterface(), d.data.shared->data());
+@@ -652,7 +652,7 @@
+         const auto ps = d.data.shared;
+         const auto align = type.alignOf();
+         ps->offset =  PrivateShared::computeOffset(ps, align);
+-        d.packedType = quintptr(type.iface()) >> 2;
++        d.setTypeInterface(type.iface());
+         return ps->data();
+     }
+     // (3)
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant.h qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant.h
+--- a/src/corelib/kernel/qvariant.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/kernel/qvariant.h	2026-11-27 10:07:01.797969407 -0800
+@@ -157,8 +157,21 @@
+         quintptr is_shared : 1;
+         quintptr is_null : 1;
+         quintptr packedType : sizeof(QMetaType) * 8 - 2;
++#ifdef __FILC__
++        // Fil-C: a pointer folded into an integer bit-field loses its
++        // capability, so the interface pointer is also kept as a real pointer.
++        const QtPrivate::QMetaTypeInterface *typeIface = nullptr;
++#endif
+ 
+         constexpr Private() noexcept : is_shared(false), is_null(true), packedType(0) {}
++
++        void setTypeInterface(const QtPrivate::QMetaTypeInterface *iface) noexcept
++        {
++            packedType = quintptr(iface) >> 2;
++#ifdef __FILC__
++            typeIface = iface;
++#endif
++        }
+         explicit Private(const QtPrivate::QMetaTypeInterface *iface) noexcept;
+         template <typename T>
+         explicit Private(std::in_place_t, T &&t);
+@@ -188,7 +201,11 @@
+ 
+         inline const QtPrivate::QMetaTypeInterface *typeInterface() const
+         {
++#ifdef __FILC__
++            return typeIface;
++#else
+             return reinterpret_cast<const QtPrivate::QMetaTypeInterface *>(packedType << 2);
++#endif
+         }
+ 
+         inline QMetaType type() const
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant_p.h qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant_p.h
+--- a/src/corelib/kernel/qvariant_p.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/kernel/qvariant_p.h	2026-11-27 10:07:09.197034467 -0800
+@@ -80,6 +80,7 @@
+     : is_shared(false), is_null(false), packedType(quintptr(iface) >> 2)
+ {
+     Q_ASSERT((quintptr(iface) & 0x3) == 0);
++    setTypeInterface(iface);
+ }
+ 
+ template <typename TT>
+@@ -95,7 +96,7 @@
+ 
+     const QtPrivate::QMetaTypeInterface *iface = QtPrivate::qMetaTypeInterfaceForType<T>();
+     Q_ASSERT((quintptr(iface) & 0x3) == 0);
+-    packedType = quintptr(iface) >> 2;
++    setTypeInterface(iface);
+ 
+     if constexpr (CanUseInternalSpace<T>) {
+         static_assert(isNothrowQVariantConstructible == isNothrowConstructible);
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/text/qbytearray.cpp qtbase-everywhere-src-6.12.1/src/corelib/text/qbytearray.cpp
+--- a/src/corelib/text/qbytearray.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/text/qbytearray.cpp	2026-11-27 10:05:00.133535493 -0800
+@@ -278,7 +278,7 @@
+         return int(Incomplete);
+     };
+ 
+-#if defined(__SSE4_1__) && !(defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer))
++#if defined(__SSE4_1__) && !(defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)) && !defined(__FILC__)  // Fil-C: no reads past the end of an object
+     enum { PageSize = 4096, PageMask = PageSize - 1 };
+     const __m128i zero = _mm_setzero_si128();
+     forever {
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/text/qstring.cpp qtbase-everywhere-src-6.12.1/src/corelib/text/qstring.cpp
+--- a/src/corelib/text/qstring.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/text/qstring.cpp	2026-11-27 10:05:00.135864580 -0800
+@@ -659,7 +659,7 @@
+ Q_NEVER_INLINE
+ qsizetype QtPrivate::qustrlen(const char16_t *str) noexcept
+ {
+-#if defined(__SSE2__) && !(defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)) && !(defined(__SANITIZE_THREAD__) || __has_feature(thread_sanitizer))
++#if defined(__SSE2__) && !(defined(__SANITIZE_ADDRESS__) || __has_feature(address_sanitizer)) && !(defined(__SANITIZE_THREAD__) || __has_feature(thread_sanitizer)) && !defined(__FILC__)
+     return qustrlen_sse2(str);
+ #endif
+ 
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/thread/qreadwritelock.h qtbase-everywhere-src-6.12.1/src/corelib/thread/qreadwritelock.h
+--- a/src/corelib/thread/qreadwritelock.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/thread/qreadwritelock.h	2026-11-27 10:09:52.863421866 -0800
+@@ -242,6 +242,65 @@
+ #pragma warning( disable : 4312 ) // ignoring the warning from /Wp64
+ #endif
+ 
++#ifdef __FILC__
++// Fil-C: the lock pointer and the "locked" bit are kept separately; a pointer
++// folded into an integer would lose its capability.
++class QT6_ONLY(Q_CORE_EXPORT) QReadLocker
++{
++public:
++    Q_NODISCARD_CTOR
++    inline QReadLocker(QReadWriteLock *readWriteLock) : m_lock(readWriteLock) { relock(); }
++    inline ~QReadLocker() { unlock(); }
++    inline void unlock()
++    {
++        if (m_lock && m_locked) {
++            m_locked = false;
++            m_lock->unlock();
++        }
++    }
++    inline void relock()
++    {
++        if (m_lock && !m_locked) {
++            m_lock->lockForRead();
++            m_locked = true;
++        }
++    }
++    inline QReadWriteLock *readWriteLock() const { return m_lock; }
++
++private:
++    Q_DISABLE_COPY(QReadLocker)
++    QReadWriteLock *m_lock;
++    bool m_locked = false;
++};
++
++class QT6_ONLY(Q_CORE_EXPORT) QWriteLocker
++{
++public:
++    Q_NODISCARD_CTOR
++    inline QWriteLocker(QReadWriteLock *readWriteLock) : m_lock(readWriteLock) { relock(); }
++    inline ~QWriteLocker() { unlock(); }
++    inline void unlock()
++    {
++        if (m_lock && m_locked) {
++            m_locked = false;
++            m_lock->unlock();
++        }
++    }
++    inline void relock()
++    {
++        if (m_lock && !m_locked) {
++            m_lock->lockForWrite();
++            m_locked = true;
++        }
++    }
++    inline QReadWriteLock *readWriteLock() const { return m_lock; }
++
++private:
++    Q_DISABLE_COPY(QWriteLocker)
++    QReadWriteLock *m_lock;
++    bool m_locked = false;
++};
++#else
+ class QT6_ONLY(Q_CORE_EXPORT) QReadLocker
+ {
+ public:
+@@ -332,6 +391,7 @@
+                "QWriteLocker", "QReadWriteLock pointer is misaligned");
+     relock();
+ }
++#endif // __FILC__
+ 
+ #if defined(Q_CC_MSVC)
+ #pragma warning( pop )
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/thread/qthread.h qtbase-everywhere-src-6.12.1/src/corelib/thread/qthread.h
+--- a/src/corelib/thread/qthread.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/thread/qthread.h	2026-11-27 09:52:34.704005610 -0800
+@@ -164,7 +164,11 @@
+     Qt::HANDLE tid; // typedef to void*
+     static_assert(sizeof(tid) == sizeof(void*));
+     // See https://akkadia.org/drepper/tls.pdf for x86 ABI
+-#if defined(Q_PROCESSOR_X86_32) && ((defined(Q_OS_LINUX) && defined(__GLIBC__)) || defined(Q_OS_FREEBSD)) // x86 32-bit always uses GS
++#if defined(__FILC__)
++    // Fil-C has no inline assembly; use the portable pthread_self() path.
++#undef QT_HAS_FAST_CURRENT_THREAD_ID
++    tid = currentThreadIdImpl();
++#elif defined(Q_PROCESSOR_X86_32) && ((defined(Q_OS_LINUX) && defined(__GLIBC__)) || defined(Q_OS_FREEBSD)) // x86 32-bit always uses GS
+     __asm__("mov %%gs:%c1, %0" : "=r" (tid) : "i" (2 * sizeof(void*)) : );
+ #elif defined(Q_PROCESSOR_X86_64) && defined(Q_OS_DARWIN)
+     // 64bit macOS uses GS, see https://github.com/apple/darwin-xnu/blob/master/libsyscall/os/tsd.h
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/thread/qthread_p.h qtbase-everywhere-src-6.12.1/src/corelib/thread/qthread_p.h
+--- a/src/corelib/thread/qthread_p.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/thread/qthread_p.h	2026-11-27 10:29:07.455841880 -0800
+@@ -105,7 +105,17 @@
+ public:
+     using List = std::vector<QObject *>;
+ 
+-    constexpr BindingStatusOrList() noexcept : data(0) {}
++#ifdef __FILC__
++    // Fil-C: a pointer stored as an integer loses its capability, so the word
++    // is a real pointer and the list tag is added with pointer arithmetic.
++    using Word = char *;
++    static quintptr bits(Word w) noexcept { return reinterpret_cast<quintptr>(w); }
++#else
++    using Word = quintptr;
++    static quintptr bits(Word w) noexcept { return w; }
++#endif
++
++    constexpr BindingStatusOrList() noexcept : data(Word()) {}
+     explicit BindingStatusOrList(QBindingStatus *status) noexcept :
+         data(encodeBindingStatus(status)) {}
+     explicit BindingStatusOrList(List *list) noexcept : data(encodeList(list)) {}
+@@ -121,12 +131,12 @@
+     void setStatusAndClearList(QBindingStatus *status) noexcept;
+ 
+ 
+-    static bool isBindingStatus(quintptr data) noexcept
++    static bool isBindingStatus(Word data) noexcept
+     {
+         return !isNull(data) && !isList(data);
+     }
+-    static bool isList(quintptr data) noexcept { return data & 1; }
+-    static bool isNull(quintptr data) noexcept { return data == 0; }
++    static bool isList(Word data) noexcept { return bits(data) & 1; }
++    static bool isNull(Word data) noexcept { return bits(data) == 0; }
+ 
+     // thread-safe:
+     QBindingStatus *bindingStatus() const noexcept
+@@ -146,6 +156,20 @@
+     }
+ 
+ private:
++#ifdef __FILC__
++    static List *decodeList(Word ptr) noexcept
++    {
++        return isList(ptr) ? reinterpret_cast<List *>(ptr - 1) : nullptr;
++    }
++    static Word encodeBindingStatus(QBindingStatus *status) noexcept
++    {
++        return reinterpret_cast<Word>(status);
++    }
++    static Word encodeList(List *list) noexcept
++    {
++        return reinterpret_cast<Word>(list) + 1;
++    }
++#else
+     static List *decodeList(quintptr ptr) noexcept
+     {
+         if (isList(ptr))
+@@ -163,8 +187,9 @@
+     {
+         return quintptr(list) | 1;
+     }
++#endif
+ 
+-    std::atomic<quintptr> data;
++    std::atomic<Word> data;
+ };
+ 
+ } // namespace QtPrivate
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/tools/qhash.cpp qtbase-everywhere-src-6.12.1/src/corelib/tools/qhash.cpp
+--- a/src/corelib/tools/qhash.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/tools/qhash.cpp	2026-11-27 10:05:00.138343781 -0800
+@@ -335,7 +335,7 @@
+     return siphash.finalize(reinterpret_cast<uint8_t *>(buf.data()), (size - offset) * 2);
+ }
+ 
+-#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)  // GCC
++#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || defined(__FILC__)  // GCC; Fil-C forbids the over-read
+ #  define QHASH_AES_SANITIZER_BUILD
+ #elif __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)  // Clang
+ #  define QHASH_AES_SANITIZER_BUILD
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/tools/qtaggedpointer.h qtbase-everywhere-src-6.12.1/src/corelib/tools/qtaggedpointer.h
+--- a/src/corelib/tools/qtaggedpointer.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/tools/qtaggedpointer.h	2026-11-27 09:27:42.636529486 -0800
+@@ -44,11 +44,11 @@
+     static constexpr quintptr tagMask() { return QtPrivate::TagInfo<T>::alignment - 1; }
+     static constexpr quintptr pointerMask() { return ~tagMask(); }
+ 
+-    Q_NODISCARD_CTOR constexpr QTaggedPointer() noexcept : d(0) {}
++    Q_NODISCARD_CTOR constexpr QTaggedPointer() noexcept : d() {}
+     Q_NODISCARD_CTOR constexpr QTaggedPointer(std::nullptr_t) noexcept : QTaggedPointer() {}
+ 
+     Q_NODISCARD_CTOR explicit QTaggedPointer(T *pointer, Tag tag = Tag()) noexcept
+-        : d(quintptr(pointer) | quintptr(tag))
++        : d(pack(pointer, quintptr(tag)))
+     {
+         static_assert(sizeof(Type*) == sizeof(QTaggedPointer));
+ 
+@@ -85,7 +85,7 @@
+     QTaggedPointer &operator=(U *other) noexcept
+     {
+         T *otherT = other;
+-        d = reinterpret_cast<quintptr>(otherT) | (d & tagMask());
++        d = pack(otherT, tagBits());
+         return *this;
+     }
+ 
+@@ -93,7 +93,7 @@
+               std::enable_if_t<std::is_null_pointer_v<U>, bool> = false>
+     QTaggedPointer &operator=(U) noexcept
+     {
+-        d = reinterpret_cast<quintptr>(static_cast<T *>(nullptr)) | (d & tagMask());
++        d = pack(static_cast<T *>(nullptr), tagBits());
+         return *this;
+     }
+ #endif
+@@ -110,17 +110,17 @@
+                 "QTaggedPointer<T, Tag>::setTag",
+                 "Tag is larger than allowed by number of available tag bits");
+ 
+-        d = (d & pointerMask()) | static_cast<quintptr>(tag);
++        d = pack(data(), static_cast<quintptr>(tag));
+     }
+ 
+     Tag tag() const noexcept
+     {
+-        return TagType(typename QtPrivate::TagInfo<T>::TagType(d & tagMask()));
++        return TagType(typename QtPrivate::TagInfo<T>::TagType(tagBits()));
+     }
+ 
+     T* data() const noexcept
+     {
+-        return reinterpret_cast<T*>(d & pointerMask());
++        return pointerBits();
+     }
+ 
+     bool isNull() const noexcept
+@@ -174,7 +174,32 @@
+     }
+ 
+ protected:
+-    quintptr d;
++#ifdef __FILC__
++    // Fil-C: a pointer kept in an integer loses its capability, so the tag
++    // rides in the low bits of a real pointer and is added and removed with
++    // pointer arithmetic, which keeps the capability.
++    using Storage = char *;
++    static Storage pack(T *pointer, quintptr tag) noexcept
++    {
++        if (!pointer)
++            return reinterpret_cast<Storage>(tag);
++        return const_cast<Storage>(reinterpret_cast<const volatile char *>(pointer)) + tag;
++    }
++    quintptr tagBits() const noexcept { return quintptr(d) & tagMask(); }
++    T *pointerBits() const noexcept
++    {
++        const quintptr tag = tagBits();
++        if (quintptr(d) == tag)
++            return nullptr;
++        return reinterpret_cast<T *>(d - tag);
++    }
++#else
++    using Storage = quintptr;
++    static Storage pack(T *pointer, quintptr tag) noexcept { return quintptr(pointer) | tag; }
++    quintptr tagBits() const noexcept { return d & tagMask(); }
++    T *pointerBits() const noexcept { return reinterpret_cast<T *>(d & pointerMask()); }
++#endif
++    Storage d;
+ };
+ 
+ template <typename T, typename Tag>
+diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/testlib/qtestcrashhandler_unix.cpp qtbase-everywhere-src-6.12.1/src/testlib/qtestcrashhandler_unix.cpp
+--- a/src/testlib/qtestcrashhandler_unix.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/testlib/qtestcrashhandler_unix.cpp	2026-11-27 11:05:17.437911347 -0800
+@@ -747,7 +747,9 @@
+ {
+     // tvOS/watchOS both define SA_ONSTACK (in sys/signal.h) but mark sigaltstack() as
+     // unavailable (__WATCHOS_PROHIBITED __TVOS_PROHIBITED in signal.h)
+-#  if defined(SA_ONSTACK) && !defined(Q_OS_TVOS) && !defined(Q_OS_WATCHOS)
++    // Fil-C: the runtime panics on sigaltstack() and reports memory errors
++    // itself, so the handlers run on the normal stack.
++#  if defined(SA_ONSTACK) && !defined(Q_OS_TVOS) && !defined(Q_OS_WATCHOS) && !defined(__FILC__)
+     // Let the signal handlers use an alternate stack
+     // This is necessary if SIGSEGV is to catch a stack overflow
+     auto r = alternateStackSize();

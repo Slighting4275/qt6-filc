@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(qt_filc_smoke LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_AUTOMOC ON)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Sql DBus Network)
+add_executable(qt-filc-smoke main.cpp)
+target_link_libraries(qt-filc-smoke PRIVATE Qt6::Widgets Qt6::Sql Qt6::DBus Qt6::Network)

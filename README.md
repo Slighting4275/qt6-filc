@@ -1,0 +1,91 @@
+# Qt 6 on Fil-C
+
+Build scripts and patches that compile **Qt 6.12.1 (qtbase)** with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++, and run real Qt Widgets programs on an X11 desktop.
+
+Every line of Qt, its X11/D-Bus helper libraries and the application is compiled with `filcc`/`fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
+
+## What it builds
+
+| Piece | Version | Notes |
+|---|---|---|
+| qtbase | 6.12.1 | static; Core, Gui, Widgets, Network (OpenSSL 3), Sql (SQLite), DBus, Concurrent, Test, Xml; X11 (xcb), offscreen and minimal platforms |
+| xcb-util, -image, -keysyms, -renderutil, -wm, -cursor | 0.4.x / 0.1.6 | needed by Qt's xcb platform plugin |
+| libxkbcommon (+ x11) | 1.13.2 | keyboard handling |
+| libdbus | 1.16.4 | client library only, for QtDBus (BlueZ, notifications) |
+
+Not built: OpenGL/Vulkan (no Fil-C Mesa here, so `-DINPUT_opengl=no`), Wayland, ICU, glib integration, print support.
+
+## Requirements
+
+- Fil-C 0.687 or later at `/opt/fil` (`FILC_ROOT`), from the [Fil-C releases](https://github.com/pizlonator/fil-c/releases).
+- A Fil-C prefix with libX11/xcb, freetype, fontconfig, harfbuzz, libpng, libjpeg and expat (`QT_FILC_DEPS_PREFIX`). Fil-C's own ports under `projects/` build these.
+- The host's Qt **6.12.1** (`qt6-base`) for `moc`, `rcc` and `uic`; Qt is cross-built with `QT_HOST_PATH=/usr`.
+- CMake 3.24+, Ninja, Meson, a POSIX shell.
+
+## Build
+
+```bash
+export QT_FILC_PREFIX=/opt/qt6-filc          # where everything is installed
+export QT_FILC_DEPS_PREFIX=/path/to/filc/deps
+./scripts/fetch-sources.sh                  # downloads and checks SHA256SUMS
+./scripts/build-deps.sh                     # xcb-util*, xkbcommon, libdbus
+./scripts/prepare-qt.sh                     # extract qtbase, apply patches/qtbase/*.patch
+./scripts/configure-qt.sh
+cmake --build build/qt-build -j5 && cmake --install build/qt-build
+```
+
+Build an application against it:
+
+```bash
+cmake -S app -B app/build -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=$PWD/scripts/filc-toolchain.cmake \
+  -DCMAKE_PREFIX_PATH=$QT_FILC_PREFIX/qt6 -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
+```
+
+Qt is static, so link the plugins you need, e.g. `qt_import_plugins(app INCLUDE Qt6::QXcbIntegrationPlugin Qt6::QSQLiteDriverPlugin)`. `smoke/` is a minimal Widgets + SQLite + D-Bus + TLS program.
+
+## What had to change
+
+Fil-C gives every pointer an invisible capability. A pointer turned into an integer and later back into a pointer has no capability and cannot be used; inline assembly is not allowed; and reads past the end of an object are caught even when they stay on the same page. Each patch below fixes one of these, under `#ifdef __FILC__` so normal builds are unchanged.
+
+**Pointers kept in integers** (each would stop with "cannot read pointer with null object"):
+
+- `QTaggedPointer` stores a real `char *` and adds the tag with pointer arithmetic.
+- `QVariant::Private` packs the type-interface pointer into a 62-bit bit-field; a real pointer is kept beside it.
+- `QModelIndex` keeps `internalPointer()` in a union with the integer id, so models that pass pointers (including `QComboBox`'s built-in model) keep them.
+- `QObjectPrivate::TaggedSignalVector` (orphaned-connection list) keeps a tagged `char *`, held in an `std::atomic<char *>` wrapper, because `std::atomic` of a struct is lowered to integer atomics.
+- `QEventLoopLocker` stores a tagged `char *`.
+- `QReadLocker` / `QWriteLocker` keep the lock pointer and the "locked" flag separately.
+- `QtPrivate::BindingStatusOrList` (per-thread binding status, touched by every new `QObject`) keeps a tagged `char *` in an `std::atomic<char *>`.
+- `qReallocAligned()` rounds to the alignment with pointer arithmetic instead of integer masking.
+- `qt_initial_random_value()` and the seed code read `getauxval(AT_RANDOM)`, an address returned as an integer; Qt's `getrandom()` path is used instead.
+
+**Inline assembly:**
+
+- CPU feature detection (`cpuid`) reports the compile-time feature set (`qCompilerCpuFeatures`; Fil-C targets SSE4.2).
+- The Valgrind client request in `qsimd.cpp` is left out, and `FEATURE_valgrind` is off.
+- `QThread::currentThreadId()` reads `%fs` directly; the portable `pthread_self()` path is used.
+- `convertDoubleTo<float>()` checks for overflow with `ldmxcsr`/`cvtsd2ss`; the portable range check is used.
+
+**Reads past the end of an object** (the SIMD tricks Qt already turns off under AddressSanitizer):
+
+- `qstricmp`'s 16-byte compare loop, `qustrlen`'s SSE2 path and the AES hash.
+
+**libc differences:**
+
+- Fil-C's libc has no `vfork()`; `QProcess` uses `fork()`.
+- The Fil-C runtime panics on `sigaltstack()`, so QtTest's crash handler runs its signal handlers on the normal stack. Fil-C reports memory errors itself.
+
+**Linking:** a static link against the Fil-C Qt with `-g` takes 4 to 8 GB of RAM in GNU ld. Parallel links ran a 30 GB machine out of memory. The toolchain file therefore puts every link in a Ninja job pool of depth 1 (`filc_link`) and passes `-Wl,--no-keep-memory`; compiles stay parallel.
+
+Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exports C functions as `pizlonated_<name>`, so linker version scripts and libtool export filters that list plain names are extended, and `-fvisibility=hidden` is dropped for libdbus.
+
+## Known limits
+
+- `QPropertyBindingData` still keeps tagged pointers in an integer. It is only used once a Qt property binding is created (QML-style bindings); a Widgets program without bindings never reads it. Using bindings stops with a Fil-C safety error rather than misbehaving.
+- No OpenGL, so `QOpenGLWidget`, `QQuickWidget` and Qt Quick are unavailable.
+- Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
+
+## License
+
+Qt is used under the LGPL 3 / GPL; these scripts and patches are offered under the same terms as the Qt files they modify. Each dependency keeps its own license.
