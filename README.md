@@ -58,6 +58,17 @@ cmake --install build/qt-desktop-build
 
 The dependency script uses Fil-C's Wayland 1.24.0 port, Wayland Protocols 1.45, and the Mesa port from the Fil-C source checkout. Build `filc/projeny` in that checkout and install Python Mako for Mesa's generators. The script also builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
 
+Point the Fil-C toolchain at the shared install when configuring an application. This example builds the Widgets smoke program.
+
+```bash
+qt_stage="$PWD/build/qt-desktop-stage"
+QT_FILC_PREFIX="$qt_stage" QT_FILC_DESKTOP_DEPS_PREFIX="$PWD/build/desktop-deps" \
+  cmake -S smoke -B build/desktop-smoke -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
+  -DCMAKE_PREFIX_PATH="$qt_stage" -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
+cmake --build build/desktop-smoke
+```
+
 When linking shared plugins, the Fil-C toolchain restores Qt's on-disk metadata section. Qt can then identify the plugin before loading its library.
 
 The Fil-C Mesa build provides software rendering through `softpipe`. To select it explicitly, set `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=softpipe`. On X11, `QT_XCB_GL_INTEGRATION=xcb_egl` selects the EGL integration.
