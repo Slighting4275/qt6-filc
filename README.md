@@ -44,6 +44,18 @@ cmake -S app -B app/build -G Ninja \
 
 Qt is static, so link the plugins you need, e.g. `qt_import_plugins(app INCLUDE Qt6::QXcbIntegrationPlugin Qt6::QSQLiteDriverPlugin)`. `smoke/` is a minimal Widgets + SQLite + D-Bus + TLS program.
 
+## Test property bindings
+
+Build QtBase, then run its upstream `QProperty` tests against the Fil-C build tree.
+
+```bash
+cmake -S tests -B build/port-tests/property -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
+  -DQTBASE_BUILD_DIR="$PWD/build/qt-build" -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
+cmake --build build/port-tests/property
+ctest --test-dir build/port-tests/property --output-on-failure
+```
+
 ## What had to change
 
 Fil-C gives every pointer an invisible capability. A pointer turned into an integer and later back into a pointer has no capability and cannot be used; inline assembly is not allowed; and reads past the end of an object are caught even when they stay on the same page. Each patch below fixes one of these, under `#ifdef __FILC__` so normal builds are unchanged.
@@ -57,6 +69,7 @@ Fil-C gives every pointer an invisible capability. A pointer turned into an inte
 - `QEventLoopLocker` stores a tagged `char *`.
 - `QReadLocker` / `QWriteLocker` keep the lock pointer and the "locked" flag separately.
 - `QtPrivate::BindingStatusOrList` (per-thread binding status, touched by every new `QObject`) keeps a tagged `char *` in an `std::atomic<char *>`.
+- `QPropertyBindingData`, its delayed-notification proxies, and observer backlinks preserve the pointer capability when updating a binding or changing its observer list.
 - `qReallocAligned()` rounds to the alignment with pointer arithmetic instead of integer masking.
 - `qt_initial_random_value()` and the seed code read `getauxval(AT_RANDOM)`, an address returned as an integer; Qt's `getrandom()` path is used instead.
 
@@ -82,8 +95,7 @@ Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exp
 
 ## Known limits
 
-- `QPropertyBindingData` still keeps tagged pointers in an integer. It is only used once a Qt property binding is created (QML-style bindings); a Widgets program without bindings never reads it. Using bindings stops with a Fil-C safety error rather than misbehaving.
-- No OpenGL, so `QOpenGLWidget`, `QQuickWidget` and Qt Quick are unavailable.
+- This QtBase build omits OpenGL and `QOpenGLWidget`. QML and Qt Quick are provided by the separate Qt Declarative submodule.
 - Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
 
 ## License

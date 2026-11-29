@@ -273,6 +273,333 @@ diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corel
  
      ~ConnectionData()
      {
+diff --git a/src/corelib/kernel/qproperty.cpp b/src/corelib/kernel/qproperty.cpp
+--- a/src/corelib/kernel/qproperty.cpp
++++ b/src/corelib/kernel/qproperty.cpp
+@@ -48,13 +48,13 @@
+         b->firstObserver.ptr = observer;
+     } else {
+         auto &d = ptr->d_ref();
+-        Q_ASSERT(!(d & QPropertyBindingData::BindingBit));
++        Q_ASSERT(!(quintptr(d) & QPropertyBindingData::BindingBit));
+         auto firstObserver = reinterpret_cast<QPropertyObserver*>(d);
+-        observer->prev = reinterpret_cast<QPropertyObserver**>(&d);
++        observer->prev.setBindingDataSlot(&d);
+         observer->next = firstObserver;
+         if (observer->next)
+             observer->next->prev = &observer->next;
+-        d = reinterpret_cast<quintptr>(observer);
++        d = packTaggedPointer(observer, 0);
+     }
+ }
+ 
+@@ -103,12 +103,12 @@
+         *delayed = QPropertyProxyBindingData { bindingData->d_ptr, bindingData, propertyData };
+         ++data->used;
+         // preserve the binding bit for faster access
+-        quintptr bindingBit = bindingData->d_ptr & QPropertyBindingData::BindingBit;
+-        bindingData->d_ptr = reinterpret_cast<quintptr>(delayed) | QPropertyBindingData::DelayedNotificationBit | bindingBit;
+-        Q_ASSERT(bindingData->d_ptr > 3);
++        quintptr bindingBit = quintptr(bindingData->d_ptr) & QPropertyBindingData::BindingBit;
++        bindingData->d_ptr = packTaggedPointer(delayed, QPropertyBindingData::DelayedNotificationBit | bindingBit);
++        Q_ASSERT(quintptr(bindingData->d_ptr) > QPropertyBindingData::TagMask);
+         if (!bindingBit) {
+             if (auto observer = reinterpret_cast<QPropertyObserver *>(delayed->d_ptr))
+-                observer->prev = reinterpret_cast<QPropertyObserver **>(&delayed->d_ptr);
++                observer->prev.setBindingDataSlot(&delayed->d_ptr);
+         }
+     }
+ 
+@@ -131,10 +131,10 @@
+             return;
+ 
+         bindingData->d_ptr = delayed->d_ptr;
+-        Q_ASSERT(!(bindingData->d_ptr & QPropertyBindingData::DelayedNotificationBit));
++        Q_ASSERT(!bindingData->isNotificationDelayed());
+         if (!bindingData->hasBinding()) {
+             if (auto observer = reinterpret_cast<QPropertyObserver *>(bindingData->d_ptr))
+-                observer->prev = reinterpret_cast<QPropertyObserver **>(&bindingData->d_ptr);
++                observer->prev.setBindingDataSlot(&bindingData->d_ptr);
+         }
+ 
+         QPropertyBindingDataPointer bindingDataPointer{bindingData};
+@@ -154,14 +154,16 @@
+      */
+     void notify(qsizetype index) {
+         auto *delayed = delayedProperties + index;
+-        if (delayed->d_ptr  & QPropertyBindingData::BindingBit)
++        if (quintptr(delayed->d_ptr) & QPropertyBindingData::BindingBit)
+             return; // already handled
+         if (!delayed->originalBindingData)
+             return;
+         delayed->originalBindingData = nullptr;
+ 
+-        QPropertyObserverPointer observer  { reinterpret_cast<QPropertyObserver *>(delayed->d_ptr & ~QPropertyBindingData::DelayedNotificationBit) };
+-        delayed->d_ptr = 0;
++        QPropertyObserverPointer observer {
++            unpackTaggedPointer<QPropertyObserver>(delayed->d_ptr, QPropertyBindingData::TagMask)
++        };
++        delayed->d_ptr = {};
+ 
+         if (observer)
+             observer.notify(delayed->propertyData);
+@@ -565,16 +567,15 @@
+         oldBinding = QPropertyBindingPrivatePtr(existingBinding);
+         observer = static_cast<QPropertyBindingPrivate *>(oldBinding.data())->takeObservers();
+         static_cast<QPropertyBindingPrivate *>(oldBinding.data())->unlinkAndDeref();
+-        data = 0;
++        data = {};
+     } else {
+         observer = d.firstObserver();
+     }
+ 
+     if (newBinding) {
+         newBinding.data()->addRef();
+-        data = reinterpret_cast<quintptr>(newBinding.data());
+-        data |= BindingBit;
+         auto newBindingRaw = static_cast<QPropertyBindingPrivate *>(newBinding.data());
++        data = packTaggedPointer(newBindingRaw, BindingBit);
+         newBindingRaw->setProperty(propertyDataPtr);
+         if (observer)
+             newBindingRaw->prependObserver(observer);
+@@ -586,7 +587,7 @@
+     } else if (observer) {
+         d.setObservers(observer.ptr);
+     } else {
+-        data = 0;
++        data = {};
+     }
+ 
+     if (oldBinding)
+@@ -595,7 +596,8 @@
+     return QUntypedPropertyBinding(oldBinding.data());
+ }
+ 
+-QPropertyBindingData::QPropertyBindingData(QPropertyBindingData &&other) : d_ptr(std::exchange(other.d_ptr, 0))
++QPropertyBindingData::QPropertyBindingData(QPropertyBindingData &&other)
++    : d_ptr(std::exchange(other.d_ptr, {}))
+ {
+     QPropertyBindingDataPointer::fixupAfterMove(this);
+ }
+@@ -649,7 +651,7 @@
+     }
+ 
+     auto observer = existingBinding->takeObservers();
+-    d_ref() = 0;
++    d_ref() = {};
+     if (observer)
+         d.setObservers(observer.ptr);
+     existingBinding->unlinkAndDeref();
+diff --git a/src/corelib/kernel/qproperty_p.h b/src/corelib/kernel/qproperty_p.h
+--- a/src/corelib/kernel/qproperty_p.h
++++ b/src/corelib/kernel/qproperty_p.h
+@@ -82,8 +82,8 @@
+     void setObservers(QPropertyObserver *observer)
+     {
+         auto &d = ptr->d_ref();
+-        observer->prev = reinterpret_cast<QPropertyObserver**>(&d);
+-        d = reinterpret_cast<quintptr>(observer);
++        observer->prev.setBindingDataSlot(&d);
++        d = QtPrivate::packTaggedPointer(observer, 0);
+     }
+     static void fixupAfterMove(QtPrivate::QPropertyBindingData *ptr);
+     Q_ALWAYS_INLINE void addObserver(QPropertyObserver *observer);
+@@ -476,7 +476,7 @@
+         return;
+     }
+     auto &d = ptr->d_ref();
+-    d = reinterpret_cast<quintptr>(observer);
++    d = QtPrivate::packTaggedPointer(observer, 0);
+ }
+ 
+ inline void QPropertyBindingDataPointer::fixupAfterMove(QtPrivate::QPropertyBindingData *ptr)
+@@ -490,10 +490,10 @@
+     // If QPropertyBindingData has been moved, and it has an observer
+     // we have to adjust the firstObserver's prev pointer to point to
+     // the moved to QPropertyBindingData's d_ptr
+-    if (d & QtPrivate::QPropertyBindingData::BindingBit)
++    if (quintptr(d) & QtPrivate::QPropertyBindingData::BindingBit)
+         return; // nothing to do if the observer is stored in the binding
+     if (auto observer = reinterpret_cast<QPropertyObserver *>(d))
+-        observer->prev = reinterpret_cast<QPropertyObserver **>(&d);
++        observer->prev.setBindingDataSlot(&d);
+ }
+ 
+ inline QPropertyObserverPointer QPropertyBindingDataPointer::firstObserver() const
+diff --git a/src/corelib/kernel/qpropertyprivate.h b/src/corelib/kernel/qpropertyprivate.h
+--- a/src/corelib/kernel/qpropertyprivate.h
++++ b/src/corelib/kernel/qpropertyprivate.h
+@@ -140,7 +140,7 @@
+ struct QPropertyProxyBindingData
+ {
+     // acts as QPropertyBindingData::d_ptr
+-    quintptr d_ptr;
++    QtPrivate::QTaggedPointerStorage d_ptr;
+     /*
+         The two members below store the original binding data and property
+         data pointer of the property which gets proxied.
+@@ -233,7 +233,7 @@
+ {
+     // Mutable because the address of the observer of the currently evaluating binding is stored here, for
+     // notification later when the value changes.
+-    mutable quintptr d_ptr = 0;
++    mutable QTaggedPointerStorage d_ptr = {};
+     friend struct QT_PREPEND_NAMESPACE(QPropertyBindingDataPointer);
+     friend class QT_PREPEND_NAMESPACE(QQmlPropertyBinding);
+     friend struct QT_PREPEND_NAMESPACE(QPropertyDelayedNotifications);
+@@ -252,9 +252,10 @@
+     static inline constexpr quintptr BindingBit = 0x1;
+     // Is d_ptr pointing to QPropertyProxyBindingData (1) or to an actual binding/list of notifiers?
+     static inline constexpr quintptr DelayedNotificationBit = 0x2;
++    static inline constexpr quintptr TagMask = BindingBit | DelayedNotificationBit;
+ 
+-    bool hasBinding() const { return d_ptr & BindingBit; }
+-    bool isNotificationDelayed() const { return d_ptr & DelayedNotificationBit; }
++    bool hasBinding() const { return quintptr(d_ptr) & BindingBit; }
++    bool isNotificationDelayed() const { return quintptr(d_ptr) & DelayedNotificationBit; }
+ 
+     QUntypedPropertyBinding setBinding(const QUntypedPropertyBinding &newBinding,
+                                        QUntypedPropertyData *propertyDataPtr,
+@@ -263,9 +264,9 @@
+ 
+     QPropertyBindingPrivate *binding() const
+     {
+-        quintptr dd = d();
+-        if (dd & BindingBit)
+-            return reinterpret_cast<QPropertyBindingPrivate*>(dd - BindingBit);
++        auto data = d();
++        if (quintptr(data) & BindingBit)
++            return unpackTaggedPointer<QPropertyBindingPrivate>(data, TagMask);
+         return nullptr;
+ 
+     }
+@@ -299,18 +300,17 @@
+         - only the tag value is accessed (e.g. hasBinding) or
+         - inside a constructor.
+      */
+-    quintptr &d_ref() const
++    QTaggedPointerStorage &d_ref() const
+     {
+-        quintptr &d = d_ptr;
+         if (isNotificationDelayed())
+             return proxyData()->d_ptr;
+-        return d;
++        return d_ptr;
+     }
+-    quintptr d() const { return d_ref(); }
++    QTaggedPointerStorage d() const { return d_ref(); }
+     QPropertyProxyBindingData *proxyData() const
+     {
+         Q_ASSERT(isNotificationDelayed());
+-        return reinterpret_cast<QPropertyProxyBindingData *>(d_ptr & ~(BindingBit|DelayedNotificationBit));
++        return unpackTaggedPointer<QPropertyProxyBindingData>(d_ptr, TagMask);
+     }
+     void registerWithCurrentlyEvaluatingBinding_helper(BindingEvaluationState *currentBinding) const;
+     void removeBinding_helper();
+@@ -329,43 +329,99 @@
+     constexpr QTagPreservingPointerToPointer() = default;
+ 
+     QTagPreservingPointerToPointer(T **ptr)
+-        : d(reinterpret_cast<quintptr*>(ptr))
+-    {}
++    {
++        *this = ptr;
++    }
+ 
+     QTagPreservingPointerToPointer<T, Tag> &operator=(T **ptr)
+     {
++#ifdef __FILC__
++        d = Slot(reinterpret_cast<void **>(ptr), SlotKind::Plain);
++#else
+         d = reinterpret_cast<quintptr *>(ptr);
++#endif
+         return *this;
+     }
+ 
+     QTagPreservingPointerToPointer<T, Tag> &operator=(QTaggedPointer<T, Tag> *ptr)
+     {
++#ifdef __FILC__
++        d = Slot(reinterpret_cast<void **>(ptr), SlotKind::Tagged);
++#else
+         d = reinterpret_cast<quintptr *>(ptr);
++#endif
+         return *this;
+     }
+ 
++    void setBindingDataSlot(QTaggedPointerStorage *ptr)
++    {
++#ifdef __FILC__
++        d = Slot(reinterpret_cast<void **>(ptr), SlotKind::BindingData);
++#else
++        d = ptr;
++#endif
++    }
++
+     void clear()
+     {
+-        d = nullptr;
++        d = {};
+     }
+ 
+     void setPointer(T *ptr)
+     {
++#ifdef __FILC__
++        switch (d.tag()) {
++        case SlotKind::Plain:
++            *reinterpret_cast<T **>(d.data()) = ptr;
++            return;
++        case SlotKind::Tagged:
++            *reinterpret_cast<QTaggedPointer<T, Tag> *>(d.data()) = ptr;
++            return;
++        case SlotKind::BindingData: {
++            auto &slot = *reinterpret_cast<QTaggedPointerStorage *>(d.data());
++            slot = packTaggedPointer(ptr, quintptr(slot) & QPropertyBindingData::TagMask);
++            return;
++        }
++        }
++        Q_UNREACHABLE();
++#else
+         *d = reinterpret_cast<quintptr>(ptr) | (*d & QTaggedPointer<T, Tag>::tagMask());
++#endif
+     }
+ 
+     T *get() const
+     {
++#ifdef __FILC__
++        switch (d.tag()) {
++        case SlotKind::Plain:
++            return *reinterpret_cast<T **>(d.data());
++        case SlotKind::Tagged:
++            return reinterpret_cast<QTaggedPointer<T, Tag> *>(d.data())->data();
++        case SlotKind::BindingData:
++            return unpackTaggedPointer<T>(*reinterpret_cast<QTaggedPointerStorage *>(d.data()),
++                                          QPropertyBindingData::TagMask);
++        }
++        Q_UNREACHABLE_RETURN(nullptr);
++#else
+         return reinterpret_cast<T*>(*d & QTaggedPointer<T, Tag>::pointerMask());
++#endif
+     }
+ 
+     explicit operator bool() const
+     {
+-        return d != nullptr;
++        return bool(d);
+     }
+ 
+ private:
++#ifdef __FILC__
++    // Each backlink points to one of these three kinds of slots. Use the real
++    // type to load or store the pointer in that slot.
++    enum class SlotKind { Plain, Tagged, BindingData };
++    using Slot = QTaggedPointer<void *, SlotKind>;
++    Slot d;
++#else
+     quintptr *d = nullptr;
++#endif
+ };
+ 
+ namespace detail {
 diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant.cpp qtbase-everywhere-src-6.12.1/src/corelib/kernel/qvariant.cpp
 --- a/src/corelib/kernel/qvariant.cpp	2026-10-28 07:12:28.000000000 -0700
 +++ b/src/corelib/kernel/qvariant.cpp	2026-11-27 10:07:03.727748148 -0800
@@ -550,10 +877,49 @@ diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corel
  #  define QHASH_AES_SANITIZER_BUILD
  #elif __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)  // Clang
  #  define QHASH_AES_SANITIZER_BUILD
-diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corelib/tools/qtaggedpointer.h qtbase-everywhere-src-6.12.1/src/corelib/tools/qtaggedpointer.h
---- a/src/corelib/tools/qtaggedpointer.h	2026-10-28 07:12:28.000000000 -0700
-+++ b/src/corelib/tools/qtaggedpointer.h	2026-11-27 09:27:42.636529486 -0800
-@@ -44,11 +44,11 @@
+diff --git a/src/corelib/tools/qtaggedpointer.h b/src/corelib/tools/qtaggedpointer.h
+--- a/src/corelib/tools/qtaggedpointer.h
++++ b/src/corelib/tools/qtaggedpointer.h
+@@ -15,6 +15,38 @@
+ namespace QtPrivate {
+     constexpr quint8 nextByteSize(quint8 bits) { return quint8((bits + 7) / 8); }
+ 
++#ifdef __FILC__
++    // Pointer arithmetic preserves the capability when adding or removing a tag.
++    using QTaggedPointerStorage = char *;
++#else
++    using QTaggedPointerStorage = quintptr;
++#endif
++
++    template <typename T>
++    inline QTaggedPointerStorage packTaggedPointer(T *pointer, quintptr tag) noexcept
++    {
++#ifdef __FILC__
++        if (!pointer)
++            return reinterpret_cast<QTaggedPointerStorage>(tag);
++        return const_cast<char *>(reinterpret_cast<const volatile char *>(pointer)) + tag;
++#else
++        return quintptr(pointer) | tag;
++#endif
++    }
++
++    template <typename T>
++    inline T *unpackTaggedPointer(QTaggedPointerStorage storage, quintptr mask) noexcept
++    {
++#ifdef __FILC__
++        const quintptr tag = quintptr(storage) & mask;
++        if (quintptr(storage) == tag)
++            return nullptr;
++        return reinterpret_cast<T *>(storage - tag);
++#else
++        return reinterpret_cast<T *>(storage & ~mask);
++#endif
++    }
++
+     template <typename T>
+     struct TagInfo
+     {
+@@ -44,11 +76,11 @@
      static constexpr quintptr tagMask() { return QtPrivate::TagInfo<T>::alignment - 1; }
      static constexpr quintptr pointerMask() { return ~tagMask(); }
  
@@ -567,7 +933,7 @@ diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corel
      {
          static_assert(sizeof(Type*) == sizeof(QTaggedPointer));
  
-@@ -85,7 +85,7 @@
+@@ -85,7 +117,7 @@
      QTaggedPointer &operator=(U *other) noexcept
      {
          T *otherT = other;
@@ -576,7 +942,7 @@ diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corel
          return *this;
      }
  
-@@ -93,7 +93,7 @@
+@@ -93,7 +125,7 @@
                std::enable_if_t<std::is_null_pointer_v<U>, bool> = false>
      QTaggedPointer &operator=(U) noexcept
      {
@@ -585,7 +951,7 @@ diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corel
          return *this;
      }
  #endif
-@@ -110,17 +110,17 @@
+@@ -110,17 +142,17 @@
                  "QTaggedPointer<T, Tag>::setTag",
                  "Tag is larger than allowed by number of available tag bits");
  
@@ -606,36 +972,21 @@ diff -ruN -x '*.orig' /tmp/tmp.MV3uxaGIi7/qtbase-everywhere-src-6.12.1/src/corel
      }
  
      bool isNull() const noexcept
-@@ -174,7 +174,32 @@
+@@ -174,7 +206,17 @@
      }
  
  protected:
 -    quintptr d;
-+#ifdef __FILC__
-+    // Fil-C: a pointer kept in an integer loses its capability, so the tag
-+    // rides in the low bits of a real pointer and is added and removed with
-+    // pointer arithmetic, which keeps the capability.
-+    using Storage = char *;
++    using Storage = QtPrivate::QTaggedPointerStorage;
 +    static Storage pack(T *pointer, quintptr tag) noexcept
 +    {
-+        if (!pointer)
-+            return reinterpret_cast<Storage>(tag);
-+        return const_cast<Storage>(reinterpret_cast<const volatile char *>(pointer)) + tag;
++        return QtPrivate::packTaggedPointer(pointer, tag);
 +    }
 +    quintptr tagBits() const noexcept { return quintptr(d) & tagMask(); }
 +    T *pointerBits() const noexcept
 +    {
-+        const quintptr tag = tagBits();
-+        if (quintptr(d) == tag)
-+            return nullptr;
-+        return reinterpret_cast<T *>(d - tag);
++        return QtPrivate::unpackTaggedPointer<T>(d, tagMask());
 +    }
-+#else
-+    using Storage = quintptr;
-+    static Storage pack(T *pointer, quintptr tag) noexcept { return quintptr(pointer) | tag; }
-+    quintptr tagBits() const noexcept { return d & tagMask(); }
-+    T *pointerBits() const noexcept { return reinterpret_cast<T *>(d & pointerMask()); }
-+#endif
 +    Storage d;
  };
  
