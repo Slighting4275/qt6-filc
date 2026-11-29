@@ -5,6 +5,9 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 ## Verified features
 
 - Qt Widgets, QML, and Qt Quick run on X11 and Wayland. Qt Quick bindings, object models, and animations passed the rendering regression with Mesa `softpipe` and OpenGL ES 3.1 over EGL.
+- The separate X11 software GLX profile passed desktop OpenGL pixel readback through the Qt XCB GLX plugin. [GLX build and tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#x11-software-glx)
+- `qmlcachegen` generated C++ for a QML binding and a typed function. The binding updated correctly in the Fil-C application. [Qt Declarative build and tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#qt-declarative-build)
+- The Fil-C Vulkan loader reported Vulkan 1.4 and enumerated instance extensions. [Vulkan loader build and test](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#vulkan-loader)
 - The shared build passed a SQLite query, a D-Bus connection, and a local TLS handshake. Qt PrintSupport generated a PDF and submitted a PDF job to an isolated CUPS server.
 - The upstream `QProperty` suite recorded 75 passes. The `QJSValue` suite recorded 185 passes and 157 skips, matching native Qt's results.
 
@@ -14,7 +17,7 @@ Use matching native Qt 6.12.1 build tools and a Fil-C dependency prefix. Build s
 
 ## Current limits
 
-The graphics configuration uses Mesa software rendering. GPU acceleration, GLX, and Vulkan remain unfinished. QML and JavaScript use the QV4 interpreter.
+The verified graphics configurations use Mesa software rendering. GPU acceleration and Vulkan device rendering remain unverified. JavaScript that runs at runtime uses the QV4 interpreter. The native QV4 JIT is disabled.
 
 ## Licensing
 

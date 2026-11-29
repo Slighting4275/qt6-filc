@@ -1,0 +1,169 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1537,7 +1537,14 @@
+ if cc.has_function('dl_iterate_phdr')
+   pre_args += '-DHAVE_DL_ITERATE_PHDR'
+ elif with_intel_vk or with_intel_hasvk
+-  error('Intel "Anvil" Vulkan driver requires the dl_iterate_phdr function')
++  with_filc_file_build_id = (cc.get_define('__FILC__') != '' and
++                            cc.has_header('elf.h') and
++                            cc.has_function('dladdr', dependencies : dep_dl))
++  if with_filc_file_build_id
++    pre_args += '-DHAVE_MESA_FILE_BUILD_ID'
++  else
++    error('Intel "Anvil" Vulkan driver requires ELF build ID lookup support')
++  endif
+ endif
+ 
+ if with_any_intel and ['x86', 'x86_64'].contains(host_machine.cpu_family())
+diff --git a/src/util/build_id.c b/src/util/build_id.c
+--- a/src/util/build_id.c
++++ b/src/util/build_id.c
+@@ -133,4 +133,134 @@
+    return note->build_id;
+ }
+ 
++#elif defined(HAVE_MESA_FILE_BUILD_ID)
++
++#include <dlfcn.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <link.h>
++#include <stdbool.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include "build_id.h"
++
++struct build_id_note {
++   unsigned size;
++   uint8_t data[64];
++};
++
++static bool
++read_at(int fd, void *buffer, size_t length, uint64_t offset)
++{
++   uint8_t *bytes = buffer;
++   while (length) {
++      ssize_t count = pread(fd, bytes, length, (off_t)offset);
++      if (count < 0 && errno == EINTR)
++         continue;
++      if (count <= 0)
++         return false;
++      bytes += count;
++      offset += count;
++      length -= count;
++   }
++   return true;
++}
++
++static bool
++read_build_id_notes(int fd, const ElfW(Phdr) *segment, uint64_t file_size,
++                    struct build_id_note *result)
++{
++   uint64_t offset = segment->p_offset;
++   if (offset > file_size || segment->p_filesz > file_size - offset)
++      return false;
++
++   const uint64_t end = offset + segment->p_filesz;
++   while (end - offset >= sizeof(ElfW(Nhdr))) {
++      ElfW(Nhdr) note;
++      if (!read_at(fd, &note, sizeof(note), offset))
++         return false;
++      offset += sizeof(note);
++
++      const uint64_t name_size = (note.n_namesz + UINT64_C(3)) & ~UINT64_C(3);
++      const uint64_t data_size = (note.n_descsz + UINT64_C(3)) & ~UINT64_C(3);
++      if (name_size > end - offset || data_size > end - offset - name_size)
++         return false;
++
++      if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
++          note.n_descsz && note.n_descsz <= sizeof(result->data)) {
++         char name[4];
++         if (!read_at(fd, name, sizeof(name), offset))
++            return false;
++         if (memcmp(name, "GNU", sizeof(name)) == 0) {
++            result->size = note.n_descsz;
++            return read_at(fd, result->data, result->size, offset + name_size);
++         }
++      }
++      offset += name_size + data_size;
++   }
++   return false;
++}
++
++static bool
++read_build_id(int fd, struct build_id_note *result)
++{
++   ElfW(Ehdr) header;
++   struct stat metadata;
++   if (fstat(fd, &metadata) || !S_ISREG(metadata.st_mode) ||
++       metadata.st_size < (off_t)sizeof(header) ||
++       !read_at(fd, &header, sizeof(header), 0))
++      return false;
++
++   const uint64_t file_size = metadata.st_size;
++   const unsigned elf_class = sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32;
++   const unsigned elf_data = __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
++                             ? ELFDATA2LSB : ELFDATA2MSB;
++   if (memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
++       header.e_ident[EI_CLASS] != elf_class || header.e_ident[EI_DATA] != elf_data ||
++       header.e_phentsize != sizeof(ElfW(Phdr)) || header.e_phoff > file_size ||
++       (uint64_t)header.e_phnum * sizeof(ElfW(Phdr)) > file_size - header.e_phoff)
++      return false;
++
++   for (unsigned i = 0; i < header.e_phnum; ++i) {
++      ElfW(Phdr) segment;
++      if (!read_at(fd, &segment, sizeof(segment),
++                   header.e_phoff + i * sizeof(segment)))
++         return false;
++      if (segment.p_type == PT_NOTE && read_build_id_notes(fd, &segment, file_size, result))
++         return true;
++   }
++   return false;
++}
++
++const struct build_id_note *
++build_id_find_nhdr_for_addr(const void *addr)
++{
++   static _Thread_local struct build_id_note result;
++   Dl_info info;
++   if (!dladdr(addr, &info) || !info.dli_fname)
++      return NULL;
++
++   /* Parse the loader's ELF file instead of dereferencing mapped addresses. */
++   int fd = open(info.dli_fname, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++   if (fd < 0)
++      return NULL;
++   bool found = read_build_id(fd, &result);
++   close(fd);
++   return found ? &result : NULL;
++}
++
++unsigned
++build_id_length(const struct build_id_note *note)
++{
++   return note->size;
++}
++
++const uint8_t *
++build_id_data(const struct build_id_note *note)
++{
++   return note->data;
++}
++
+ #endif
+diff --git a/src/util/build_id.h b/src/util/build_id.h
+--- a/src/util/build_id.h
++++ b/src/util/build_id.h
+@@ -28,7 +28,7 @@
+ extern "C" {
+ #endif
+ 
+-#ifdef HAVE_DL_ITERATE_PHDR
++#if defined(HAVE_DL_ITERATE_PHDR) || defined(HAVE_MESA_FILE_BUILD_ID)
+ 
+ #include <stdint.h>
+ 

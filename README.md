@@ -81,6 +81,30 @@ When linking shared plugins, the Fil-C toolchain restores Qt's on-disk metadata 
 
 The Fil-C Mesa build provides software rendering through `softpipe`. To select it explicitly, set `LIBGL_ALWAYS_SOFTWARE=1` and `GALLIUM_DRIVER=softpipe`. On X11, `QT_XCB_GL_INTEGRATION=xcb_egl` selects the EGL integration.
 
+## X11 software GLX
+
+The Mesa Xlib GLX profile and Qt's XCB GLX plugin both rendered and read back a pixel through desktop OpenGL on Xvfb. Mesa installs this profile in its own prefix because the Xlib GLX build disables EGL. Use `QT_FILC_GLX_PREFIX` to change the default `build/glx-deps` location.
+
+```bash
+QT_FILC_BUILD_GLX=1 ./scripts/build-desktop-deps.sh
+glx_prefix="$PWD/build/glx-deps"
+qt_glx_build="$PWD/build/qt-glx-build"
+QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" ./scripts/configure-qt.sh \
+  -B "$qt_glx_build" -DBUILD_SHARED_LIBS=ON -DINPUT_opengl=desktop \
+  -DFEATURE_opengl=ON -DFEATURE_glx=ON
+cmake --build "$qt_glx_build" --target Gui QXcbIntegrationPlugin QXcbGlxIntegrationPlugin -j5
+
+QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" \
+  cmake -S tests/glx -B build/port-tests/glx -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
+  -DCMAKE_FIND_ROOT_PATH="$qt_glx_build" -DCMAKE_PREFIX_PATH="$qt_glx_build" \
+  -DQT_HOST_PATH=/usr -DQT_FILC_TEST_QT_GLX=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build/port-tests/glx
+ctest --test-dir build/port-tests/glx --output-on-failure
+```
+
+Install Xvfb and `xvfb-run` on the host for these tests. On X11, `QT_XCB_GL_INTEGRATION=xcb_glx` selects the GLX plugin.
+
 ## Qt Declarative build
 
 Build shared QtBase first. Install the matching native Qt Declarative and Qt Shader Tools packages for build-time tools such as `qmlcachegen` and `qsb`.
@@ -92,7 +116,7 @@ cmake --build build/qtdeclarative-desktop-build -j5
 cmake --install build/qtdeclarative-desktop-build
 ```
 
-`QTBASE_BUILD_DIR` selects an alternate shared QtBase build tree. Keep `QT_FILC_DESKTOP_INSTALL_PREFIX` the same for both modules to install them together. Fil-C runs QML and JavaScript through the QV4 interpreter. The QV4 native JIT is disabled in this configuration.
+`QTBASE_BUILD_DIR` selects an alternate shared QtBase build tree. Keep `QT_FILC_DESKTOP_INSTALL_PREFIX` the same for both modules to install them together. The QV4 interpreter runs JavaScript at runtime. Qt's `qmlcachegen` can generate C++ ahead of time for eligible QML bindings and typed functions, and Fil-C compiles that C++ with the application. The QV4 native JIT is disabled.
 
 Run the JavaScript and QML binding regression tests against the shared build trees.
 
@@ -106,7 +130,34 @@ cmake --build build/port-tests/declarative
 ctest --test-dir build/port-tests/declarative --output-on-failure
 ```
 
-Add `-DQT_FILC_TEST_QUICK=ON` to include the Qt Quick software-rendering, object model, and animation regression.
+Add `-DQT_FILC_TEST_QUICK=ON` to include the Qt Quick software-rendering, object model, and animation regression. Add `-DQT_FILC_TEST_QML_AOT=ON` to build an application with `qmlcachegen` and test a compiled binding.
+
+## Vulkan loader
+
+The Khronos Vulkan Loader builds with Fil-C using its C implementations for the loader entry points. The loader test checks API version and extension enumeration in an isolated, driverless environment. Physical-device enumeration and Vulkan rendering still require a Fil-C driver.
+
+```bash
+./scripts/fetch-sources.sh
+./scripts/build-vulkan-loader.sh
+vulkan_prefix="$PWD/build/vulkan-deps"
+cmake -S tests/vulkan-loader -B build/port-tests/vulkan -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
+  -DCMAKE_FIND_ROOT_PATH="$vulkan_prefix" -DCMAKE_PREFIX_PATH="$vulkan_prefix" \
+  -DCMAKE_BUILD_TYPE=Release
+cmake --build build/port-tests/vulkan
+ctest --test-dir build/port-tests/vulkan --output-on-failure
+```
+
+Build the desktop dependencies before the loader. Use `QT_FILC_VULKAN_PREFIX` to change the Vulkan install prefix.
+
+To configure a separate QtBase build with Vulkan support, point CMake at the loader prefix.
+
+```bash
+./scripts/configure-desktop-qt.sh -B build/qt-vulkan-build -DFEATURE_vulkan=ON \
+  -DCMAKE_FIND_ROOT_PATH="$vulkan_prefix" -DCMAKE_PREFIX_PATH="$vulkan_prefix"
+```
+
+The installed Fil-C runtime lacks `dl_iterate_phdr`. The experimental [Mesa Intel Vulkan patch](patches/mesa/0003-read-intel-elf-build-id.patch) uses `dladdr` and ELF program headers from the named file to retrieve GNU build IDs. The lookup matched `readelf` for a Fil-C executable and shared library. The Intel driver still needs a hardware test.
 
 ## Test property bindings
 
@@ -159,7 +210,7 @@ Dependencies needed small build fixes, all in `scripts/build-deps.sh`: Fil-C exp
 
 ## Known limits
 
-- The shared desktop profile currently uses Mesa software rendering over EGL. GLX, Vulkan, and hardware drivers are outside this build profile.
+- The shared desktop profile uses Mesa software rendering over EGL. X11 software GLX has a separate profile. Hardware acceleration and Vulkan device rendering remain unverified.
 - Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
 
 ## License

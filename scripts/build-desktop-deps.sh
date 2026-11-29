@@ -97,3 +97,15 @@ build_meson "$mesa_port/mesa" "$root/build/mesa-build" \
     -Dplatforms=x11,wayland -Dgallium-drivers=swrast -Dvulkan-drivers= \
     -Dllvm=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
     -Dglx=disabled -Dglvnd=false -Dcpp_rtti=false -Dbuild-tests=false
+
+if [[ ${QT_FILC_BUILD_GLX:-0} == 1 ]]; then
+    apply_dependency_patch "$mesa_port/mesa" "$root/patches/mesa/0002-export-xlib-glx-filc-symbols.patch"
+    (
+        prefix=${QT_FILC_GLX_PREFIX:-$root/build/glx-deps}
+        export LDFLAGS="-Wl,-rpath,$prefix/lib $LDFLAGS"
+        build_meson "$mesa_port/mesa" "$root/build/mesa-glx-build" \
+            -Dplatforms=x11 -Dgallium-drivers=swrast -Dvulkan-drivers= \
+            -Dllvm=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+            -Dglx=xlib -Degl=disabled -Dglvnd=false -Dcpp_rtti=false -Dbuild-tests=false
+    )
+fi
