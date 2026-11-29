@@ -4,7 +4,7 @@ Build scripts and patches that compile **Qt 6.12.1 (qtbase)** with [Fil-C](https
 
 Every line of Qt, its X11/D-Bus helper libraries and the application is compiled with `filcc`/`fil++`. Out-of-bounds accesses, use-after-free, and pointers forged from integers stop the program with a Fil-C safety error instead of corrupting memory.
 
-## What it builds
+## Default static build
 
 | Piece | Version | Notes |
 |---|---|---|
@@ -42,7 +42,21 @@ cmake -S app -B app/build -G Ninja \
   -DCMAKE_PREFIX_PATH=$QT_FILC_PREFIX/qt6 -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
 ```
 
-Qt is static, so link the plugins you need, e.g. `qt_import_plugins(app INCLUDE Qt6::QXcbIntegrationPlugin Qt6::QSQLiteDriverPlugin)`. `smoke/` is a minimal Widgets + SQLite + D-Bus + TLS program.
+For the static profile, link the plugins your app uses with `qt_import_plugins(app INCLUDE Qt6::QXcbIntegrationPlugin Qt6::QSQLiteDriverPlugin)`. The [smoke program](smoke/) exercises Widgets, SQLite, D-Bus, and TLS.
+
+## Shared QtBase build
+
+The shared profile enables X11, Wayland client support, Qt PrintSupport with CUPS, ICU, and GLib. It uses the same Fil-C QtBase patches as the static build. Run the source and dependency steps above before configuring this profile.
+
+```bash
+export FILC_SOURCE_DIR="$HOME/src/fil-c"
+./scripts/build-desktop-deps.sh
+./scripts/configure-desktop-qt.sh
+cmake --build build/qt-desktop-build -j5
+cmake --install build/qt-desktop-build
+```
+
+The dependency script uses Fil-C's Wayland 1.24.0 port and Wayland Protocols 1.45 from the Fil-C source checkout. It builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
 
 ## Test property bindings
 

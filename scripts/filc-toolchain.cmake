@@ -7,10 +7,11 @@
 # Override the locations with environment variables of the same name:
 #   FILC_ROOT (/opt/fil), QT_FILC_PREFIX (/opt/qt6-filc),
 #   QT_FILC_DEPS_PREFIX (/opt/synthshorts-filc-gtk4)
+#   QT_FILC_DESKTOP_DEPS_PREFIX (optional Wayland, graphics, and printing dependencies)
 set(CMAKE_SYSTEM_NAME Linux)
 set(CMAKE_SYSTEM_PROCESSOR x86_64)
 
-foreach(var FILC_ROOT QT_FILC_PREFIX QT_FILC_DEPS_PREFIX)
+foreach(var FILC_ROOT QT_FILC_PREFIX QT_FILC_DEPS_PREFIX QT_FILC_DESKTOP_DEPS_PREFIX)
     if(DEFINED ENV{${var}} AND NOT "$ENV{${var}}" STREQUAL "")
         set(${var} "$ENV{${var}}")
     endif()
@@ -35,10 +36,20 @@ set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
 set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
-set(ENV{PKG_CONFIG_LIBDIR} "${QT_FILC_PREFIX}/lib/pkgconfig:${QT_FILC_PREFIX}/share/pkgconfig:${QT_FILC_DEPS_PREFIX}/lib/pkgconfig:${QT_FILC_DEPS_PREFIX}/share/pkgconfig:${FILC_ROOT}/lib/pkgconfig")
+
+set(_qt_filc_pkg_dirs "${QT_FILC_PREFIX}/lib/pkgconfig:${QT_FILC_PREFIX}/share/pkgconfig:${QT_FILC_DEPS_PREFIX}/lib/pkgconfig:${QT_FILC_DEPS_PREFIX}/share/pkgconfig:${FILC_ROOT}/lib/pkgconfig")
+set(_qt_filc_rpath "${QT_FILC_PREFIX}/lib:${QT_FILC_DEPS_PREFIX}/lib:${FILC_ROOT}/lib")
+if(QT_FILC_DESKTOP_DEPS_PREFIX)
+    list(PREPEND CMAKE_FIND_ROOT_PATH "${QT_FILC_DESKTOP_DEPS_PREFIX}")
+    string(PREPEND _qt_filc_pkg_dirs "${QT_FILC_DESKTOP_DEPS_PREFIX}/lib/pkgconfig:${QT_FILC_DESKTOP_DEPS_PREFIX}/share/pkgconfig:")
+    string(PREPEND _qt_filc_rpath "${QT_FILC_DESKTOP_DEPS_PREFIX}/lib:")
+endif()
+set(ENV{PKG_CONFIG_LIBDIR} "${_qt_filc_pkg_dirs}")
 set(ENV{PKG_CONFIG_SYSROOT_DIR} "")
-set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,-rpath,${QT_FILC_PREFIX}/lib:${QT_FILC_DEPS_PREFIX}/lib:${FILC_ROOT}/lib -Wl,--no-keep-memory")
-set(CMAKE_SHARED_LINKER_FLAGS_INIT "-Wl,-rpath,${QT_FILC_PREFIX}/lib:${QT_FILC_DEPS_PREFIX}/lib:${FILC_ROOT}/lib -Wl,--no-keep-memory")
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-Wl,-rpath,${_qt_filc_rpath} -Wl,--no-keep-memory")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-Wl,-rpath,${_qt_filc_rpath} -Wl,--no-keep-memory")
+unset(_qt_filc_pkg_dirs)
+unset(_qt_filc_rpath)
 
 # Fil-C uses GNU ld.bfd and static Qt6 archives with debug info (~2 GB), so
 # each link job can consume several GB of RAM. Serialize link jobs under Ninja
