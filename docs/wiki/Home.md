@@ -4,7 +4,7 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 
 ## Verified features
 
-- Qt Widgets, QML, and Qt Quick run on X11 and Wayland. The C++ regressions exercise property bindings, the QML object model, and Qt Quick rendering and animation.
+- Qt Widgets, QML, and Qt Quick run on X11 and Wayland. The C++ regressions exercise property bindings, the QML object model, and Qt Quick rendering and animation with Mesa `softpipe` over EGL.
 - The separate X11 software GLX profile passed desktop OpenGL pixel readback through the Qt XCB GLX plugin. [GLX build and tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#x11-software-glx)
 - The experimental Fil-C Mesa Iris build passed hardware pixel readback through Qt's XCB EGL and GLX plugins on Lunar Lake. Qt Quick rendered and animated a scene through OpenGL ES 3.2 on X11 and Wayland. [Intel hardware OpenGL build and test](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#experimental-intel-hardware-opengl)
 - `qmlcachegen` generated C++ for a binding and typed function in an upstream Qt fixture. The Fil-C application verified both results. [Qt Declarative build and tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#qt-declarative-build)
@@ -13,9 +13,19 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 - The shared build passed a SQLite query, a D-Bus connection, and a local TLS handshake. Qt PrintSupport generated a PDF and submitted a PDF job to an isolated CUPS server.
 - The upstream `QProperty` suite recorded 75 passes. The `QJSValue` suite recorded 185 passes and 157 skips, matching native Qt's results.
 
+## Qt add-ons
+
+- Qt 3D and Qt Quick 3D rendered scenes and checked pixel readback on Mesa `softpipe` and Intel Iris. [Qt add-on build and tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#qt-add-ons)
+- Qt gRPC's generated client made loopback calls over cleartext HTTP/2 and TLS. Other checks exercised multimedia decoding, local speech synthesis, and the Qt Virtual Keyboard input panel. [Module inventory](https://github.com/Slighting4275/qt6-filc/blob/main/docs/qt-module-status.md#runtime-checks)
+- The experimental Qt PDF build verified JPEG pixel readback, loading a document in Qt Widgets, and reading a page count in Qt Quick. [Qt PDF build notes](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#qt-pdf-and-experimental-webengine)
+
+## WebEngine progress
+
+Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 and Oilpan probes verified stack roots on the current thread and a worker. Fil-C regressions also recovered pointers from fixed-size locals moved to GC storage, and the V8 smoke test verified that explicitly registered tagged roots stay scoped to their owning `Stack`. Full WebEngine linking and browser startup remain unverified. [WebEngine stack-root experiment](https://github.com/Slighting4275/qt6-filc/blob/main/docs/qt-module-status.md#webengine-stack-root-experiment)
+
 ## Build and test
 
-Use matching native Qt 6.12.1 build tools and a Fil-C dependency prefix. Build shared QtBase first, then build Qt Declarative against the QtBase build tree and install both into the same prefix. [Qt Declarative build and regression tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#qt-declarative-build)
+Use Fil-C 0.687, matching native Qt 6.12.1 build tools, and a Fil-C dependency prefix. Build shared QtBase first, then build Qt Declarative against the QtBase build tree and install both into the same prefix. [Fil-C setup](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#get-fil-c) · [Qt Declarative build and regression tests](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#qt-declarative-build)
 
 ## Current limits
 

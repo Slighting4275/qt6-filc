@@ -43,6 +43,22 @@ void check_scope_bits(uintptr_t first, uintptr_t second)
     ZASSERT(second - first == 36);
 }
 
+void write_root(const unsigned char** slot, const unsigned char* const* source)
+{
+    *slot = *source;
+}
+
+void write_atomic_root(_Atomic(const unsigned char*)* slot,
+                       const unsigned char* const* source)
+{
+    __c11_atomic_store(slot, *source, __ATOMIC_SEQ_CST);
+}
+
+void write_integer(uintptr_t* slot, const uintptr_t* source)
+{
+    *slot = *source;
+}
+
 int main(int argc, char** argv)
 {
     unsigned char* arena = zgc_alloc(128);
@@ -84,6 +100,24 @@ int main(int argc, char** argv)
         observed = hold_scoped_roots(arena, roots, arena + 18);
         /* All three roots are live inside. Only the argument survives outside. */
         expected = 7 | (4 << 3);
+    } else if (!strcmp(scenario, "promoted")) {
+        observed = hold_promoted(arena, roots);
+        ZASSERT(observe_roots(arena) == 0);
+        expected = 1;
+    } else if (!strcmp(scenario, "promoted-atomic")) {
+        observed = hold_promoted_atomic(arena, roots);
+        expected = 1;
+    } else if (!strcmp(scenario, "promoted-integer")) {
+        observed = hold_promoted_integer(arena, &integer);
+        expected = 0;
+    } else if (!strcmp(scenario, "ordinary-heap")) {
+        const unsigned char** storage = zgc_alloc(sizeof(*storage));
+        *storage = roots[0];
+        observed = hold_ordinary_heap(arena, storage);
+        expected = 0;
+    } else if (!strcmp(scenario, "promoted-overlap")) {
+        observed = hold_promoted_overlap(arena, roots);
+        expected = 3;
     } else {
         return 2;
     }

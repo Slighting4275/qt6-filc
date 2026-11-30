@@ -1,0 +1,118 @@
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -94,6 +94,7 @@
+ static constexpr uint16_t ObjectFlagReadonly = 2;
+ static constexpr uint16_t ObjectFlagFree = 4;
+ static constexpr uint16_t ObjectFlagGlobalAux = 16;
++static constexpr uint16_t ObjectFlagPromotedStack = 64;
+ static constexpr uint16_t ObjectFlagsSpecialShift = 7;
+ static constexpr uint16_t ObjectFlagsAlignShift = 11;
+
+@@ -14263,12 +14264,25 @@
+         SizeI->setDebugLoc(AI->getDebugLoc());
+         Size = SizeI;
+       }
+-      AI->replaceAllUsesWith(
+-        allocate(
+-          Size,
+-          ConstantInt::get(IntPtrTy, std::max(DL.getABITypeAlign(T).value(), AI->getAlign().value())),
+-          allocaExitAllowedMode(AI),
+-          AI));
++      Value* Object = allocateObject(
++        Size,
++        ConstantInt::get(IntPtrTy, std::max(DL.getABITypeAlign(T).value(), AI->getAlign().value())),
++        allocaExitAllowedMode(AI), AI);
++      if (recordRootAddresses && TSO && !TSO->isScalable()
++          && TSO->getFixedValue() <= MaxBytesBetweenPollchecks) {
++        // The snapshot may inspect this bounded allocation's pointer slots.
++        auto* Aux = GetElementPtrInst::Create(
++          ObjectTy, Object, { ConstantInt::get(IntPtrTy, 0), ConstantInt::get(Int32Ty, 1) },
++          "filc_promoted_stack_aux", AI);
++        Aux->setDebugLoc(AI->getDebugLoc());
++        auto* Mark = new AtomicRMWInst(
++          AtomicRMWInst::Or, Aux,
++          ConstantInt::get(IntPtrTy, static_cast<uintptr_t>(ObjectFlagPromotedStack)
++                                       << ObjectAuxFlagsShift),
++          Align(WordSize), AtomicOrdering::Monotonic, SyncScope::System, AI);
++        Mark->setDebugLoc(AI->getDebugLoc());
++      }
++      AI->replaceAllUsesWith(flightPtrForObject(Object, AI));
+       AI->eraseFromParent();
+       return;
+     }
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7384,6 +7384,39 @@
+     ++roots->count;
+ }
+
++static void record_stack_root(filc_thread* my_thread, stack_root_offsets* roots,
++                              void* lower, uintptr_t address)
++{
++    record_stack_root_offset(my_thread, roots, lower, address);
++    if (!lower || address != (uintptr_t)lower)
++        return;
++
++    filc_object* object = filc_object_for_lower_not_null(lower);
++    uintptr_t aux = filc_object_aux(object);
++    filc_object_flags flags = filc_aux_get_flags(aux);
++    if (!(flags & FILC_OBJECT_FLAG_PROMOTED_STACK) || (flags & FILC_OBJECT_FLAG_FREE))
++        return;
++    filc_lower_or_box* slots = (filc_lower_or_box*)filc_aux_get_ptr(aux);
++    if (!slots)
++        return;
++    size_t size = filc_object_size_not_null(object);
++    if (size > FILC_MAX_BYTES_BETWEEN_POLLCHECKS)
++        return;
++
++    const uintptr_t* payload = (const uintptr_t*)lower;
++    for (size_t i = 0; i < size / FILC_WORD_SIZE; ++i) {
++        filc_lower_or_box slot = filc_lower_or_box_load(slots + i);
++        if (filc_lower_or_box_is_box(slot)) {
++            filc_ptr ptr = filc_atomic_box_load_with_manual_tracking(filc_lower_or_box_get_box(slot));
++            record_stack_root_offset(my_thread, roots, filc_ptr_lower(ptr),
++                                     (uintptr_t)filc_ptr_ptr(ptr));
++        } else if (filc_lower_or_box_get_lower(slot) == roots->lower) {
++            record_stack_root_offset(my_thread, roots, roots->lower,
++                                     __atomic_load_n(payload + i, __ATOMIC_RELAXED));
++        }
++    }
++}
++
+ size_t filc_native_zstack_root_offsets(filc_thread* my_thread, filc_ptr arena,
+                                        size_t size, filc_ptr offsets, size_t capacity)
+ {
+@@ -7414,8 +7447,7 @@
+         unsigned aux_begin = filc_function_origin_stack_aux_begin_index(origin);
+         unsigned aux_end = filc_function_origin_stack_aux_end_index(origin);
+         for (unsigned i = 0; i < aux_begin; ++i) {
+-            record_stack_root_offset(
+-                my_thread, &roots, frame->lowers[i], (uintptr_t)addresses[i]);
++            record_stack_root(my_thread, &roots, frame->lowers[i], (uintptr_t)addresses[i]);
+         }
+         for (unsigned i = aux_begin; i < aux_end; ++i) {
+             const filc_stack_aux* aux = (const filc_stack_aux*)frame->lowers[i];
+@@ -7423,7 +7455,7 @@
+             if (!aux || !payload)
+                 continue;
+             for (size_t slot = 0; slot < aux->num_lowers; ++slot) {
+-                record_stack_root_offset(my_thread, &roots, aux->lowers[slot], payload[slot]);
++                record_stack_root(my_thread, &roots, aux->lowers[slot], payload[slot]);
+             }
+         }
+     }
+diff --git a/libpas/src/libpas/filc_runtime.h b/libpas/src/libpas/filc_runtime.h
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -193,7 +193,8 @@
+                                                                      marked. */
+ #define FILC_OBJECT_FLAG_WEAK_KEY         ((filc_object_flags)32) /* The object is being used as a key
+                                                                      in one or more weak maps. */
+-/* We have flag bit value 64 available. */
++#define FILC_OBJECT_FLAG_PROMOTED_STACK   ((filc_object_flags)64) /* Bounded alloca promoted to GC
++                                                                     storage by the root probe. */
+ #define FILC_OBJECT_FLAGS_SPECIAL_SHIFT   ((filc_object_flags)7)  /* The shift amount to get to the
+                                                                      special type. */
+ #define FILC_OBJECT_FLAGS_SPECIAL_MASK    ((filc_object_flags)FILC_SPECIAL_TYPE_MASK \

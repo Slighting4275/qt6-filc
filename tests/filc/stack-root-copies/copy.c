@@ -109,3 +109,49 @@ unsigned hold_scoped_roots(unsigned char* arena, const void* source,
     use_modified_root(survivor);
     return during | (after << 3);
 }
+
+unsigned hold_promoted(unsigned char* arena, const unsigned char* const* source)
+{
+    const unsigned char* slot;
+    write_root(&slot, source);
+    unsigned observed = observe_roots(arena);
+    use_root(slot);
+    return observed;
+}
+
+unsigned hold_promoted_atomic(unsigned char* arena, const unsigned char* const* source)
+{
+    _Atomic(const unsigned char*) slot;
+    write_atomic_root(&slot, source);
+    unsigned observed = observe_roots(arena);
+    use_root(__c11_atomic_load(&slot, __ATOMIC_SEQ_CST));
+    return observed;
+}
+
+unsigned hold_promoted_integer(unsigned char* arena, const uintptr_t* source)
+{
+    union RootWord slot;
+    write_integer(&slot.address, source);
+    unsigned observed = observe_roots(arena);
+    check_integer_bits(slot.pointer, arena);
+    return observed;
+}
+
+unsigned hold_ordinary_heap(unsigned char* arena, const unsigned char* const* storage)
+{
+    unsigned observed = observe_roots(arena);
+    use_root(*storage);
+    return observed;
+}
+
+unsigned hold_promoted_overlap(unsigned char* arena, const void* source)
+{
+    const unsigned char* slots[3] = {NULL};
+    __builtin_memcpy(slots, source, 2 * sizeof(*slots));
+    __builtin_memmove(slots + 1, slots, 2 * sizeof(*slots));
+    slots[0] = NULL;
+    unsigned observed = observe_roots(arena);
+    use_root(slots[1]);
+    use_root(slots[2]);
+    return observed;
+}

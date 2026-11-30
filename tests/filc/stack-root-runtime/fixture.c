@@ -86,18 +86,41 @@ static void* worker(void* arena)
     return NULL;
 }
 
+static unsigned observe_unwind_roots(unsigned char* arena)
+{
+    size_t offsets[128];
+    size_t total = zstack_root_offsets(arena, 128, offsets, 128);
+    ZASSERT(total <= 128);
+    unsigned mask = 0;
+    for (size_t i = 0; i < total; ++i) {
+        if (offsets[i] == 37)
+            mask |= 1;
+        else if (offsets[i] == 53)
+            mask |= 2;
+        else
+            ZASSERT(offsets[i] == 0);
+    }
+    return mask;
+}
+
+__attribute__((noinline, noreturn))
+static void jump_from_child(jmp_buf environment, unsigned char* arena)
+{
+    const unsigned char* volatile root = arena + 53;
+    ZASSERT(observe_unwind_roots(arena) == 3);
+    ZASSERT(*root == 3);
+    longjmp(environment, 1);
+}
+
 __attribute__((noinline))
 static void check_unwound_frame(unsigned char* arena)
 {
     jmp_buf environment;
-    unsigned char* root = arena + 37;
+    /* Keep the pointer in a slot across the jump at both optimization levels. */
+    const unsigned char* volatile root = arena + 37;
     if (!setjmp(environment))
-        longjmp(environment, 1);
-    size_t offsets[16];
-    size_t total = zstack_root_offsets(arena, 128, offsets, 16);
-    ZASSERT(total <= 16);
-    for (size_t i = 0; i < total; ++i)
-        ZASSERT(offsets[i] == 0);
+        jump_from_child(environment, arena);
+    ZASSERT(observe_unwind_roots(arena) == 1);
     v8_probe_use_pointer(root);
 }
 

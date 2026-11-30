@@ -72,6 +72,18 @@ if [[ -n ${FILC_BEFORE_LIFETIME_CC:-} ]]; then
     printf '%s\n' 'Baseline loses the live argument and retains expired stack roots at O1 and O2'
 fi
 
+if [[ -n ${FILC_BEFORE_PROMOTED_CC:-} ]]; then
+    for optimization in O0 O2; do
+        build_copy "$FILC_BEFORE_PROMOTED_CC" "$optimization" "$out/before-promoted"
+        check_result "$out/before-promoted" promoted 1 0
+        check_result "$out/before-promoted" promoted-atomic 1 0
+        check_result "$out/before-promoted" promoted-overlap 3 0
+        check_result "$out/before-promoted" promoted-integer 0
+        check_result "$out/before-promoted" ordinary-heap 0
+    done
+    printf '%s\n' 'Baseline misses roots in promoted locals at O0 and O2'
+fi
+
 for optimization in O0 O1 O2; do
     build_copy "$compiler" "$optimization" "$out/experiment"
     for ((run = 0; run < 20; ++run)); do
@@ -82,6 +94,11 @@ for optimization in O0 O1 O2; do
         check_result "$out/experiment" byte-store 4
         check_result "$out/experiment" word-store 4
         check_result "$out/experiment" capless-store 0
+        check_result "$out/experiment" promoted 1
+        check_result "$out/experiment" promoted-atomic 1
+        check_result "$out/experiment" promoted-overlap 3
+        check_result "$out/experiment" promoted-integer 0
+        check_result "$out/experiment" ordinary-heap 0
         if [[ "$optimization" == O0 ]]; then
             # Exercise the partial memcpy where the frontend keeps it as a copy.
             check_result "$out/experiment" partial 0
@@ -92,6 +109,7 @@ for optimization in O0 O1 O2; do
     done
     printf '%s\n' "$optimization: 20 passes each for single, paired, and overlapping copies and the integer control"
     printf '%s\n' "$optimization: 20 passes each for byte stores, full-word stores, and the capless control"
+    printf '%s\n' "$optimization: 20 passes each for promoted pointer slots, overlapping copies, and heap controls"
 done
 printf '%s\n' 'O0: 20 passes for the partial-copy control'
 printf '%s\n' 'O1 and O2: 20 passes each for scoped roots and the surviving root'
