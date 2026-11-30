@@ -28,6 +28,8 @@ void write_atomic_root(_Atomic(const unsigned char*)* slot,
 void write_integer(uintptr_t* slot, const uintptr_t* source);
 unsigned hold_promoted(unsigned char* arena, const unsigned char* const* source);
 unsigned hold_scoped_promoted(unsigned char* arena, const unsigned char* const* source);
+unsigned hold_loaded_roots(unsigned char* arena, const unsigned char* const* source,
+                          const unsigned char* survivor);
 unsigned hold_promoted_atomic(unsigned char* arena, const unsigned char* const* source);
 unsigned hold_promoted_integer(unsigned char* arena, const uintptr_t* source);
 unsigned hold_ordinary_heap(unsigned char* arena, const unsigned char* const* storage);

@@ -113,6 +113,9 @@ int main(int argc, char** argv)
         observed = hold_scoped_promoted(arena, roots);
         /* A distinct root is visible in each iteration and absent after its lifetime. */
         expected = 1 | (2 << 6);
+    } else if (!strcmp(scenario, "loaded-roots")) {
+        observed = hold_loaded_roots(arena, roots, roots[1]);
+        expected = 3 | (2 << 3);
     } else if (!strcmp(scenario, "promoted-atomic")) {
         observed = hold_promoted_atomic(arena, roots);
         expected = 1;

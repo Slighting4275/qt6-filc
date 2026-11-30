@@ -137,6 +137,17 @@ unsigned hold_scoped_promoted(unsigned char* arena, const unsigned char* const* 
     return result;
 }
 
+unsigned hold_loaded_roots(unsigned char* arena, const unsigned char* const* source,
+                          const unsigned char* survivor)
+{
+    const unsigned char* temporary = *source;
+    unsigned before = observe_roots(arena);
+    use_root(temporary);
+    unsigned after = observe_roots(arena);
+    use_root(survivor);
+    return before | (after << 3);
+}
+
 unsigned hold_promoted_atomic(unsigned char* arena, const unsigned char* const* source)
 {
     _Atomic(const unsigned char*) slot;

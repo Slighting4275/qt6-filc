@@ -93,6 +93,14 @@ if [[ -n ${FILC_BEFORE_PROMOTED_LIFETIME_CC:-} ]]; then
     printf '%s\n' 'Baseline retains both expired promoted-local roots at O1 and O2'
 fi
 
+if [[ -n ${FILC_BEFORE_DIRECT_ROOT_LIVENESS_CC:-} ]]; then
+    for optimization in O1 O2; do
+        build_copy "$FILC_BEFORE_DIRECT_ROOT_LIVENESS_CC" "$optimization" "$out/before-direct-roots"
+        check_result "$out/before-direct-roots" loaded-roots "$((3 | (2 << 3)))" "$((3 | (3 << 3)))"
+    done
+    printf '%s\n' 'Baseline retains a direct pointer after its last use at O1 and O2'
+fi
+
 for optimization in O0 O1 O2; do
     build_copy "$compiler" "$optimization" "$out/experiment"
     for ((run = 0; run < 20; ++run)); do
@@ -115,6 +123,7 @@ for optimization in O0 O1 O2; do
             # These builds emit a lifetime marker for the inner block.
             check_result "$out/experiment" scope "$((7 | (4 << 3)))"
             check_result "$out/experiment" promoted-scope "$((1 | (2 << 6)))"
+            check_result "$out/experiment" loaded-roots "$((3 | (2 << 3)))"
         fi
     done
     printf '%s\n' "$optimization: 20 passes each for single, paired, and overlapping copies and the integer control"
@@ -124,3 +133,4 @@ done
 printf '%s\n' 'O0: 20 passes for the partial-copy control'
 printf '%s\n' 'O1 and O2: 20 passes each for scoped roots and the surviving root'
 printf '%s\n' 'O1 and O2: 20 passes for two consecutive promoted-local lifetimes'
+printf '%s\n' 'O1 and O2: 20 passes for a temporary and a root that survives it'

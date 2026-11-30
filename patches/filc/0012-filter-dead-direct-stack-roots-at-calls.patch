@@ -1,0 +1,258 @@
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -17,2 +17,3 @@
+ #include <llvm/ADT/SmallPtrSet.h>
++#include <llvm/ADT/STLFunctionalExtras.h>
+ #include <llvm/Analysis/CFG.h>
+@@ -79,2 +80,3 @@
+ static constexpr unsigned StackRootLayoutAddressesV2 = 0x46524332;
++static constexpr unsigned StackRootLayoutLiveAddresses = 0x46524333;
+ static constexpr size_t GCMinAlign = 16;
+@@ -284,4 +286,5 @@
+
+-  OriginKey(Function* OldF, DILocation* DI, bool CanCatch, LandingPadInst* LPI)
+-    : OldF(OldF), DI(DI), CanCatch(CanCatch), LPI(LPI) {
++  OriginKey(Function* OldF, DILocation* DI, bool CanCatch, LandingPadInst* LPI,
++            Constant* LiveRoots)
++    : OldF(OldF), DI(DI), CanCatch(CanCatch), LPI(LPI), LiveRoots(LiveRoots) {
+     if (LPI)
+@@ -294,2 +297,3 @@
+   LandingPadInst* LPI { nullptr };
++  Constant* LiveRoots { nullptr };
+
+@@ -297,3 +301,3 @@
+     return OldF == Other.OldF && DI == Other.DI && CanCatch == Other.CanCatch
+-      && EHDataKey(LPI) == EHDataKey(Other.LPI);
++      && LiveRoots == Other.LiveRoots && EHDataKey(LPI) == EHDataKey(Other.LPI);
+   }
+@@ -302,3 +306,3 @@
+     return std::hash<Function*>()(OldF) + std::hash<DILocation*>()(DI) + static_cast<size_t>(CanCatch)
+-      + EHDataKey(LPI).hash();
++      + EHDataKey(LPI).hash() + std::hash<Constant*>()(LiveRoots);
+   }
+@@ -1634,3 +1638,5 @@
+   std::unordered_map<FunctionOriginKey, GlobalVariable*> FunctionOrigins;
+-  std::unordered_map<OriginKey, GlobalVariable*> Origins;
++  std::unordered_map<OriginKey, Constant*> Origins;
++  DenseMap<Instruction*, Constant*> LiveRootMasks;
++  DenseMap<Constant*, GlobalVariable*> RootMaskGlobals;
+   std::unordered_map<InlineFrameKey, GlobalVariable*> InlineFrames;
+@@ -1763,4 +1769,8 @@
+     unsigned StackRootLayout = 0;
+-    if (recordRootAddresses)
+-      StackRootLayout = NumSetjmps ? StackRootLayoutAddressesV2 : StackRootLayoutAddressesV1;
++    if (recordRootAddresses) {
++      if (!LiveRootMasks.empty())
++        StackRootLayout = StackRootLayoutLiveAddresses;
++      else
++        StackRootLayout = NumSetjmps ? StackRootLayoutAddressesV2 : StackRootLayoutAddressesV1;
++    }
+
+@@ -1849,3 +1859,4 @@
+   // See the definition of CanCatch, above.
+-  Constant* getOrigin(DebugLoc Loc, bool CanCatch = false, LandingPadInst* LPI = nullptr) {
++  Constant* getOrigin(DebugLoc Loc, bool CanCatch = false, LandingPadInst* LPI = nullptr,
++                      Constant* LiveRoots = nullptr) {
+     if (!OldF) {
+@@ -1864,3 +1875,3 @@
+     DILocation* Impl = Loc.get();
+-    OriginKey OK(OldF, Impl, CanCatch, LPI);
++    OriginKey OK(OldF, Impl, CanCatch, LPI, LiveRoots);
+     auto iter = Origins.find(OK);
+@@ -1879,18 +1890,22 @@
+
+-    GlobalVariable* Result;
+-    if (CanCatch && OldF->hasPersonalityFn()) {
+-      Constant* C = ConstantStruct::get(
+-        OriginWithEHTy,
+-        { OriginNode, ConstantInt::get(Int32Ty, Line), ConstantInt::get(Int32Ty, Col),
+-          getEHData(LPI) });
+-      Result = new GlobalVariable(
+-        M, OriginWithEHTy, true, GlobalVariable::PrivateLinkage, C, "filc_origin_with_eh");
+-    } else {
+-      Constant* C = ConstantStruct::get(
+-        OriginTy,
+-        { OriginNode, ConstantInt::get(Int32Ty, Line), ConstantInt::get(Int32Ty, Col) });
+-      Result = new GlobalVariable(
+-        M, OriginTy, true, GlobalVariable::PrivateLinkage, C, "filc_origin");
++    bool HasEH = CanCatch && OldF->hasPersonalityFn();
++    SmallVector<Constant*, 4> Fields = {
++      OriginNode, ConstantInt::get(Int32Ty, Line), ConstantInt::get(Int32Ty, Col) };
++    if (HasEH)
++      Fields.push_back(getEHData(LPI));
++    Constant* Contents = ConstantStruct::get(HasEH ? OriginWithEHTy : OriginTy, Fields);
++    bool HasRootMaskField = !LiveRootMasks.empty();
++    if (HasRootMaskField) {
++      // Keep the standard origin and its optional EH suffix at their usual offsets.
++      Contents = ConstantStruct::getAnon({ LiveRoots ? LiveRoots : RawNull, Contents });
++    }
++    auto* Global = new GlobalVariable(
++      M, Contents->getType(), true, GlobalVariable::PrivateLinkage, Contents,
++      HasEH ? "filc_origin_with_eh" : "filc_origin");
++    Global->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
++    Constant* Result = Global;
++    if (HasRootMaskField) {
++      Constant* Indices[] = { ConstantInt::get(Int32Ty, 0), ConstantInt::get(Int32Ty, 1) };
++      Result = ConstantExpr::getInBoundsGetElementPtr(Contents->getType(), Global, Indices);
+     }
+-    Result->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+     Origins[OK] = Result;
+@@ -2953,2 +2968,3 @@
+     FrameIndexMap.clear();
++    LiveRootMasks.clear();
+     FrameSize = NumSpecialFrameObjects;
+@@ -3283,2 +3299,3 @@
+
++    size_t DirectSlots = FrameSize;
+     FrameSize += NumStackAuxes;
+@@ -3302,2 +3319,55 @@
+     }
++    // The normal CFG does not include returns to an earlier setjmp continuation.
++    if (recordRootAddresses && DirectSlots && !NewF->callsFunctionThatReturnsTwice())
++      computeLiveRootMasks(Blocks, LiveAtTail, DirectSlots, LiveCast);
++  }
++
++  void computeLiveRootMasks(
++      const std::vector<BasicBlock*>& Blocks,
++      const std::unordered_map<BasicBlock*, std::unordered_set<Value*>>& LiveAtTail,
++      size_t DirectSlots, function_ref<Value*(Value*)> LiveCast) {
++    for (BasicBlock* BB : Blocks) {
++      std::unordered_set<Value*> Live = LiveAtTail.at(BB);
++      for (auto It = BB->rbegin(); It != BB->rend(); ++It) {
++        Instruction* I = &*It;
++        if (LifetimeMarker LM = analyzeLifetimeMarker(I)) {
++          if (LM.LMK == LifetimeMarkerKind::Start)
++            Live.erase(LM.AI);
++          else
++            Live.insert(LM.AI);
++          continue;
++        }
++        Live.erase(I);
++        if (isa<PHINode>(I))
++          continue; // Incoming operands are live on the corresponding predecessor edges.
++        for (Value* V : I->operand_values()) {
++          if (Value* LV = LiveCast(V))
++            Live.insert(LV);
++        }
++        auto* Call = dyn_cast<CallBase>(I);
++        if (!Call || isa<IntrinsicInst>(Call) || Call->isInlineAsm())
++          continue;
++
++        std::vector<uint64_t> Words(divideCeil(DirectSlots, 64));
++        for (Value* V : Live) {
++          for (size_t Index = 0; Index < countPtrsForValue(V); ++Index) {
++            auto Entry = FrameIndexMap.find(ValuePtr(V, Index));
++            if (Entry == FrameIndexMap.end() || Entry->second.Index >= DirectSlots
++                || Entry->second.FEK == FrameEntryKind::Ignored)
++              continue;
++            size_t Slot = Entry->second.Index;
++            Words[Slot / 64] |= uint64_t(1) << (Slot % 64);
++          }
++        }
++        Constant* Data = ConstantDataArray::get(C, ArrayRef<uint64_t>(Words));
++        auto*& Global = RootMaskGlobals[Data];
++        if (!Global) {
++          Global = new GlobalVariable(
++            M, Data->getType(), true, GlobalVariable::PrivateLinkage, Data,
++            "filc_live_root_mask");
++          Global->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
++        }
++        LiveRootMasks[Call] = Global;
++      }
++    }
+   }
+@@ -14109,3 +14179,4 @@
+
+-      storeOrigin(getOrigin(CI->getDebugLoc(), CanCatch, LPI), CI);
++      Constant* LiveRoots = LiveRootMasks.lookup(CI);
++      storeOrigin(getOrigin(CI->getDebugLoc(), CanCatch, LPI, LiveRoots), CI);
+
+@@ -14202,2 +14273,7 @@
+
++      // This mask is valid while the callee runs. Return to the conservative origin
++      // before the frame can reach any runtime transition outside ordinary call lowering.
++      if (LiveRoots)
++        storeOrigin(getOrigin(CI->getDebugLoc(), CanCatch, LPI), CI);
++
+       Instruction* HasException = ExtractValueInst::Create(
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7385,9 +7385,10 @@
+ }
+
+ static void record_stack_root(filc_thread* my_thread, stack_root_offsets* roots,
+-                              void* lower, uintptr_t address)
++                              void* lower, uintptr_t address, bool report_direct)
+ {
+-    record_stack_root_offset(my_thread, roots, lower, address);
++    if (report_direct)
++        record_stack_root_offset(my_thread, roots, lower, address);
+     if (!lower || address != (uintptr_t)lower)
+         return;
+
+@@ -7417,6 +7418,11 @@
+     }
+ }
+
++typedef struct stack_root_origin {
++    const uint64_t* live_slots;
++    filc_origin base;
++} stack_root_origin;
++
+ size_t filc_native_zstack_root_offsets(filc_thread* my_thread, filc_ptr arena,
+                                        size_t size, filc_ptr offsets, size_t capacity)
+ {
+@@ -7439,15 +7445,28 @@
+     };
+     for (const filc_frame* frame = my_thread->top_frame; frame; frame = frame->parent) {
+         const filc_function_origin* origin = filc_origin_get_function_origin(frame->origin);
+-        if (origin->stack_root_layout != FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1 &&
+-            origin->stack_root_layout != FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2)
++        const uint64_t* live_slots = NULL;
++        switch (origin->stack_root_layout) {
++        case FILC_STACK_ROOT_LAYOUT_LIVE_ADDRESSES: {
++            const stack_root_origin* root_origin = (const stack_root_origin*)(
++                (const char*)frame->origin - offsetof(stack_root_origin, base));
++            live_slots = root_origin->live_slots;
++            break;
++        }
++        case FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1:
++        case FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2:
++            break;
++        default:
+             continue;
++        }
+         const void* const* addresses =
+             (const void* const*)(frame->lowers + origin->base.num_lowers_ish);
+         unsigned aux_begin = filc_function_origin_stack_aux_begin_index(origin);
+         unsigned aux_end = filc_function_origin_stack_aux_end_index(origin);
+         for (unsigned i = 0; i < aux_begin; ++i) {
+-            record_stack_root(my_thread, &roots, frame->lowers[i], (uintptr_t)addresses[i]);
++            bool live = !live_slots || (live_slots[i / 64] & (UINT64_C(1) << (i % 64)));
++            // The base of a promoted local can still describe roots reached indirectly.
++            record_stack_root(my_thread, &roots, frame->lowers[i], (uintptr_t)addresses[i], live);
+         }
+         for (unsigned i = aux_begin; i < aux_end; ++i) {
+             const filc_stack_aux* aux = (const filc_stack_aux*)frame->lowers[i];
+@@ -7455,7 +7474,7 @@
+             if (!aux || !payload)
+                 continue;
+             for (size_t slot = 0; slot < aux->num_lowers; ++slot) {
+-                record_stack_root(my_thread, &roots, aux->lowers[slot], payload[slot]);
++                record_stack_root(my_thread, &roots, aux->lowers[slot], payload[slot], true);
+             }
+         }
+     }
+diff --git a/libpas/src/libpas/filc_runtime.h b/libpas/src/libpas/filc_runtime.h
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -526,6 +526,7 @@
+
+ #define FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1 0x46524331u
+ #define FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2 0x46524332u
++#define FILC_STACK_ROOT_LAYOUT_LIVE_ADDRESSES 0x46524333u
+ _Static_assert(offsetof(filc_function_origin, stack_root_layout) == 44,
+                "unexpected Fil-C function origin layout");
+ _Static_assert(sizeof(filc_function_origin) == 48,
