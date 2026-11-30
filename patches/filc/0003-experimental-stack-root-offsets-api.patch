@@ -1,0 +1,175 @@
+diff --git a/filc/include/stdfil.h b/filc/include/stdfil.h
+--- a/filc/include/stdfil.h
++++ b/filc/include/stdfil.h
+@@ -867,6 +867,15 @@
+                      void* arg),
+                  void* arg);
+ 
++/* Experimental. Report offsets of stack pointers into [arena, arena + size)
++   that carry arena's capability. The calling thread's instrumented frames are
++   visited. Results can include duplicates and values retained until a frame
++   slot is reused. The return value counts matches, with up to capacity offsets
++   written. A zero capacity only counts matches. This interface does not supply
++   a complete set of C or C++ stack roots. */
++__SIZE_TYPE__ zstack_root_offsets(const void* arena, __SIZE_TYPE__ size,
++                                 __SIZE_TYPE__* offsets, __SIZE_TYPE__ capacity);
++
+ /* This is the only low-level threading API that we will guarantee working.
+  
+    On Linux, this is guaranteed to be the same as gettid(), just much faster to query. */
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7357,6 +7357,76 @@
+                 return;
+         }
+     }
++}
++
++typedef struct stack_root_offsets {
++    const void* lower;
++    uintptr_t base;
++    size_t size;
++    filc_ptr output;
++    size_t capacity;
++    size_t count;
++} stack_root_offsets;
++
++static void record_stack_root_offset(filc_thread* my_thread, stack_root_offsets* roots,
++                                     const void* lower, uintptr_t address)
++{
++    if (lower != roots->lower || address < roots->base)
++        return;
++    size_t offset = address - roots->base;
++    if (offset >= roots->size)
++        return;
++    if (roots->count < roots->capacity) {
++        size_t* slot = (size_t*)filc_ptr_ptr(roots->output) + roots->count;
++        /* Store a numeric word and clear any capability left in the output slot. */
++        filc_store_ptr_at(my_thread, roots->output, slot, filc_ptr_forge_invalid((void*)offset));
++    }
++    ++roots->count;
++}
++
++size_t filc_native_zstack_root_offsets(filc_thread* my_thread, filc_ptr arena,
++                                       size_t size, filc_ptr offsets, size_t capacity)
++{
++    if (!size)
++        return 0;
++    filc_check_access_with_name(arena, size, filc_read_access, "arena");
++    if (!filc_native_zhasvalidcap(my_thread, arena))
++        filc_safety_panic(NULL, "invalid capability for stack root arena.");
++    if (capacity > SIZE_MAX / sizeof(size_t))
++        filc_safety_panic(NULL, "stack root output capacity overflows.");
++    filc_check_aligned_access_with_name(
++        offsets, capacity * sizeof(size_t), _Alignof(size_t), filc_write_access, "offsets");
++
++    stack_root_offsets roots = {
++        .lower = filc_ptr_lower(arena),
++        .base = (uintptr_t)filc_ptr_ptr(arena),
++        .size = size,
++        .output = offsets,
++        .capacity = capacity,
++    };
++    for (const filc_frame* frame = my_thread->top_frame; frame; frame = frame->parent) {
++        const filc_function_origin* origin = filc_origin_get_function_origin(frame->origin);
++        if (origin->stack_root_layout != FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1)
++            continue;
++        const void* const* addresses =
++            (const void* const*)(frame->lowers + origin->base.num_lowers_ish);
++        unsigned aux_begin = filc_function_origin_stack_aux_begin_index(origin);
++        unsigned aux_end = filc_function_origin_stack_aux_end_index(origin);
++        for (unsigned i = 0; i < aux_begin; ++i) {
++            record_stack_root_offset(
++                my_thread, &roots, frame->lowers[i], (uintptr_t)addresses[i]);
++        }
++        for (unsigned i = aux_begin; i < aux_end; ++i) {
++            const filc_stack_aux* aux = (const filc_stack_aux*)frame->lowers[i];
++            const uintptr_t* payload = (const uintptr_t*)addresses[i];
++            if (!aux || !payload)
++                continue;
++            for (size_t slot = 0; slot < aux->num_lowers; ++slot) {
++                record_stack_root_offset(my_thread, &roots, aux->lowers[slot], payload[slot]);
++            }
++        }
++    }
++    return roots.count;
+ }
+ 
+ enum unwind_reason_code {
+diff --git a/libpas/src/libpas/filc_runtime.h b/libpas/src/libpas/filc_runtime.h
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -279,7 +279,8 @@
+         .can_throw = true, \
+         .can_catch = (passed_can_catch), \
+         .num_setjmps = 0, \
+-        .num_stack_auxes = 0 \
++        .num_stack_auxes = 0, \
++        .stack_root_layout = 0 \
+     }; \
+     static const filc_origin origin_name = { \
+         .origin_node = &function_ ## origin_name.base, \
+@@ -516,7 +517,17 @@
+     /* Tells how many of the lowers are actually pointers to stack-allocated auxes. If we have any
+        then they are at the end of the lowers, but just below the setjmp lowers. */
+     unsigned num_stack_auxes;
+-};
++
++    /* The x64 and arm64 origin record ends with four bytes of padding in
++       older Fil-C binaries. The compiler now uses them for a layout tag. */
++    unsigned stack_root_layout;
++};
++
++#define FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1 0x46524331u
++_Static_assert(offsetof(filc_function_origin, stack_root_layout) == 44,
++               "unexpected Fil-C function origin layout");
++_Static_assert(sizeof(filc_function_origin) == 48,
++               "the Fil-C function origin size must remain unchanged");
+ 
+ /* Given an origin, you can get the combined function/filename/line/column like so:
+    
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -191,6 +191,7 @@
+ addSig nil, "void", "zlock_runtime_threads"
+ addSig nil, "void", "zdump_stack"
+ addSig nil, "void", "zstack_scan", "filc_ptr", "filc_ptr"
++addSig nil, "size_t", "zstack_root_offsets", "filc_ptr", "size_t", "filc_ptr", "size_t"
+ addSig nil, "void", "zlongjmp", "filc_ptr", "int"
+ addSig nil, "void", "zmake_setjmp_save_sigmask", "bool"
+ addSig nil, "filc_ptr", "zfiber_context_new"
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -71,6 +71,7 @@
+ 
+ // This has to match the FilC runtime.
+ 
++static constexpr unsigned StackRootLayoutAddressesV1 = 0x46524331;
+ static constexpr size_t GCMinAlign = 16;
+ static constexpr size_t FlightPtrAlign = 16;
+ static constexpr size_t WordSize = 8;
+@@ -1771,7 +1772,10 @@
+             Filename.size() ? getString(Filename) : RawNull,
+             ConstantInt::get(Int32Ty, FrameSize) }),
+         Personality, ConstantInt::get(Int8Ty, CanThrow), ConstantInt::get(Int8Ty, CanCatch),
+-        ConstantInt::get(Int32Ty, NumSetjmps), ConstantInt::get(Int32Ty, NumStackAuxes) });
++        ConstantInt::get(Int32Ty, NumSetjmps), ConstantInt::get(Int32Ty, NumStackAuxes),
++        // Keep the existing count ABI. The flag occupies the old tail padding.
++        // longjmp restores the lowers without restoring the address slots.
++        ConstantInt::get(Int32Ty, recordRootAddresses && Setjmps.empty() ? StackRootLayoutAddressesV1 : 0) });
+     GlobalVariable* Result = new GlobalVariable(
+       M, FunctionOriginTy, true, GlobalVariable::PrivateLinkage, C, "filc_function_origin");
+     Result->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+@@ -16262,7 +16266,8 @@
+     FlightPtrTy = StructType::create({ RawPtrTy, RawPtrTy }, "filc_flight_ptr");
+     OriginNodeTy = StructType::create({ RawPtrTy, RawPtrTy, Int32Ty }, "filc_origin_node");
+     FunctionOriginTy = StructType::create(
+-      { OriginNodeTy, RawPtrTy, Int8Ty, Int8Ty, Int32Ty, Int32Ty }, "filc_function_origin");
++      { OriginNodeTy, RawPtrTy, Int8Ty, Int8Ty, Int32Ty, Int32Ty, Int32Ty },
++      "filc_function_origin");
+     OriginTy = StructType::create({ RawPtrTy, Int32Ty, Int32Ty }, "filc_origin");
+     InlineFrameTy = StructType::create({ OriginNodeTy, OriginTy }, "filc_inline_frame");
+     OriginWithEHTy = StructType::create(
