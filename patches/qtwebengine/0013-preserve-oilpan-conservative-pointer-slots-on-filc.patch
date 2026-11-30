@@ -1,0 +1,104 @@
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.cc b/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.cc
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.cc
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.cc
+@@ -47,6 +47,12 @@
+ void ConservativeTracingVisitor::TraceConservatively(
+     const HeapObjectHeader& header) {
+   const auto object_view = ObjectView<>(header);
++#if defined(__FILC__) && !defined(CPPGC_POINTER_COMPRESSION)
++  VisitObjectPointerSlots(object_view.Start(), object_view.Size(),
++                          [this](const void* candidate) {
++                            this->TraceConservativelyIfNeeded(candidate);
++                          });
++#else
+   uintptr_t* word = reinterpret_cast<uintptr_t*>(object_view.Start());
+   for (size_t i = 0; i < (object_view.Size() / sizeof(uintptr_t)); ++i) {
+     uintptr_t maybe_full_ptr = word[i];
+@@ -70,6 +76,7 @@
+     // `UnifiedHeapConservativeMarkingVisitor::TraceConservativelyIfNeeded()`.
+     this->TraceConservativelyIfNeeded(reinterpret_cast<void*>(maybe_full_ptr));
+   }
++#endif
+ }
+
+ void ConservativeTracingVisitor::TryTracePointerConservatively(
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.h b/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.h
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.h
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/visitor.h
+@@ -4,6 +4,10 @@
+
+ #ifndef V8_HEAP_CPPGC_VISITOR_H_
+ #define V8_HEAP_CPPGC_VISITOR_H_
++
++#if defined(__FILC__) && !defined(CPPGC_POINTER_COMPRESSION)
++#include <stdfil.h>
++#endif
+
+ #include "include/cppgc/visitor.h"
+ #include "src/heap/cppgc/heap-object-header.h"
+@@ -14,6 +18,25 @@
+ class HeapBase;
+ class HeapObjectHeader;
+ class PageBackend;
++
++#if defined(__FILC__) && !defined(CPPGC_POINTER_COMPRESSION)
++template <typename Callback>
++void VisitObjectPointerSlots(ConstAddress start, size_t size,
++                             Callback callback) {
++  for (size_t i = 0; i < size / sizeof(void*); ++i) {
++    auto* slot = start + i * sizeof(void*);
++    void* candidate;
++    // Copy the pointer word and its capability. Integer loads lose it, and
++    // an ordinary memcpy can be optimized into integer loads and stores.
++    zmemmove(&candidate, const_cast<Address>(slot), sizeof(candidate));
++    if (zhasvalidcap(candidate) &&
++        reinterpret_cast<uintptr_t>(candidate) >
++            SentinelPointer::kSentinelValue) {
++      callback(candidate);
++    }
++  }
++}
++#endif
+
+ class VisitorFactory final {
+  public:
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -104,6 +104,29 @@
+   ZASSERT(empty.Is<ShadowHostTag>() && ReadShadowHost(empty) == nullptr);
+   TraceTaggedMember(empty, null_visitor);
+   ZASSERT(null_visitor.visited == nullptr);
++}
++
++void TestConservativePointerSlots() {
++  unsigned char payload[] = {23, 31};
++  struct {
++    const void* pointer;
++    uintptr_t integer;
++    const void* empty;
++    const void* interior;
++    const void* trailing;
++  } slots{payload, reinterpret_cast<uintptr_t>(payload), nullptr, payload + 1,
++          payload};
++  size_t visited = 0;
++  auto visit = [&](const void* candidate) {
++    ZASSERT(visited < sizeof(payload));
++    ZASSERT(zhasvalidcap(const_cast<void*>(candidate)));
++    ZASSERT(candidate == payload + visited);
++    ZASSERT(*static_cast<const unsigned char*>(candidate) == payload[visited]);
++    ++visited;
++  };
++  cppgc::internal::VisitObjectPointerSlots(
++      reinterpret_cast<const uint8_t*>(&slots), sizeof(slots) - 1, visit);
++  ZASSERT(visited == sizeof(payload));
+ }
+
+ uintptr_t CheckStackBounds() {
+@@ -236,5 +259,6 @@
+                  v8::PageAllocator::kNoAccess);
+   TestBoundedAllocation(allocator);
+   TestTaggedMembers();
++  TestConservativePointerSlots();
+   std::puts("V8 Fil-C page allocator and stack bound checks passed");
+ }

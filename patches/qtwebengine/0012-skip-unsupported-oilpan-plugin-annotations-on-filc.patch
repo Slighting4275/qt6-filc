@@ -1,0 +1,129 @@
+diff --git a/src/3rdparty/chromium/v8/include/cppgc/macros.h b/src/3rdparty/chromium/v8/include/cppgc/macros.h
+--- a/src/3rdparty/chromium/v8/include/cppgc/macros.h
++++ b/src/3rdparty/chromium/v8/include/cppgc/macros.h
+@@ -32,6 +32,16 @@
+   void* operator new(size_t, void*) = delete;          \
+   static_assert(true, "Force semicolon.")
+
++#else  // !defined(__clang__)
++
++#define CPPGC_STACK_ALLOCATED() static_assert(true, "Force semicolon.")
++
++#endif  // !defined(__clang__)
++
++// Fil-C builds run without the Blink Clang plugin and cannot lower the
++// pointer annotation intrinsic that these attributes emit.
++#if defined(__clang__) && !defined(__FILC__)
++
+ #define CPPGC_STACK_ALLOCATED_IGNORE(bug_or_reason) \
+   __attribute__((annotate("stack_allocated_ignore")))
+
+@@ -39,13 +49,12 @@
+   __attribute__((annotate("blink_gc_plugin_ignore"), \
+                  annotate("stack_allocated_ignore")))
+
+-#else  // !defined(__clang__)
++#else
+
+-#define CPPGC_STACK_ALLOCATED() static_assert(true, "Force semicolon.")
+ #define CPPGC_STACK_ALLOCATED_IGNORE(bug_or_reason)
+ #define CPPGC_PLUGIN_IGNORE(bug_or_reason)
+
+-#endif  // !defined(__clang__)
++#endif
+
+ template <typename T>
+ concept IsStackAllocatedType =
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -9,10 +9,13 @@
+ #include <type_traits>
+ #include <utility>
+
++#include "cppgc/garbage-collected.h"
+ #include "cppgc/member.h"
++#include "cppgc/tagged-member.h"
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
++#include "src/heap/cppgc/visitor.h"
+
+ namespace {
+
+@@ -39,6 +42,68 @@
+   unsigned char* result = ReadMember(moved);
+   ZASSERT(zhasvalidcap(result));
+   ZASSERT(result == page && *result == 23);
++}
++
++struct TaggedPointee : cppgc::GarbageCollected<TaggedPointee> {
++  void Trace(cppgc::Visitor*) const {}
++
++  alignas(8) int value = 31;
++};
++
++struct ParentTag {};
++struct ShadowHostTag {};
++using TaggedMember = cppgc::subtle::TaggedUncompressedMember<
++    TaggedPointee, ParentTag, ShadowHostTag>;
++
++class TaggedMemberVisitor : public cppgc::Visitor {
++ public:
++  TaggedMemberVisitor() : Visitor(cppgc::internal::VisitorFactory::CreateKey()) {}
++
++  const void* visited = nullptr;
++
++ private:
++  void Visit(const void* self, cppgc::TraceDescriptor) override {
++    visited = self;
++  }
++};
++
++[[gnu::noinline]] TaggedPointee* ReadShadowHost(const TaggedMember& member) {
++  return member.GetAs<ShadowHostTag>();
++}
++
++[[gnu::noinline]] TaggedPointee* TryReadShadowHost(const TaggedMember& member) {
++  return member.TryGetAs<ShadowHostTag>();
++}
++
++[[gnu::noinline]] void TraceTaggedMember(const TaggedMember& member,
++                                        cppgc::Visitor& visitor) {
++  member.Trace(&visitor);
++}
++
++void TestTaggedMembers() {
++  TaggedPointee node;
++  TaggedMember parent(ParentTag{}, &node);
++  TaggedMember shadow_host(ShadowHostTag{}, &node);
++  ZASSERT(parent.Is<ParentTag>() && parent.GetAs<ParentTag>() == &node);
++  ZASSERT(TryReadShadowHost(parent) == nullptr);
++  ZASSERT(shadow_host.Is<ShadowHostTag>());
++  ZASSERT(shadow_host.TryGetAs<ParentTag>() == nullptr);
++
++  for (auto* decoded : {ReadShadowHost(shadow_host),
++                        TryReadShadowHost(shadow_host)}) {
++    ZASSERT(zhasvalidcap(decoded));
++    ZASSERT(decoded == &node && decoded->value == 31);
++  }
++
++  TaggedMemberVisitor visitor;
++  TraceTaggedMember(shadow_host, visitor);
++  ZASSERT(zhasvalidcap(const_cast<void*>(visitor.visited)));
++  ZASSERT(visitor.visited == &node);
++  TaggedMemberVisitor null_visitor;
++  TaggedMember empty(ShadowHostTag{}, nullptr);
++  ZASSERT(empty.Is<ShadowHostTag>() && ReadShadowHost(empty) == nullptr);
++  TraceTaggedMember(empty, null_visitor);
++  ZASSERT(null_visitor.visited == nullptr);
+ }
+
+ uintptr_t CheckStackBounds() {
+@@ -170,5 +235,6 @@
+   TestAllocation(allocator, 64 * page, true, nullptr,
+                  v8::PageAllocator::kNoAccess);
+   TestBoundedAllocation(allocator);
++  TestTaggedMembers();
+   std::puts("V8 Fil-C page allocator and stack bound checks passed");
+ }

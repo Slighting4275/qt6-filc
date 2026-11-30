@@ -59,6 +59,10 @@ Oilpan passes its original reservation pointer into V8's bounded allocator. The 
 
 The Fil-C target uses full pointers for Oilpan members. The caged heap, young generation, V8 JavaScript pointer compression, and V8 sandbox remain enabled. All seven `cppgc_base` objects compiled individually. The linked allocator and member smoke test passed 20 runs, and a linked Oilpan probe read and wrote the age table and followed a finalizer link with its capability intact. [Oilpan member capability patch](../patches/qtwebengine/0011-preserve-oilpan-member-capabilities-on-filc.patch)
 
+Oilpan omits Clang plugin annotations on Fil-C because accessing an annotated field triggered an unsupported LLVM intrinsic. The Fil-C build disables Chrome's Clang plugins and still enforces stack-only allocation. With the annotations omitted, the tagged members Blink uses for DOM parent and shadow-host references passed 20 optimized and 20 unoptimized smoke runs. The checks covered pointer capabilities in accessors and visitor tracing, tag selection, and null members. A separately linked probe exercised changing both tags through the setter. [Oilpan annotation patch](../patches/qtwebengine/0012-skip-unsupported-oilpan-plugin-annotations-on-filc.patch)
+
+Oilpan's conservative heap visitor preserves pointer capabilities when scanning partially constructed objects on Fil-C. It visits full pointer slots and skips integer words, nulls, and partial trailing slots. The linked probe reproduced capability loss in the original visitor. The patched visitor reported exactly one valid reference when the object contained both a pointer and an integer with the same address. The slot regression passed 20 optimized and 20 unoptimized runs. [Oilpan conservative visitor patch](../patches/qtwebengine/0013-preserve-oilpan-conservative-pointer-slots-on-filc.patch)
+
 ## Remaining module work
 
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
@@ -95,6 +99,10 @@ The V8 BigInt runtime results are in `build/port-tests/v8-bigint/runtime-patched
 From the WebEngine Core GN output directory, run `ninja v8_filc_page_allocator_smoke` and `./v8_filc_page_allocator_smoke`. The allocator and Oilpan probe logs are in `build/port-tests/v8-page-allocator` and `build/port-tests/v8-bounded-page-allocator`.
 
 The full-pointer Oilpan results are in `build/port-tests/oilpan-member-storage/smoke.log` and `build/port-tests/oilpan-member-storage/finalizer-runtime.log`.
+
+The tagged-member and annotation results are in `build/port-tests/oilpan-tagged-members`.
+
+The conservative heap visitor results are in `build/port-tests/oilpan-conservative-visitor`.
 
 The Chromium `base` build and protected-memory runtime check are recorded in `build/qt-addons/logs/webengine-protected-memory-base-final.log` and `build/qt-addons/logs/webengine-protected-memory-runtime.log`. The BoringSSL smoke results are in `build/port-tests/boringssl/portable.log`.
 
