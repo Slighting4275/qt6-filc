@@ -305,7 +305,7 @@ The `build-deps` command adjusts linker version scripts and libtool export filte
 ## Known limits
 
 - The default shared desktop profile uses Mesa software rendering over EGL. X11 software GLX and experimental Intel hardware OpenGL have separate build profiles. Intel Vulkan hardware verification covers device enumeration and buffer readback on Lunar Lake.
-- Qt PDF has an experimental build. The full Qt WebEngine port still needs changes to Chromium's protected memory and V8's stack scanning before it can be linked and tested. [Module status](docs/qt-module-status.md)
+- Qt PDF has an experimental build. Chromium's `base` library builds with Fil-C. The full Qt WebEngine port still needs compatible garbage-collector stack roots for V8 and Blink before linking and browser runtime tests. [Module status](docs/qt-module-status.md)
 - Fil-C runtime checks add overhead. The default static QtBase build includes full debug information, which increases binary size.
 
 ## License
