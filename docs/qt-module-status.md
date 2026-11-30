@@ -152,6 +152,10 @@ The Fil-C stack-root experiment now marks fixed-size locals that the compiler lo
 
 The expanded scan exposed a scoped V8 registration to other `Stack` instances on the same thread. The scope now stores an arena offset, and its owning `Stack` derives the visitor pointer from the arena capability. The existing isolation check reproduced the leak with the patched runtime and passed 30 runs after the V8 rebuild. Logs for the promoted-local and V8 regressions are in `build/port-tests/v8-filc-promoted-root-slots`. [V8 patch](../patches/qtwebengine/0022-store-explicit-filc-stack-roots-as-offsets.patch)
 
+A promoted local could keep reporting a root after LLVM ended its lifetime. The compiler experiment now clears the bounded allocation and its pointer metadata at the lifetime marker. The regression verifies that two distinct roots disappear at scope exit on consecutive loop iterations. It passed 20 runs at each of `-O1` and `-O2`. Set `FILC_BEFORE_PROMOTED_LIFETIME_CC` to the compiler with patches through `0010` to include the failing baseline. The GN-built V8 marker test reported a root both inside and after the scope with the baseline compiler. The patched build saw the root only inside the scope in 30 runs. [Compiler patch](../patches/filc/0011-clear-expired-promoted-stack-slots.patch) · [Copy regression](../tests/filc/stack-root-copies) · [V8 regression](../patches/qtwebengine/0023-test-promoted-filc-stack-root-lifetimes.patch)
+
+Functions with a returns-twice call retain conservative behavior so a nonlocal jump can resume with the saved local values. A separate pointer temporary can still leave a conservative root in another frame slot after its last use. That case remains reproducible at `-O1` and `-O2`. Its reproducer and the validation logs are in `build/port-tests/v8-filc-promoted-root-lifetimes`.
+
 ## Other WebEngine test logs
 
 The V8 BigInt runtime results are in `build/port-tests/v8-bigint/runtime-patched.log`.

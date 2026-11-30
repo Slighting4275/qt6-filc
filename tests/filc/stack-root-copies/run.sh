@@ -84,6 +84,15 @@ if [[ -n ${FILC_BEFORE_PROMOTED_CC:-} ]]; then
     printf '%s\n' 'Baseline misses roots in promoted locals at O0 and O2'
 fi
 
+if [[ -n ${FILC_BEFORE_PROMOTED_LIFETIME_CC:-} ]]; then
+    for optimization in O1 O2; do
+        build_copy "$FILC_BEFORE_PROMOTED_LIFETIME_CC" "$optimization" "$out/before-promoted-scope"
+        check_result "$out/before-promoted-scope" promoted-scope "$((1 | (2 << 6)))" \
+            "$((1 | (1 << 3) | (2 << 6) | (2 << 9)))"
+    done
+    printf '%s\n' 'Baseline retains both expired promoted-local roots at O1 and O2'
+fi
+
 for optimization in O0 O1 O2; do
     build_copy "$compiler" "$optimization" "$out/experiment"
     for ((run = 0; run < 20; ++run)); do
@@ -105,6 +114,7 @@ for optimization in O0 O1 O2; do
         else
             # These builds emit a lifetime marker for the inner block.
             check_result "$out/experiment" scope "$((7 | (4 << 3)))"
+            check_result "$out/experiment" promoted-scope "$((1 | (2 << 6)))"
         fi
     done
     printf '%s\n' "$optimization: 20 passes each for single, paired, and overlapping copies and the integer control"
@@ -113,3 +123,4 @@ for optimization in O0 O1 O2; do
 done
 printf '%s\n' 'O0: 20 passes for the partial-copy control'
 printf '%s\n' 'O1 and O2: 20 passes each for scoped roots and the surviving root'
+printf '%s\n' 'O1 and O2: 20 passes for two consecutive promoted-local lifetimes'

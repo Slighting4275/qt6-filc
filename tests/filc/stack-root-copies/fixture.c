@@ -27,6 +27,11 @@ void use_root(const unsigned char* root)
     ZASSERT(*root == 7);
 }
 
+void use_root_slot(const unsigned char* const* slot)
+{
+    use_root(*slot);
+}
+
 void use_modified_root(const unsigned char* root)
 {
     ZASSERT(*root == 9);
@@ -104,6 +109,10 @@ int main(int argc, char** argv)
         observed = hold_promoted(arena, roots);
         ZASSERT(observe_roots(arena) == 0);
         expected = 1;
+    } else if (!strcmp(scenario, "promoted-scope")) {
+        observed = hold_scoped_promoted(arena, roots);
+        /* A distinct root is visible in each iteration and absent after its lifetime. */
+        expected = 1 | (2 << 6);
     } else if (!strcmp(scenario, "promoted-atomic")) {
         observed = hold_promoted_atomic(arena, roots);
         expected = 1;

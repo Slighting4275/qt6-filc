@@ -5,6 +5,7 @@
 
 unsigned observe_roots(unsigned char* arena);
 void use_root(const unsigned char* root);
+void use_root_slot(const unsigned char* const* slot);
 void use_modified_root(const unsigned char* root);
 void check_integer_bits(const void* word, unsigned char* arena);
 unsigned hold_single_copy(unsigned char* arena, const void* source);
@@ -26,6 +27,7 @@ void write_atomic_root(_Atomic(const unsigned char*)* slot,
                        const unsigned char* const* source);
 void write_integer(uintptr_t* slot, const uintptr_t* source);
 unsigned hold_promoted(unsigned char* arena, const unsigned char* const* source);
+unsigned hold_scoped_promoted(unsigned char* arena, const unsigned char* const* source);
 unsigned hold_promoted_atomic(unsigned char* arena, const unsigned char* const* source);
 unsigned hold_promoted_integer(unsigned char* arena, const uintptr_t* source);
 unsigned hold_ordinary_heap(unsigned char* arena, const unsigned char* const* storage);

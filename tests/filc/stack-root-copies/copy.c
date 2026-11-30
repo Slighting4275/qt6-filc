@@ -119,6 +119,24 @@ unsigned hold_promoted(unsigned char* arena, const unsigned char* const* source)
     return observed;
 }
 
+unsigned hold_scoped_promoted(unsigned char* arena, const unsigned char* const* source)
+{
+    unsigned result = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned during;
+        {
+            const unsigned char* slot;
+            write_root(&slot, source + i);
+            during = observe_roots(arena);
+            // Keep the pointer in the promoted local until the stock callee reads it.
+            use_root_slot(&slot);
+        }
+        unsigned after = observe_roots(arena);
+        result |= (during | (after << 3)) << (i * 6);
+    }
+    return result;
+}
+
 unsigned hold_promoted_atomic(unsigned char* arena, const unsigned char* const* source)
 {
     _Atomic(const unsigned char*) slot;
