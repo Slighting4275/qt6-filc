@@ -1,0 +1,102 @@
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -12,7 +12,11 @@
+ 
+ #include "llvm/Transforms/Instrumentation/FilPizlonator.h"
+ 
++#include <llvm/ADT/DenseMap.h>
++#include <llvm/ADT/PostOrderIterator.h>
++#include <llvm/ADT/SmallPtrSet.h>
+ #include <llvm/Analysis/CFG.h>
++#include <llvm/Analysis/PostDominators.h>
+ #include <llvm/Demangle/Demangle.h>
+ #include <llvm/IR/Comdat.h>
+ #include <llvm/IR/DebugInfo.h>
+@@ -16059,6 +16063,75 @@
+     }
+   }
+ 
++  static bool isAcyclicCallRegion(BasicBlock* Branch, BasicBlock* Join,
++                                  const DenseMap<BasicBlock*, unsigned>& Order) {
++    SmallVector<BasicBlock*, 8> Worklist{Branch};
++    SmallPtrSet<BasicBlock*, 16> Visited;
++    bool HasCall = false;
++    while (!Worklist.empty()) {
++      BasicBlock* Block = Worklist.pop_back_val();
++      if (!Visited.insert(Block).second)
++        continue;
++      if (Block != Branch) {
++        HasCall |= llvm::any_of(*Block, [](Instruction& I) {
++          return isa<CallInst>(I) && !isa<IntrinsicInst>(I);
++        });
++      }
++      for (BasicBlock* Successor : successors(Block)) {
++        if (Successor == Join)
++          continue;
++        // A backward edge can run indefinitely before reaching the join.
++        if (Order.lookup(Successor) <= Order.lookup(Block))
++          return false;
++        Worklist.push_back(Successor);
++      }
++    }
++    return HasCall;
++  }
++
++  // Retain constant-offset pointers across calls on paths to a common join.
++  // The base must already be available before the branch. Moving the GEP
++  // never moves an access to memory.
++  void retainRootAddressesAcrossBranches(Function& F) {
++    if (F.size() < 2)
++      return;
++    DominatorTree DT(F);
++    PostDominatorTree PDT(F);
++    DenseMap<BasicBlock*, unsigned> Order;
++    unsigned Index = 0;
++    for (BasicBlock* Block : ReversePostOrderTraversal<Function*>(&F))
++      Order[Block] = ++Index;
++
++    for (BasicBlock& Join : F) {
++      if (pred_size(&Join) < 2)
++        continue;
++      auto* JoinNode = DT.getNode(&Join);
++      if (!JoinNode || !JoinNode->getIDom())
++        continue;
++      BasicBlock* Branch = JoinNode->getIDom()->getBlock();
++      auto* Terminator = dyn_cast<BranchInst>(Branch->getTerminator());
++      if (!Terminator || !Terminator->isConditional() ||
++          !PDT.dominates(&Join, Branch))
++        continue;
++
++      SmallVector<GetElementPtrInst*, 4> Roots;
++      for (Instruction& I : Join) {
++        auto* GEP = dyn_cast<GetElementPtrInst>(&I);
++        if (!GEP || GEP->getType() != RawPtrTy || !GEP->hasAllConstantIndices())
++          continue;
++        Value* Base = GEP->getPointerOperand();
++        if (!isa<Constant>(Base) && DT.dominates(Base, Terminator))
++          Roots.push_back(GEP);
++      }
++      if (Roots.empty() || !isAcyclicCallRegion(Branch, &Join, Order))
++        continue;
++      for (GetElementPtrInst* GEP : Roots) {
++        GEP->dropPoisonGeneratingFlags();
++        GEP->moveBefore(Terminator->getIterator());
++      }
++    }
++  }
++
+   void dropUB(Instruction* I) {
+     I->dropUnknownNonDebugMetadata();
+     I->dropPoisonGeneratingAnnotations();
+@@ -16245,6 +16318,10 @@
+     compileModuleAsm();
+     lazifyAllocas();
+     canonicalizeGEPs();
++    if (recordRootAddresses) {
++      for (Function& F : M.functions())
++        retainRootAddressesAcrossBranches(F);
++    }
+     dropUB();
+     
+     if (verbose) {
