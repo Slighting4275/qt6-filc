@@ -53,6 +53,8 @@ Fil-C Protobuf 36.1 round-tripped an arena-backed message, preserved inline and 
 
 Chromium's `base` target built with Fil-C. On Fil-C, `base::ProtectedMemory` puts each payload and its writer count in a separate anonymous mapping. The last writer restores read-only permissions. A linked runtime check passed 20 runs covering CPU initialization, function pointer readback, nested and overlapping writers, and read-only permissions for unrelated mappings and for closed write scopes. [Protected memory patch](../patches/qtwebengine/0008-use-mapped-protected-memory-on-filc.patch)
 
+V8's POSIX page allocator retains the original Fil-C mapping until the allocation is freed. Alignment padding and pages released during shrinking stay inaccessible. V8 also uses `zstack_top` for its per-thread stack bound. The linked `v8_filc_page_allocator_smoke` passed 20 runs covering page alignment, permission changes, zeroing on decommit, capability revocation on free, and stack bounds on the main and worker threads. [V8 page reservation patch](../patches/qtwebengine/0009-preserve-v8-page-reservations-on-filc.patch)
+
 ## Remaining module work
 
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
@@ -85,6 +87,8 @@ The Virtual Keyboard input panel check is recorded in `build/qt-addons/logs/cont
 The V8 heap compile failure is recorded in `build/qt-addons/logs/webengine-v8-root-walker.log`. The failing target is `v8_heap_base` in the WebEngine Core GN tree. Oilpan needs live heap references from the current stack and registered background stacks. `zstack_scan` reports frame metadata. Fil-C's upstream `stackbounds` test also confirmed that `zstack_pointer`, `zstack_limit`, and `zstack_top` return addresses without dereferenceable capabilities. [Oilpan library](https://v8.dev/blog/oilpan-library) · [Fil-C stack API](https://fil-c.org/stdfil)
 
 The V8 BigInt runtime results are in `build/port-tests/v8-bigint/runtime-patched.log`.
+
+From the WebEngine Core GN output directory, run `ninja v8_filc_page_allocator_smoke` and `./v8_filc_page_allocator_smoke`. The allocator test logs are in `build/port-tests/v8-page-allocator`.
 
 The Chromium `base` build and protected-memory runtime check are recorded in `build/qt-addons/logs/webengine-protected-memory-base-final.log` and `build/qt-addons/logs/webengine-protected-memory-runtime.log`. The BoringSSL smoke results are in `build/port-tests/boringssl/portable.log`.
 

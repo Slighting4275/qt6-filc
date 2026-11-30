@@ -1,0 +1,240 @@
+diff --git a/src/3rdparty/chromium/v8/BUILD.gn b/src/3rdparty/chromium/v8/BUILD.gn
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -6,6 +6,7 @@
+ import("//build/config/arm.gni")
+ import("//build/config/coverage/coverage.gni")
+ import("//build/config/dcheck_always_on.gni")
++import("//build/config/filc.gni")
+ import("//build/config/host_byteorder.gni")
+ import("//build/config/jumbo.gni")
+ import("//build/config/mips.gni")
+@@ -7503,6 +7504,16 @@
+ # Executables
+ #
+
++if (use_filc && is_linux && current_toolchain == default_toolchain) {
++  v8_executable("v8_filc_page_allocator_smoke") {
++    testonly = true
++    include_dirs = [ "." ]
++    sources = [ "test/filc-page-allocator-smoke.cc" ]
++    configs = [ ":internal_config" ]
++    deps = [ ":v8_libbase" ]
++  }
++}
++
+ if (current_toolchain == v8_generator_toolchain) {
+   v8_executable("bytecode_builtins_list_generator") {
+     visibility = [ ":*" ]  # Only targets in this file can depend on this.
+diff --git a/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc b/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
+--- a/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
++++ b/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
+@@ -39,6 +39,10 @@
+ #include <cstdlib>
+ #include <optional>
+
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
++
+ #include "src/base/lazy-instance.h"
+ #include "src/base/macros.h"
+ #include "src/base/platform/mutex.h"
+@@ -94,7 +98,7 @@
+ #define MADV_FREE MADV_DONTNEED
+ #endif
+
+-#if defined(V8_LIBC_GLIBC)
++#if defined(V8_LIBC_GLIBC) && !defined(__FILC__)
+ extern "C" void* __libc_stack_end;
+ #endif
+
+@@ -461,6 +465,23 @@
+   size_t page_size = AllocatePageSize();
+   DCHECK_EQ(0, size % page_size);
+   DCHECK_EQ(0, alignment % page_size);
++#ifdef __FILC__
++  // Fil-C accepts a non-null mmap address only for an existing mapping.
++  // Retain the full reservation and leave alignment padding inaccessible.
++  const size_t request_size = size + (alignment - page_size);
++  auto* base = static_cast<uint8_t*>(base::Allocate(
++      nullptr, request_size, MemoryPermission::kNoAccess, PageType::kPrivate));
++  if (!base) return nullptr;
++
++  const uintptr_t address = reinterpret_cast<uintptr_t>(base);
++  uint8_t* aligned_base = base + (RoundUp(address, alignment) - address);
++  const int prot = GetProtectionFromMemoryPermission(access);
++  if (prot != PROT_NONE && mprotect(aligned_base, size, prot) != 0) {
++    CHECK_EQ(0, munmap(base, request_size));
++    return nullptr;
++  }
++  return aligned_base;
++#else
+   hint = AlignedAddress(hint, alignment);
+   // Add the maximum misalignment so we are guaranteed an aligned base address.
+   size_t request_size = size + (alignment - page_size);
+@@ -488,6 +509,7 @@
+
+   DCHECK_EQ(size, request_size);
+   return static_cast<void*>(aligned_base);
++#endif
+ }
+
+ // static
+@@ -500,7 +522,16 @@
+ void OS::Free(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % AllocatePageSize());
+   DCHECK_EQ(0, size % AllocatePageSize());
++#ifdef __FILC__
++  if (!size) return;
++  // The full extent must be unmapped to invalidate the mapping capability.
++  CHECK(zvalinbounds(address, size));
++  auto* start = static_cast<uint8_t*>(zgetlower(address));
++  auto* end = static_cast<uint8_t*>(zgetupper(address));
++  CHECK_EQ(0, munmap(start, end - start));
++#else
+   CHECK_EQ(0, munmap(address, size));
++#endif
+ }
+
+ // Darwin specific implementation in platform-darwin.cc.
+@@ -527,7 +558,13 @@
+ void OS::Release(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#ifdef __FILC__
++  // A partial munmap does not revoke the original mapping capability. Keep
++  // the released tail inaccessible until OS::Free releases the reservation.
++  if (size) CHECK(DecommitPages(address, size));
++#else
+   CHECK_EQ(0, munmap(address, size));
++#endif
+ }
+
+ // static
+@@ -1391,7 +1428,7 @@
+     !defined(V8_OS_SOLARIS)
+
+ namespace {
+-#if DEBUG
++#if DEBUG && !defined(__FILC__)
+ bool MainThreadIsCurrentThread() {
+   // This method assumes the first time is called is from the main thread.
+   // It returns true for subsequent calls only if they are called from the
+@@ -1407,7 +1444,11 @@
+
+ // static
+ Stack::StackSlot Stack::ObtainCurrentThreadStackStart() {
+-#if V8_OS_ZOS
++#if defined(__FILC__)
++  // This is the stack bound for comparisons. Fil-C's stack addresses do not
++  // grant access to stack slots.
++  return zstack_top();
++#elif V8_OS_ZOS
+   return __get_stack_start();
+ #elif V8_OS_OPENBSD
+   stack_t stack;
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include <stdfil.h>
++
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <thread>
++
++#include "src/base/page-allocator.h"
++#include "src/base/platform/platform.h"
++
++namespace {
++
++uintptr_t CheckStackBounds() {
++  const uintptr_t top = v8::base::Stack::GetStackStart();
++  const uintptr_t position = v8::base::Stack::GetCurrentStackPosition();
++  ZASSERT(top == reinterpret_cast<uintptr_t>(zstack_top()));
++  ZASSERT(position > reinterpret_cast<uintptr_t>(zstack_limit()));
++  ZASSERT(position < top);
++  return top;
++}
++
++void CheckPagePermissions(const void* location, const char* expected) {
++  auto* maps = std::fopen("/proc/self/maps", "r");
++  ZASSERT(maps);
++  const auto address = reinterpret_cast<uintptr_t>(location);
++  char line[512];
++  while (std::fgets(line, sizeof(line), maps)) {
++    uintptr_t lower, upper;
++    char permissions[5];
++    if (std::sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &lower, &upper,
++                    permissions) == 3 && lower <= address && address < upper) {
++      std::fclose(maps);
++      ZASSERT(std::strncmp(permissions, expected, 3) == 0);
++      return;
++    }
++  }
++  std::fclose(maps);
++  zerror("V8 page allocator smoke test could not find the mapping");
++}
++
++void TestAllocation(v8::base::PageAllocator& allocator, size_t alignment,
++                    bool shrink, void* hint,
++                    v8::PageAllocator::Permission permission) {
++  const size_t page = allocator.AllocatePageSize();
++  const size_t size = 3 * page;
++  auto* pages = static_cast<unsigned char*>(
++      allocator.AllocatePages(hint, size, alignment, permission));
++  ZASSERT(pages);
++  ZASSERT(zhasvalidcap(pages));
++  ZASSERT(reinterpret_cast<uintptr_t>(pages) % alignment == 0);
++  if (pages > static_cast<unsigned char*>(zgetlower(pages))) {
++    CheckPagePermissions(pages - page, "---");
++  }
++  if (pages + size < static_cast<unsigned char*>(zgetupper(pages))) {
++    CheckPagePermissions(pages + size, "---");
++  }
++  CheckPagePermissions(pages, permission == v8::PageAllocator::kNoAccess
++                                  ? "---"
++                                  : "rw-");
++
++  ZASSERT(allocator.SetPermissions(pages, size, v8::PageAllocator::kReadWrite));
++  pages[0] = 1;
++  pages[page] = 2;
++  pages[2 * page] = 3;
++
++  ZASSERT(allocator.DecommitPages(pages + page, page));
++  CheckPagePermissions(pages + page, "---");
++  ZASSERT(allocator.SetPermissions(pages + page, page,
++                                   v8::PageAllocator::kReadWrite));
++  ZASSERT(pages[0] == 1 && pages[page] == 0 && pages[2 * page] == 3);
++
++  if (shrink) {
++    ZASSERT(allocator.ReleasePages(pages, size, 2 * page));
++    CheckPagePermissions(pages + 2 * page, "---");
++  }
++  ZASSERT(allocator.FreePages(pages, shrink ? 2 * page : size));
++  ZASSERT(!zhasvalidcap(pages));
++}
++
++}  // namespace
++
++int main() {
++  const uintptr_t main_stack = CheckStackBounds();
++  std::thread worker([main_stack] { ZASSERT(CheckStackBounds() != main_stack); });
++  worker.join();
++
++  v8::base::PageAllocator allocator;
++  const size_t page = allocator.AllocatePageSize();
++  TestAllocation(allocator, page, false, nullptr, v8::PageAllocator::kNoAccess);
++  TestAllocation(allocator, page, true, allocator.GetRandomMmapAddr(),
++                 v8::PageAllocator::kNoAccess);
++  TestAllocation(allocator, 64 * page, false, nullptr,
++                 v8::PageAllocator::kReadWrite);
++  TestAllocation(allocator, 64 * page, true, nullptr,
++                 v8::PageAllocator::kNoAccess);
++  std::puts("V8 Fil-C page allocator and stack bound checks passed");
++}
