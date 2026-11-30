@@ -165,6 +165,16 @@ build/qt-filc build-addon qtopcua --tools
 build/qt-filc test-opcua-loopback
 ```
 
+Qt gRPC's generators use the Abseil 20260107.1 port from the Fil-C source checkout and patched Protobuf 36.1. Set `FILC_SOURCE_DIR` if the checkout is outside `~/src/fil-c`. Build the dependencies and install Qt Declarative in the shared Qt stage before building Qt gRPC.
+
+```bash
+build/qt-filc build-grpc-deps
+build/qt-filc build-addon qtgrpc --tools
+build/qt-filc test-grpc-codegen
+```
+
+The code generation test checks moved Protobuf messages, runs the Fil-C `protoc` and both Qt generators on a schema with options, then compiles and runs the generated Qt client.
+
 `build-media-deps` stages FFmpeg and the PulseAudio client libraries from a compatible Fil-C source checkout. Set `FILC_SOURCE_DIR` if that checkout is outside `~/src/fil-c`. Build the desktop dependencies before running it. Qt Multimedia's add-on build detects the resulting libraries under `QT_FILC_MEDIA_DEPS_PREFIX`, which defaults to `build/qt-media-deps/stage`.
 
 ```bash
@@ -189,7 +199,7 @@ build/qt-filc build-nss
 build/qt-filc test-nss
 ```
 
-`build/qt-filc prepare-webengine` verifies and extracts the pinned Qt WebEngine and Chromium archives and applies the Qt PDF patches under `build/qtwebengine-source`. The experimental PDF configuration uses `FEATURE_qtwebengine_build=OFF`, `QT_FILC_PDF=ON`, and `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR=ON`. After installing Qt PDF in the shared Qt stage, run `build/qt-filc test-addon qtpdf` to check JPEG decoding and page rendering.
+`build/qt-filc prepare-webengine` verifies and extracts the pinned Qt WebEngine and Chromium archives and applies the WebEngine and Qt PDF patches under `build/qtwebengine-source`. The experimental PDF configuration uses `FEATURE_qtwebengine_build=OFF`, `QT_FILC_PDF=ON`, and `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR=ON`. After installing Qt PDF in the shared Qt stage, run `build/qt-filc test-addon qtpdf` to check JPEG decoding and page rendering.
 
 The [module status](docs/qt-module-status.md) records the behavior exercised by each runtime check and the remaining dependencies.
 

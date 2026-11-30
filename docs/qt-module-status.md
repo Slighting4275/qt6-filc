@@ -16,7 +16,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtdatavis3d` | Scatter data insertion, removal, and position readback |
 | `qtdeclarative` | QML interpretation and ahead-of-time compilation, JavaScript, bindings, and Qt Quick rendering and animation |
 | `qtgraphs` | Updating 2D line data and inserting and removing 3D scatter data |
-| `qtgrpc` | Attaching a C++ client to an HTTP/2 channel, round-tripping a gRPC status through a data stream, and creating an HTTP/2 channel with the QML modules installed |
+| `qtgrpc` | Fil-C C++ and Qt code generation, generated Qt message serialization, HTTP/2 channel attachment from a generated client, QML HTTP/2 channel creation, Qt Core and Gui type registration, and serialization of a well-known `Any` message and a gRPC status |
 | `qthttpserver` | HTTP request routing and response body readback on loopback |
 | `qtimageformats` | TGA image decoding through the installed image plugin |
 | `qtlanguageserver` | A framed JSON-RPC notification delivered in two stream fragments |
@@ -49,15 +49,16 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtwebchannel` | Object registration and initialization over a local test transport |
 | `qtwebsockets` | Client and server handshake and text echo on loopback |
 
+Fil-C Protobuf 36.1 round-tripped an arena-backed message, preserved inline and heap-backed repeated fields when moving messages, and generated code from schemas with options. The Qt Protobuf generator processed all ten well-known schemas. The Qt Core, Gui, and well-known type modules built and installed. [Abseil patch](../patches/abseil/0001-disable-refactoring-annotation-on-filc.patch) · [Protobuf patches](../patches/protobuf)
+
 ## Remaining module work
 
 - Qt 3D rendering, hardware-backed Quick 3D rendering, and broader Qt Virtual Keyboard input coverage still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
 - Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
-- The Fil-C `qtprotobufgen` and `qtgrpcgen` tools are staged. The build leaves Qt Core, Qt Gui, and well-known Protobuf type support disabled. Fil-C Protobuf 36.1 reports its version and round-trips a string in an arena-backed message. Generating C++ from a `.proto` file still traps in `RepeatedPtrIterator` during `DescriptorPool::SetFeatureSetDefaults`, which blocks testing a generated Qt client. [Abseil patch](../patches/abseil/0001-disable-refactoring-annotation-on-filc.patch) · [Protobuf patches](../patches/protobuf)
 - Qt Speech's Speech Dispatcher backend still needs runtime verification.
 - Qt Quick Effect Maker needs verification of interactive editing and export. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
 - Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
-- Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. A targeted compile still fails in Chromium PartitionAlloc's x86-64 register and stack assembly. Full WebEngine linking and runtime verification are pending.
+- Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. The Fil-C target compiled Chromium's PartitionAlloc library using its configuration for toolchains without native stack scanning. V8's base library also compiled. The V8 heap build stops at its native register and stack walker. V8 and Blink still need a way to visit live garbage-collector references under the Fil-C ABI before linking and runtime tests. [PartitionAlloc toolchain patch](../patches/qtwebengine/0005-select-partition-alloc-stack-support-by-toolchain.patch)
 - Qt WebEngine needs NSS in addition to NSPR. NSPR 4.41 passes its upstream atomic operations test and a Fil-C regression for arena allocation, growth, and release. NSS 3.134 matches SHA-256 and AES-GCM known answers, reports TLS 1.3 support, and creates and reopens a SQLite certificate database. The AES-GCM test passed with hardware acceleration enabled and disabled. The full upstream NSS cryptographic suite is pending. [NSS patches](../patches/nss) · [Qt WebEngine platform notes](https://doc.qt.io/qt-6/qtwebengine-platform-notes.html)
 - `qtactiveqt` targets Windows. `qtqa` and `qtrepotools` provide upstream QA and repository tools. [Qt module catalog](https://doc.qt.io/qt-6/qtmodules.html)
 
@@ -65,6 +66,10 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 
 The add-on install used for the smoke tests is `build/qt-addons-stage`. Build and test logs are in `build/qt-addons/logs`.
 
-Qt Declarative uses `build/qtdeclarative-graphics-build`. The Protobuf compiler build uses `build/qt-grpc-deps/protobuf` and installs into `build/qt-grpc-deps/stage`. The local generator probe uses `build/qt-addons/resume-qtgrpc-generated/echo.proto`, with the failure recorded in `build/qt-addons/logs/resume-test-protoc.log`. The installed Qt PDF build uses `build/qt-addons/qtpdf-filc-gn`, and the clean source and GN check use `build/qtwebengine-source` and `build/qt-addons/qtpdf-prepared-config`. The WebEngine Core GN build uses `build/qt-addons/webengine-config-resumed`.
+Qt Declarative uses `build/qtdeclarative-graphics-build`. The Protobuf compiler build uses `build/qt-grpc-deps/protobuf` and installs into `build/qt-grpc-deps/stage`. The installed Qt PDF build uses `build/qt-addons/qtpdf-filc-gn`, and the clean source and GN check use `build/qtwebengine-source` and `build/qt-addons/qtpdf-prepared-config`. The WebEngine Core GN build uses `build/qt-addons/webengine-config-resumed`.
+
+The Qt gRPC and Protobuf smoke results are in `build/qt-addons/logs/resume-test-grpc-codegen.log`.
+
+The V8 heap compile failure is recorded in `build/qt-addons/logs/resume-webengine-v8-heap-base-build.log`. The failing target is `v8_heap_base` in the WebEngine Core GN tree.
 
 The `build-nss` and `test-nss` commands use the NSS 3.134 source and install under `build/qt-addons/webengine-tool-sources`. The headers and libraries from `build-nspr` are in `build/qt-addons/webengine-deps`.

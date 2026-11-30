@@ -117,6 +117,7 @@ struct Build
     const fs::path desktop = env("QT_FILC_DESKTOP_DEPS_PREFIX", build / "desktop-deps");
     const fs::path media = env("QT_FILC_MEDIA_DEPS_PREFIX", build / "qt-media-deps/stage");
     const fs::path flite = build / "qt-addons/flite-stage";
+    const fs::path grpcDeps = build / "qt-grpc-deps/stage";
     const fs::path stage = env("QT_FILC_DESKTOP_INSTALL_PREFIX", build / "qt-desktop-stage");
     const fs::path filSource = env("FILC_SOURCE_DIR", fs::path(env("HOME")) / "src/fil-c");
     const std::string jobs = env("JOBS", "5");
@@ -240,12 +241,12 @@ struct Build
     void patch(const fs::path &tree, const fs::path &file, bool alreadyApplied = false) const
     {
         if (alreadyApplied &&
-            run({tool("patch"), "--batch", "--reverse", "--dry-run", "-s", "-p1", "-i", file}, tree) == 0)
+            run({tool("patch"), "--force", "--reverse", "--dry-run", "-s", "-p1", "-i", file}, tree) == 0)
             return;
         execute({tool("patch"), "--batch", "--forward", "-p1", "-i", file}, tree);
     }
 
-    void applyPatches(const fs::path &tree, const std::string &module) const
+    void applyPatches(const fs::path &tree, const std::string &module, bool alreadyApplied = false) const
     {
         std::vector<fs::path> patches;
         const fs::path patchDirectory = root / "patches" / module;
@@ -257,7 +258,7 @@ struct Build
         }
         std::sort(patches.begin(), patches.end());
         for (const auto &file : patches)
-            patch(tree, file);
+            patch(tree, file, alreadyApplied);
     }
 
     void prepareQt(const std::string &module) const
@@ -325,6 +326,11 @@ struct Build
         Args features;
         if (module == "qtquick3d")
             packages += ";" + deps.string();
+        if (module == "qtgrpc" && fs::is_regular_file(grpcDeps / "bin/protoc")) {
+            packages += ";" + grpcDeps.string();
+            features = {"-D__WrapProtoc_protoc_imported_location=" + (grpcDeps / "bin/protoc").string(),
+                        "-DCMAKE_INSTALL_RPATH=" + (grpcDeps / "lib").string()};
+        }
         if (module == "qtmultimedia" && fs::is_regular_file(media / "lib/pkgconfig/libavformat.pc") &&
                 fs::is_regular_file(media / "lib/pkgconfig/libpulse.pc")) {
             packages += ";" + media.string();
@@ -421,6 +427,7 @@ struct Build
     void buildDesktop() const;
     void buildMediaDependencies() const;
     void buildFlite() const;
+    void buildGrpcDependencies() const;
     void buildNspr() const;
     void buildNss() const;
     void testNss() const;
@@ -443,6 +450,7 @@ struct Build
     void testGlx(bool qt) const;
     void testVulkan() const;
     void testAddon(const std::string &module) const;
+    void testGrpcCodegen() const;
     void testOpcUaLoopback() const;
 };
 
@@ -853,6 +861,64 @@ void Build::testAddon(const std::string &module) const
     std::cout << module << " smoke test passed\n";
 }
 
+void Build::testGrpcCodegen() const
+{
+    const fs::path fixtures = root / "tests/protobuf";
+    const fs::path protoc = grpcDeps / "bin/protoc";
+    const fs::path protobufGenerator = stage / "libexec/qtprotobufgen";
+    const fs::path grpcGenerator = stage / "libexec/qtgrpcgen";
+    if (!fs::is_regular_file(protoc))
+        throw std::runtime_error("Run build-grpc-deps before testing Qt gRPC code generation");
+    if (!fs::is_regular_file(protobufGenerator) || !fs::is_regular_file(grpcGenerator))
+        throw std::runtime_error("Build Qt gRPC with --tools before testing code generation");
+
+    const TemporaryDirectory output(build / "port-tests/grpc");
+    const auto libraries = "LD_LIBRARY_PATH=" + runtimePath({grpcDeps, stage, desktop, prefix, deps, fil});
+    const auto messageSwap = compileExample(output.path / "message-swap", {fixtures / "message-swap.cpp"},
+                                            {grpcDeps}, {}, {"-DNDEBUG"},
+                                            {"-lprotobuf", "-labsl_log_internal_check_op",
+                                             "-labsl_log_internal_message"});
+    execute({"env", libraries, messageSwap});
+
+    const auto schema = output.path / "echo.proto";
+    {
+        std::ofstream file(schema);
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file << R"(syntax = "proto3";
+package portprobe;
+option java_package = "org.qtproject.filc.portprobe";
+
+message Request { string text = 1; }
+message Reply { string text = 1; }
+
+service Echo {
+  rpc RoundTrip(Request) returns (Reply);
+}
+)";
+        file.close();
+    }
+    const auto directory = output.path.string();
+    execute({"env", libraries, protoc, "-I", output.path, "--cpp_out=" + directory,
+             "--plugin=protoc-gen-qtprotobufgen=" + protobufGenerator.string(),
+             "--qtprotobufgen_out=" + directory,
+             "--plugin=protoc-gen-qtgrpcgen=" + grpcGenerator.string(),
+             "--qtgrpcgen_out=" + directory, schema});
+    if (!fs::is_regular_file(output.path / "echo.pb.cc") || !fs::is_regular_file(output.path / "echo.pb.h"))
+        throw std::runtime_error("protoc did not emit the C++ message sources");
+
+    const auto moc = hostQtTool("moc");
+    const auto include = "-I" + (stage / "include").string();
+    execute({moc, include, output.path / "echo.qpb.h", "-o", output.path / "moc_echo.qpb.cpp"});
+    const auto clientMetaObject = output.path / "moc_echo_client.cpp";
+    execute({moc, include, output.path / "echo_client.grpc.qpb.h", "-o", clientMetaObject});
+    const auto generatedClient = compileExample(output.path / "generated-client",
+                                               {fixtures / "generated-client.cpp", output.path / "echo.qpb.cpp",
+                                                output.path / "echo_qtprotoreg.cpp",
+                                                output.path / "echo_client.grpc.qpb.cpp", clientMetaObject},
+                                               {stage}, {"QtGrpc", "QtProtobuf", "QtNetwork", "QtCore"});
+    execute({"env", libraries, generatedClient});
+}
+
 void Build::testOpcUaLoopback() const
 {
     const fs::path open62541 = build / ("qtopcua-everywhere-src-" + qtVersion) / "src/3rdparty/open62541";
@@ -1105,6 +1171,54 @@ void Build::testNss() const
     if (!fs::is_regular_file(database.path / "cert9.db") || !fs::is_regular_file(database.path / "key4.db"))
         throw std::runtime_error("NSS did not create the SQLite certificate and key databases");
     execute({"env", "LD_LIBRARY_PATH=" + libraries, certutil, "-L", "-d", databaseSpec});
+}
+
+void Build::buildGrpcDependencies() const
+{
+    const fs::path work = grpcDeps.parent_path();
+    const fs::path abseil = work / "abseil-filc-20260107.1";
+    if (!fs::is_directory(abseil)) {
+        const fs::path abseilPort = filSource / "projects/abseil-cpp-20260107.1";
+        if (!fs::is_regular_file(abseilPort / "CMakeLists.txt"))
+            throw std::runtime_error("Set FILC_SOURCE_DIR to a Fil-C checkout with its Abseil 20260107.1 port");
+        const TemporaryDirectory scratch(work);
+        const fs::path copied = scratch.path / abseil.filename();
+        fs::copy(abseilPort, copied, fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+        applyPatches(copied, "abseil", true);
+        fs::rename(copied, abseil);
+    } else {
+        applyPatches(abseil, "abseil", true);
+    }
+
+    const std::string archive = "protobuf-v36.1.tar.gz";
+    const fs::path protobuf = work / "protobuf-36.1";
+    fetch(archive, "https://codeload.github.com/protocolbuffers/protobuf/tar.gz/refs/tags/v36.1",
+          checksum(archive));
+    if (!fs::is_directory(protobuf)) {
+        const TemporaryDirectory scratch(work);
+        extract(source / archive, scratch.path);
+        const fs::path extracted = scratch.path / protobuf.filename();
+        applyPatches(extracted, "protobuf");
+        fs::rename(extracted, protobuf);
+    } else {
+        applyPatches(protobuf, "protobuf", true);
+    }
+
+    const auto buildPackage = [&](const fs::path &tree, const fs::path &objects, const Args &options) {
+        Args configure{"cmake", "-S", tree, "-B", objects, "-G", "Ninja", cmakeToolchain(false),
+                       "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_CXX_STANDARD=20", "-DCMAKE_INSTALL_LIBDIR=lib",
+                       "-DCMAKE_INSTALL_PREFIX=" + grpcDeps.string(),
+                       "-DCMAKE_INSTALL_RPATH=" + (grpcDeps / "lib").string()};
+        configure.insert(configure.end(), options.begin(), options.end());
+        execute(configure);
+        execute({"cmake", "--build", objects, "--parallel", jobs});
+        execute({"cmake", "--install", objects});
+    };
+    buildPackage(abseil, work / "abseil-filc-build", {"-DBUILD_SHARED_LIBS=ON", "-DABSL_PROPAGATE_CXX_STD=ON"});
+    buildPackage(protobuf, work / "protobuf",
+                 {"-DCMAKE_FIND_ROOT_PATH=" + grpcDeps.string(), "-DCMAKE_PREFIX_PATH=" + grpcDeps.string(),
+                  "-Dprotobuf_LOCAL_DEPENDENCIES_ONLY=ON", "-Dprotobuf_BUILD_TESTS=OFF",
+                  "-Dprotobuf_BUILD_SHARED_LIBS=ON", "-Dprotobuf_WITH_ZLIB=OFF"});
 }
 
 void Build::buildDependencies() const
@@ -1379,8 +1493,8 @@ int main(int argc, char *argv[])
                          "          cmake <configure arguments>, build-smoke, test-core,\n"
                          "          test-declarative [--quick] [--aot], test-glx [--qt], test-vulkan,\n"
                          "          build-addon <module> [--tools] [configure options], prepare-webengine,\n"
-                         "          test-addon <module>, test-opcua-loopback,\n"
-                         "          build-media-deps, build-flite, build-nspr, build-nss, test-nss\n";
+                         "          test-addon <module>, test-opcua-loopback, test-grpc-codegen,\n"
+                         "          build-media-deps, build-flite, build-grpc-deps, build-nspr, build-nss, test-nss\n";
             return 0;
         }
         const Args arguments(argv + 2, argv + argc);
@@ -1420,6 +1534,8 @@ int main(int argc, char *argv[])
             project.buildMediaDependencies();
         else if (command == "build-flite")
             project.buildFlite();
+        else if (command == "build-grpc-deps")
+            project.buildGrpcDependencies();
         else if (command == "build-nspr")
             project.buildNspr();
         else if (command == "build-nss")
@@ -1438,6 +1554,8 @@ int main(int argc, char *argv[])
             project.testVulkan();
         else if (command == "test-opcua-loopback")
             project.testOpcUaLoopback();
+        else if (command == "test-grpc-codegen")
+            project.testGrpcCodegen();
         else if (command == "make-patch")
             project.makePatch();
         else
