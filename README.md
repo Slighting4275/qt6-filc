@@ -178,12 +178,16 @@ build/qt-filc build-addon qtopcua --tools
 build/qt-filc test-opcua-loopback
 ```
 
-The Qt 3D render test uses Xvfb and Mesa softpipe to capture a scene through both the OpenGL and RHI renderers. Install Qt Shader Tools in the shared stage before building Qt 3D to enable its RHI renderer.
+The Qt 3D and Qt Quick 3D render tests check scene pixels with Xvfb and Mesa softpipe. The Qt 3D test runs both its OpenGL renderer and its RHI renderer over OpenGL. Install Qt Shader Tools in the shared stage before building Qt 3D to enable its RHI renderer. Install Qt Declarative before building Qt Quick 3D.
 
 ```bash
 build/qt-filc build-addon qt3d --tools
 build/qt-filc test-qt3d-render
+build/qt-filc build-addon qtquick3d --tools
+build/qt-filc test-quick3d-render
 ```
+
+After `build-intel-mesa`, pass `--iris` to either render test from a hardware-backed X11 session. The tests check the Mesa renderer name along with the scene pixels.
 
 The Virtual Keyboard panel test uses Xvfb and Qt's upstream input panel fixtures. Install Qt Declarative with `Qt.labs.folderlistmodel` and Qt Quick Test, then build Qt Multimedia with the driver so the staged media libraries are on its runtime search path.
 

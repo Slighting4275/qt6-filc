@@ -115,6 +115,7 @@ struct Build
     const fs::path prefix = env("QT_FILC_PREFIX", "/opt/qt6-filc");
     const fs::path deps = env("QT_FILC_DEPS_PREFIX", "/opt/synthshorts-filc-gtk4");
     const fs::path desktop = env("QT_FILC_DESKTOP_DEPS_PREFIX", build / "desktop-deps");
+    const fs::path iris = build / "mesa-intel-24.3.4/iris-support/stage";
     const fs::path media = env("QT_FILC_MEDIA_DEPS_PREFIX", build / "qt-media-deps/stage");
     const fs::path flite = build / "qt-addons/flite-stage";
     const fs::path grpcDeps = build / "qt-grpc-deps/stage";
@@ -450,7 +451,7 @@ struct Build
     void testGlx(bool qt) const;
     void testVulkan() const;
     void testAddon(const std::string &module) const;
-    void testQt3DRender() const;
+    void test3DRender(bool quick, const Args &options) const;
     void testVirtualKeyboardPanel() const;
     void testGrpcCodegen() const;
     void testOpcUaLoopback() const;
@@ -865,17 +866,45 @@ void Build::testAddon(const std::string &module) const
     std::cout << module << " smoke test passed\n";
 }
 
-void Build::testQt3DRender() const
+void Build::test3DRender(bool quick, const Args &options) const
 {
-    const auto executable = compileExample(build / "port-tests/addons/3d-render",
-                                           {root / "tests/addons/3d-render.cpp"}, {stage},
-                                           {"Qt3DExtras", "Qt3DRender", "Qt3DCore", "QtGui", "QtCore"});
+    const bool hardware = options == Args{"--iris"};
+    if (!options.empty() && !hardware)
+        throw std::runtime_error("The render test accepts only --iris");
+    if (hardware && !fs::is_regular_file(iris / "lib/dri/iris_dri.so"))
+        throw std::runtime_error("Run build-intel-mesa before testing with --iris");
+
+    const std::string name = quick ? "quick3d-render" : "3d-render";
+    const Args modules = quick ? Args{"QtQuick", "QtQml", "QtGui", "QtCore"}
+                               : Args{"Qt3DExtras", "Qt3DRender", "Qt3DCore", "QtGui", "QtCore"};
+    const auto executable = compileExample(build / "port-tests/addons" / name,
+                                           {root / "tests/addons" / (name + ".cpp")}, {stage}, modules);
+    std::vector<fs::path> runtimeRoots{stage, desktop, prefix, deps, fil};
+    Args command{"timeout", "30s"};
+    if (hardware)
+        runtimeRoots.insert(runtimeRoots.begin(), iris);
+    else
+        command.insert(command.end(), {"xvfb-run", "-a"});
+    command.insert(command.end(), {"env", "-u", "QT_QUICK_BACKEND", "-u", "LIBGL_ALWAYS_SOFTWARE",
+                 "-u", "MESA_LOADER_DRIVER_OVERRIDE", "QT_QPA_PLATFORM=xcb", "QT_XCB_GL_INTEGRATION=xcb_egl",
+                 "QT_PLUGIN_PATH=" + (stage / "plugins").string(), "QML_IMPORT_PATH=" + (stage / "qml").string(),
+                 "LD_LIBRARY_PATH=" + runtimePath(runtimeRoots), "QSG_RHI_BACKEND=opengl",
+                 "QSG_RHI_DISABLE_DISK_CACHE=1", "QSG_INFO=1"});
+    if (hardware)
+        command.insert(command.end(), {"MESA_LOADER_DRIVER_OVERRIDE=iris", "GALLIUM_DRIVER=iris"});
+    else
+        command.insert(command.end(), {"LIBGL_ALWAYS_SOFTWARE=1", "GALLIUM_DRIVER=softpipe"});
+    const std::string expectedRenderer = hardware ? "Mesa Intel" : "softpipe";
+    if (quick) {
+        command.insert(command.end(), {executable, expectedRenderer});
+        execute(command);
+        std::cout << "Qt Quick 3D render test passed\n";
+        return;
+    }
     for (const std::string renderer : {"opengl", "rhi"}) {
-        execute({"timeout", "30s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb", "QT_XCB_GL_INTEGRATION=xcb_egl",
-                 "QT_PLUGIN_PATH=" + (stage / "plugins").string(),
-                 "LD_LIBRARY_PATH=" + runtimePath({stage, desktop, prefix, deps, fil}),
-                 "QT3D_RENDERER=" + renderer, "QSG_RHI_BACKEND=opengl", "LIBGL_ALWAYS_SOFTWARE=1",
-                 "GALLIUM_DRIVER=softpipe", executable});
+        Args renderCommand = command;
+        renderCommand.insert(renderCommand.end(), {"QT3D_RENDERER=" + renderer, executable, expectedRenderer});
+        execute(renderCommand);
         std::cout << "Qt 3D " << renderer << " render test passed\n";
     }
 }
@@ -1417,8 +1446,8 @@ void Build::buildIntelMesa() const
 {
     const std::string mesa = "mesa-24.3.4";
     const std::string xxf86vm = "libXxf86vm-1.1.7";
-    const fs::path work = build / "mesa-intel-24.3.4" / "iris-support";
-    const fs::path install = work / "stage";
+    const fs::path install = iris;
+    const fs::path work = install.parent_path();
     const fs::path patches = root / "patches/mesa";
     const auto xxf86vmArchive = xxf86vm + ".tar.xz";
     const auto mesaArchive = mesa + ".tar.xz";
@@ -1534,7 +1563,8 @@ int main(int argc, char *argv[])
                          "          cmake <configure arguments>, build-smoke, test-core,\n"
                          "          test-declarative [--quick] [--aot], test-glx [--qt], test-vulkan,\n"
                          "          build-addon <module> [--tools] [configure options], prepare-webengine,\n"
-                         "          test-addon <module>, test-qt3d-render, test-virtualkeyboard-panel,\n"
+                         "          test-addon <module>, test-qt3d-render [--iris], test-quick3d-render [--iris],\n"
+                         "          test-virtualkeyboard-panel,\n"
                          "          test-opcua-loopback, test-grpc-codegen,\n"
                          "          build-media-deps, build-flite, build-grpc-deps, build-nspr, build-nss, test-nss\n";
             return 0;
@@ -1560,6 +1590,8 @@ int main(int argc, char *argv[])
             execute(args);
         } else if (command == "test-declarative")
             project.testDeclarative(arguments);
+        else if (command == "test-qt3d-render" || command == "test-quick3d-render")
+            project.test3DRender(command == "test-quick3d-render", arguments);
         else if (command == "test-glx" && (arguments.empty() || arguments == Args{"--qt"}))
             project.testGlx(!arguments.empty());
         else if (!arguments.empty())
@@ -1596,8 +1628,6 @@ int main(int argc, char *argv[])
             project.testVulkan();
         else if (command == "test-opcua-loopback")
             project.testOpcUaLoopback();
-        else if (command == "test-qt3d-render")
-            project.testQt3DRender();
         else if (command == "test-virtualkeyboard-panel")
             project.testVirtualKeyboardPanel();
         else if (command == "test-grpc-codegen")

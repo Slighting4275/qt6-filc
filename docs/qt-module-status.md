@@ -6,7 +6,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 
 | Upstream repository | Verified behavior |
 | --- | --- |
-| `qt3d` | Entity and transform operations, vertex buffer updates, and cuboid and background pixel readback through both the OpenGL and RHI renderers on Mesa softpipe |
+| `qt3d` | Entity and transform operations, vertex buffer updates, and cuboid and background pixel readback through both the OpenGL and RHI renderers on Mesa softpipe and Intel Iris |
 | `qt5compat` | Encoding and decoding with a legacy text codec |
 | `qtbase` | Widgets on X11 and Wayland, explicit and inherited worker thread priorities, SQLite, D-Bus, TLS, and CUPS printing in the applicable profiles |
 | `qtcanvaspainter` | SVG path parsing and coordinate transformations through the Canvas Painter library |
@@ -29,7 +29,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtopenapi` | A generated Qt C++ client compiled and ran with Fil-C |
 | `qtpdf` | JPEG pixel readback through PDFium, loading a document in a Qt Widgets PDF view, and reading its page count through Qt Quick |
 | `qtpositioning` | Coordinate construction, distance, and geodesic projection |
-| `qtquick3d` | QML model and camera creation, scene position calculation, cube and background pixel readback through Mesa softpipe, and view teardown |
+| `qtquick3d` | QML model and camera creation, scene position calculation, cube and background pixel readback through Mesa softpipe and Intel Iris, and view teardown |
 | `qtquick3dphysics` | A QML rigid body moved under simulated gravity |
 | `qtquickeffectmaker` | Editor startup under Xvfb, shader editing through the Fil-C effect manager, project save and reopen, and export of QML, GLSL, valid QSB packages, and a resource manifest |
 | `qtquicktimeline` | QML component registration, creation, and frame property updates |
@@ -53,7 +53,7 @@ Fil-C Protobuf 36.1 round-tripped an arena-backed message, preserved inline and 
 
 ## Remaining module work
 
-- Hardware-backed Qt 3D and Quick 3D rendering, Virtual Keyboard handwriting, and additional keyboard layouts still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
+- Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
 - Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, `Qt.labs.folderlistmodel`, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
 - Qt Speech's Speech Dispatcher backend still needs runtime verification.
 - Qt Quick Effect Maker's editor interactions still need UI-level testing. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
@@ -77,6 +77,8 @@ The Qt gRPC and Protobuf smoke results are in `build/qt-addons/logs/resume-test-
 The generated Qt gRPC client completed calls against an independent loopback peer over cleartext and TLS. The custom TLS configuration advertised `h2` and trusted the temporary peer certificate explicitly. The default trust configuration rejected that certificate. Results are in `build/port-tests/grpc-loopback`. [Qt GRPC client guide](https://doc.qt.io/qt-6.12/qtgrpc-clientguide-example.html)
 
 The Quick Effect Maker edit, save, reopen, and export check is recorded in `build/port-tests/qqem-export/edit-export.log`.
+
+The `test-qt3d-render` and `test-quick3d-render` commands passed on Xvfb with Mesa softpipe and on X11 with Mesa 24.3.4 Iris on Intel Lunar Lake. The captures checked mesh and background pixels, and the tests checked the selected OpenGL renderer name. The logs are in `build/qt-addons/logs/continue-test-qt3d-render-*.log` and `build/qt-addons/logs/continue-test-quick3d-render-*.log`. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
 
 The Virtual Keyboard input panel check is recorded in `build/qt-addons/logs/continue-virtualkeyboard-driver.log`. The Fil-C QtCore build applies explicit thread priorities in the worker before its user code starts. The idle-priority check observed `SCHED_IDLE` in the worker. The static QtCore regressions passed and are recorded in `build/qt-addons/logs/continue-static-qtcore-tests.log`. [QtCore thread priority patch](../patches/qtbase/0007-apply-thread-priority-after-creation-on-filc.patch)
 

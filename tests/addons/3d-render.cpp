@@ -4,7 +4,9 @@
 #include <Qt3DExtras/QPhongMaterial>
 #include <Qt3DExtras/Qt3DWindow>
 #include <Qt3DRender/QCamera>
+#include <Qt3DRender/QRenderCapabilities>
 #include <Qt3DRender/QRenderCapture>
+#include <Qt3DRender/QRenderSettings>
 #include <QtCore/QTimer>
 #include <QtGui/QGuiApplication>
 #include <QtGui/QImage>
@@ -15,6 +17,11 @@ int main(int argc, char **argv)
 {
     QGuiApplication app(argc, argv);
     Qt3DExtras::Qt3DWindow view;
+    const QString renderer = view.renderSettings()->renderCapabilities()->renderer();
+    std::printf("Qt 3D OpenGL renderer: %s\n", qPrintable(renderer));
+    if (argc > 1 && !renderer.contains(QString::fromLocal8Bit(argv[1])))
+        return 5;
+
     auto *scene = new Qt3DCore::QEntity;
     auto *cube = new Qt3DCore::QEntity(scene);
     auto *mesh = new Qt3DExtras::QCuboidMesh(cube);
