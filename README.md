@@ -4,7 +4,7 @@ Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.
 
 The project wiki gives a desktop support overview. [GitHub Wiki](https://github.com/Slighting4275/qt6-filc/wiki) · [GitLab Wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) · [Wiki source](docs/wiki/Home.md)
 
-The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. The build driver and linker helper in this repository also run under Fil-C. CMake describes the build and invokes external build tools. The QML compiler and interpreter tests supply short QML inputs to exercise those Qt features.
+The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. The Fil-C build driver compiles and runs the smoke program and regression suites directly. It generates toolchain settings for upstream projects that use CMake. The optional QML compiler regression uses a fixture from the Qt Declarative source tree.
 
 ## Verified desktop support
 
@@ -28,7 +28,7 @@ The default static profile disables OpenGL, Vulkan, Wayland, ICU, GLib, and Prin
 - Fil-C 0.687 or later at `/opt/fil` (`FILC_ROOT`), from the [Fil-C releases](https://github.com/pizlonator/fil-c/releases).
 - A Fil-C prefix with libX11/xcb, freetype, fontconfig, harfbuzz, libpng, libjpeg and expat (`QT_FILC_DEPS_PREFIX`). Fil-C's own ports under `projects/` build these.
 - The host's Qt **6.12.1** (`qt6-base`) for `moc`, `rcc` and `uic`; Qt is cross-built with `QT_HOST_PATH=/usr`.
-- CMake 3.24+, Ninja, Meson, Python 3, GNU binutils, and a POSIX shell.
+- CMake 3.24+, Ninja, Meson, GNU binutils, and a POSIX shell. Mesa's upstream generators require Python 3 and Mako.
 
 ## Build
 
@@ -48,9 +48,8 @@ cmake --build build/qt-build -j5 && cmake --install build/qt-build
 Build an application against it:
 
 ```bash
-cmake -S app -B app/build -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE=$PWD/scripts/filc-toolchain.cmake \
-  -DCMAKE_PREFIX_PATH=$QT_FILC_PREFIX/qt6 -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
+build/qt-filc cmake -S app -B app/build -G Ninja \
+  -DCMAKE_PREFIX_PATH="$QT_FILC_PREFIX/qt6" -DCMAKE_BUILD_TYPE=Release
 ```
 
 For the static profile, link the plugins your app uses with `qt_import_plugins(app INCLUDE Qt6::QXcbIntegrationPlugin Qt6::QSQLiteDriverPlugin)`. The [smoke program](smoke/) exercises Widgets, SQLite, D-Bus, and TLS.
@@ -69,15 +68,11 @@ cmake --install build/qt-desktop-build
 
 The dependency script uses Fil-C's Wayland 1.24.0 port, Wayland Protocols 1.45, and the Mesa port from the Fil-C source checkout. Build `filc/projeny` in that checkout and install Python Mako for Mesa's generators. The script also builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
 
-Point the Fil-C toolchain at the shared install when configuring an application. This example builds the Widgets smoke program.
+The smoke program uses the shared Qt stage by default. Set `QTBASE_BUILD_DIR` to the static Qt install prefix to exercise the static build.
 
 ```bash
-qt_stage="$PWD/build/qt-desktop-stage"
-QT_FILC_PREFIX="$qt_stage" QT_FILC_DESKTOP_DEPS_PREFIX="$PWD/build/desktop-deps" \
-  cmake -S smoke -B build/desktop-smoke -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
-  -DCMAKE_PREFIX_PATH="$qt_stage" -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
-cmake --build build/desktop-smoke
+build/qt-filc build-smoke
+build/desktop-smoke/qt-filc-smoke
 ```
 
 When linking shared plugins, the Fil-C toolchain restores Qt's on-disk metadata section. Qt can then identify the plugin before loading its library.
@@ -97,13 +92,8 @@ QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" build/qt-filc configure-qt \
   -DFEATURE_opengl=ON -DFEATURE_glx=ON
 cmake --build "$qt_glx_build" --target Gui QXcbIntegrationPlugin QXcbGlxIntegrationPlugin -j5
 
-QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" \
-  cmake -S tests/glx -B build/port-tests/glx -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
-  -DCMAKE_FIND_ROOT_PATH="$qt_glx_build" -DCMAKE_PREFIX_PATH="$qt_glx_build" \
-  -DQT_HOST_PATH=/usr -DQT_FILC_TEST_QT_GLX=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build/port-tests/glx
-ctest --test-dir build/port-tests/glx --output-on-failure
+QT_FILC_DESKTOP_DEPS_PREFIX="$glx_prefix" QTBASE_BUILD_DIR="$qt_glx_build" \
+  build/qt-filc test-glx --qt
 ```
 
 Install Xvfb and `xvfb-run` on the host for these tests. On X11, `QT_XCB_GL_INTEGRATION=xcb_glx` selects the GLX plugin.
@@ -119,13 +109,13 @@ build/qt-filc build-intel-mesa
 iris_stage="$PWD/build/mesa-intel-24.3.4/iris-support/stage"
 ```
 
-Run the Qt Quick regression built with `QT_FILC_TEST_QUICK=ON` from a hardware-backed X11 session. Its final line reports the binding result, pixel check, and animation position. In the render log, check that `RENDERER` names the Intel GPU.
+Run the Qt Quick regression built with `build/qt-filc test-declarative --quick` from a hardware-backed X11 session. Its final line reports the binding result, pixel check, and animation position. In the render log, check that `RENDERER` names the Intel GPU.
 
 ```bash
 env -u LIBGL_ALWAYS_SOFTWARE -u GALLIUM_DRIVER -u QT_QUICK_BACKEND \
   LD_LIBRARY_PATH="$iris_stage/lib:$PWD/build/desktop-deps/lib" \
   QT_QPA_PLATFORM=xcb QT_XCB_GL_INTEGRATION=xcb_egl QSG_RHI_BACKEND=opengl QSG_INFO=1 \
-  build/port-tests/declarative/tst_quickbehavior
+  build/port-tests/declarative-cpp/tst_quickbehavior
 ```
 
 Gallium's export list includes Fil-C's DRI entry point names. The shader compiler also uses the shared patches for aligned freelist pointers, red-black tree parent pointers, and ELF build IDs. [Gallium export patch](patches/mesa/0005-export-gallium-dri-filc-symbols.patch)
@@ -145,19 +135,15 @@ cmake --install build/qtdeclarative-desktop-build
 
 `QTBASE_BUILD_DIR` selects an alternate shared QtBase build tree. Keep `QT_FILC_DESKTOP_INSTALL_PREFIX` the same for both modules to install them together. The QV4 interpreter runs JavaScript at runtime. Qt's `qmlcachegen` can generate C++ ahead of time for eligible QML bindings and typed functions, and Fil-C compiles that C++ with the application. The QV4 native JIT is disabled.
 
-Run the JavaScript and QML binding regression tests against the shared build trees.
+Run the JavaScript, C++ binding, and QML object model regressions against the shared build trees.
 
 ```bash
-cmake -S tests/declarative -B build/port-tests/declarative -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
-  -DQTBASE_BUILD_DIR="$PWD/build/qt-desktop-build" \
-  -DQTDECLARATIVE_BUILD_DIR="$PWD/build/qtdeclarative-desktop-build" \
-  -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
-cmake --build build/port-tests/declarative
-ctest --test-dir build/port-tests/declarative --output-on-failure
+QTBASE_BUILD_DIR="$PWD/build/qt-desktop-build" \
+  QTDECLARATIVE_BUILD_DIR="$PWD/build/qtdeclarative-desktop-build" \
+  build/qt-filc test-declarative
 ```
 
-The QML binding regression also checks the QML object model. Add `-DQT_FILC_TEST_QUICK=ON` to render and animate a Qt Quick scene written in C++ and compiled with `fil++`. Add `-DQT_FILC_TEST_QML_AOT=ON` to generate QML test input, check that `qmlcachegen` emits C++ for the binding and typed function, and compare the result with the Fil-C-compiled C++ binding.
+Add `--quick` to render and animate the C++ Qt Quick scene. Add `--aot` to run the upstream `funcWithParams.qml` test fixture and verify that `qmlcachegen` emits C++ for its binding and typed function. Set `QTDECLARATIVE_SOURCE_DIR` to the Qt Declarative 6.12.1 source tree if it was extracted outside the default build directory. The test driver uses the installed shared Qt stage by default.
 
 ## Vulkan loader
 
@@ -166,13 +152,7 @@ The Khronos Vulkan Loader builds with Fil-C using its C implementations for the 
 ```bash
 build/qt-filc fetch-sources
 build/qt-filc build-vulkan-loader
-vulkan_prefix="$PWD/build/vulkan-deps"
-cmake -S tests/vulkan-loader -B build/port-tests/vulkan -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
-  -DCMAKE_FIND_ROOT_PATH="$vulkan_prefix" -DCMAKE_PREFIX_PATH="$vulkan_prefix" \
-  -DCMAKE_BUILD_TYPE=Release
-cmake --build build/port-tests/vulkan
-ctest --test-dir build/port-tests/vulkan --output-on-failure
+build/qt-filc test-vulkan
 ```
 
 Build the desktop dependencies before the loader. Use `QT_FILC_VULKAN_PREFIX` to change the Vulkan install prefix.
@@ -180,6 +160,7 @@ Build the desktop dependencies before the loader. Use `QT_FILC_VULKAN_PREFIX` to
 To configure a separate QtBase build with Vulkan support, point CMake at the loader prefix.
 
 ```bash
+vulkan_prefix="$PWD/build/vulkan-deps"
 build/qt-filc configure-desktop-qt -B build/qt-vulkan-build -DFEATURE_vulkan=ON \
   -DCMAKE_FIND_ROOT_PATH="$vulkan_prefix" -DCMAKE_PREFIX_PATH="$vulkan_prefix"
 ```
@@ -188,14 +169,10 @@ The installed Fil-C runtime lacks `dl_iterate_phdr`. The experimental [Mesa Inte
 
 ## Test QtCore
 
-Build QtBase, then run its upstream `QProperty` tests and the `QVersionNumber` storage regression against the Fil-C build tree.
+Build static QtBase, then run its upstream `QProperty` tests and the `QVersionNumber` storage regression against the Fil-C build tree. The upstream `QProperty` suite uses private Qt symbols that the default shared build keeps hidden.
 
 ```bash
-cmake -S tests -B build/port-tests/property -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$PWD/scripts/filc-toolchain.cmake" \
-  -DQTBASE_BUILD_DIR="$PWD/build/qt-build" -DQT_HOST_PATH=/usr -DCMAKE_BUILD_TYPE=Release
-cmake --build build/port-tests/property
-ctest --test-dir build/port-tests/property --output-on-failure
+build/qt-filc test-core
 ```
 
 ## What had to change

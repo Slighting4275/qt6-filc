@@ -1,29 +1,24 @@
 #include <QCoreApplication>
+#include <QMetaObject>
 #include <QQmlApplicationEngine>
+#include <QUrl>
 #include <QVariant>
 
 #include <cstdio>
 
-#include "record.h"
-
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
-    Record nativeRecord;
-    const int nativeBefore = nativeRecord.outputValue.value();
-    nativeRecord.inputValue = 7;
-    if (nativeBefore != 42 || nativeRecord.outputValue.value() != 14)
+    QQmlApplicationEngine engine;
+    engine.load(QUrl(QStringLiteral("qrc:/qt/qml/FilcAot/funcWithParams.qml")));
+    if (engine.rootObjects().size() != 1)
         return 1;
 
-    QQmlApplicationEngine engine;
-    engine.loadFromModule("FilcAot", "AotRecord");
-    if (engine.rootObjects().size() != 1)
+    QObject *object = engine.rootObjects().first();
+    int result = 0;
+    if (!QMetaObject::invokeMethod(object, "foo", qReturnArg(result), 7))
         return 2;
-
-    QObject *record = engine.rootObjects().first();
-    const int before = record->property("outputValue").toInt();
-    record->setProperty("inputValue", 7);
-    const int after = record->property("outputValue").toInt();
-    std::printf("Compiled QML binding before=%d after=%d\n", before, after);
-    return before == nativeBefore && after == nativeRecord.outputValue.value() ? 0 : 3;
+    const int binding = object->property("bar").toInt();
+    std::printf("Compiled QML binding=%d, function result=%d\n", binding, result);
+    return binding == 30 && result == 17 ? 0 : 3;
 }

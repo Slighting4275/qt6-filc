@@ -28,8 +28,8 @@ int main(int argc, char **argv)
         if (entry.value(QStringLiteral("codegenResult")).toInt(-1) != 0)
             continue;
         const auto name = entry.value(QStringLiteral("functionName")).toString();
-        binding |= name == QStringLiteral("outputValue");
-        function |= name == QStringLiteral("doubleValue");
+        binding |= name == QStringLiteral("bar");
+        function |= name == QStringLiteral("foo");
     }
     if (!binding || !function)
         std::fputs("qmlcachegen did not emit C++ for the binding and typed function\n", stderr);

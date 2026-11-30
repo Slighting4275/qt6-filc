@@ -3,12 +3,21 @@
 #include <QDBusConnection>
 #include <QLabel>
 #include <QPushButton>
+#include <QtPlugin>
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QSslSocket>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <cstdio>
+
+#ifdef QT_STATIC
+Q_IMPORT_PLUGIN(QXcbIntegrationPlugin)
+Q_IMPORT_PLUGIN(QMinimalIntegrationPlugin)
+Q_IMPORT_PLUGIN(QOffscreenIntegrationPlugin)
+Q_IMPORT_PLUGIN(QSQLiteDriverPlugin)
+Q_IMPORT_PLUGIN(QTlsBackendOpenSSL)
+#endif
 
 int main(int argc, char **argv)
 {
