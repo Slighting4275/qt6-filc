@@ -16,6 +16,8 @@ unsigned observe_roots(unsigned char* arena)
             mask |= 1;
         if (offsets[i] == 53)
             mask |= 2;
+        if (offsets[i] == 18)
+            mask |= 4;
     }
     return mask;
 }
@@ -23,6 +25,11 @@ unsigned observe_roots(unsigned char* arena)
 void use_root(const unsigned char* root)
 {
     ZASSERT(*root == 7);
+}
+
+void use_modified_root(const unsigned char* root)
+{
+    ZASSERT(*root == 9);
 }
 
 void check_integer_bits(const void* word, unsigned char* arena)
@@ -35,9 +42,11 @@ int main(int argc, char** argv)
 {
     unsigned char* arena = zgc_alloc(128);
     arena[17] = 7;
+    arena[18] = 9;
     arena[53] = 7;
     const unsigned char* roots[] = {arena + 17, arena + 53};
     uintptr_t integer = (uintptr_t)roots[0];
+    uintptr_t modified = (uintptr_t)(arena + 18);
     const char* scenario = argc > 1 ? argv[1] : "single";
     unsigned observed;
     unsigned expected;
@@ -55,6 +64,16 @@ int main(int argc, char** argv)
         expected = 0;
     } else if (!strcmp(scenario, "partial")) {
         observed = hold_partial_copy(arena, roots, &integer);
+        expected = 0;
+    } else if (!strcmp(scenario, "byte-store")) {
+        /* The source load can leave an earlier address in a separate frame slot. */
+        observed = hold_byte_store(arena, roots, &modified) & 4;
+        expected = 4;
+    } else if (!strcmp(scenario, "word-store")) {
+        observed = hold_word_store(arena, roots, &modified) & 4;
+        expected = 4;
+    } else if (!strcmp(scenario, "capless-store")) {
+        observed = hold_capless_store(arena, &integer);
         expected = 0;
     } else {
         return 2;

@@ -54,6 +54,16 @@ if [[ -n ${FILC_BEFORE_COPIES_CC:-} ]]; then
     printf '%s\n' 'Baseline misses single, paired, and overlapping copies at O0 and the overlap at O2'
 fi
 
+if [[ -n ${FILC_BEFORE_SCALAR_CC:-} ]]; then
+    for optimization in O0 O2; do
+        build_copy "$FILC_BEFORE_SCALAR_CC" "$optimization" "$out/before-scalar"
+        check_result "$out/before-scalar" byte-store 4 0
+        check_result "$out/before-scalar" word-store 4 0
+        check_result "$out/before-scalar" capless-store 0
+    done
+    printf '%s\n' 'Baseline misses addresses modified by byte and full-word stores at O0 and O2'
+fi
+
 for optimization in O0 O2; do
     build_copy "$compiler" "$optimization" "$out/experiment"
     for ((run = 0; run < 20; ++run)); do
@@ -61,11 +71,15 @@ for optimization in O0 O2; do
         check_result "$out/experiment" pair 3
         check_result "$out/experiment" overlap 3
         check_result "$out/experiment" integer 0
+        check_result "$out/experiment" byte-store 4
+        check_result "$out/experiment" word-store 4
+        check_result "$out/experiment" capless-store 0
         # At O2 the frontend lowers this memcpy to a scalar byte store.
         if [[ "$optimization" == O0 ]]; then
             check_result "$out/experiment" partial 0
         fi
     done
     printf '%s\n' "$optimization: 20 passes each for single, paired, and overlapping copies and the integer control"
+    printf '%s\n' "$optimization: 20 passes each for byte stores, full-word stores, and the capless control"
 done
 printf '%s\n' 'O0: 20 passes for the partial-copy control'

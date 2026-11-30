@@ -1,4 +1,5 @@
 #include <stddef.h>
+#include <stdint.h>
 
 #include "roots.h"
 
@@ -50,5 +51,45 @@ unsigned hold_partial_copy(unsigned char* arena, const void* source,
     __builtin_memcpy(&word, replacement, 1);
     unsigned observed = observe_roots(arena);
     check_integer_bits(word, arena);
+    return observed;
+}
+
+unsigned hold_byte_store(unsigned char* arena, const unsigned char* const* source,
+                         const void* replacement)
+{
+    const unsigned char* root = *source;
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    const size_t byte = sizeof(root) - 1;
+#else
+    const size_t byte = 0;
+#endif
+    ((unsigned char*)&root)[byte] = ((const unsigned char*)replacement)[byte];
+    unsigned observed = observe_roots(arena);
+    use_modified_root(root);
+    return observed;
+}
+
+union RootWord {
+    const unsigned char* pointer;
+    uintptr_t address;
+};
+
+unsigned hold_word_store(unsigned char* arena, const unsigned char* const* source,
+                         const void* replacement)
+{
+    union RootWord root;
+    root.pointer = *source;
+    root.address = *(const uintptr_t*)replacement;
+    unsigned observed = observe_roots(arena);
+    use_modified_root(root.pointer);
+    return observed;
+}
+
+unsigned hold_capless_store(unsigned char* arena, const void* replacement)
+{
+    union RootWord root;
+    root.address = *(const uintptr_t*)replacement;
+    unsigned observed = observe_roots(arena);
+    check_integer_bits(root.pointer, arena);
     return observed;
 }

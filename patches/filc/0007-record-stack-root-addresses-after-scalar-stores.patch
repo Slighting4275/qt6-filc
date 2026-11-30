@@ -1,0 +1,57 @@
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -2577,2 +2577,23 @@
+       new StoreInst(V, MAD.P, isVolatile, lowAlign(T, A, AO), AO, SS, InsertBefore);
++      if (recordRootAddresses && MAD.MK == MemoryKind::LocalNaked
++          && MAD.LocalOffset >= 0 && static_cast<uint64_t>(MAD.LocalOffset) < MAD.Size) {
++        uint64_t Begin = MAD.LocalOffset;
++        uint64_t Count = std::min(DL.getTypeStoreSize(T).getFixedValue(), MAD.Size - Begin);
++        const LocalAllocaData& LAD = LocalAllocaDatas.at(MAD.OrigAI);
++        // Scalar stores preserve capabilities but can change the addresses paired with them.
++        for (uint64_t Offset = Begin & -WordSize; Count && Offset < Begin + Count;
++             Offset += WordSize) {
++          size_t Index = Offset / WordSize;
++          FrameEntry FE = FrameIndexMap.at(ValuePtr(MAD.OrigAI, Index));
++          assert(FE.FEK == FrameEntryKind::LowerFromStackAux);
++          auto* LowerSlot = GetElementPtrInst::Create(
++            RawPtrTy, LAD.Aux, { ConstantInt::get(IntPtrTy, Index) },
++            "filc_scalar_store_lower_slot", InsertBefore);
++          LowerSlot->setDebugLoc(InsertBefore->getDebugLoc());
++          auto* Lower = new LoadInst(RawPtrTy, LowerSlot, "filc_scalar_store_lower", InsertBefore);
++          Lower->setDebugLoc(InsertBefore->getDebugLoc());
++          recordLowerAtIndex(Lower, FE.Index, InsertBefore);
++          recordNakedRootAddress(LAD, Index, FE.Index, InsertBefore);
++        }
++      }
+       return;
+@@ -3299,2 +3320,14 @@
+                      InsertBefore))->setDebugLoc(InsertBefore->getDebugLoc());
++  }
++
++  void recordNakedRootAddress(const LocalAllocaData& LAD, size_t Index, size_t FrameIndex,
++                              Instruction* InsertBefore) {
++    assert(recordRootAddresses);
++    auto* PayloadSlot = GetElementPtrInst::Create(
++      RawPtrTy, LAD.Payload, { ConstantInt::get(IntPtrTy, Index) },
++      "filc_naked_root_address_slot", InsertBefore);
++    PayloadSlot->setDebugLoc(InsertBefore->getDebugLoc());
++    auto* Address = new LoadInst(RawPtrTy, PayloadSlot, "filc_naked_root_address", InsertBefore);
++    Address->setDebugLoc(InsertBefore->getDebugLoc());
++    recordRootAddress(Address, FrameIndex, InsertBefore);
+   }
+@@ -7800,12 +7833,4 @@
+           recordLowerAtIndex(Load, FE.Index, I);
+-          if (recordRootAddresses) {
+-            auto* PayloadSlot = GetElementPtrInst::Create(
+-              RawPtrTy, DstFMAD.POD.LAD.Payload, { ConstantInt::get(IntPtrTy, Index) },
+-              "filc_memmove_naked_root_address_slot", I);
+-            PayloadSlot->setDebugLoc(I->getDebugLoc());
+-            auto* Address = new LoadInst(
+-              RawPtrTy, PayloadSlot, "filc_memmove_naked_root_address", I);
+-            Address->setDebugLoc(I->getDebugLoc());
+-            recordRootAddress(Address, FE.Index, I);
+-          }
++          if (recordRootAddresses)
++            recordNakedRootAddress(DstFMAD.POD.LAD, Index, FE.Index, I);
+         }
