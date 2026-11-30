@@ -1,0 +1,365 @@
+diff --git a/src/3rdparty/chromium/v8/src/base/platform/platform.h b/src/3rdparty/chromium/v8/src/base/platform/platform.h
+--- a/src/3rdparty/chromium/v8/src/base/platform/platform.h
++++ b/src/3rdparty/chromium/v8/src/base/platform/platform.h
+@@ -512,6 +512,7 @@
+  private:
+   friend class OS;
+ #if defined(__FILC__)
++  friend class VirtualAddressSpace;
+   friend class VirtualAddressSubspace;
+ #endif
+
+diff --git a/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc b/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc
+--- a/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc
++++ b/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc
+@@ -4,10 +4,17 @@
+
+ #include "src/base/virtual-address-space.h"
+
++#if defined(__FILC__)
++#include <iterator>
++#include <map>
++#endif
+ #include <optional>
+
+ #include "include/v8-platform.h"
+ #include "src/base/bits.h"
++#if defined(__FILC__)
++#include "src/base/lazy-instance.h"
++#endif
+ #include "src/base/platform/platform.h"
+
+ namespace v8 {
+@@ -49,6 +56,48 @@
+   uint8_t rhs_bits = PagePermissionsToBitset(rhs);
+   return (lhs_bits & rhs_bits) == lhs_bits;
+ }
++
++#if defined(__FILC__)
++struct VirtualAddressSpace::ProcessMappings {
++  void Add(void* pointer, size_t size) {
++    if (!pointer) return;
++    MutexGuard guard(&mutex);
++    CHECK(mappings
++              .emplace(reinterpret_cast<Address>(pointer),
++                       AddressSpaceReservation(pointer, size))
++              .second);
++  }
++
++  void* PointerForRange(Address address, size_t size) {
++    mutex.AssertHeld();
++    auto after = mappings.upper_bound(address);
++    CHECK(after != mappings.begin());
++    return std::prev(after)->second.PointerForRange(
++        reinterpret_cast<void*>(address), size);
++  }
++
++  void* Take(Address address, size_t size) {
++    mutex.AssertHeld();
++    auto entry = mappings.find(address);
++    CHECK(entry != mappings.end());
++    CHECK_EQ(size, entry->second.size());
++    void* pointer = entry->second.base();
++    mappings.erase(entry);
++    return pointer;
++  }
++
++  Mutex mutex;
++  std::map<Address, AddressSpaceReservation> mappings;
++};
++
++VirtualAddressSpace::ProcessMappings&
++VirtualAddressSpace::GetProcessMappings() {
++  // Root instances represent the same process address space. Keep mapping
++  // capabilities alive until the corresponding addresses are explicitly freed.
++  static LeakyObject<ProcessMappings> mappings;
++  return *mappings.get();
++}
++#endif
+
+ VirtualAddressSpace::VirtualAddressSpace()
+     : VirtualAddressSpaceBase(OS::CommitPageSize(), OS::AllocatePageSize(),
+@@ -77,6 +126,10 @@
+ Address VirtualAddressSpace::AllocatePages(Address hint, size_t size,
+                                            size_t alignment,
+                                            PagePermissions permissions) {
++#if defined(__FILC__)
++  return reinterpret_cast<Address>(
++      AllocatePagesForPageAllocator(hint, size, alignment, permissions));
++#else
+   DCHECK(IsAligned(alignment, allocation_granularity()));
+   DCHECK(IsAligned(hint, alignment));
+   DCHECK(IsAligned(size, allocation_granularity()));
+@@ -84,13 +137,34 @@
+   return reinterpret_cast<Address>(
+       OS::Allocate(reinterpret_cast<void*>(hint), size, alignment,
+                    static_cast<OS::MemoryPermission>(permissions)));
+-}
++#endif
++}
++
++#if defined(__FILC__)
++void* VirtualAddressSpace::AllocatePagesForPageAllocator(
++    Address hint, size_t size, size_t alignment, PagePermissions permissions) {
++  DCHECK(IsAligned(alignment, allocation_granularity()));
++  DCHECK(IsAligned(hint, alignment));
++  DCHECK(IsAligned(size, allocation_granularity()));
++
++  void* pointer = OS::Allocate(reinterpret_cast<void*>(hint), size, alignment,
++                               static_cast<OS::MemoryPermission>(permissions));
++  GetProcessMappings().Add(pointer, size);
++  return pointer;
++}
++#endif
+
+ void VirtualAddressSpace::FreePages(Address address, size_t size) {
+   DCHECK(IsAligned(address, allocation_granularity()));
+   DCHECK(IsAligned(size, allocation_granularity()));
+
++#if defined(__FILC__)
++  auto& mappings = GetProcessMappings();
++  MutexGuard guard(&mappings.mutex);
++  OS::Free(mappings.Take(address, size), size);
++#else
+   OS::Free(reinterpret_cast<void*>(address), size);
++#endif
+ }
+
+ bool VirtualAddressSpace::SetPagePermissions(Address address, size_t size,
+@@ -98,7 +172,14 @@
+   DCHECK(IsAligned(address, page_size()));
+   DCHECK(IsAligned(size, page_size()));
+
+-  return OS::SetPermissions(reinterpret_cast<void*>(address), size,
++#if defined(__FILC__)
++  auto& mappings = GetProcessMappings();
++  MutexGuard guard(&mappings.mutex);
++  void* pointer = mappings.PointerForRange(address, size);
++#else
++  void* pointer = reinterpret_cast<void*>(address);
++#endif
++  return OS::SetPermissions(pointer, size,
+                             static_cast<OS::MemoryPermission>(permissions));
+ }
+
+@@ -109,17 +190,19 @@
+   void* hint = reinterpret_cast<void*>(address);
+   void* result = OS::Allocate(hint, size, allocation_granularity(),
+                               OS::MemoryPermission::kNoAccess);
+-  if (result && result != hint) {
+-    OS::Free(result, size);
+-  }
+-  return result == hint;
++  if (result != hint) {
++    if (result) OS::Free(result, size);
++    return false;
++  }
++#if defined(__FILC__)
++  if (!result) return false;
++  GetProcessMappings().Add(result, size);
++#endif
++  return true;
+ }
+
+ void VirtualAddressSpace::FreeGuardRegion(Address address, size_t size) {
+-  DCHECK(IsAligned(address, allocation_granularity()));
+-  DCHECK(IsAligned(size, allocation_granularity()));
+-
+-  OS::Free(reinterpret_cast<void*>(address), size);
++  VirtualAddressSpace::FreePages(address, size);
+ }
+
+ bool VirtualAddressSpace::CanAllocateSubspaces() {
+@@ -133,16 +216,31 @@
+   DCHECK(IsAligned(size, allocation_granularity()));
+   DCHECK(IsAligned(offset, allocation_granularity()));
+
++#if defined(__FILC__)
++  // Fresh shared mappings require a null address under Fil-C.
++  void* pointer = OS::AllocateShared(
++      nullptr, size, static_cast<OS::MemoryPermission>(permissions), handle,
++      offset);
++  GetProcessMappings().Add(pointer, size);
++  return reinterpret_cast<Address>(pointer);
++#else
+   return reinterpret_cast<Address>(OS::AllocateShared(
+       reinterpret_cast<void*>(hint), size,
+       static_cast<OS::MemoryPermission>(permissions), handle, offset));
++#endif
+ }
+
+ void VirtualAddressSpace::FreeSharedPages(Address address, size_t size) {
+   DCHECK(IsAligned(address, allocation_granularity()));
+   DCHECK(IsAligned(size, allocation_granularity()));
+
++#if defined(__FILC__)
++  auto& mappings = GetProcessMappings();
++  MutexGuard guard(&mappings.mutex);
++  OS::FreeShared(mappings.Take(address, size), size);
++#else
+   OS::FreeShared(reinterpret_cast<void*>(address), size);
++#endif
+ }
+
+ std::unique_ptr<v8::VirtualAddressSpace> VirtualAddressSpace::AllocateSubspace(
+@@ -173,7 +271,14 @@
+   DCHECK(IsAligned(address, page_size()));
+   DCHECK(IsAligned(size, page_size()));
+
+-  return OS::RecommitPages(reinterpret_cast<void*>(address), size,
++#if defined(__FILC__)
++  auto& mappings = GetProcessMappings();
++  MutexGuard guard(&mappings.mutex);
++  void* pointer = mappings.PointerForRange(address, size);
++#else
++  void* pointer = reinterpret_cast<void*>(address);
++#endif
++  return OS::RecommitPages(pointer, size,
+                            static_cast<OS::MemoryPermission>(permissions));
+ }
+
+@@ -181,14 +286,26 @@
+   DCHECK(IsAligned(address, page_size()));
+   DCHECK(IsAligned(size, page_size()));
+
++#if defined(__FILC__)
++  auto& mappings = GetProcessMappings();
++  MutexGuard guard(&mappings.mutex);
++  return OS::DiscardSystemPages(mappings.PointerForRange(address, size), size);
++#else
+   return OS::DiscardSystemPages(reinterpret_cast<void*>(address), size);
++#endif
+ }
+
+ bool VirtualAddressSpace::DecommitPages(Address address, size_t size) {
+   DCHECK(IsAligned(address, page_size()));
+   DCHECK(IsAligned(size, page_size()));
+
++#if defined(__FILC__)
++  auto& mappings = GetProcessMappings();
++  MutexGuard guard(&mappings.mutex);
++  return OS::DecommitPages(mappings.PointerForRange(address, size), size);
++#else
+   return OS::DecommitPages(reinterpret_cast<void*>(address), size);
++#endif
+ }
+
+ void VirtualAddressSpace::FreeSubspace(VirtualAddressSubspace* subspace) {
+diff --git a/src/3rdparty/chromium/v8/src/base/virtual-address-space.h b/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
+--- a/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
++++ b/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
+@@ -94,6 +94,16 @@
+   bool DecommitPages(Address address, size_t size) override;
+
+  private:
++#if defined(__FILC__)
++  struct ProcessMappings;
++  static ProcessMappings& GetProcessMappings();
++
++  void* AllocatePagesForPageAllocator(Address hint,
++                                      size_t size,
++                                      size_t alignment,
++                                      PagePermissions permissions) override;
++#endif
++
+   void FreeSubspace(VirtualAddressSubspace* subspace) override;
+ };
+
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -14,6 +14,7 @@
+ #include "cppgc/member.h"
+ #include "cppgc/tagged-member.h"
+ #include "src/base/bounded-page-allocator.h"
++#include "src/base/emulated-virtual-address-subspace.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
+ #include "src/base/virtual-address-space-page-allocator.h"
+@@ -283,6 +284,77 @@
+                        "---");
+ }
+
++void TestRootAddressSpace() {
++  using v8::PagePermissions;
++  using v8::base::OS;
++  v8::base::VirtualAddressSpace root;
++  v8::base::VirtualAddressSpace peer;
++  const size_t page = root.allocation_granularity();
++  const auto address =
++      root.AllocatePages(0, 3 * page, 2 * page, PagePermissions::kNoAccess);
++  ZASSERT(address && address % (2 * page) == 0);
++  const auto* first = reinterpret_cast<const void*>(address);
++  const auto* middle = reinterpret_cast<const void*>(address + page);
++  ZASSERT(root.SetPagePermissions(address + page, page,
++                                  PagePermissions::kReadWrite));
++  CheckPagePermissions(first, "---");
++  CheckPagePermissions(middle, "rw-");
++  ZASSERT(!root.AllocateGuardRegion(address, page));
++  zgc_request_and_wait();
++  CheckPagePermissions(first, "---");
++  std::thread worker([&] {
++    ZASSERT(
++        peer.SetPagePermissions(address + page, page, PagePermissions::kRead));
++    CheckPagePermissions(first, "---");
++    CheckPagePermissions(middle, "r--");
++    ZASSERT(peer.DiscardSystemPages(address + page, page));
++    ZASSERT(peer.DecommitPages(address + page, page));
++    CheckPagePermissions(middle, "---");
++    ZASSERT(peer.RecommitPages(address + page, page, PagePermissions::kRead));
++    ZASSERT(
++        peer.SetPagePermissions(address + page, page, PagePermissions::kRead));
++    CheckPagePermissions(middle, "r--");
++  });
++  worker.join();
++  v8::base::VirtualAddressSpacePageAllocator allocator(&root);
++  auto* pages = static_cast<unsigned char*>(allocator.AllocatePages(
++      nullptr, page, page, v8::PageAllocator::kReadWrite));
++  ZASSERT(pages && zhasvalidcap(pages));
++  pages[0] = 0x45;
++  ZASSERT(pages[0] == 0x45);
++  ZASSERT(allocator.FreePages(pages, page));
++  ZASSERT(!zhasvalidcap(pages));
++  CheckPagePermissions(middle, "r--");
++  peer.FreePages(address, 3 * page);
++
++  const auto handle = OS::CreateSharedMemoryHandleForTesting(page);
++  ZASSERT(handle != v8::kInvalidSharedMemoryHandle);
++  const auto shared = root.AllocateSharedPages(
++      root.RandomPageAddress(), page, PagePermissions::kRead, handle, 0);
++  ZASSERT(shared);
++  CheckPagePermissions(reinterpret_cast<const void*>(shared), "r--");
++  peer.FreeSharedPages(shared, page);
++  OS::DestroySharedMemoryHandle(handle);
++}
++
++void TestEmulatedAddressSubspace() {
++  using v8::PagePermissions;
++  v8::base::VirtualAddressSpace root;
++  const size_t page = root.allocation_granularity();
++  const auto mapped =
++      root.AllocatePages(0, 4 * page, page, PagePermissions::kNoAccess);
++  ZASSERT(mapped);
++  v8::base::EmulatedVirtualAddressSubspace space(&root, mapped, 4 * page,
++                                                 8 * page);
++  const auto address = mapped + page;
++  ZASSERT(space.AllocatePages(address, page, page,
++                              PagePermissions::kReadWrite) == address);
++  const auto* location = reinterpret_cast<const void*>(address);
++  CheckPagePermissions(location, "rw-");
++  space.FreePages(address, page);
++  CheckPagePermissions(location, "---");
++}
++
+ void TestAllocation(v8::base::PageAllocator& allocator, size_t alignment,
+                     bool shrink, void* hint,
+                     v8::PageAllocator::Permission permission) {
+@@ -386,6 +458,8 @@
+   TestBoundedAllocation(allocator);
+   TestAddressSubspace();
+   TestAddressSpacePageAllocator();
++  TestRootAddressSpace();
++  TestEmulatedAddressSubspace();
+   TestTaggedMembers();
+   TestConservativePointerSlots();
+   TestObjectStartBitmap(allocator);
