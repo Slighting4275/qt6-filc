@@ -1,0 +1,132 @@
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/object-start-bitmap.h b/src/3rdparty/chromium/v8/src/heap/cppgc/object-start-bitmap.h
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/object-start-bitmap.h
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/object-start-bitmap.h
+@@ -4,6 +4,10 @@
+
+ #ifndef V8_HEAP_CPPGC_OBJECT_START_BITMAP_H_
+ #define V8_HEAP_CPPGC_OBJECT_START_BITMAP_H_
++
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
+
+ #include <limits.h>
+ #include <stdint.h>
+@@ -73,6 +77,8 @@
+   inline void MarkAsFullyPopulated();
+
+  private:
++  inline Address PageBase() const;
++
+   template <AccessMode = AccessMode::kNonAtomic>
+   inline void store(size_t cell_index, uint8_t value);
+   template <AccessMode = AccessMode::kNonAtomic>
+@@ -109,14 +115,26 @@
+   MarkAsFullyPopulated();
+ }
+
++Address ObjectStartBitmap::PageBase() const {
++#ifdef __FILC__
++  // The bitmap and all object headers share the reservation capability.
++  return static_cast<Address>(
++      zandptr(const_cast<ObjectStartBitmap*>(this), kPageBaseMask));
++#else
++  return reinterpret_cast<Address>(reinterpret_cast<uintptr_t>(this) &
++                                   kPageBaseMask);
++#endif
++}
++
+ template <AccessMode mode>
+ HeapObjectHeader* ObjectStartBitmap::FindHeader(
+     ConstAddress address_maybe_pointing_to_the_middle_of_object) const {
+   DCHECK(fully_populated_);
+-  const size_t page_base = reinterpret_cast<uintptr_t>(
+-                               address_maybe_pointing_to_the_middle_of_object) &
+-                           kPageBaseMask;
+-  DCHECK_EQ(page_base, reinterpret_cast<uintptr_t>(this) & kPageBaseMask);
++  const Address page_base = PageBase();
++  DCHECK_EQ(reinterpret_cast<uintptr_t>(page_base),
++            reinterpret_cast<uintptr_t>(
++                address_maybe_pointing_to_the_middle_of_object) &
++                kPageBaseMask);
+   size_t object_offset = reinterpret_cast<uintptr_t>(
+                              address_maybe_pointing_to_the_middle_of_object) &
+                          kPageOffsetMask;
+@@ -199,8 +217,7 @@
+
+ template <typename Callback>
+ inline void ObjectStartBitmap::Iterate(Callback callback) const {
+-  const Address page_base = reinterpret_cast<Address>(
+-      reinterpret_cast<uintptr_t>(this) & kPageBaseMask);
++  const Address page_base = PageBase();
+   for (size_t cell_index = 0; cell_index < kReservedForBitmap; cell_index++) {
+     if (!object_start_bit_map_[cell_index]) continue;
+
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -5,6 +5,7 @@
+ #include <cinttypes>
+ #include <cstdio>
+ #include <cstring>
++#include <memory>
+ #include <thread>
+ #include <type_traits>
+ #include <utility>
+@@ -15,6 +16,7 @@
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
++#include "src/heap/cppgc/object-start-bitmap.h"
+ #include "src/heap/cppgc/visitor.h"
+
+ namespace {
+@@ -129,6 +131,41 @@
+   ZASSERT(visited == sizeof(payload));
+ }
+
++void TestObjectStartBitmap(v8::base::PageAllocator& allocator) {
++  using cppgc::internal::AccessMode;
++  using cppgc::internal::HeapObjectHeader;
++  using cppgc::internal::ObjectStartBitmap;
++  constexpr size_t page_size = cppgc::internal::kPageSize;
++  auto* page = static_cast<uint8_t*>(allocator.AllocatePages(
++      nullptr, page_size, page_size, v8::PageAllocator::kReadWrite));
++  ZASSERT(page);
++  auto* bitmap = std::construct_at(reinterpret_cast<ObjectStartBitmap*>(page));
++  auto* first = std::construct_at(
++      reinterpret_cast<HeapObjectHeader*>(page + page_size / 4), size_t{64}, 1);
++  auto* second = std::construct_at(
++      reinterpret_cast<HeapObjectHeader*>(page + page_size / 2), size_t{256}, 2);
++  for (auto* header : {first, second}) {
++    bitmap->SetBit(reinterpret_cast<const uint8_t*>(header));
++  }
++
++  auto* found = bitmap->FindHeader(reinterpret_cast<uint8_t*>(second) + 133);
++  ZASSERT(zhasvalidcap(found));
++  ZASSERT(found == second && found->GetGCInfoIndex() == 2);
++  found = bitmap->FindHeader<AccessMode::kAtomic>(first->ObjectStart());
++  ZASSERT(zhasvalidcap(found));
++  ZASSERT(found == first && found->GetGCInfoIndex() == 1);
++
++  unsigned visited = 0;
++  bitmap->Iterate([&](uint8_t* start) {
++    auto* header = reinterpret_cast<HeapObjectHeader*>(start);
++    ZASSERT(zhasvalidcap(header));
++    ZASSERT(header == (visited == 0 ? first : second));
++    ZASSERT(header->GetGCInfoIndex() == ++visited);
++  });
++  ZASSERT(visited == 2);
++  ZASSERT(allocator.FreePages(page, page_size));
++}
++
+ uintptr_t CheckStackBounds() {
+   const uintptr_t top = v8::base::Stack::GetStackStart();
+   const uintptr_t position = v8::base::Stack::GetCurrentStackPosition();
+@@ -260,5 +297,6 @@
+   TestBoundedAllocation(allocator);
+   TestTaggedMembers();
+   TestConservativePointerSlots();
++  TestObjectStartBitmap(allocator);
+   std::puts("V8 Fil-C page allocator and stack bound checks passed");
+ }

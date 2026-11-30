@@ -63,6 +63,8 @@ Oilpan omits Clang plugin annotations on Fil-C because accessing an annotated fi
 
 Oilpan's conservative heap visitor preserves pointer capabilities when scanning partially constructed objects on Fil-C. It visits full pointer slots and skips integer words, nulls, and partial trailing slots. The linked probe reproduced capability loss in the original visitor. The patched visitor reported exactly one valid reference when the object contained both a pointer and an integer with the same address. The slot regression passed 20 optimized and 20 unoptimized runs. [Oilpan conservative visitor patch](../patches/qtwebengine/0013-preserve-oilpan-conservative-pointer-slots-on-filc.patch)
 
+Oilpan's object-start bitmap derives header pointers from its page reservation. The regression reproduced capability loss in the original lookup. The patched bitmap passed 20 optimized and 20 unoptimized runs covering interior-pointer lookup, atomic reads, and iteration. A linked probe traced a managed object from an interior pointer through the actual heap lookup and ignored an integer with the same address. [Oilpan object-header patch](../patches/qtwebengine/0014-preserve-oilpan-object-header-capabilities-on-filc.patch)
+
 ## Remaining module work
 
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
@@ -103,6 +105,8 @@ The full-pointer Oilpan results are in `build/port-tests/oilpan-member-storage/s
 The tagged-member and annotation results are in `build/port-tests/oilpan-tagged-members`.
 
 The conservative heap visitor results are in `build/port-tests/oilpan-conservative-visitor`.
+
+The object-start bitmap and linked heap lookup results are in `build/port-tests/oilpan-object-lookup`.
 
 The Chromium `base` build and protected-memory runtime check are recorded in `build/qt-addons/logs/webengine-protected-memory-base-final.log` and `build/qt-addons/logs/webengine-protected-memory-runtime.log`. The BoringSSL smoke results are in `build/port-tests/boringssl/portable.log`.
 
