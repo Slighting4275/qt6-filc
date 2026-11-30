@@ -2,9 +2,16 @@
 
 Build scripts and patches for **Qt 6.12.1** on x86-64 Linux. Fil-C is a Clang-based toolchain that compiles existing C and C++ code with runtime memory checks. It uses pointer capabilities to check which objects a pointer can access and a garbage collector to manage allocation lifetimes. [Upstream Fil-C repository](https://github.com/pizlonator/fil-c/) · [How Fil-C works](https://fil-c.org/how)
 
-The project wiki summarizes verified desktop and add-on support and the experimental WebEngine work. [GitHub Wiki](https://github.com/Slighting4275/qt6-filc/wiki) · [GitLab Wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) · [Wiki source](docs/wiki/Home.md)
-
 The target Qt libraries, their linked dependencies, and the application use the Fil-C ABI and are built with `filcc` and `fil++`. Build-time generators such as `moc` can run from a matching native Qt installation. The Fil-C build driver generates toolchain settings for CMake and compiles and runs the smoke program and regression suites.
+
+## Contributing and support
+
+The entire port is in **alpha**. Expect bugs, including in configurations that have passed smoke tests.
+
+- **Source and wikis** are available on [GitHub](https://github.com/Slighting4275/qt6-filc) or [GitLab](https://gitlab.com/exalted6165/qt6-filc). Browse the [GitHub wiki](https://github.com/Slighting4275/qt6-filc/wiki), [GitLab wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home), or [wiki source](docs/wiki/Home.md).
+- **Build and test** with the [shared desktop build guide](#shared-qtbase-build) and check the [Qt module status](docs/qt-module-status.md).
+- **Questions and alpha feedback** belong in [GitHub Discussions](https://github.com/Slighting4275/qt6-filc/discussions). Use Q&A for build questions and Show and tell for test results. File reproducible bugs in [GitHub Issues](https://github.com/Slighting4275/qt6-filc/issues/new/choose).
+- **Send a patch** by forking either repository and opening a [GitHub pull request](https://github.com/Slighting4275/qt6-filc/compare) or [GitLab merge request](https://gitlab.com/exalted6165/qt6-filc/-/merge_requests/new) against `main`. See the [contribution guide](CONTRIBUTING.md) for reporting details and a starter smoke test.
 
 ## Get Fil-C
 

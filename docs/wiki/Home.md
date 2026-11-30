@@ -1,6 +1,13 @@
 # Qt 6 on Fil-C
 
-This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linux with Fil-C. Start with the shared desktop build for Qt Widgets, QML, or Qt Quick applications. [Shared desktop build guide](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#shared-qtbase-build)
+This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linux with Fil-C. The entire port is in **alpha**. Expect bugs, including in configurations that have passed smoke tests.
+
+## Contributing and support
+
+- **GitHub** has the [repository](https://github.com/Slighting4275/qt6-filc), [wiki](https://github.com/Slighting4275/qt6-filc/wiki), [shared desktop build guide](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#shared-qtbase-build), [module status](https://github.com/Slighting4275/qt6-filc/blob/main/docs/qt-module-status.md), and [contribution guide](https://github.com/Slighting4275/qt6-filc/blob/main/CONTRIBUTING.md).
+- **GitLab** has the [repository](https://gitlab.com/exalted6165/qt6-filc), [wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home), [shared desktop build guide](https://gitlab.com/exalted6165/qt6-filc/-/blob/main/README.md#shared-qtbase-build), [module status](https://gitlab.com/exalted6165/qt6-filc/-/blob/main/docs/qt-module-status.md), and [contribution guide](https://gitlab.com/exalted6165/qt6-filc/-/blob/main/CONTRIBUTING.md).
+- Ask build questions in [Q&A](https://github.com/Slighting4275/qt6-filc/discussions/categories/q-a) and share alpha test results in [Show and tell](https://github.com/Slighting4275/qt6-filc/discussions/categories/show-and-tell). File reproducible bugs in [GitHub Issues](https://github.com/Slighting4275/qt6-filc/issues/new/choose).
+- Fork either repository to send a patch against `main` through a [GitHub pull request](https://github.com/Slighting4275/qt6-filc/compare) or [GitLab merge request](https://gitlab.com/exalted6165/qt6-filc/-/merge_requests/new).
 
 ## Verified features
 
