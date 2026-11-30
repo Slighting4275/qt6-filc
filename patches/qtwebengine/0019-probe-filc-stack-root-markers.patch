@@ -1,0 +1,435 @@
+diff --git a/src/3rdparty/chromium/v8/BUILD.gn b/src/3rdparty/chromium/v8/BUILD.gn
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -31,6 +31,9 @@
+ emit_builtins_as_inline_asm = is_win && is_clang
+ 
+ declare_args() {
++  # Standalone marker smoke test for the experimental Fil-C compiler and runtime.
++  v8_enable_filc_stack_root_probe = false
++
+   # Print to stdout on Android.
+   v8_android_log_stdout = false
+ 
+@@ -7518,6 +7521,28 @@
+   }
+ }
+ 
++if (use_filc && is_linux && current_toolchain == default_toolchain &&
++    v8_enable_filc_stack_root_probe) {
++  v8_executable("v8_filc_stack_root_smoke") {
++    testonly = true
++    include_dirs = [ "." ]
++    sources = [
++      "src/heap/base/stack.cc",
++      "test/filc-stack-root-smoke.cc",
++    ]
++    defines = [ "V8_FILC_STACK_ROOT_PROBE" ]
++    cflags_cc = [
++      "-mllvm",
++      "-filc-probe-root-addresses",
++    ]
++    configs = [ ":internal_config" ]
++    deps = [
++      ":v8_config_headers",
++      ":v8_heap_base_headers",
++    ]
++  }
++}
++
+ if (current_toolchain == v8_generator_toolchain) {
+   v8_executable("bytecode_builtins_list_generator") {
+     visibility = [ ":*" ]  # Only targets in this file can depend on this.
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.cc b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.cc
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+@@ -5,6 +5,10 @@
+ #include "src/heap/base/stack.h"
+ 
+ #include <limits>
++
++#ifdef V8_FILC_STACK_ROOT_PROBE
++#include <stdfil.h>
++#endif
+ 
+ #include "src/base/sanitizer/asan.h"
+ #include "src/base/sanitizer/msan.h"
+@@ -13,12 +17,14 @@
+ 
+ namespace heap::base {
+ 
++#ifndef V8_FILC_STACK_ROOT_PROBE
+ // Function with architecture-specific implementation:
+ // Pushes all callee-saved registers to the stack and invokes the callback,
+ // passing the supplied pointers (stack and argument) and the intended stack
+ // marker.
+ extern "C" void PushAllRegistersAndIterateStack(
+     Stack* stack, void* argument, Stack::IterateStackCallback callback);
++#endif
+ 
+ // static
+ bool Stack::IsOnStack(const void* slot) {
+@@ -42,6 +48,15 @@
+ }
+ 
+ namespace {
++
++#ifdef V8_FILC_STACK_ROOT_PROBE
++void IterateFilCRoots(StackVisitor* visitor, const Stack::Segment& segment) {
++  CHECK_NOT_NULL(segment.top);
++  for (const void* root : segment.filc_roots) {
++    visitor->VisitPointer(root);
++  }
++}
++#else
+ 
+ #ifdef V8_USE_ADDRESS_SANITIZER
+ // No ASAN support as accessing fake frames otherwise results in
+@@ -151,8 +166,37 @@
+     IterateAsanFakeFrameIfNecessary(visitor, segment, address);
+   }
+ }
++#endif  // V8_FILC_STACK_ROOT_PROBE
+ 
+ }  // namespace
++
++#ifdef V8_FILC_STACK_ROOT_PROBE
++void Stack::SetFilCRootRangeForTesting(const void* base, size_t size) {
++  CHECK_NULL(filc_root_base_);
++  CHECK_NE(size, 0u);
++  CHECK(zvalinbounds(const_cast<void*>(base), size));
++  filc_root_base_ = static_cast<const unsigned char*>(base);
++  filc_root_size_ = size;
++}
++
++std::vector<const void*> Stack::CaptureFilCRoots() const {
++  CHECK_NOT_NULL(filc_root_base_);
++  std::vector<size_t> offsets(32);
++  size_t count;
++  for (;;) {
++    count = zstack_root_offsets(filc_root_base_, filc_root_size_, offsets.data(),
++                                offsets.size());
++    if (count <= offsets.size()) break;
++    offsets.resize(count);
++  }
++  std::vector<const void*> roots;
++  roots.reserve(count);
++  for (size_t i = 0; i < count; ++i) {
++    roots.push_back(filc_root_base_ + offsets[i]);
++  }
++  return roots;
++}
++#endif
+ 
+ void Stack::IteratePointersForTesting(StackVisitor* visitor) {
+   SetMarkerAndCallback([this, visitor]() { IteratePointers(visitor); });
+@@ -164,26 +208,40 @@
+ 
+ void Stack::IteratePointersFromAddressUntilMarker(StackVisitor* visitor,
+                                                   const void* address) const {
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  // Arena offsets currently carry no physical stack position.
++  UNREACHABLE();
++#else
+   DCHECK_NOT_NULL(address);
+   DCHECK(current_segment_.Contains(address));
+   Segment segment = {address, current_segment_.top};
+   IteratePointersInSegment(visitor, segment);
++#endif
+ }
+ 
+ void Stack::IteratePointersInSegment(StackVisitor* visitor,
+-                                     Segment segment) const {
++                                     const Segment& segment) const {
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  IterateFilCRoots(visitor, segment);
++#else
+   // Temporarily stop checking MTE tags whilst scanning the stack (whilst V8
+   // may not be tagging its portion of the stack, higher frames from the OS or
+   // libc could be using stack tagging.)
+   SuspendTagCheckingScope s;
+   IteratePointersInStack(visitor, segment);
+   IteratePointersInUnsafeStackIfNecessary(visitor, segment);
++#endif
+   if (scan_simulator_callback_) {
+     scan_simulator_callback_(visitor);
+   }
+ }
+ 
+ void Stack::IterateBackgroundStacks(StackVisitor* visitor) const {
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  for (const auto& [_, segment] : background_stacks_) {
++    IterateFilCRoots(visitor, segment);
++  }
++#else
+   // Temporarily stop checking MTE tags whilst scanning the stack (whilst V8
+   // may not be tagging its portion of the stack, higher frames from the OS or
+   // libc could be using stack tagging.)
+@@ -198,6 +256,7 @@
+     IteratePointersInStack(visitor, segment);
+     IteratePointersInUnsafeStackIfNecessary(visitor, segment);
+   }
++#endif
+ }
+ 
+ #ifdef DEBUG
+@@ -212,8 +271,12 @@
+ 
+ void Stack::TrampolineCallbackHelper(void* argument,
+                                      IterateStackCallback callback) {
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  callback(this, argument, zstack_pointer());
++#else
+   PushAllRegistersAndIterateStack(this, argument, callback);
+   // TODO(chromium:1056170): Add support for SIMD and/or filtering.
++#endif
+ }
+ 
+ }  // namespace heap::base
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.h b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.h
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+@@ -6,6 +6,7 @@
+ #define V8_HEAP_BASE_STACK_H_
+ 
+ #include <map>
++#include <utility>
+ #include <vector>
+ 
+ #include "src/base/macros.h"
+@@ -118,6 +119,11 @@
+   // mutex for background_stacks_.
+   bool HasBackgroundStacks() const { return !background_stacks_.empty(); }
+ 
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  // Configure the arena before publishing this Stack to a worker thread.
++  void SetFilCRootRangeForTesting(const void* base, size_t size);
++#endif
++
+   void SetScanSimulatorCallback(StackVisitorCallback callback) {
+     scan_simulator_callback_ = callback;
+   }
+@@ -145,6 +151,10 @@
+     const void* unsafe_stack_top = nullptr;
+ #endif  // V8_USE_SAFE_STACK
+ 
++#ifdef V8_FILC_STACK_ROOT_PROBE
++    std::vector<const void*> filc_roots;
++#endif
++
+     Segment() = default;
+     Segment(const void* stack_start, const void* stack_top)
+         : start(stack_start), top(stack_top) {
+@@ -175,15 +185,18 @@
+   template <typename Callback>
+   static void SetMarkerAndCallbackImpl(Stack* stack, void* argument,
+                                        const void* stack_end) {
+-    Segment previous_segment = stack->current_segment_;
++    Segment previous_segment = std::move(stack->current_segment_);
+     stack->current_segment_.top = stack_end;
++#ifdef V8_FILC_STACK_ROOT_PROBE
++    stack->current_segment_.filc_roots = stack->CaptureFilCRoots();
++#endif
+ #ifdef V8_USE_SAFE_STACK
+     stack->current_segment_.unsafe_stack_top =
+         __builtin___get_unsafe_stack_ptr();
+ #endif  // V8_USE_SAFE_STACK
+     Callback* callback = static_cast<Callback*>(argument);
+     (*callback)();
+-    stack->current_segment_ = previous_segment;
++    stack->current_segment_ = std::move(previous_segment);
+   }
+ 
+   template <typename Callback>
+@@ -193,12 +206,16 @@
+     auto [thread, callback] =
+         *static_cast<std::pair<ThreadId, Callback*>*>(argument);
+     auto& background_stacks = stack->background_stacks_;
++    Segment segment(v8::base::Stack::GetStackStart(), stack_end);
++#ifdef V8_FILC_STACK_ROOT_PROBE
++    segment.filc_roots = stack->CaptureFilCRoots();
++#endif
+     Segment previous_segment;
+     {
+       v8::base::MutexGuard guard(&stack->lock_);
+       if (auto it = background_stacks.find(thread);
+           it != background_stacks.end()) {
+-        previous_segment = it->second;
++        previous_segment = std::move(it->second);
+         DCHECK_NOT_NULL(previous_segment.top);
+       } else {
+         DCHECK_NULL(previous_segment.top);
+@@ -207,20 +224,27 @@
+       // - asan_fake_start
+       // - unsafe stack start
+       // - unsafe stack top
+-      background_stacks[thread] =
+-          Segment(v8::base::Stack::GetStackStart(), stack_end);
++      background_stacks[thread] = std::move(segment);
+     }
+     (*callback)();
+     {
+       v8::base::MutexGuard guard(&stack->lock_);
+       if (previous_segment.top)
+-        background_stacks[thread] = previous_segment;
++        background_stacks[thread] = std::move(previous_segment);
+       else
+         background_stacks.erase(thread);
+     }
+   }
+ 
+-  void IteratePointersInSegment(StackVisitor* visitor, Segment segment) const;
++  void IteratePointersInSegment(StackVisitor* visitor,
++                                const Segment& segment) const;
++
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  std::vector<const void*> CaptureFilCRoots() const;
++
++  const unsigned char* filc_root_base_ = nullptr;
++  size_t filc_root_size_ = 0;
++#endif
+ 
+   Segment current_segment_;
+ 
+diff --git a/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc b/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include <stdfil.h>
++
++#include <cstdio>
++#include <latch>
++#include <thread>
++
++#include "src/heap/base/stack.h"
++
++namespace {
++
++constexpr size_t kArenaSize = 128;
++constexpr size_t kCurrent = 17;
++constexpr size_t kBackground = 37;
++constexpr size_t kInsideCallback = 53;
++
++using heap::base::Stack;
++using heap::base::StackVisitor;
++
++[[gnu::noinline]] void InitializeArena(unsigned char* arena) {
++  arena[kCurrent] = 7;
++  arena[kBackground] = 7;
++  arena[kInsideCallback] = 7;
++}
++
++[[gnu::noinline]] void KeepRoot(const volatile unsigned char* pointer) {
++  ZASSERT(*pointer == 7);
++}
++
++[[gnu::noinline]] const unsigned char* ReadCallbackRoot(
++    const unsigned char* arena) {
++  static volatile size_t offset = kInsideCallback;
++  return arena + offset;
++}
++
++class Visitor final : public StackVisitor {
++ public:
++  explicit Visitor(const unsigned char* arena) : arena_(arena) {}
++
++  void VisitPointer(const void* pointer) override {
++    ZASSERT(zhasvalidcap(const_cast<void*>(pointer)));
++    const auto* address = static_cast<const unsigned char*>(pointer);
++    ZASSERT(address >= arena_ && address < arena_ + kArenaSize);
++    const auto offset = static_cast<size_t>(address - arena_);
++    if (offset == kCurrent) mask |= 1;
++    if (offset == kBackground) mask |= 2;
++    if (offset == kInsideCallback) mask |= 4;
++  }
++
++  unsigned mask = 0;
++
++ private:
++  const unsigned char* arena_;
++};
++
++[[gnu::noinline]] void ReadBackgroundRoots(Stack& stack,
++                                           unsigned char* arena) {
++  Visitor visitor(arena);
++  stack.IterateBackgroundStacks(&visitor);
++  ZASSERT(visitor.mask == 2);
++}
++
++[[gnu::noinline]] bool ReadCurrentRoots(Stack& stack, unsigned char* arena) {
++  const auto* root = arena + kCurrent;
++  bool exact_roots = false;
++  stack.SetMarkerAndCallback([&] {
++    ZASSERT(stack.IsMarkerSet());
++    const auto* callback_root = ReadCallbackRoot(arena);
++    stack.SetMarkerIfNeededAndCallback([&] {
++      Visitor visitor(arena);
++      stack.IteratePointersUntilMarker(&visitor);
++      if (visitor.mask != 1) {
++        std::fprintf(stderr, "current stack root mask %u, expected 1\n",
++                     visitor.mask);
++      }
++      exact_roots = visitor.mask == 1;
++    });
++    if (exact_roots) {
++      stack.SetMarkerAndCallback([&] {
++        Visitor inner(arena);
++        stack.IteratePointersUntilMarker(&inner);
++        if (inner.mask != 5) {
++          std::fprintf(stderr, "nested stack root mask %u, expected 5\n",
++                       inner.mask);
++        }
++        ZASSERT(inner.mask == 5);
++      });
++      Visitor restored(arena);
++      stack.IteratePointersUntilMarker(&restored);
++      ZASSERT(restored.mask == 1);
++    }
++    KeepRoot(callback_root);
++  });
++  KeepRoot(root);
++  ZASSERT(!stack.IsMarkerSet());
++  return exact_roots;
++}
++
++[[gnu::noinline]] void HoldBackgroundRoot(Stack& stack, unsigned char* arena,
++                                          std::latch& ready,
++                                          std::latch& release) {
++  const auto* root = arena + kBackground;
++  stack.SetMarkerForBackgroundThreadAndCallback(1, [&] {
++    ready.count_down();
++    release.wait();
++  });
++  KeepRoot(root);
++}
++
++}  // namespace
++
++int main() {
++  auto* arena = static_cast<unsigned char*>(zgc_alloc(kArenaSize));
++  InitializeArena(arena);
++  Stack stack;
++  stack.SetStackStart();
++  stack.SetFilCRootRangeForTesting(arena, kArenaSize);
++  if (!ReadCurrentRoots(stack, arena)) return 1;
++
++  std::latch ready(1);
++  std::latch release(1);
++  std::thread worker(HoldBackgroundRoot, std::ref(stack), arena,
++                     std::ref(ready), std::ref(release));
++  ready.wait();
++  ZASSERT(stack.IsMarkerSetForBackgroundThread(1));
++  ReadBackgroundRoots(stack, arena);
++  ZASSERT(ReadCurrentRoots(stack, arena));
++  release.count_down();
++  worker.join();
++  ZASSERT(!stack.IsMarkerSetForBackgroundThread(1));
++  Visitor after(arena);
++  stack.IterateBackgroundStacks(&after);
++  ZASSERT(after.mask == 0);
++
++  std::puts("V8 Fil-C stack markers captured current and background roots");
++}
