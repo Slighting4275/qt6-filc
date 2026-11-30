@@ -165,6 +165,12 @@ build/qt-filc build-addon qtopcua --tools
 build/qt-filc test-opcua-loopback
 ```
 
+The Qt 3D render test uses Xvfb and Mesa softpipe to capture a scene through both the OpenGL and RHI renderers.
+
+```bash
+build/qt-filc test-qt3d-render
+```
+
 Qt gRPC's generators use the Abseil 20260107.1 port from the Fil-C source checkout and patched Protobuf 36.1. Set `FILC_SOURCE_DIR` if the checkout is outside `~/src/fil-c`. Build the dependencies and install Qt Declarative in the shared Qt stage before building Qt gRPC.
 
 ```bash

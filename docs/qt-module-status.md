@@ -6,7 +6,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 
 | Upstream repository | Verified behavior |
 | --- | --- |
-| `qt3d` | Entity and transform operations, cuboid geometry generation, and vertex buffer updates |
+| `qt3d` | Entity and transform operations, vertex buffer updates, and cuboid and background pixel readback through both the OpenGL and RHI renderers on Mesa softpipe |
 | `qt5compat` | Encoding and decoding with a legacy text codec |
 | `qtbase` | Widgets on X11 and Wayland, SQLite, D-Bus, TLS, and CUPS printing in the applicable profiles |
 | `qtcanvaspainter` | SVG path parsing and coordinate transformations through the Canvas Painter library |
@@ -16,7 +16,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtdatavis3d` | Scatter data insertion, removal, and position readback |
 | `qtdeclarative` | QML interpretation and ahead-of-time compilation, JavaScript, bindings, and Qt Quick rendering and animation |
 | `qtgraphs` | Updating 2D line data and inserting and removing 3D scatter data |
-| `qtgrpc` | Fil-C C++ and Qt code generation, generated Qt message serialization, HTTP/2 channel attachment from a generated client, QML HTTP/2 channel creation, Qt Core and Gui type registration, and serialization of a well-known `Any` message and a gRPC status |
+| `qtgrpc` | Fil-C C++ and Qt code generation, unary loopback RPCs from a generated client over cleartext HTTP/2 and TLS, certificate verification, QML HTTP/2 channel creation, Qt Core and Gui type registration, and serialization of a well-known `Any` message and a gRPC status |
 | `qthttpserver` | HTTP request routing and response body readback on loopback |
 | `qtimageformats` | TGA image decoding through the installed image plugin |
 | `qtlanguageserver` | A framed JSON-RPC notification delivered in two stream fragments |
@@ -31,7 +31,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtpositioning` | Coordinate construction, distance, and geodesic projection |
 | `qtquick3d` | QML model and camera creation, scene position calculation, cube and background pixel readback through Mesa softpipe, and view teardown |
 | `qtquick3dphysics` | A QML rigid body moved under simulated gravity |
-| `qtquickeffectmaker` | The Fil-C executable opened its editor window under Xvfb with the installed `QtCore` QML module |
+| `qtquickeffectmaker` | Editor startup under Xvfb, shader editing through the Fil-C effect manager, project save and reopen, and export of QML, GLSL, valid QSB packages, and a resource manifest |
 | `qtquicktimeline` | QML component registration, creation, and frame property updates |
 | `qtremoteobjects` | Dynamic replica initialization over a Unix socket and execution of the Fil-C `repc` generator |
 | `qtscxml` | Loading a state machine, submitting an event, and reaching the final state |
@@ -53,12 +53,15 @@ Fil-C Protobuf 36.1 round-tripped an arena-backed message, preserved inline and 
 
 ## Remaining module work
 
-- Qt 3D rendering, hardware-backed Quick 3D rendering, and broader Qt Virtual Keyboard input coverage still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
+- Hardware-backed Qt 3D and Quick 3D rendering and broader Qt Virtual Keyboard input coverage still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
 - Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
 - Qt Speech's Speech Dispatcher backend still needs runtime verification.
-- Qt Quick Effect Maker needs verification of interactive editing and export. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
+- Qt Quick Effect Maker's editor interactions still need UI-level testing. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
 - Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
 - Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. The Fil-C target compiled Chromium's PartitionAlloc library using its configuration for toolchains without native stack scanning. V8's base library also compiled. The V8 heap build stops at its native register and stack walker. V8 and Blink still need a way to visit live garbage-collector references under the Fil-C ABI before linking and runtime tests. [PartitionAlloc toolchain patch](../patches/qtwebengine/0005-select-partition-alloc-stack-support-by-toolchain.patch)
+- Chromium's BoringSSL built with its portable implementations for the Fil-C toolchain. The resulting library matched the AES-128-GCM and SHA-256 known answers. The pinned Qt build leaves the full Chromium BoringSSL test suite disabled. [BoringSSL toolchain patch](../patches/qtwebengine/0006-select-portable-boringssl-for-filc.patch) · [BoringSSL AES-GCM test vectors](https://boringssl.googlesource.com/boringssl/+/e8c862cf1421/crypto/cipher/test/aes_128_gcm_tests.txt)
+- Chromium's `base` build progressed past BoringSSL and stopped at the ELF sections used by `base::ProtectedMemory`. Fil-C rejected the assembly section directives. A separate compiler check showed that a section attribute by itself also omitted the custom section from the Fil-C executable. The port needs a compatible implementation that preserves read-only storage outside explicit write scopes.
+- A standalone Fil-C check retained a typed function pointer across read-only and read-write transitions in an anonymous mapping. Fil-C rejected `mprotect` on page-aligned static storage because the storage lacked a mapping capability. Chromium's protected data includes Blink policy state, and a replacement must preserve static initialization, writer synchronization, and read-only storage outside write scopes.
 - Qt WebEngine needs NSS in addition to NSPR. NSPR 4.41 passes its upstream atomic operations test and a Fil-C regression for arena allocation, growth, and release. NSS 3.134 matches SHA-256 and AES-GCM known answers, reports TLS 1.3 support, and creates and reopens a SQLite certificate database. The AES-GCM test passed with hardware acceleration enabled and disabled. The full upstream NSS cryptographic suite is pending. [NSS patches](../patches/nss) · [Qt WebEngine platform notes](https://doc.qt.io/qt-6/qtwebengine-platform-notes.html)
 - `qtactiveqt` targets Windows. `qtqa` and `qtrepotools` provide upstream QA and repository tools. [Qt module catalog](https://doc.qt.io/qt-6/qtmodules.html)
 
@@ -70,6 +73,12 @@ Qt Declarative uses `build/qtdeclarative-graphics-build`. The Protobuf compiler 
 
 The Qt gRPC and Protobuf smoke results are in `build/qt-addons/logs/resume-test-grpc-codegen.log`.
 
-The V8 heap compile failure is recorded in `build/qt-addons/logs/resume-webengine-v8-heap-base-build.log`. The failing target is `v8_heap_base` in the WebEngine Core GN tree.
+The generated Qt gRPC client completed calls against an independent loopback peer over cleartext and TLS. The custom TLS configuration advertised `h2` and trusted the temporary peer certificate explicitly. The default trust configuration rejected that certificate. Results are in `build/port-tests/grpc-loopback`. [Qt GRPC client guide](https://doc.qt.io/qt-6.12/qtgrpc-clientguide-example.html)
+
+The Quick Effect Maker edit, save, reopen, and export check is recorded in `build/port-tests/qqem-export/edit-export.log`.
+
+The V8 heap compile failure is recorded in `build/qt-addons/logs/resume-webengine-v8-heap-base-build.log`. The failing target is `v8_heap_base` in the WebEngine Core GN tree. Oilpan needs live heap references from the current stack and registered background stacks. The public Fil-C stack API reports frame metadata and address bounds. [Oilpan library](https://v8.dev/blog/oilpan-library) · [Fil-C stack API](https://fil-c.org/stdfil)
+
+The Chromium base build and BoringSSL smoke results are in `build/qt-addons/logs/continue-webengine-portable-boringssl-build.log` and `build/port-tests/boringssl/portable.log`.
 
 The `build-nss` and `test-nss` commands use the NSS 3.134 source and install under `build/qt-addons/webengine-tool-sources`. The headers and libraries from `build-nspr` are in `build/qt-addons/webengine-deps`.

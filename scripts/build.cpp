@@ -450,6 +450,7 @@ struct Build
     void testGlx(bool qt) const;
     void testVulkan() const;
     void testAddon(const std::string &module) const;
+    void testQt3DRender() const;
     void testGrpcCodegen() const;
     void testOpcUaLoopback() const;
 };
@@ -859,6 +860,21 @@ void Build::testAddon(const std::string &module) const
         execute(command);
     }
     std::cout << module << " smoke test passed\n";
+}
+
+void Build::testQt3DRender() const
+{
+    const auto executable = compileExample(build / "port-tests/addons/3d-render",
+                                           {root / "tests/addons/3d-render.cpp"}, {stage},
+                                           {"Qt3DExtras", "Qt3DRender", "Qt3DCore", "QtGui", "QtCore"});
+    for (const std::string renderer : {"opengl", "rhi"}) {
+        execute({"xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb", "QT_XCB_GL_INTEGRATION=xcb_egl",
+                 "QT_PLUGIN_PATH=" + (stage / "plugins").string(),
+                 "LD_LIBRARY_PATH=" + runtimePath({stage, desktop, prefix, deps, fil}),
+                 "QT3D_RENDERER=" + renderer, "QSG_RHI_BACKEND=opengl", "LIBGL_ALWAYS_SOFTWARE=1",
+                 "GALLIUM_DRIVER=softpipe", executable});
+        std::cout << "Qt 3D " << renderer << " render test passed\n";
+    }
 }
 
 void Build::testGrpcCodegen() const
@@ -1493,7 +1509,7 @@ int main(int argc, char *argv[])
                          "          cmake <configure arguments>, build-smoke, test-core,\n"
                          "          test-declarative [--quick] [--aot], test-glx [--qt], test-vulkan,\n"
                          "          build-addon <module> [--tools] [configure options], prepare-webengine,\n"
-                         "          test-addon <module>, test-opcua-loopback, test-grpc-codegen,\n"
+                         "          test-addon <module>, test-qt3d-render, test-opcua-loopback, test-grpc-codegen,\n"
                          "          build-media-deps, build-flite, build-grpc-deps, build-nspr, build-nss, test-nss\n";
             return 0;
         }
@@ -1554,6 +1570,8 @@ int main(int argc, char *argv[])
             project.testVulkan();
         else if (command == "test-opcua-loopback")
             project.testOpcUaLoopback();
+        else if (command == "test-qt3d-render")
+            project.testQt3DRender();
         else if (command == "test-grpc-codegen")
             project.testGrpcCodegen();
         else if (command == "make-patch")
