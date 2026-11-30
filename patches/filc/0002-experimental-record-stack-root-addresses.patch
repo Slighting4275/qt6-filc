@@ -1,0 +1,99 @@
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -52,6 +52,11 @@
+   cl::Hidden, cl::init(false));
+ static cl::opt<bool> logAllocations(
+   "filc-log-allocations", cl::desc("Make FilC emit code to log every allocation"),
++  cl::Hidden, cl::init(false));
++// Standalone root-enumeration experiment. The existing runtime still reads
++// only the lower slots. A probe must already know which frames have addresses.
++static cl::opt<bool> recordRootAddresses(
++  "filc-probe-root-addresses", cl::desc("Record a second frame lane for root addresses"),
+   cl::Hidden, cl::init(false));
+ static cl::opt<bool> optimizeChecks(
+   "filc-optimize-checks", cl::desc("Pick an optimal schedule for checks"),
+@@ -2400,6 +2405,8 @@
+       FrameEntry FE = FrameIndexMap[ValuePtr(MAD.OrigAI, MAD.LocalOffset / WordSize)];
+       assert(FE.FEK == FrameEntryKind::LowerFromStackAux);
+       recordLowerAtIndex(flightPtrLower(V, InsertBefore), FE.Index, InsertBefore);
++      if (recordRootAddresses)
++        recordRootAddress(flightPtrPtr(V, InsertBefore), FE.Index, InsertBefore);
+     }
+   }
+ 
+@@ -3258,7 +3265,7 @@
+   }
+ 
+   Value* recordedLowerPtrAtIndex(size_t FrameIndex, Instruction* InsertBefore) {
+-    assert(FrameIndex < FrameSize);
++    assert(FrameIndex < FrameSize * (recordRootAddresses ? 2 : 1));
+     Instruction* LowersPtr = GetElementPtrInst::Create(
+       FrameTy, Frame, { ConstantInt::get(Int32Ty, 0), ConstantInt::get(Int32Ty, 2) },
+       "filc_frame_lowers", InsertBefore);
+@@ -3277,6 +3284,13 @@
+       ->setDebugLoc(InsertBefore->getDebugLoc());
+   }
+ 
++  void recordRootAddress(Value* Ptr, size_t FrameIndex, Instruction* InsertBefore) {
++    assert(FrameIndex < FrameSize);
++    if (recordRootAddresses)
++      (new StoreInst(Ptr, recordedLowerPtrAtIndex(FrameSize + FrameIndex, InsertBefore),
++                     InsertBefore))->setDebugLoc(InsertBefore->getDebugLoc());
++  }
++
+   void recordLowersRecurse(
+     Value* ValueKey, Type* T, Value* V, size_t& PtrIndex, Instruction* InsertBefore) {
+     assert(!isa<FunctionType>(T));
+@@ -3293,6 +3307,8 @@
+       case FrameEntryKind::Lower:
+         assert(FE.Index >= NumSpecialFrameObjects);
+         recordLowerAtIndex(flightPtrLower(V, InsertBefore), FE.Index, InsertBefore);
++        if (recordRootAddresses)
++          recordRootAddress(flightPtrPtr(V, InsertBefore), FE.Index, InsertBefore);
+         break;
+       default:
+         llvm_unreachable("Invalid FrameEntryKind");
+@@ -7875,6 +7891,8 @@
+       (new StoreInst(ConstantInt::get(IntPtrTy, LAD.Size / WordSize), LAD.AuxAlloca, Before))
+         ->setDebugLoc(Before->getDebugLoc());
+       recordLowerAtIndex(LAD.AuxAlloca, FE.Index, Before);
++      // The auxiliary slots contain the lowers. Their payload holds the addresses.
++      recordRootAddress(LAD.Payload, FE.Index, Before);
+     }
+     CallInst::Create(
+       RealMemset,
+@@ -7930,8 +7948,10 @@
+           if (verbose)
+             errs() << "Using frame index " << FE.Index << "\n";
+         }
+-        if (LAD.Explicit && II->getIntrinsicID() == Intrinsic::lifetime_end)
++        if (LAD.Explicit && II->getIntrinsicID() == Intrinsic::lifetime_end) {
+           recordLowerAtIndex(RawNull, FE.Index, II);
++          recordRootAddress(RawNull, FE.Index, II);
++        }
+         CallInst::Create(
+           II->getFunctionType(), II->getCalledOperand(),
+           { ConstantInt::get(IntPtrTy, LAD.Size), LAD.Payload },
+@@ -17245,7 +17265,8 @@
+         ReturnInst* ResumeReturn = ReturnInst::Create(C, ReturnValue, ResumeB);
+ 
+         StructType* MyFrameTy = StructType::get(
+-          C, { RawPtrTy, RawPtrTy, ArrayType::get(RawPtrTy, FrameSize) });
++          C, { RawPtrTy, RawPtrTy,
++               ArrayType::get(RawPtrTy, FrameSize * (recordRootAddresses ? 2 : 1)) });
+         Frame = new AllocaInst(MyFrameTy, 0, "filc_my_frame", AllocaInsertionPoint);
+         stackOverflowCheck(InsertionPoint);
+         Value* ThreadTopFramePtr = threadTopFramePtr(MyThread, InsertionPoint);
+@@ -17262,8 +17283,10 @@
+             FrameTy, Frame, { ConstantInt::get(Int32Ty, 0), ConstantInt::get(Int32Ty, 1) },
+             "filc_frame_parent_ptr", InsertionPoint),
+           InsertionPoint);
+-        for (size_t FrameIndex = FrameSize; FrameIndex--;)
++        for (size_t FrameIndex = FrameSize; FrameIndex--;) {
+           recordLowerAtIndex(RawNull, FrameIndex, InsertionPoint);
++          recordRootAddress(RawNull, FrameIndex, InsertionPoint);
++        }
+ 
+         for (AllocaInst* AI : LocalAllocas) {
+           if (!AlwaysLive.count(AI))

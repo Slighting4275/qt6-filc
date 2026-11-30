@@ -112,6 +112,12 @@ To inspect the frame root slots, run `/opt/fil/bin/filcc -O2 -S -emit-llvm tests
 
 A replacement needs to preserve object-level roots across the current thread's collection marker and the registered background-thread markers. The end-to-end regression should collect while separate objects in one arena are reachable only through those stacks, then verify that both survive and can be collected after their roots are cleared.
 
+An opt-in Fil-C compiler experiment records pointer addresses alongside the existing frame roots. The baseline saw neither interior pointer in one arena. With the extra slots enabled, the probe saw both, ignored an integer with an address in the same arena, and confirmed that the roots disappeared from the scan after the owning frame returned. The worker captured its roots on its own thread and published the result before blocking. [Compiler experiment](../patches/filc/0002-experimental-record-stack-root-addresses.patch)
+
+For an indexed stack array, the probe also needed the payload address that pairs with Fil-C's separate stack pointer metadata. Removing that one compiler store reproduced the missing roots at both optimization levels. The complete fixture passed 20 runs each at `-O0` and `-O2`. It uses a native test observer limited to the fixture frames. A runtime interface for V8 still needs to identify instrumented frames, define how to handle copied and unwound slots, and cover roots in locals that Fil-C promotes to the heap. V8's integer-encoded tagged and compressed references also need a root strategy. [Snapshot regression](../tests/filc/stack-root-snapshot)
+
+Run `FILC_PROBE_CC=/path/to/patched/filcc tests/filc/stack-root-snapshot/run.sh` with a compiler built from the experimental patch. The native observer defaults to the isolated v0.687 headers in `build/port-tests/filc-large-reservation`. Set `FILC_RUNTIME_PROBE_BUILD` for a different header staging directory with the same layout. The compiler build and test logs are in `build/port-tests/v8-filc-precise-stack-roots`.
+
 The V8 BigInt runtime results are in `build/port-tests/v8-bigint/runtime-patched.log`.
 
 From the WebEngine Core GN output directory, run `ninja v8_filc_page_allocator_smoke` and `./v8_filc_page_allocator_smoke`. The allocator and Oilpan probe logs are in `build/port-tests/v8-page-allocator` and `build/port-tests/v8-bounded-page-allocator`.
