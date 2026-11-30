@@ -67,6 +67,10 @@ Oilpan's object-start bitmap derives header pointers from its page reservation. 
 
 V8's POSIX address subspaces derive Fil-C page pointers from their original mapping after checking the entire requested range. Before the fix, allocating a writable page in a nested subspace triggered a Fil-C capability error in `mprotect`. The linked regression covers permission changes, discard, decommit and reuse, and shared mappings while checking that the adjacent guard page stays inaccessible. It passed 20 runs each with the test and reservation code built at `-O3` and `-O0`. Full V8 sandbox startup still needs runtime verification. [V8 address subspace patch](../patches/qtwebengine/0015-preserve-v8-address-subspace-capabilities-on-filc.patch)
 
+V8's page allocator adapter returns a pointer carrying the original mapping capability for a fully reserved subspace on Fil-C. The regression reproduced capability loss in the old adapter. It passed 20 runs each at `-O3` and `-O0` with usable pointers, inaccessible guard pages, and zeroed pages on reuse after shrink and free. The partially reserved sandbox's address space still needs a capability-aware allocation path. [V8 page allocator adapter patch](../patches/qtwebengine/0016-preserve-v8-page-allocator-adapter-capabilities-on-filc.patch)
+
+A linked probe reserved V8's configured 1 TiB sandbox span and both 64 GiB guards and read and wrote pages at each end of the usable range. Releasing the entire reservation triggered an assertion inside Fil-C 0.687's `munmap` implementation. A native Linux probe reproduced `ENOMEM` for the fixed read/write remap that Fil-C uses during teardown. The same Linux remap succeeded with `MAP_NORESERVE`. A Fil-C runtime fix for large reservations still needs verification.
+
 ## Remaining module work
 
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
@@ -111,6 +115,8 @@ The conservative heap visitor results are in `build/port-tests/oilpan-conservati
 The object-start bitmap and linked heap lookup results are in `build/port-tests/oilpan-object-lookup`.
 
 The V8 address subspace regression and baseline failure are recorded in `build/port-tests/v8-address-subspace`.
+
+The V8 page allocator adapter regression, sandbox-sized reservation probe, and Linux remap results are in `build/port-tests/v8-page-allocator-adapter`.
 
 The Chromium `base` build and protected-memory runtime check are recorded in `build/qt-addons/logs/webengine-protected-memory-base-final.log` and `build/qt-addons/logs/webengine-protected-memory-runtime.log`. The BoringSSL smoke results are in `build/port-tests/boringssl/portable.log`.
 

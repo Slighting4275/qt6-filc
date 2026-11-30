@@ -1,0 +1,165 @@
+diff --git a/src/3rdparty/chromium/v8/include/v8-platform.h b/src/3rdparty/chromium/v8/include/v8-platform.h
+--- a/src/3rdparty/chromium/v8/include/v8-platform.h
++++ b/src/3rdparty/chromium/v8/include/v8-platform.h
+@@ -18,6 +18,12 @@
+ #include "v8config.h"            // NOLINT(build/include_directory)
+
+ namespace v8 {
++
++#if defined(__FILC__)
++namespace base {
++class VirtualAddressSpacePageAllocator;
++}  // namespace base
++#endif
+
+ class Isolate;
+
+@@ -1099,6 +1105,19 @@
+                                                    size_t size) = 0;
+
+  private:
++#if defined(__FILC__)
++  friend class base::VirtualAddressSpacePageAllocator;
++
++  // A PageAllocator must return a pointer carrying the mapping capability.
++  // Address spaces that cannot supply that pointer fail the allocation.
++  virtual void* AllocatePagesForPageAllocator(Address,
++                                              size_t,
++                                              size_t,
++                                              PagePermissions) {
++    return nullptr;
++  }
++#endif
++
+   const size_t page_size_;
+   const size_t allocation_granularity_;
+   const Address base_;
+diff --git a/src/3rdparty/chromium/v8/src/base/platform/platform.h b/src/3rdparty/chromium/v8/src/base/platform/platform.h
+--- a/src/3rdparty/chromium/v8/src/base/platform/platform.h
++++ b/src/3rdparty/chromium/v8/src/base/platform/platform.h
+@@ -511,6 +511,9 @@
+
+  private:
+   friend class OS;
++#if defined(__FILC__)
++  friend class VirtualAddressSubspace;
++#endif
+
+ #if V8_OS_POSIX && !V8_OS_CYGWIN && !V8_OS_FUCHSIA
+   void* PointerForRange(void* address, size_t size) const;
+diff --git a/src/3rdparty/chromium/v8/src/base/virtual-address-space-page-allocator.cc b/src/3rdparty/chromium/v8/src/base/virtual-address-space-page-allocator.cc
+--- a/src/3rdparty/chromium/v8/src/base/virtual-address-space-page-allocator.cc
++++ b/src/3rdparty/chromium/v8/src/base/virtual-address-space-page-allocator.cc
+@@ -14,9 +14,15 @@
+ void* VirtualAddressSpacePageAllocator::AllocatePages(
+     void* hint, size_t size, size_t alignment,
+     PageAllocator::Permission access) {
++#if defined(__FILC__)
++  return vas_->AllocatePagesForPageAllocator(
++      reinterpret_cast<Address>(hint), size, alignment,
++      static_cast<PagePermissions>(access));
++#else
+   return reinterpret_cast<void*>(
+       vas_->AllocatePages(reinterpret_cast<Address>(hint), size, alignment,
+                           static_cast<PagePermissions>(access)));
++#endif
+ }
+
+ bool VirtualAddressSpacePageAllocator::FreePages(void* ptr, size_t size) {
+diff --git a/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc b/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc
+--- a/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc
++++ b/src/3rdparty/chromium/v8/src/base/virtual-address-space.cc
+@@ -279,6 +279,15 @@
+   return address;
+ }
+
++#if defined(__FILC__)
++void* VirtualAddressSubspace::AllocatePagesForPageAllocator(
++    Address hint, size_t size, size_t alignment, PagePermissions permissions) {
++  Address address = AllocatePages(hint, size, alignment, permissions);
++  if (address == kNullAddress) return nullptr;
++  return reservation_.PointerForRange(reinterpret_cast<void*>(address), size);
++}
++#endif
++
+ void VirtualAddressSubspace::FreePages(Address address, size_t size) {
+   DCHECK(IsAligned(address, allocation_granularity()));
+   DCHECK(IsAligned(size, allocation_granularity()));
+diff --git a/src/3rdparty/chromium/v8/src/base/virtual-address-space.h b/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
+--- a/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
++++ b/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
+@@ -149,6 +149,13 @@
+   // allocating sub spaces.
+   friend class v8::base::VirtualAddressSpace;
+
++#if defined(__FILC__)
++  void* AllocatePagesForPageAllocator(Address hint,
++                                      size_t size,
++                                      size_t alignment,
++                                      PagePermissions permissions) override;
++#endif
++
+   void FreeSubspace(VirtualAddressSubspace* subspace) override;
+
+   VirtualAddressSubspace(AddressSpaceReservation reservation,
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -16,6 +16,7 @@
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
++#include "src/base/virtual-address-space-page-allocator.h"
+ #include "src/base/virtual-address-space.h"
+ #include "src/heap/cppgc/object-start-bitmap.h"
+ #include "src/heap/cppgc/visitor.h"
+@@ -247,6 +248,41 @@
+   CheckPagePermissions(location, "---");
+ }
+
++void TestAddressSpacePageAllocator() {
++  v8::base::VirtualAddressSpace root;
++  const size_t page = root.allocation_granularity();
++  auto space =
++      root.AllocateSubspace(0, 4 * page, page, v8::PagePermissions::kReadWrite);
++  ZASSERT(space);
++  ZASSERT(space->AllocateGuardRegion(space->base(), page));
++  ZASSERT(space->AllocateGuardRegion(space->base() + 3 * page, page));
++  v8::base::VirtualAddressSpacePageAllocator allocator(space.get());
++  auto* const hint = reinterpret_cast<void*>(space->base() + page);
++  auto* const pages = static_cast<unsigned char*>(allocator.AllocatePages(
++      hint, 2 * page, page, v8::PageAllocator::kReadWrite));
++  ZASSERT(pages == hint);
++  ZASSERT(zhasvalidcap(pages));
++  pages[0] = 0x11;
++  pages[2 * page - 1] = 0x22;
++  ZASSERT(pages[0] == 0x11 && pages[2 * page - 1] == 0x22);
++
++  ZASSERT(!allocator.AllocatePages(nullptr, page, page,
++                                   v8::PageAllocator::kReadWrite));
++  ZASSERT(allocator.ReleasePages(pages, 2 * page, page));
++  CheckPagePermissions(pages + page, "---");
++  ZASSERT(pages[0] == 0x11);
++  ZASSERT(allocator.FreePages(pages, page));
++
++  auto* const reused = static_cast<unsigned char*>(allocator.AllocatePages(
++      hint, 2 * page, page, v8::PageAllocator::kReadWrite));
++  ZASSERT(reused == hint && zhasvalidcap(reused));
++  ZASSERT(reused[0] == 0 && reused[2 * page - 1] == 0);
++  ZASSERT(allocator.FreePages(reused, 2 * page));
++  CheckPagePermissions(reinterpret_cast<void*>(space->base()), "---");
++  CheckPagePermissions(reinterpret_cast<void*>(space->base() + 3 * page),
++                       "---");
++}
++
+ void TestAllocation(v8::base::PageAllocator& allocator, size_t alignment,
+                     bool shrink, void* hint,
+                     v8::PageAllocator::Permission permission) {
+@@ -349,6 +385,7 @@
+                  v8::PageAllocator::kNoAccess);
+   TestBoundedAllocation(allocator);
+   TestAddressSubspace();
++  TestAddressSpacePageAllocator();
+   TestTaggedMembers();
+   TestConservativePointerSlots();
+   TestObjectStartBitmap(allocator);
