@@ -145,6 +145,54 @@ QTBASE_BUILD_DIR="$PWD/build/qt-desktop-build" \
 
 Add `--quick` to render and animate the C++ Qt Quick scene. Add `--aot` to run the upstream `funcWithParams.qml` test fixture and verify that `qmlcachegen` emits C++ for its binding and typed function. Set `QTDECLARATIVE_SOURCE_DIR` to the Qt Declarative 6.12.1 source tree if it was extracted outside the default build directory. The test driver uses the installed shared Qt stage by default.
 
+## Qt add-ons
+
+Install shared QtBase and any prerequisite modules into the same `QT_FILC_DESKTOP_INSTALL_PREFIX`. The driver checks the source archive against `SHA256SUMS`, builds the add-on with Fil-C, and installs it into that prefix.
+
+```bash
+build/qt-filc build-addon qtsvg
+build/qt-filc test-addon qtsvg
+build/qt-filc build-addon qtwebsockets
+build/qt-filc test-addon qtwebsockets
+```
+
+`build-addon` accepts Qt's CMake configuration options. Pass `--tools` for modules that need to build their own generator, such as Qt Remote Objects.
+
+```bash
+build/qt-filc build-addon qtremoteobjects --tools
+build/qt-filc test-addon qtremoteobjects
+build/qt-filc build-addon qtopcua --tools
+build/qt-filc test-opcua-loopback
+```
+
+`build-media-deps` stages FFmpeg and the PulseAudio client libraries from a compatible Fil-C source checkout. Set `FILC_SOURCE_DIR` if that checkout is outside `~/src/fil-c`. Build the desktop dependencies before running it. Qt Multimedia's add-on build detects the resulting libraries under `QT_FILC_MEDIA_DEPS_PREFIX`, which defaults to `build/qt-media-deps/stage`.
+
+```bash
+build/qt-filc build-media-deps
+build/qt-filc build-addon qtmultimedia
+build/qt-filc test-addon qtmultimedia
+```
+
+Build Flite before Qt Speech to enable local speech synthesis. The smoke test exercises the mock engine and checks for non-silent PCM when the Flite plugin is installed.
+
+```bash
+build/qt-filc build-flite
+build/qt-filc build-addon qtspeech
+build/qt-filc test-addon qtspeech
+```
+
+The Qt WebEngine dependency build uses NSPR 4.41 and NSS 3.134. Put GYP on `PATH` or set `GYP` to its executable before building NSS. The NSPR build runs its atomic and arena tests. The NSS build checks SHA-256, AES-GCM, and TLS 1.3 version discovery, then creates and reopens a temporary SQLite certificate database.
+
+```bash
+build/qt-filc build-nspr
+build/qt-filc build-nss
+build/qt-filc test-nss
+```
+
+`build/qt-filc prepare-webengine` verifies and extracts the pinned Qt WebEngine and Chromium archives and applies the Qt PDF patches under `build/qtwebengine-source`. The experimental PDF configuration uses `FEATURE_qtwebengine_build=OFF`, `QT_FILC_PDF=ON`, and `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR=ON`. After installing Qt PDF in the shared Qt stage, run `build/qt-filc test-addon qtpdf` to check JPEG decoding and page rendering.
+
+The [module status](docs/qt-module-status.md) records the behavior exercised by each runtime check and the remaining dependencies.
+
 ## Vulkan loader
 
 The Khronos Vulkan Loader builds with Fil-C using its C implementations for the loader entry points. The loader regression checks API version and extension enumeration in an isolated, driverless environment. An experimental Mesa 24.3.4 ANV build submitted a Vulkan buffer fill and read it back on Intel Lunar Lake (8086:64a0). Qt's `QVulkanInstance` enumerated the same GPU through the Fil-C loader.

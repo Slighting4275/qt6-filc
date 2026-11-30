@@ -1,0 +1,70 @@
+# Qt 6.12.1 module status on Fil-C
+
+This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The driver pins the 41 archives published in the release index and the matching Git tags for CoAP, MQTT, and OPC UA. [Release archives](https://download.qt.io/official_releases/qt/6.12/6.12.1/submodules/) · [Qt supermodule inventory](https://raw.githubusercontent.com/qt/qt5/v6.12.1/.gitmodules)
+
+## Runtime checks
+
+| Upstream repository | Verified behavior |
+| --- | --- |
+| `qt3d` | Entity and transform operations, cuboid geometry generation, and vertex buffer updates |
+| `qt5compat` | Encoding and decoding with a legacy text codec |
+| `qtbase` | Widgets on X11 and Wayland, SQLite, D-Bus, TLS, and CUPS printing in the applicable profiles |
+| `qtcanvaspainter` | SVG path parsing and coordinate transformations through the Canvas Painter library |
+| `qtcharts` | Rendering a line series into an image through Qt Widgets and reading back its pixels |
+| `qtcoap` | Confirmable CoAP GET and payload readback over UDP loopback |
+| `qtconnectivity` | Bluetooth address and NFC record operations |
+| `qtdatavis3d` | Scatter data insertion, removal, and position readback |
+| `qtdeclarative` | QML interpretation and ahead-of-time compilation, JavaScript, bindings, and Qt Quick rendering and animation |
+| `qtgraphs` | Updating 2D line data and inserting and removing 3D scatter data |
+| `qtgrpc` | Attaching a C++ client to an HTTP/2 channel, round-tripping a gRPC status through a data stream, and creating an HTTP/2 channel with the QML modules installed |
+| `qthttpserver` | HTTP request routing and response body readback on loopback |
+| `qtimageformats` | TGA image decoding through the installed image plugin |
+| `qtlanguageserver` | A framed JSON-RPC notification delivered in two stream fragments |
+| `qtlocation` | Discovery of the offline mapping plugin and setting a QML Map's center coordinate |
+| `qtlottie` | Loading a local Lottie animation through QML and reading back its frame rate and final frame |
+| `qtmqtt` | MQTT 3.1.1 connection and QoS 0 publish over TCP loopback |
+| `qtmultimedia` | Decoding a mono PCM WAV through the Fil-C FFmpeg 8.0.1 plugin |
+| `qtnetworkauth` | Construction and configuration of the OAuth 2 authorization code flow |
+| `qtopcua` | Loading the open62541 backend, starting the Fil-C datatype generator, and opening a real loopback session to read `ServerStatus.CurrentTime` |
+| `qtopenapi` | A generated Qt C++ client compiled and ran with Fil-C |
+| `qtpdf` | JPEG pixel readback through PDFium, loading a document in a Qt Widgets PDF view, and reading its page count through Qt Quick |
+| `qtpositioning` | Coordinate construction, distance, and geodesic projection |
+| `qtquick3d` | QML model and camera creation, scene position calculation, cube and background pixel readback through Mesa softpipe, and view teardown |
+| `qtquick3dphysics` | A QML rigid body moved under simulated gravity |
+| `qtquickeffectmaker` | The Fil-C executable opened its editor window under Xvfb with the installed `QtCore` QML module |
+| `qtquicktimeline` | QML component registration, creation, and frame property updates |
+| `qtremoteobjects` | Dynamic replica initialization over a Unix socket and execution of the Fil-C `repc` generator |
+| `qtscxml` | Loading a state machine, submitting an event, and reaching the final state |
+| `qtsensors` | Sensor, reading, and filter objects |
+| `qtserialbus` | CAN frame operations, virtual CAN plugin discovery, and Modbus register storage |
+| `qtserialport` | Serial I/O through a Linux pseudoterminal |
+| `qtshadertools` | Compilation of GLSL into SPIR-V and GLSL at runtime |
+| `qtspeech` | Voice discovery and PCM synthesis through the mock engine and through the Fil-C Flite 2.2 engine |
+| `qtsvg` | Pixel readback through the SVG renderer and image plugin, plus SVG widget loading |
+| `qttasktree` | Sequential task execution and propagation of task results |
+| `qttools` | Fil-C `lrelease` and `lupdate` run, and the Fil-C Help Generator created a compressed help database |
+| `qttranslations` | Fil-C `lrelease` generated the catalogs, and `QTranslator` loaded the German catalog |
+| `qtvirtualkeyboard` | Setting preedit text and committing it to a focused Qt Widgets line edit |
+| `qtwayland` | Creation of the Wayland compositor and its Unix socket in a temporary runtime directory. The headless compositor did not initialize EGL |
+| `qtwebchannel` | Object registration and initialization over a local test transport |
+| `qtwebsockets` | Client and server handshake and text echo on loopback |
+
+## Remaining module work
+
+- Qt 3D rendering, hardware-backed Quick 3D rendering, and broader Qt Virtual Keyboard input coverage still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
+- Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
+- The Fil-C `qtprotobufgen` and `qtgrpcgen` tools are staged. The build leaves Qt Core, Qt Gui, and well-known Protobuf type support disabled. Fil-C Protobuf 36.1 reports its version and round-trips a string in an arena-backed message. Generating C++ from a `.proto` file still traps in `RepeatedPtrIterator` during `DescriptorPool::SetFeatureSetDefaults`, which blocks testing a generated Qt client. [Abseil patch](../patches/abseil/0001-disable-refactoring-annotation-on-filc.patch) · [Protobuf patches](../patches/protobuf)
+- Qt Speech's Speech Dispatcher backend still needs runtime verification.
+- Qt Quick Effect Maker needs verification of interactive editing and export. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
+- Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
+- Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. A targeted compile still fails in Chromium PartitionAlloc's x86-64 register and stack assembly. Full WebEngine linking and runtime verification are pending.
+- Qt WebEngine needs NSS in addition to NSPR. NSPR 4.41 passes its upstream atomic operations test and a Fil-C regression for arena allocation, growth, and release. NSS 3.134 matches SHA-256 and AES-GCM known answers, reports TLS 1.3 support, and creates and reopens a SQLite certificate database. The AES-GCM test passed with hardware acceleration enabled and disabled. The full upstream NSS cryptographic suite is pending. [NSS patches](../patches/nss) · [Qt WebEngine platform notes](https://doc.qt.io/qt-6/qtwebengine-platform-notes.html)
+- `qtactiveqt` targets Windows. `qtqa` and `qtrepotools` provide upstream QA and repository tools. [Qt module catalog](https://doc.qt.io/qt-6/qtmodules.html)
+
+## Local build paths
+
+The add-on install used for the smoke tests is `build/qt-addons-stage`. Build and test logs are in `build/qt-addons/logs`.
+
+Qt Declarative uses `build/qtdeclarative-graphics-build`. The Protobuf compiler build uses `build/qt-grpc-deps/protobuf` and installs into `build/qt-grpc-deps/stage`. The local generator probe uses `build/qt-addons/resume-qtgrpc-generated/echo.proto`, with the failure recorded in `build/qt-addons/logs/resume-test-protoc.log`. The installed Qt PDF build uses `build/qt-addons/qtpdf-filc-gn`, and the clean source and GN check use `build/qtwebengine-source` and `build/qt-addons/qtpdf-prepared-config`. The WebEngine Core GN build uses `build/qt-addons/webengine-config-resumed`.
+
+The `build-nss` and `test-nss` commands use the NSS 3.134 source and install under `build/qt-addons/webengine-tool-sources`. The headers and libraries from `build-nspr` are in `build/qt-addons/webengine-deps`.

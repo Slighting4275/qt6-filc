@@ -1,0 +1,114 @@
+diff --git a/lib/ds/plarena.c b/lib/ds/plarena.c
+--- a/lib/ds/plarena.c
++++ b/lib/ds/plarena.c
+@@ -117,7 +117,7 @@
+         do {
+             if (nb <= a->limit - a->avail) {
+                 pool->current = a;
+-                rp = (char*)a->avail;
++                rp = PL_ARENA_ADDRESS(a, a->avail);
+                 a->avail += nb;
+                 return rp;
+             }
+@@ -136,8 +136,8 @@
+         if (NULL != a) {
+             a->limit = (PRUword)a + sz;
+             a->base = a->avail = (PRUword)PL_ARENA_ALIGN(pool, a + 1);
+-            PL_MAKE_MEM_NOACCESS((void*)a->avail, a->limit - a->avail);
+-            rp = (char*)a->avail;
++            rp = PL_ARENA_ADDRESS(a, a->avail);
++            PL_MAKE_MEM_NOACCESS(rp, a->limit - a->avail);
+             a->avail += nb;
+             PR_ASSERT(a->avail <= a->limit);
+             /* the newly allocated arena is linked after pool->current
+@@ -183,7 +183,7 @@
+         PR_ASSERT(a->base <= a->avail && a->avail <= a->limit);
+         a->avail = a->base;
+         PL_CLEAR_UNUSED_PATTERN(a, pattern);
+-        PL_MAKE_MEM_NOACCESS((void*)a->avail, a->limit - a->avail);
++        PL_MAKE_MEM_NOACCESS(PL_ARENA_ADDRESS(a, a->avail), a->limit - a->avail);
+     }
+ }
+ 
+@@ -220,7 +220,7 @@
+     for (a = &pool->first; a; a = a->next) {
+         if (PR_UPTRDIFF(mark, a->base) <= PR_UPTRDIFF(a->avail, a->base)) {
+             a->avail = (PRUword)PL_ARENA_ALIGN(pool, mark);
+-            PL_MAKE_MEM_NOACCESS((void*)a->avail, a->limit - a->avail);
++            PL_MAKE_MEM_NOACCESS(PL_ARENA_ADDRESS(a, a->avail), a->limit - a->avail);
+             FreeArenaList(pool, a);
+             return;
+         }
+diff --git a/lib/ds/plarena.h b/lib/ds/plarena.h
+--- a/lib/ds/plarena.h
++++ b/lib/ds/plarena.h
+@@ -154,19 +154,36 @@
+     (((PRUword)(n) + (pool)->mask) & ~(pool)->mask)
+ #endif
+ 
++#ifdef __FILC__
++#include <stdfil.h>
++/* The arena header and its storage share one allocation. */
++#define PL_ARENA_ADDRESS(arena, address) zmkptr((arena), (address))
++static inline void*
++pl_ArenaMark(const PLArenaPool* pool)
++{
++    PLArena* current = pool->current;
++    return PL_ARENA_ADDRESS(current, current->avail);
++}
++#define PL_ARENA_MARK(pool) pl_ArenaMark(pool)
++#else
++#define PL_ARENA_ADDRESS(arena, address) ((void*)(address))
++#define PL_ARENA_MARK(pool) ((void*)(pool)->current->avail)
++#endif
++
+ #define PL_ARENA_ALLOCATE(p, pool, nb)                                           \
+     PR_BEGIN_MACRO                                                               \
+     PLArena* _a = (pool)->current;                                               \
+     PRUint32 _nb = PL_ARENA_ALIGN(pool, (PRUint32)(nb) + PL_ARENA_REDZONE_SIZE); \
+-    PRUword _p = _a->avail;                                                      \
++    void* _p;                                                                    \
+     if (_nb < (PRUint32)nb) {                                                    \
+-        _p = 0;                                                                  \
++        _p = NULL;                                                               \
+     } else if (_nb > (_a->limit - _a->avail)) {                                  \
+-        _p = (PRUword)PL_ArenaAllocate(pool, _nb);                               \
++        _p = PL_ArenaAllocate(pool, _nb);                                        \
+     } else {                                                                     \
++        _p = PL_ARENA_ADDRESS(_a, _a->avail);                                    \
+         _a->avail += _nb;                                                        \
+     }                                                                            \
+-    p = (void*)_p;                                                               \
++    p = _p;                                                                      \
+     if (p) {                                                                     \
+         PL_MAKE_MEM_UNDEFINED(p, (PRUint32)nb);                                  \
+         PL_ArenaCountAllocation(pool, (PRUint32)nb);                             \
+@@ -196,14 +213,15 @@
+     }                                                                        \
+     PR_END_MACRO
+ 
+-#define PL_ARENA_MARK(pool) ((void*)(pool)->current->avail)
+ #define PR_UPTRDIFF(p, q) ((PRUword)(p) - (PRUword)(q))
+ 
+ #define PL_CLEAR_UNUSED_PATTERN(a, pattern)                            \
+     PR_BEGIN_MACRO                                                     \
+     PR_ASSERT((a)->avail <= (a)->limit);                               \
+-    PL_MAKE_MEM_UNDEFINED((void*)(a)->avail, (a)->limit - (a)->avail); \
+-    memset((void*)(a)->avail, (pattern), (a)->limit - (a)->avail);     \
++    PL_MAKE_MEM_UNDEFINED(PL_ARENA_ADDRESS(a, (a)->avail),             \
++                          (a)->limit - (a)->avail);                   \
++    memset(PL_ARENA_ADDRESS(a, (a)->avail), (pattern),                 \
++           (a)->limit - (a)->avail);                                  \
+     PR_END_MACRO
+ #ifdef DEBUG
+ #define PL_FREE_PATTERN 0xDA
+@@ -225,7 +243,8 @@
+     if (PR_UPTRDIFF(_m, _a->base) <= PR_UPTRDIFF(_a->avail, _a->base)) { \
+         _a->avail = (PRUword)PL_ARENA_ALIGN(pool, _m);                   \
+         PL_CLEAR_UNUSED(_a);                                             \
+-        PL_MAKE_MEM_NOACCESS((void*)_a->avail, _a->limit - _a->avail);   \
++        PL_MAKE_MEM_NOACCESS(PL_ARENA_ADDRESS(_a, _a->avail),             \
++                             _a->limit - _a->avail);                    \
+         PL_ArenaCountRetract(pool, _m);                                  \
+     } else {                                                             \
+         PL_ArenaRelease(pool, _m);                                       \

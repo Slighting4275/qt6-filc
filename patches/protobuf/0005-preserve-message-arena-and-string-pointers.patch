@@ -1,0 +1,110 @@
+diff --git a/src/google/protobuf/metadata_lite.h b/src/google/protobuf/metadata_lite.h
+--- a/src/google/protobuf/metadata_lite.h
++++ b/src/google/protobuf/metadata_lite.h
+@@ -45,9 +45,8 @@
+ class PROTOBUF_EXPORT InternalMetadata {
+  public:
+   constexpr InternalMetadata() : ptr_(0) {}
+-  explicit InternalMetadata(Arena* arena) {
+-    ptr_ = reinterpret_cast<intptr_t>(arena);
+-  }
++  explicit InternalMetadata(Arena* arena)
++      : ptr_(reinterpret_cast<decltype(ptr_)>(arena)) {}
+ 
+   // Delete will delete the unknown fields only if they weren't allocated on an
+   // arena.  Then it updates the flags so that if you call
+@@ -132,7 +131,12 @@
+   }
+ 
+  private:
++#ifdef __FILC__
++  // Keep the allocation capability while storing or removing the tag.
++  char* ptr_;
++#else
+   intptr_t ptr_;
++#endif
+ 
+   // Tagged pointer implementation.
+   static constexpr intptr_t kUnknownFieldsTagMask = 1;
+@@ -141,18 +145,19 @@
+ 
+   // Accessors for pointer tag and pointer value.
+   PROTOBUF_ALWAYS_INLINE bool HasUnknownFieldsTag() const {
+-    return ptr_ & kUnknownFieldsTagMask;
++    return (reinterpret_cast<uintptr_t>(raw_arena_ptr()) &
++            kUnknownFieldsTagMask) != 0;
+   }
+ 
+   template <typename U>
+   U* PtrValue() const {
+     if constexpr (std::is_same_v<U, Arena>) {
+       // No mask to remove.
+-      ABSL_DCHECK_EQ(ptr_ & kPtrTagMask, 0);
++      ABSL_DCHECK(!HasUnknownFieldsTag());
+       return reinterpret_cast<U*>(ptr_);
+     } else {
+       static_assert(kPtrTagMask == 1);
+-      ABSL_DCHECK_EQ(ptr_ & kPtrTagMask, kPtrTagMask);
++      ABSL_DCHECK(HasUnknownFieldsTag());
+       // We can remove the mask via -1, which is smaller asm and can be merged
+       // with other arithmetic operations.
+       // Eg PtrValue<Container>()->unknown_fields can merge the offset into the
+@@ -185,8 +190,12 @@
+     Container<T>* container = Arena::Create<Container<T>>(my_arena);
+     // Two-step assignment works around a bug in clang's static analyzer:
+     // https://bugs.llvm.org/show_bug.cgi?id=34198.
+-    ptr_ = reinterpret_cast<intptr_t>(container);
++    ptr_ = reinterpret_cast<decltype(ptr_)>(container);
++#ifdef __FILC__
++    ptr_ += kUnknownFieldsTagMask;
++#else
+     ptr_ |= kUnknownFieldsTagMask;
++#endif
+     container->arena = my_arena;
+     return &(container->unknown_fields);
+   }
+diff --git a/src/google/protobuf/arenastring.h b/src/google/protobuf/arenastring.h
+--- a/src/google/protobuf/arenastring.h
++++ b/src/google/protobuf/arenastring.h
+@@ -143,10 +143,15 @@
+   // If the current string is a heap-allocated mutable value, returns a pointer
+   // to it.  Returns nullptr otherwise.
+   inline std::string* GetIfAllocated() const {
++#ifdef __FILC__
++    if ((as_int() & kMask) != kAllocated) return nullptr;
++    auto ptr = Get();
++#else
+     auto allocated = as_int() ^ kAllocated;
+     if (allocated & kMask) return nullptr;
+ 
+     auto ptr = reinterpret_cast<std::string*>(allocated);
++#endif
+     PROTOBUF_ASSUME(ptr != nullptr);
+     return ptr;
+   }
+@@ -162,7 +167,13 @@
+ 
+   // Returns the contained string pointer.
+   inline std::string* Get() const {
++#ifdef __FILC__
++    if (ptr_ == nullptr) return nullptr;
++    return reinterpret_cast<std::string*>(static_cast<char*>(ptr_) -
++                                          (as_int() & kMask));
++#else
+     return reinterpret_cast<std::string*>(as_int() & ~kMask);
++#endif
+   }
+ 
+   // Returns true if the contained pointer is null, indicating some error.
+@@ -193,7 +204,11 @@
+   inline std::string* TagAs(Type type, std::string* p) {
+     ABSL_DCHECK(p != nullptr);
+     assert_aligned(p);
++#ifdef __FILC__
++    ptr_ = reinterpret_cast<char*>(p) + type;
++#else
+     ptr_ = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(p) | type);
++#endif
+     return p;
+   }
+ 

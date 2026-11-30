@@ -1,0 +1,189 @@
+diff --git a/coreconf/config.gypi b/coreconf/config.gypi
+--- a/coreconf/config.gypi
++++ b/coreconf/config.gypi
+@@ -109,6 +109,7 @@
+     'disable_arm_hw_sha1%': 0,
+     'disable_arm_hw_sha2%': 0,
+     'disable_intel_hw_sha%': 0,
++    'use_filc_aes_intrinsics%': 0,
+     'disable_tests%': 0,
+     'disable_chachapoly%': 0,
+     'disable_dsa%': 0,
+@@ -792,11 +793,16 @@
+         ['AR', '<(llvm_bindir)/llvm-lib'],
+       ],
+     }],
+-    [ 'cc_use_gnu_ld==1 or OS=="solaris"', {
++    [ '(cc_use_gnu_ld==1 or OS=="solaris") and (use_filc_aes_intrinsics==0 or OS!="linux")', {
+       'variables': {
+         'process_map_file': ['/bin/sh', '-c', '/usr/bin/env grep -v ";-" >(mapfile) | sed -e "s,;+,," -e "s; DATA ;;" -e "s,;;,," -e "s,;.*,;," > >@(_outputs)'],
+       },
+     }],
++    [ 'use_filc_aes_intrinsics==1 and OS=="linux"', {
++      'variables': {
++        'process_map_file': ['/bin/sh', '-c', '/usr/bin/env grep -v ";-" >(mapfile) | sed -e "s,;+,," -e "s; DATA ;;" -e "s,;;,," -e "s,;.*,;," | sed -E "s/^[[:blank:]]*([A-Za-z_][A-Za-z0-9_]*);[[:blank:]]*$$/\\1;\\npizlonated_\\1;/" > >@(_outputs)'],
++      },
++    }],
+     [ 'OS=="mac" or OS=="ios"', {
+       'variables': {
+         'process_map_file': ['/bin/sh', '-c', '/usr/bin/grep -v ";+" >(mapfile) | grep -v ";-" | sed -e "s; DATA ;;" -e "s,;;,," -e "s,;.*,," -e "s,^,_," > >@(_outputs)'],
+diff --git a/lib/freebl/freebl_base.gypi b/lib/freebl/freebl_base.gypi
+--- a/lib/freebl/freebl_base.gypi
++++ b/lib/freebl/freebl_base.gypi
+@@ -61,7 +61,7 @@
+   'conditions': [
+     [ 'OS=="linux" or OS=="android"', {
+       'conditions': [
+-        [ 'target_arch=="x64"', {
++        [ 'target_arch=="x64" and use_filc_aes_intrinsics==0', {
+           'sources': [
+             'arcfour-amd64-gas.s',
+             'mpi/mpi_amd64.c',
+diff --git a/lib/freebl/freebl.gyp b/lib/freebl/freebl.gyp
+--- a/lib/freebl/freebl.gyp
++++ b/lib/freebl/freebl.gyp
+@@ -827,7 +827,7 @@
+       }],
+       [ 'OS=="linux" or OS=="android"', {
+         'conditions': [
+-          [ 'target_arch=="x64"', {
++          [ 'target_arch=="x64" and use_filc_aes_intrinsics==0', {
+             'defines': [
+               'NSS_BEVAND_ARCFOUR',
+               'MPI_AMD64',
+@@ -835,7 +835,7 @@
+               'NSS_USE_COMBA',
+             ],
+           }],
+-          [ 'target_arch=="x64"', {
++          [ 'target_arch=="x64" and use_filc_aes_intrinsics==0', {
+             'defines': [
+               'USE_HW_AES',
+             ],
+diff --git a/lib/freebl/gcm.gyp b/lib/freebl/gcm.gyp
+--- a/lib/freebl/gcm.gyp
++++ b/lib/freebl/gcm.gyp
+@@ -57,7 +57,7 @@
+     {
+       'target_name': 'gcm-nodepend',
+       'conditions': [
+-        [ '(OS=="win" and cc_use_gnu_ld!=1 and (target_arch=="ia32" or target_arch=="x64")) or (target_arch=="x64" and OS!="win" and OS!="ios")', {
++        [ 'use_filc_aes_intrinsics==0 and ((OS=="win" and cc_use_gnu_ld!=1 and (target_arch=="ia32" or target_arch=="x64")) or (target_arch=="x64" and OS!="win" and OS!="ios"))', {
+           'dependencies': [
+             'intel-gcm-wrap.gyp:intel-gcm-wrap-nodepend_c_lib',
+           ],
+@@ -86,7 +86,7 @@
+     {
+       'target_name': 'gcm',
+       'conditions': [
+-        [ '(OS=="win" and cc_use_gnu_ld!=1 and (target_arch=="ia32" or target_arch=="x64")) or (target_arch=="x64" and OS!="win" and OS!="ios")', {
++        [ 'use_filc_aes_intrinsics==0 and ((OS=="win" and cc_use_gnu_ld!=1 and (target_arch=="ia32" or target_arch=="x64")) or (target_arch=="x64" and OS!="win" and OS!="ios"))', {
+           'dependencies': [
+             'intel-gcm-wrap.gyp:intel-gcm-wrap_c_lib',
+           ],
+diff --git a/lib/freebl/aes-x86.c b/lib/freebl/aes-x86.c
+--- a/lib/freebl/aes-x86.c
++++ b/lib/freebl/aes-x86.c
+@@ -141,6 +141,18 @@
+     }
+ }
+ 
++#ifdef __FILC__
++void
++rijndael_native_invkey_expansion(AESContext *cx, const unsigned char *key,
++                                unsigned int Nk)
++{
++    rijndael_native_key_expansion(cx, key, Nk);
++    for (unsigned int i = 1; i < cx->Nr; ++i) {
++        cx->k.keySchedule[i] = _mm_aesimc_si128(cx->k.keySchedule[i]);
++    }
++}
++#endif
++
+ void
+ rijndael_native_encryptBlock(AESContext *cx,
+                              unsigned char *output,
+diff --git a/lib/freebl/rijndael.c b/lib/freebl/rijndael.c
+--- a/lib/freebl/rijndael.c
++++ b/lib/freebl/rijndael.c
+@@ -43,6 +43,10 @@
+ /* Forward declarations */
+ void rijndael_native_key_expansion(AESContext *cx, const unsigned char *key,
+                                    unsigned int Nk);
++#if defined(__FILC__) && defined(NSS_X86_OR_X64)
++void rijndael_native_invkey_expansion(AESContext *cx, const unsigned char *key,
++                                    unsigned int Nk);
++#endif
+ void rijndael_native_encryptBlock(AESContext *cx,
+                                   unsigned char *output,
+                                   const unsigned char *input);
+@@ -744,6 +748,10 @@
+ {
+     PORT_Assert(blocksize == AES_BLOCK_SIZE);
+     PRBool aesni = aesni_support();
++#if defined(__FILC__) && defined(NSS_X86_OR_X64)
++    /* AES-NI supports 128-, 192- and 256-bit keys, which use even round counts. */
++    aesni = aesni && (cx->Nr % 2) == 0;
++#endif
+     while (inputLen > 0) {
+         if (aesni) {
+             rijndael_native_encryptBlock(cx, output, input);
+@@ -766,6 +774,10 @@
+     unsigned char *lastblock = cx->iv;
+     unsigned char inblock[AES_BLOCK_SIZE * 8];
+     PRBool aesni = aesni_support();
++#if defined(__FILC__) && defined(NSS_X86_OR_X64)
++    /* AES-NI supports 128-, 192- and 256-bit keys, which use even round counts. */
++    aesni = aesni && (cx->Nr % 2) == 0;
++#endif
+ 
+     if (!inputLen)
+         return SECSuccess;
+@@ -797,6 +809,10 @@
+ {
+     PORT_Assert(blocksize == AES_BLOCK_SIZE);
+     PRBool aesni = aesni_support();
++#if defined(__FILC__) && defined(NSS_X86_OR_X64)
++    /* AES-NI supports 128-, 192- and 256-bit keys, which use even round counts. */
++    aesni = aesni && (cx->Nr % 2) == 0;
++#endif
+     while (inputLen > 0) {
+         if (aesni) {
+             rijndael_native_decryptBlock(cx, output, input);
+@@ -820,6 +836,10 @@
+     unsigned char *out;
+     unsigned char newIV[AES_BLOCK_SIZE];
+     PRBool aesni = aesni_support();
++#if defined(__FILC__) && defined(NSS_X86_OR_X64)
++    /* AES-NI supports 128-, 192- and 256-bit keys, which use even round counts. */
++    aesni = aesni && (cx->Nr % 2) == 0;
++#endif
+ 
+     if (!inputLen)
+         return SECSuccess;
+@@ -1064,6 +1084,13 @@
+     if (use_hw_aes) {
+         native_aes_init(encrypt, keysize);
+     } else
++#elif defined(__FILC__) && defined(NSS_X86_OR_X64)
++    if (use_hw_aes) {
++        if (encrypt)
++            rijndael_native_key_expansion(cx, key, Nk);
++        else
++            rijndael_native_invkey_expansion(cx, key, Nk);
++    } else
+ #endif
+     {
+         /* Generate expanded key */
+diff --git a/lib/mozpkix/mozpkix.gyp b/lib/mozpkix/mozpkix.gyp
+--- a/lib/mozpkix/mozpkix.gyp
++++ b/lib/mozpkix/mozpkix.gyp
+@@ -112,7 +112,7 @@
+           # folds libraries.
+           'all_dependent_settings': {
+             'conditions': [
+-              [ 'OS=="linux"', {
++              [ 'OS=="linux" and use_filc_aes_intrinsics==0', {
+                 # The C++ link driver takes libgcc helpers such as __divdi3
+                 # from libgcc_s.so. Link the static libgcc ahead of it, as the
+                 # C driver does.
