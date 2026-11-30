@@ -1,10 +1,16 @@
 # Qt 6 on Fil-C
 
-Build scripts and patches for **Qt 6.12.1** on Linux with [Fil-C](https://fil-c.org), the memory-safe implementation of C and C++. The QtBase builds run Qt Widgets programs on X11 and Wayland.
+Build scripts and patches for **Qt 6.12.1** on x86-64 Linux. Fil-C is a Clang-based toolchain that compiles existing C and C++ code with runtime memory checks. It uses pointer capabilities to check which objects a pointer can access and a garbage collector to manage allocation lifetimes. [Upstream Fil-C repository](https://github.com/pizlonator/fil-c/) · [How Fil-C works](https://fil-c.org/how)
 
 The project wiki gives a desktop support overview. [GitHub Wiki](https://github.com/Slighting4275/qt6-filc/wiki) · [GitLab Wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home) · [Wiki source](docs/wiki/Home.md)
 
-The target Qt libraries, their X11 and D-Bus helpers, and the application are compiled with `filcc` and `fil++`. The Fil-C build driver compiles and runs the smoke program and regression suites directly. It generates toolchain settings for upstream projects that use CMake. The optional QML compiler regression uses a fixture from the Qt Declarative source tree.
+The target Qt libraries, their linked dependencies, and the application use the Fil-C ABI and are built with `filcc` and `fil++`. Build-time generators such as `moc` can run from a matching native Qt installation. The Fil-C build driver generates toolchain settings for CMake and compiles and runs the smoke program and regression suites.
+
+## Get Fil-C
+
+Use the x86-64 Linux `/opt/fil` binary distribution. This port was tested with Fil-C 0.687. Download and unpack the `optfil-*-linux-x86_64.tar.xz` archive. Run `sudo ./setup.sh` from the extracted directory to install the compiler and its runtime. [Fil-C releases](https://github.com/pizlonator/fil-c/releases) · [Official `/opt/fil` installation guide](https://fil-c.org/install_optfil)
+
+Verify the installation with `/opt/fil/bin/fil++ --version`. Set `FILC_ROOT` if your toolchain is installed elsewhere. The shared desktop build also uses a Fil-C source checkout for dependency ports.
 
 ## Verified desktop support
 
@@ -25,10 +31,9 @@ The default static profile disables OpenGL, Vulkan, Wayland, ICU, GLib, and Prin
 
 ## Requirements
 
-- Fil-C 0.687 or later at `/opt/fil` (`FILC_ROOT`), from the [Fil-C releases](https://github.com/pizlonator/fil-c/releases).
-- A Fil-C prefix with libX11/xcb, freetype, fontconfig, harfbuzz, libpng, libjpeg and expat (`QT_FILC_DEPS_PREFIX`). Fil-C's own ports under `projects/` build these.
-- The host's Qt **6.12.1** (`qt6-base`) for `moc`, `rcc` and `uic`; Qt is cross-built with `QT_HOST_PATH=/usr`.
-- CMake 3.24+, Ninja, Meson, GNU binutils, and a POSIX shell. Mesa's upstream generators require Python 3 and Mako.
+- Set `QT_FILC_DEPS_PREFIX` to a prefix containing Fil-C builds of libX11, libxcb, FreeType, Fontconfig, HarfBuzz, libpng, libjpeg, and Expat, including headers and `pkg-config` files. Start with the dependency ports in the Fil-C source tree. [Upstream Fil-C repository](https://github.com/pizlonator/fil-c/)
+- Install native Qt **6.12.1** for `moc`, `rcc`, and `uic`. The driver defaults to `QT_HOST_PATH=/usr`. Set it to your native Qt prefix if needed.
+- Install CMake 3.24 or later, Ninja, Meson, `pkg-config`, and Git. The driver uses GNU build and archive utilities from the Fil-C distribution. Mesa's generators also require Python 3 and Mako.
 
 ## Build
 
@@ -36,7 +41,7 @@ The default static profile disables OpenGL, Vulkan, Wayland, ICU, GLib, and Prin
 mkdir -p build
 "${FILC_ROOT:-/opt/fil}/bin/fil++" -std=c++20 -O2 scripts/build.cpp -o build/qt-filc
 
-export QT_FILC_PREFIX=/opt/qt6-filc          # where everything is installed
+export QT_FILC_PREFIX="$PWD/build/qt-filc-prefix" # QtBase and its helper libraries
 export QT_FILC_DEPS_PREFIX=/path/to/filc/deps
 build/qt-filc fetch-sources                  # downloads and checks SHA256SUMS
 build/qt-filc build-deps                     # xcb-util*, xkbcommon, libdbus
@@ -45,28 +50,36 @@ build/qt-filc configure-qt
 cmake --build build/qt-build -j5 && cmake --install build/qt-build
 ```
 
-Build an application against it:
+Configure and build your own CMake application against the installed static QtBase. The example assumes your application sources are in `app/`.
 
 ```bash
 build/qt-filc cmake -S app -B app/build -G Ninja \
   -DCMAKE_PREFIX_PATH="$QT_FILC_PREFIX/qt6" -DCMAKE_BUILD_TYPE=Release
+cmake --build app/build
 ```
 
 For the static profile, link the plugins your app uses with `qt_import_plugins(app INCLUDE Qt6::QXcbIntegrationPlugin Qt6::QSQLiteDriverPlugin)`. The [smoke program](smoke/) exercises Widgets, SQLite, D-Bus, and TLS.
 
 ## Shared QtBase build
 
-The shared profile enables X11, Wayland client support, OpenGL ES through EGL, Qt PrintSupport with CUPS, ICU, and GLib. It uses the same Fil-C QtBase patches as the static build. Run the source and dependency steps above before configuring this profile.
+The shared profile enables X11, Wayland client support, OpenGL ES through EGL, Qt PrintSupport with CUPS, ICU, and GLib. Run `fetch-sources`, `build-deps`, and `prepare-qt` from the build steps above. Set `FILC_SOURCE_DIR` to an upstream Fil-C checkout with the dependency ports. To create a checkout matching the tested toolchain, run the following commands.
 
 ```bash
 export FILC_SOURCE_DIR="$HOME/src/fil-c"
+git clone --branch v0.687 https://github.com/pizlonator/fil-c.git "$FILC_SOURCE_DIR"
+```
+
+Build the `filc/projeny` source-preparation tool with a native C and C++ toolchain, GNU Make, and libcurl development files. Then build the shared dependencies and QtBase.
+
+```bash
+(cd "$FILC_SOURCE_DIR" && sh build_projeny_yolo.sh)
 build/qt-filc build-desktop-deps
 build/qt-filc configure-desktop-qt
 cmake --build build/qt-desktop-build -j5
 cmake --install build/qt-desktop-build
 ```
 
-The dependency script uses Fil-C's Wayland 1.24.0 port, Wayland Protocols 1.45, and the Mesa port from the Fil-C source checkout. Build `filc/projeny` in that checkout and install Python Mako for Mesa's generators. The script also builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
+The Qt driver uses Fil-C's Wayland 1.24.0 port, Wayland Protocols 1.45, and the Mesa port. It also builds a CUPS client for queues configured on a CUPS server. The default dependency and Qt install directories are `build/desktop-deps` and `build/qt-desktop-stage`. Override them with `QT_FILC_DESKTOP_DEPS_PREFIX` and `QT_FILC_DESKTOP_INSTALL_PREFIX`.
 
 The smoke program uses the shared Qt stage by default. Set `QTBASE_BUILD_DIR` to the static Qt install prefix to exercise the static build.
 
@@ -165,9 +178,10 @@ build/qt-filc build-addon qtopcua --tools
 build/qt-filc test-opcua-loopback
 ```
 
-The Qt 3D render test uses Xvfb and Mesa softpipe to capture a scene through both the OpenGL and RHI renderers.
+The Qt 3D render test uses Xvfb and Mesa softpipe to capture a scene through both the OpenGL and RHI renderers. Install Qt Shader Tools in the shared stage before building Qt 3D to enable its RHI renderer.
 
 ```bash
+build/qt-filc build-addon qt3d --tools
 build/qt-filc test-qt3d-render
 ```
 
@@ -248,7 +262,7 @@ build/qt-filc test-core
 
 ## What had to change
 
-Fil-C gives every pointer an invisible capability. A pointer turned into an integer and later back into a pointer has no capability and cannot be used; inline assembly is not allowed; and reads past the end of an object are caught even when they stay on the same page. Each patch below fixes one of these, under `#ifdef __FILC__` so normal builds are unchanged.
+Fil-C associates pointers with capabilities that identify the objects they can access. Storing only the numeric address can lose that capability, and accesses beyond an object's bounds are caught even on the same memory page. Fil-C supports a checked subset of inline assembly. The port uses portable alternatives for several Qt assembly paths. [Pointer capabilities](https://fil-c.org/invisicaps) · [Memory-safe inline assembly](https://fil-c.org/inlineasm)
 
 **Pointers kept in integers** (each would stop with "cannot read pointer with null object"):
 
@@ -266,7 +280,7 @@ Fil-C gives every pointer an invisible capability. A pointer turned into an inte
 
 **Inline assembly:**
 
-- CPU feature detection (`cpuid`) reports the compile-time feature set (`qCompilerCpuFeatures`; Fil-C targets SSE4.2).
+- Qt's CPU feature detection reports the compile-time feature set (`qCompilerCpuFeatures`) in the Fil-C build.
 - The Valgrind client request in `qsimd.cpp` is left out, and `FEATURE_valgrind` is off.
 - `QThread::currentThreadId()` reads `%fs` directly; the portable `pthread_self()` path is used.
 - `convertDoubleTo<float>()` checks for overflow with `ldmxcsr`/`cvtsd2ss`; the portable range check is used.
@@ -287,7 +301,8 @@ The `build-deps` command adjusts linker version scripts and libtool export filte
 ## Known limits
 
 - The default shared desktop profile uses Mesa software rendering over EGL. X11 software GLX and experimental Intel hardware OpenGL have separate build profiles. Intel Vulkan hardware verification covers device enumeration and buffer readback on Lunar Lake.
-- Fil-C programs run slower than normal builds (Fil-C's own figure is 1.5x to 5x), and the static binaries are large because they carry full debug info.
+- Qt PDF has an experimental build. The full Qt WebEngine port still needs changes to Chromium's protected memory and V8's stack scanning before it can be linked and tested. [Module status](docs/qt-module-status.md)
+- Fil-C runtime checks add overhead. The default static QtBase build includes full debug information, which increases binary size.
 
 ## License
 
