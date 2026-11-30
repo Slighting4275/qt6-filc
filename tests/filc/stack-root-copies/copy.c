@@ -1,5 +1,4 @@
 #include <stddef.h>
-#include <stdint.h>
 
 #include "roots.h"
 
@@ -92,4 +91,21 @@ unsigned hold_capless_store(unsigned char* arena, const void* replacement)
     unsigned observed = observe_roots(arena);
     check_integer_bits(root.pointer, arena);
     return observed;
+}
+
+unsigned hold_scoped_roots(unsigned char* arena, const void* source,
+                           const unsigned char* survivor)
+{
+    unsigned during;
+    {
+        uintptr_t words[3];
+        __builtin_memcpy(words, source, 2 * sizeof(*words));
+        __builtin_memmove(words + 1, words, 2 * sizeof(*words));
+        during = observe_roots(arena);
+        /* Read the payload as integers so no pointer temporaries can supply roots. */
+        check_scope_bits(words[1], words[2]);
+    }
+    unsigned after = observe_roots(arena);
+    use_modified_root(survivor);
+    return during | (after << 3);
 }

@@ -38,6 +38,11 @@ void check_integer_bits(const void* word, unsigned char* arena)
     ZASSERT(!zhasvalidcap((void*)word));
 }
 
+void check_scope_bits(uintptr_t first, uintptr_t second)
+{
+    ZASSERT(second - first == 36);
+}
+
 int main(int argc, char** argv)
 {
     unsigned char* arena = zgc_alloc(128);
@@ -75,6 +80,10 @@ int main(int argc, char** argv)
     } else if (!strcmp(scenario, "capless-store")) {
         observed = hold_capless_store(arena, &integer);
         expected = 0;
+    } else if (!strcmp(scenario, "scope")) {
+        observed = hold_scoped_roots(arena, roots, arena + 18);
+        /* All three roots are live inside. Only the argument survives outside. */
+        expected = 7 | (4 << 3);
     } else {
         return 2;
     }

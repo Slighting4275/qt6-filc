@@ -64,7 +64,15 @@ if [[ -n ${FILC_BEFORE_SCALAR_CC:-} ]]; then
     printf '%s\n' 'Baseline misses addresses modified by byte and full-word stores at O0 and O2'
 fi
 
-for optimization in O0 O2; do
+if [[ -n ${FILC_BEFORE_LIFETIME_CC:-} ]]; then
+    for optimization in O1 O2; do
+        build_copy "$FILC_BEFORE_LIFETIME_CC" "$optimization" "$out/before-lifetime"
+        check_result "$out/before-lifetime" scope "$((7 | (4 << 3)))" "$((3 | (3 << 3)))"
+    done
+    printf '%s\n' 'Baseline loses the live argument and retains expired stack roots at O1 and O2'
+fi
+
+for optimization in O0 O1 O2; do
     build_copy "$compiler" "$optimization" "$out/experiment"
     for ((run = 0; run < 20; ++run)); do
         check_result "$out/experiment" single 1
@@ -74,12 +82,16 @@ for optimization in O0 O2; do
         check_result "$out/experiment" byte-store 4
         check_result "$out/experiment" word-store 4
         check_result "$out/experiment" capless-store 0
-        # At O2 the frontend lowers this memcpy to a scalar byte store.
         if [[ "$optimization" == O0 ]]; then
+            # Exercise the partial memcpy where the frontend keeps it as a copy.
             check_result "$out/experiment" partial 0
+        else
+            # These builds emit a lifetime marker for the inner block.
+            check_result "$out/experiment" scope "$((7 | (4 << 3)))"
         fi
     done
     printf '%s\n' "$optimization: 20 passes each for single, paired, and overlapping copies and the integer control"
     printf '%s\n' "$optimization: 20 passes each for byte stores, full-word stores, and the capless control"
 done
 printf '%s\n' 'O0: 20 passes for the partial-copy control'
+printf '%s\n' 'O1 and O2: 20 passes each for scoped roots and the surviving root'
