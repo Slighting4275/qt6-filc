@@ -1,0 +1,204 @@
+diff --git a/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc b/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
+--- a/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
++++ b/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
+@@ -1132,14 +1132,28 @@
+
+ #if !V8_OS_CYGWIN && !V8_OS_FUCHSIA
+
++void* AddressSpaceReservation::PointerForRange(void* address,
++                                               size_t size) const {
++#if defined(__FILC__)
++  // VirtualAddressSubspace passes numeric addresses. Derive the mapping
++  // capability from this reservation after checking the entire requested range.
++  CHECK(Contains(address, size));
++  const Address offset =
++      reinterpret_cast<Address>(address) - reinterpret_cast<Address>(base_);
++  return static_cast<unsigned char*>(base_) + offset;
++#else
++  DCHECK(Contains(address, size));
++  return address;
++#endif
++}
++
+ std::optional<AddressSpaceReservation>
+ AddressSpaceReservation::CreateSubReservation(
+     void* address, size_t size, OS::MemoryPermission max_permission) {
+-  DCHECK(Contains(address, size));
+   DCHECK_EQ(0, size % OS::AllocatePageSize());
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % OS::AllocatePageSize());
+
+-  return AddressSpaceReservation(address, size);
++  return AddressSpaceReservation(PointerForRange(address, size), size);
+ }
+
+ bool AddressSpaceReservation::FreeSubReservation(
+@@ -1152,7 +1166,7 @@
+ bool AddressSpaceReservation::Allocate(void* address, size_t size,
+                                        OS::MemoryPermission access) {
+   // The region is already mmap'ed, so it just has to be made accessible now.
+-  DCHECK(Contains(address, size));
++  address = PointerForRange(address, size);
+   if (access == OS::MemoryPermission::kNoAccess) {
+     // Nothing to do. We don't want to call SetPermissions with kNoAccess here
+     // as that will for example mark the pages as discardable, which is
+@@ -1163,8 +1177,7 @@
+ }
+
+ bool AddressSpaceReservation::Free(void* address, size_t size) {
+-  DCHECK(Contains(address, size));
+-  return OS::DecommitPages(address, size);
++  return OS::DecommitPages(PointerForRange(address, size), size);
+ }
+
+ // z/OS specific implementation in platform-zos.cc.
+@@ -1175,7 +1188,7 @@
+                                              OS::MemoryPermission access,
+                                              PlatformSharedMemoryHandle handle,
+                                              uint64_t offset) {
+-  DCHECK(Contains(address, size));
++  address = PointerForRange(address, size);
+   int prot = GetProtectionFromMemoryPermission(access);
+   int fd = FileDescriptorFromSharedMemoryHandle(handle);
+   return mmap(address, size, prot, MAP_SHARED | MAP_FIXED, fd, offset) !=
+@@ -1184,7 +1197,7 @@
+ #endif  // !defined(V8_OS_DARWIN)
+
+ bool AddressSpaceReservation::FreeShared(void* address, size_t size) {
+-  DCHECK(Contains(address, size));
++  address = PointerForRange(address, size);
+   return mmap(address, size, PROT_NONE, MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE,
+               -1, 0) == address;
+ }
+@@ -1192,24 +1205,20 @@
+
+ bool AddressSpaceReservation::SetPermissions(void* address, size_t size,
+                                              OS::MemoryPermission access) {
+-  DCHECK(Contains(address, size));
+-  return OS::SetPermissions(address, size, access);
++  return OS::SetPermissions(PointerForRange(address, size), size, access);
+ }
+
+ bool AddressSpaceReservation::RecommitPages(void* address, size_t size,
+                                             OS::MemoryPermission access) {
+-  DCHECK(Contains(address, size));
+-  return OS::RecommitPages(address, size, access);
++  return OS::RecommitPages(PointerForRange(address, size), size, access);
+ }
+
+ bool AddressSpaceReservation::DiscardSystemPages(void* address, size_t size) {
+-  DCHECK(Contains(address, size));
+-  return OS::DiscardSystemPages(address, size);
++  return OS::DiscardSystemPages(PointerForRange(address, size), size);
+ }
+
+ bool AddressSpaceReservation::DecommitPages(void* address, size_t size) {
+-  DCHECK(Contains(address, size));
+-  return OS::DecommitPages(address, size);
++  return OS::DecommitPages(PointerForRange(address, size), size);
+ }
+
+ #endif  // !V8_OS_CYGWIN && !V8_OS_FUCHSIA
+diff --git a/src/3rdparty/chromium/v8/src/base/platform/platform.h b/src/3rdparty/chromium/v8/src/base/platform/platform.h
+--- a/src/3rdparty/chromium/v8/src/base/platform/platform.h
++++ b/src/3rdparty/chromium/v8/src/base/platform/platform.h
+@@ -464,8 +464,9 @@
+   bool Contains(void* region_addr, size_t region_size) const {
+     Address base = reinterpret_cast<Address>(base_);
+     Address region_base = reinterpret_cast<Address>(region_addr);
+-    return (region_base >= base) &&
+-           ((region_base + region_size) <= (base + size_));
++    if (region_base < base) return false;
++    Address offset = region_base - base;
++    return offset <= size_ && region_size <= size_ - offset;
+   }
+
+   V8_WARN_UNUSED_RESULT bool Allocate(void* address, size_t size,
+@@ -510,6 +511,10 @@
+
+  private:
+   friend class OS;
++
++#if V8_OS_POSIX && !V8_OS_CYGWIN && !V8_OS_FUCHSIA
++  void* PointerForRange(void* address, size_t size) const;
++#endif
+
+ #if V8_OS_FUCHSIA
+   AddressSpaceReservation(void* base, size_t size, zx_handle_t vmar)
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -16,6 +16,7 @@
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
++#include "src/base/virtual-address-space.h"
+ #include "src/heap/cppgc/object-start-bitmap.h"
+ #include "src/heap/cppgc/visitor.h"
+
+@@ -194,6 +195,58 @@
+   zerror("V8 page allocator smoke test could not find the mapping");
+ }
+
++void TestAddressSubspace() {
++  using v8::PagePermissions;
++  using v8::base::OS;
++  v8::base::VirtualAddressSpace root;
++  const size_t page = root.allocation_granularity();
++  auto parent = root.AllocateSubspace(0, 16 * page, 2 * page,
++                                      PagePermissions::kReadWrite);
++  ZASSERT(parent);
++  const auto child_base = parent->base() + 4 * page;
++  auto child = parent->AllocateSubspace(child_base, 4 * page, page,
++                                        PagePermissions::kReadWrite);
++  ZASSERT(child && child->base() == child_base);
++  const auto address = child_base + page;
++  const auto* location = reinterpret_cast<const void*>(address);
++  const auto* guard = reinterpret_cast<const void*>(child_base);
++  ZASSERT(child->AllocateGuardRegion(child_base, page));
++  CheckPagePermissions(location, "---");
++
++  ZASSERT(child->AllocatePages(address, page, page,
++                               PagePermissions::kReadWrite) == address);
++  CheckPagePermissions(location, "rw-");
++  CheckPagePermissions(guard, "---");
++  ZASSERT(child->DiscardSystemPages(address, page));
++  ZASSERT(child->SetPagePermissions(address, page, PagePermissions::kRead));
++  CheckPagePermissions(location, "r--");
++  ZASSERT(child->DecommitPages(address, page));
++  CheckPagePermissions(location, "---");
++  ZASSERT(child->RecommitPages(address, page, PagePermissions::kReadWrite));
++  ZASSERT(
++      child->SetPagePermissions(address, page, PagePermissions::kReadWrite));
++  CheckPagePermissions(location, "rw-");
++  child->FreePages(address, page);
++  CheckPagePermissions(location, "---");
++  const auto shared = OS::CreateSharedMemoryHandleForTesting(page);
++  ZASSERT(shared != v8::kInvalidSharedMemoryHandle);
++  ZASSERT(child->AllocateSharedPages(address, page, PagePermissions::kRead,
++                                     shared, 0) == address);
++  CheckPagePermissions(location, "r--");
++  child->FreeSharedPages(address, page);
++  CheckPagePermissions(location, "---");
++  OS::DestroySharedMemoryHandle(shared);
++  CheckPagePermissions(guard, "---");
++  child->FreeGuardRegion(child_base, page);
++  child.reset();
++
++  ZASSERT(parent->AllocatePages(address, page, page,
++                                PagePermissions::kReadWrite) == address);
++  CheckPagePermissions(location, "rw-");
++  parent->FreePages(address, page);
++  CheckPagePermissions(location, "---");
++}
++
+ void TestAllocation(v8::base::PageAllocator& allocator, size_t alignment,
+                     bool shrink, void* hint,
+                     v8::PageAllocator::Permission permission) {
+@@ -295,6 +348,7 @@
+   TestAllocation(allocator, 64 * page, true, nullptr,
+                  v8::PageAllocator::kNoAccess);
+   TestBoundedAllocation(allocator);
++  TestAddressSubspace();
+   TestTaggedMembers();
+   TestConservativePointerSlots();
+   TestObjectStartBitmap(allocator);

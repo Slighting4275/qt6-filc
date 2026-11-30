@@ -65,6 +65,8 @@ Oilpan's conservative heap visitor preserves pointer capabilities when scanning 
 
 Oilpan's object-start bitmap derives header pointers from its page reservation. The regression reproduced capability loss in the original lookup. The patched bitmap passed 20 optimized and 20 unoptimized runs covering interior-pointer lookup, atomic reads, and iteration. A linked probe traced a managed object from an interior pointer through the actual heap lookup and ignored an integer with the same address. [Oilpan object-header patch](../patches/qtwebengine/0014-preserve-oilpan-object-header-capabilities-on-filc.patch)
 
+V8's POSIX address subspaces derive Fil-C page pointers from their original mapping after checking the entire requested range. Before the fix, allocating a writable page in a nested subspace triggered a Fil-C capability error in `mprotect`. The linked regression covers permission changes, discard, decommit and reuse, and shared mappings while checking that the adjacent guard page stays inaccessible. It passed 20 runs each with the test and reservation code built at `-O3` and `-O0`. Full V8 sandbox startup still needs runtime verification. [V8 address subspace patch](../patches/qtwebengine/0015-preserve-v8-address-subspace-capabilities-on-filc.patch)
+
 ## Remaining module work
 
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
@@ -107,6 +109,8 @@ The tagged-member and annotation results are in `build/port-tests/oilpan-tagged-
 The conservative heap visitor results are in `build/port-tests/oilpan-conservative-visitor`.
 
 The object-start bitmap and linked heap lookup results are in `build/port-tests/oilpan-object-lookup`.
+
+The V8 address subspace regression and baseline failure are recorded in `build/port-tests/v8-address-subspace`.
 
 The Chromium `base` build and protected-memory runtime check are recorded in `build/qt-addons/logs/webengine-protected-memory-base-final.log` and `build/qt-addons/logs/webengine-protected-memory-runtime.log`. The BoringSSL smoke results are in `build/port-tests/boringssl/portable.log`.
 
