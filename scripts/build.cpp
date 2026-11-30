@@ -451,6 +451,7 @@ struct Build
     void testVulkan() const;
     void testAddon(const std::string &module) const;
     void testQt3DRender() const;
+    void testVirtualKeyboardPanel() const;
     void testGrpcCodegen() const;
     void testOpcUaLoopback() const;
 };
@@ -702,6 +703,8 @@ void Build::testCore() const
     execute({compileExample(output / "tst_qproperty", {property}, {qt}, {"QtTest", "QtCore"})});
     execute({compileExample(output / "tst_qversionnumber_storage", {root / "tests/versionnumber.cpp"},
                             {qt}, {"QtCore"})});
+    execute({compileExample(output / "tst_qthread_priority", {root / "tests/thread-priority.cpp"},
+                            {qt}, {"QtCore"})});
 }
 
 void Build::testDeclarative(const Args &options) const
@@ -868,13 +871,35 @@ void Build::testQt3DRender() const
                                            {root / "tests/addons/3d-render.cpp"}, {stage},
                                            {"Qt3DExtras", "Qt3DRender", "Qt3DCore", "QtGui", "QtCore"});
     for (const std::string renderer : {"opengl", "rhi"}) {
-        execute({"xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb", "QT_XCB_GL_INTEGRATION=xcb_egl",
+        execute({"timeout", "30s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb", "QT_XCB_GL_INTEGRATION=xcb_egl",
                  "QT_PLUGIN_PATH=" + (stage / "plugins").string(),
                  "LD_LIBRARY_PATH=" + runtimePath({stage, desktop, prefix, deps, fil}),
                  "QT3D_RENDERER=" + renderer, "QSG_RHI_BACKEND=opengl", "LIBGL_ALWAYS_SOFTWARE=1",
                  "GALLIUM_DRIVER=softpipe", executable});
         std::cout << "Qt 3D " << renderer << " render test passed\n";
     }
+}
+
+void Build::testVirtualKeyboardPanel() const
+{
+    const fs::path fixtures = build / ("qtvirtualkeyboard-everywhere-src-" + qtVersion)
+            / "tests/auto/inputpanel/data";
+    if (!fs::is_regular_file(fixtures / "tst_inputpanel.qml"))
+        throw std::runtime_error("Prepare Qt Virtual Keyboard to extract its input panel fixtures");
+
+    const TemporaryDirectory output(build / "port-tests/virtualkeyboard-panel");
+    const auto runnable = compileExample(output.path / "inputpanel",
+                                         {root / "tests/addons/virtualkeyboard-panel.cpp"}, {stage},
+                                         {"QtQuickTest", "QtQuick", "QtQml", "QtTest", "QtGui", "QtCore"});
+    execute({"timeout", "65s", "xvfb-run", "-a", "env", "-u", "LD_LIBRARY_PATH",
+             "QT_QPA_PLATFORM=xcb", "QT_QUICK_BACKEND=software", "QT_IM_MODULE=qtvirtualkeyboard",
+             "QT_VIRTUALKEYBOARD_DESKTOP_DISABLE=1", "QT_PLUGIN_PATH=" + (stage / "plugins").string(),
+             "QML_IMPORT_PATH=" + (stage / "qml").string(),
+             "XDG_CONFIG_HOME=" + (output.path / "config").string(),
+             "XDG_DATA_HOME=" + (output.path / "data").string(), runnable, "-input", fixtures,
+             "tst_plugin::test_focusShowKeyboard", "tst_plugin::test_keyPress",
+             "tst_plugin::test_keyPressNoPreviewForPasswordField", "tst_plugin::test_toggleShift",
+             "tst_plugin::test_symbolMode"});
 }
 
 void Build::testGrpcCodegen() const
@@ -1509,7 +1534,8 @@ int main(int argc, char *argv[])
                          "          cmake <configure arguments>, build-smoke, test-core,\n"
                          "          test-declarative [--quick] [--aot], test-glx [--qt], test-vulkan,\n"
                          "          build-addon <module> [--tools] [configure options], prepare-webengine,\n"
-                         "          test-addon <module>, test-qt3d-render, test-opcua-loopback, test-grpc-codegen,\n"
+                         "          test-addon <module>, test-qt3d-render, test-virtualkeyboard-panel,\n"
+                         "          test-opcua-loopback, test-grpc-codegen,\n"
                          "          build-media-deps, build-flite, build-grpc-deps, build-nspr, build-nss, test-nss\n";
             return 0;
         }
@@ -1572,6 +1598,8 @@ int main(int argc, char *argv[])
             project.testOpcUaLoopback();
         else if (command == "test-qt3d-render")
             project.testQt3DRender();
+        else if (command == "test-virtualkeyboard-panel")
+            project.testVirtualKeyboardPanel();
         else if (command == "test-grpc-codegen")
             project.testGrpcCodegen();
         else if (command == "make-patch")

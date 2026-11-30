@@ -171,6 +171,13 @@ The Qt 3D render test uses Xvfb and Mesa softpipe to capture a scene through bot
 build/qt-filc test-qt3d-render
 ```
 
+The Virtual Keyboard panel test uses Xvfb and Qt's upstream input panel fixtures. Install Qt Declarative with `Qt.labs.folderlistmodel` and Qt Quick Test, then build Qt Multimedia with the driver so the staged media libraries are on its runtime search path.
+
+```bash
+build/qt-filc build-addon qtvirtualkeyboard
+build/qt-filc test-virtualkeyboard-panel
+```
+
 Qt gRPC's generators use the Abseil 20260107.1 port from the Fil-C source checkout and patched Protobuf 36.1. Set `FILC_SOURCE_DIR` if the checkout is outside `~/src/fil-c`. Build the dependencies and install Qt Declarative in the shared Qt stage before building Qt gRPC.
 
 ```bash
@@ -233,7 +240,7 @@ The installed Fil-C runtime lacks `dl_iterate_phdr`. The experimental [Mesa Inte
 
 ## Test QtCore
 
-Build static QtBase, then run its upstream `QProperty` tests and the `QVersionNumber` storage regression against the Fil-C build tree. The upstream `QProperty` suite uses private Qt symbols that the default shared build keeps hidden.
+Build static QtBase, then run its upstream `QProperty` tests and the `QVersionNumber` and `QThread` regressions against the Fil-C build tree. The upstream `QProperty` suite uses private Qt symbols that the default shared build keeps hidden.
 
 ```bash
 build/qt-filc test-core

@@ -8,7 +8,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | --- | --- |
 | `qt3d` | Entity and transform operations, vertex buffer updates, and cuboid and background pixel readback through both the OpenGL and RHI renderers on Mesa softpipe |
 | `qt5compat` | Encoding and decoding with a legacy text codec |
-| `qtbase` | Widgets on X11 and Wayland, SQLite, D-Bus, TLS, and CUPS printing in the applicable profiles |
+| `qtbase` | Widgets on X11 and Wayland, explicit and inherited worker thread priorities, SQLite, D-Bus, TLS, and CUPS printing in the applicable profiles |
 | `qtcanvaspainter` | SVG path parsing and coordinate transformations through the Canvas Painter library |
 | `qtcharts` | Rendering a line series into an image through Qt Widgets and reading back its pixels |
 | `qtcoap` | Confirmable CoAP GET and payload readback over UDP loopback |
@@ -44,7 +44,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qttasktree` | Sequential task execution and propagation of task results |
 | `qttools` | Fil-C `lrelease` and `lupdate` run, and the Fil-C Help Generator created a compressed help database |
 | `qttranslations` | Fil-C `lrelease` generated the catalogs, and `QTranslator` loaded the German catalog |
-| `qtvirtualkeyboard` | Setting preedit text and committing it to a focused Qt Widgets line edit |
+| `qtvirtualkeyboard` | Preedit and commit in Qt Widgets, Qt Quick input panel focus, key presses and repeats, password preview behavior, Shift, and symbol mode |
 | `qtwayland` | Creation of the Wayland compositor and its Unix socket in a temporary runtime directory. The headless compositor did not initialize EGL |
 | `qtwebchannel` | Object registration and initialization over a local test transport |
 | `qtwebsockets` | Client and server handshake and text echo on loopback |
@@ -53,12 +53,13 @@ Fil-C Protobuf 36.1 round-tripped an arena-backed message, preserved inline and 
 
 ## Remaining module work
 
-- Hardware-backed Qt 3D and Quick 3D rendering and broader Qt Virtual Keyboard input coverage still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
-- Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
+- Hardware-backed Qt 3D and Quick 3D rendering, Virtual Keyboard handwriting, and additional keyboard layouts still need runtime checks. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
+- Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, `Qt.labs.folderlistmodel`, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
 - Qt Speech's Speech Dispatcher backend still needs runtime verification.
 - Qt Quick Effect Maker's editor interactions still need UI-level testing. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
 - Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
 - Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. The Fil-C target compiled Chromium's PartitionAlloc library using its configuration for toolchains without native stack scanning. V8's base library also compiled. The V8 heap build stops at its native register and stack walker. V8 and Blink still need a way to visit live garbage-collector references under the Fil-C ABI before linking and runtime tests. [PartitionAlloc toolchain patch](../patches/qtwebengine/0005-select-partition-alloc-stack-support-by-toolchain.patch)
+- The V8 platform library built, and the standalone BigInt library passed all eight upstream test groups after selecting V8's portable digit division for Fil-C. [BigInt patch](../patches/qtwebengine/0007-use-portable-v8-bigint-division-on-filc.patch) · [Pinned BigInt tests](https://github.com/v8/v8/blob/b7ed978e41b4bac7802b206404d0e2f3d09f31ac/test/bigint/bigint-shell.cc)
 - Chromium's BoringSSL built with its portable implementations for the Fil-C toolchain. The resulting library matched the AES-128-GCM and SHA-256 known answers. The pinned Qt build leaves the full Chromium BoringSSL test suite disabled. [BoringSSL toolchain patch](../patches/qtwebengine/0006-select-portable-boringssl-for-filc.patch) · [BoringSSL AES-GCM test vectors](https://boringssl.googlesource.com/boringssl/+/e8c862cf1421/crypto/cipher/test/aes_128_gcm_tests.txt)
 - Chromium's `base` build progressed past BoringSSL and stopped at the ELF sections used by `base::ProtectedMemory`. Fil-C rejected the assembly section directives. A separate compiler check showed that a section attribute by itself also omitted the custom section from the Fil-C executable. The port needs a compatible implementation that preserves read-only storage outside explicit write scopes.
 - A standalone Fil-C check retained a typed function pointer across read-only and read-write transitions in an anonymous mapping. Fil-C rejected `mprotect` on page-aligned static storage because the storage lacked a mapping capability. Chromium's protected data includes Blink policy state, and a replacement must preserve static initialization, writer synchronization, and read-only storage outside write scopes.
@@ -77,7 +78,11 @@ The generated Qt gRPC client completed calls against an independent loopback pee
 
 The Quick Effect Maker edit, save, reopen, and export check is recorded in `build/port-tests/qqem-export/edit-export.log`.
 
+The Virtual Keyboard input panel check is recorded in `build/qt-addons/logs/continue-virtualkeyboard-driver.log`. The Fil-C QtCore build applies explicit thread priorities in the worker before its user code starts. The idle-priority check observed `SCHED_IDLE` in the worker. The static QtCore regressions passed and are recorded in `build/qt-addons/logs/continue-static-qtcore-tests.log`. [QtCore thread priority patch](../patches/qtbase/0007-apply-thread-priority-after-creation-on-filc.patch)
+
 The V8 heap compile failure is recorded in `build/qt-addons/logs/resume-webengine-v8-heap-base-build.log`. The failing target is `v8_heap_base` in the WebEngine Core GN tree. Oilpan needs live heap references from the current stack and registered background stacks. The public Fil-C stack API reports frame metadata and address bounds. [Oilpan library](https://v8.dev/blog/oilpan-library) · [Fil-C stack API](https://fil-c.org/stdfil)
+
+The V8 BigInt runtime results are in `build/port-tests/v8-bigint/runtime-patched.log`.
 
 The Chromium base build and BoringSSL smoke results are in `build/qt-addons/logs/continue-webengine-portable-boringssl-build.log` and `build/port-tests/boringssl/portable.log`.
 
