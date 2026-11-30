@@ -1,0 +1,241 @@
+diff --git a/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.cc b/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.cc
+--- a/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.cc
++++ b/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.cc
+@@ -3,6 +3,10 @@
+ // found in the LICENSE file.
+
+ #include "src/base/bounded-page-allocator.h"
++
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
+
+ namespace v8 {
+ namespace base {
+@@ -22,6 +26,34 @@
+   DCHECK(IsAligned(allocate_page_size_, commit_page_size_));
+ }
+
++#ifdef __FILC__
++BoundedPageAllocator::BoundedPageAllocator(
++    v8::PageAllocator* page_allocator, void* start, size_t size,
++    size_t allocate_page_size, PageInitializationMode page_initialization_mode,
++    PageFreeingMode page_freeing_mode)
++    : BoundedPageAllocator(page_allocator, reinterpret_cast<Address>(start),
++                           size, allocate_page_size, page_initialization_mode,
++                           page_freeing_mode) {
++  CHECK(zvalinbounds(start, size));
++  reservation_start_ = static_cast<uint8_t*>(start);
++}
++#endif
++
++void* BoundedPageAllocator::PointerForRange(Address address,
++                                           size_t length) const {
++#ifdef __FILC__
++  if (reservation_start_) {
++    CHECK_GE(address, begin());
++    const Address offset = address - begin();
++    CHECK_LE(offset, size());
++    CHECK_LE(length, size() - offset);
++    return reservation_start_ + offset;
++  }
++#endif
++  USE(length);
++  return reinterpret_cast<void*>(address);
++}
++
+ BoundedPageAllocator::Address BoundedPageAllocator::begin() const {
+   return region_allocator_.begin();
+ }
+@@ -70,7 +102,7 @@
+     return nullptr;
+   }
+
+-  void* ptr = reinterpret_cast<void*>(address);
++  void* ptr = PointerForRange(address, size);
+   // It's assumed that free regions are in kNoAccess/kNoAccessWillJitLater
+   // state.
+   if (access == PageAllocator::kNoAccess ||
+@@ -111,7 +143,7 @@
+     return false;
+   }
+
+-  void* ptr = reinterpret_cast<void*>(address);
++  void* ptr = PointerForRange(address, size);
+   if (!page_allocator_->SetPermissions(ptr, size, access)) {
+     // This most likely means that we ran out of memory.
+     CHECK_EQ(region_allocator_.FreeRegion(address), size);
+@@ -152,8 +184,9 @@
+     }
+   }
+
++  const size_t added_size = new_size - old_size;
+   if (!page_allocator_->SetPermissions(
+-          reinterpret_cast<void*>(address_at + old_size), new_size - old_size,
++          PointerForRange(address_at + old_size, added_size), added_size,
+           access)) {
+     if (allocated_old_size < allocated_new_size) {
+       // This most likely means that we ran out of memory.
+@@ -262,8 +295,8 @@
+   }
+
+   // Keep the region in "used" state just uncommit some pages.
+-  void* free_address = reinterpret_cast<void*>(address + new_size);
+   size_t free_size = size - new_size;
++  void* free_address = PointerForRange(address + new_size, free_size);
+   if (page_initialization_mode_ ==
+       PageInitializationMode::kAllocatedPagesMustBeZeroInitialized) {
+     DCHECK_NE(page_freeing_mode_, PageFreeingMode::kDiscard);
+diff --git a/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.h b/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.h
+--- a/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.h
++++ b/src/3rdparty/chromium/v8/src/base/bounded-page-allocator.h
+@@ -72,6 +72,13 @@
+                        size_t size, size_t allocate_page_size,
+                        PageInitializationMode page_initialization_mode,
+                        PageFreeingMode page_freeing_mode);
++#ifdef __FILC__
++  // The start pointer carries the capability for the underlying mapping.
++  BoundedPageAllocator(v8::PageAllocator* page_allocator, void* start,
++                       size_t size, size_t allocate_page_size,
++                       PageInitializationMode page_initialization_mode,
++                       PageFreeingMode page_freeing_mode);
++#endif
+   BoundedPageAllocator(const BoundedPageAllocator&) = delete;
+   BoundedPageAllocator& operator=(const BoundedPageAllocator&) = delete;
+   ~BoundedPageAllocator() override = default;
+@@ -133,6 +140,8 @@
+   }
+
+  private:
++  void* PointerForRange(Address address, size_t length) const;
++
+   v8::base::Mutex mutex_;
+   const size_t allocate_page_size_;
+   const size_t commit_page_size_;
+@@ -140,6 +149,9 @@
+   v8::base::RegionAllocator region_allocator_;
+   const PageInitializationMode page_initialization_mode_;
+   const PageFreeingMode page_freeing_mode_;
++#ifdef __FILC__
++  uint8_t* reservation_start_ = nullptr;
++#endif
+   AllocationStatus allocation_status_ = AllocationStatus::kSuccess;
+ };
+
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc
+@@ -132,8 +132,15 @@
+   const size_t local_data_size_with_padding =
+       caged_heap_start - reinterpret_cast<CagedAddress>(cage_start);
+
++#ifdef __FILC__
++  cage_start_ = cage_start;
++  void* allocatable_start =
++      static_cast<uint8_t*>(cage_start) + local_data_size_with_padding;
++#else
++  const CagedAddress allocatable_start = caged_heap_start;
++#endif
+   page_bounded_allocator_ = std::make_unique<v8::base::BoundedPageAllocator>(
+-      &platform_allocator, caged_heap_start,
++      &platform_allocator, allocatable_start,
+       total_heap_size - local_data_size_with_padding, kPageSize,
+       v8::base::PageInitializationMode::kAllocatedPagesMustBeZeroInitialized,
+       v8::base::PageFreeingMode::kMakeInaccessible);
+@@ -144,8 +151,13 @@
+ }
+
+ void CagedHeap::CommitAgeTable(PageAllocator& platform_allocator) {
++#ifdef __FILC__
++  void* cage_start = Instance().cage_start_;
++#else
++  void* cage_start = reinterpret_cast<void*>(CagedHeapBase::g_heap_base_);
++#endif
+   if (!platform_allocator.SetPermissions(
+-          reinterpret_cast<void*>(CagedHeapBase::g_heap_base_),
++          cage_start,
+           RoundUp(CagedHeapBase::g_age_table_size_,
+                   platform_allocator.CommitPageSize()),
+           PageAllocator::kReadWrite)) {
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h
+@@ -74,6 +74,9 @@
+   static CagedHeap* instance_;
+
+   const VirtualMemory reserved_area_;
++#ifdef __FILC__
++  void* cage_start_ = nullptr;
++#endif
+   // BoundedPageAllocator is thread-safe, no need to use external
+   // synchronization.
+   std::unique_ptr<AllocatorType> page_bounded_allocator_;
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -7,6 +7,7 @@
+ #include <cstring>
+ #include <thread>
+
++#include "src/base/bounded-page-allocator.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
+
+@@ -79,6 +80,50 @@
+   ZASSERT(!zhasvalidcap(pages));
+ }
+
++void TestBoundedAllocation(v8::base::PageAllocator& allocator) {
++  const size_t page = allocator.AllocatePageSize();
++  const size_t capacity = 16 * page;
++  auto* reservation = static_cast<unsigned char*>(allocator.AllocatePages(
++      nullptr, capacity, page, v8::PageAllocator::kNoAccess));
++  ZASSERT(reservation);
++
++  {
++    v8::base::BoundedPageAllocator bounded(
++        &allocator, reservation + page, 8 * page, page,
++        v8::base::PageInitializationMode::kAllocatedPagesMustBeZeroInitialized,
++        v8::base::PageFreeingMode::kMakeInaccessible);
++    auto* pages = static_cast<unsigned char*>(bounded.AllocatePages(
++        nullptr, page, page, v8::PageAllocator::kNoAccess));
++    ZASSERT(pages == reservation + page);
++    ZASSERT(zhasvalidcap(pages));
++    ZASSERT(bounded.SetPermissions(pages, page, v8::PageAllocator::kReadWrite));
++    pages[0] = 11;
++    ZASSERT(bounded.ResizeAllocationAt(pages, page, 2 * page,
++                                       v8::PageAllocator::kReadWrite));
++    pages[page] = 17;
++    ZASSERT(bounded.ReleasePages(pages, 2 * page, page));
++    CheckPagePermissions(pages + page, "---");
++    ZASSERT(pages[0] == 11);
++
++    auto* fixed = pages + page;
++    ZASSERT(bounded.AllocatePagesAt(reinterpret_cast<uintptr_t>(fixed), page,
++                                    v8::PageAllocator::kReadWrite));
++    ZASSERT(fixed[0] == 0);
++    ZASSERT(bounded.FreePages(fixed, page));
++    ZASSERT(bounded.FreePages(pages, page));
++    CheckPagePermissions(pages, "---");
++    CheckPagePermissions(reservation, "---");
++
++    auto* recycled = static_cast<unsigned char*>(bounded.AllocatePages(
++        nullptr, page, page, v8::PageAllocator::kReadWrite));
++    ZASSERT(recycled && zhasvalidcap(recycled));
++    ZASSERT(recycled[0] == 0);
++    ZASSERT(bounded.FreePages(recycled, page));
++  }
++  ZASSERT(allocator.FreePages(reservation, capacity));
++  ZASSERT(!zhasvalidcap(reservation));
++}
++
+ }  // namespace
+
+ int main() {
+@@ -95,5 +140,6 @@
+                  v8::PageAllocator::kReadWrite);
+   TestAllocation(allocator, 64 * page, true, nullptr,
+                  v8::PageAllocator::kNoAccess);
++  TestBoundedAllocation(allocator);
+   std::puts("V8 Fil-C page allocator and stack bound checks passed");
+ }
