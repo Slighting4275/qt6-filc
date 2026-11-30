@@ -57,6 +57,8 @@ V8's POSIX page allocator retains the original Fil-C mapping until the allocatio
 
 Oilpan passes its original reservation pointer into V8's bounded allocator. The allocator derives checked subregion pointers for allocation, growth, and release. Its regression checks fixed-address allocation and zeroing on reuse. A linked Oilpan probe initialized the cage, committed its age table, and allocated and freed a page. [Oilpan page capability patch](../patches/qtwebengine/0010-preserve-oilpan-page-capabilities-on-filc.patch)
 
+The Fil-C target uses full pointers for Oilpan members. The caged heap, young generation, V8 JavaScript pointer compression, and V8 sandbox remain enabled. All seven `cppgc_base` objects compiled individually. The linked allocator and member smoke test passed 20 runs, and a linked Oilpan probe read and wrote the age table and followed a finalizer link with its capability intact. [Oilpan member capability patch](../patches/qtwebengine/0011-preserve-oilpan-member-capabilities-on-filc.patch)
+
 ## Remaining module work
 
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
@@ -65,7 +67,6 @@ Oilpan passes its original reservation pointer into V8's bounded allocator. The 
 - Qt Quick Effect Maker's editor interactions still need UI-level testing. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
 - Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
 - Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. The Fil-C target compiled Chromium's PartitionAlloc library using its configuration for toolchains without native stack scanning. V8's base library also compiled. The V8 heap build stops at its native register and stack walker. V8 and Blink still need a way to visit live garbage-collector references under the Fil-C ABI before linking and runtime tests. [PartitionAlloc toolchain patch](../patches/qtwebengine/0005-select-partition-alloc-stack-support-by-toolchain.patch)
-- Oilpan's compressed member storage needs a capability-preserving representation. In a linked probe with the decoder in a separate function, a compressed pointer to an allocated cage page decoded without a valid capability. The result is in `build/port-tests/v8-bounded-page-allocator/compression-runtime.log`.
 - The V8 platform library built, and the standalone BigInt library passed all eight upstream test groups after selecting V8's portable digit division for Fil-C. [BigInt patch](../patches/qtwebengine/0007-use-portable-v8-bigint-division-on-filc.patch) · [Pinned BigInt tests](https://github.com/v8/v8/blob/b7ed978e41b4bac7802b206404d0e2f3d09f31ac/test/bigint/bigint-shell.cc)
 - Chromium's BoringSSL built with its portable implementations for the Fil-C toolchain. The resulting library matched the AES-128-GCM and SHA-256 known answers. The pinned Qt build leaves the full Chromium BoringSSL test suite disabled. [BoringSSL toolchain patch](../patches/qtwebengine/0006-select-portable-boringssl-for-filc.patch) · [BoringSSL AES-GCM test vectors](https://boringssl.googlesource.com/boringssl/+/e8c862cf1421/crypto/cipher/test/aes_128_gcm_tests.txt)
 - Qt WebEngine needs NSS in addition to NSPR. NSPR 4.41 passes its upstream atomic operations test and a Fil-C regression for arena allocation, growth, and release. NSS 3.134 matches SHA-256 and AES-GCM known answers, reports TLS 1.3 support, and creates and reopens a SQLite certificate database. The AES-GCM test passed with hardware acceleration enabled and disabled. The full upstream NSS cryptographic suite is pending. [NSS patches](../patches/nss) · [Qt WebEngine platform notes](https://doc.qt.io/qt-6/qtwebengine-platform-notes.html)
@@ -92,6 +93,8 @@ The V8 heap compile failure is recorded in `build/qt-addons/logs/webengine-v8-ro
 The V8 BigInt runtime results are in `build/port-tests/v8-bigint/runtime-patched.log`.
 
 From the WebEngine Core GN output directory, run `ninja v8_filc_page_allocator_smoke` and `./v8_filc_page_allocator_smoke`. The allocator and Oilpan probe logs are in `build/port-tests/v8-page-allocator` and `build/port-tests/v8-bounded-page-allocator`.
+
+The full-pointer Oilpan results are in `build/port-tests/oilpan-member-storage/smoke.log` and `build/port-tests/oilpan-member-storage/finalizer-runtime.log`.
 
 The Chromium `base` build and protected-memory runtime check are recorded in `build/qt-addons/logs/webengine-protected-memory-base-final.log` and `build/qt-addons/logs/webengine-protected-memory-runtime.log`. The BoringSSL smoke results are in `build/port-tests/boringssl/portable.log`.
 

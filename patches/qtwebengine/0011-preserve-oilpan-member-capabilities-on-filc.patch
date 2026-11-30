@@ -1,0 +1,201 @@
+diff --git a/src/3rdparty/chromium/v8/BUILD.gn b/src/3rdparty/chromium/v8/BUILD.gn
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -1103,6 +1103,10 @@
+   # However, the change improves Oilpan memory by 15-20% (2-4% of PMF),
+   # which is beneficial for memory-impoverished platforms.
+   cppgc_enable_pointer_compression = true
++}
++if (use_filc && current_toolchain == default_toolchain) {
++  # Oilpan needs full pointers to preserve Fil-C capabilities in members.
++  cppgc_enable_pointer_compression = false
+ }
+ if (cppgc_enable_young_generation) {
+   enabled_external_cppgc_defines += [ "CPPGC_YOUNG_GENERATION" ]
+diff --git a/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap-local-data.h b/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap-local-data.h
+--- a/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap-local-data.h
++++ b/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap-local-data.h
+@@ -97,7 +97,7 @@
+
+ struct CagedHeapLocalData final {
+   V8_INLINE static CagedHeapLocalData& Get() {
+-    return *reinterpret_cast<CagedHeapLocalData*>(CagedHeapBase::GetBase());
++    return *static_cast<CagedHeapLocalData*>(CagedHeapBase::GetBasePointer());
+   }
+
+   static constexpr size_t CalculateLocalDataSizeForHeapSize(size_t heap_size) {
+diff --git a/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap.h b/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap.h
+--- a/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap.h
++++ b/src/3rdparty/chromium/v8/include/cppgc/internal/caged-heap.h
+@@ -25,10 +25,10 @@
+   }
+
+   V8_INLINE static bool IsWithinCage(const void* address) {
+-    CPPGC_DCHECK(g_heap_base_);
++    CPPGC_DCHECK(GetBase());
+     return (reinterpret_cast<uintptr_t>(address) &
+             ~(api_constants::kCagedHeapReservationAlignment - 1)) ==
+-           g_heap_base_;
++           GetBase();
+   }
+
+   V8_INLINE static bool AreWithinCage(const void* addr1, const void* addr2) {
+@@ -40,19 +40,23 @@
+ #endif  // !defined(CPPGC_POINTER_COMPRESSION)
+     static_assert((static_cast<size_t>(1) << kHeapBaseShift) ==
+                   api_constants::kCagedHeapMaxReservationSize);
+-    CPPGC_DCHECK(g_heap_base_);
+-    return !(((reinterpret_cast<uintptr_t>(addr1) ^ g_heap_base_) |
+-              (reinterpret_cast<uintptr_t>(addr2) ^ g_heap_base_)) >>
++    const uintptr_t heap_base = GetBase();
++    CPPGC_DCHECK(heap_base);
++    return !(((reinterpret_cast<uintptr_t>(addr1) ^ heap_base) |
++              (reinterpret_cast<uintptr_t>(addr2) ^ heap_base)) >>
+              kHeapBaseShift);
+   }
+
+-  V8_INLINE static uintptr_t GetBase() { return g_heap_base_; }
++  V8_INLINE static uintptr_t GetBase() {
++    return reinterpret_cast<uintptr_t>(GetBasePointer());
++  }
++  V8_INLINE static void* GetBasePointer() { return g_heap_base_; }
+   V8_INLINE static size_t GetAgeTableSize() { return g_age_table_size_; }
+
+  private:
+   friend class CagedHeap;
+
+-  static uintptr_t g_heap_base_;
++  static void* g_heap_base_;
+   static size_t g_age_table_size_;
+ };
+
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.cc
+@@ -30,7 +30,7 @@
+ namespace cppgc {
+ namespace internal {
+
+-uintptr_t CagedHeapBase::g_heap_base_ = 0u;
++void* CagedHeapBase::g_heap_base_ = nullptr;
+ size_t CagedHeapBase::g_age_table_size_ = 0u;
+
+ CagedHeap* CagedHeap::instance_ = nullptr;
+@@ -112,12 +112,12 @@
+   void* const cage_start =
+       static_cast<uint8_t*>(reserved_area_.address()) + kBaseOffset;
+
+-  CagedHeapBase::g_heap_base_ = reinterpret_cast<uintptr_t>(cage_start);
++  CagedHeapBase::g_heap_base_ = cage_start;
+
+ #if defined(CPPGC_POINTER_COMPRESSION)
+   // With pointer compression only single heap per thread is allowed.
+   CHECK(!CageBaseGlobal::IsSet());
+-  CageBaseGlobalUpdater::UpdateCageBase(CagedHeapBase::g_heap_base_);
++  CageBaseGlobalUpdater::UpdateCageBase(CagedHeapBase::GetBase());
+ #endif  // defined(CPPGC_POINTER_COMPRESSION)
+
+   const size_t total_heap_size = std::clamp<size_t>(
+@@ -133,7 +133,6 @@
+       caged_heap_start - reinterpret_cast<CagedAddress>(cage_start);
+
+ #ifdef __FILC__
+-  cage_start_ = cage_start;
+   void* allocatable_start =
+       static_cast<uint8_t*>(cage_start) + local_data_size_with_padding;
+ #else
+@@ -151,13 +150,8 @@
+ }
+
+ void CagedHeap::CommitAgeTable(PageAllocator& platform_allocator) {
+-#ifdef __FILC__
+-  void* cage_start = Instance().cage_start_;
+-#else
+-  void* cage_start = reinterpret_cast<void*>(CagedHeapBase::g_heap_base_);
+-#endif
+   if (!platform_allocator.SetPermissions(
+-          cage_start,
++          CagedHeapBase::GetBasePointer(),
+           RoundUp(CagedHeapBase::g_age_table_size_,
+                   platform_allocator.CommitPageSize()),
+           PageAllocator::kReadWrite)) {
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/caged-heap.h
+@@ -74,9 +74,6 @@
+   static CagedHeap* instance_;
+
+   const VirtualMemory reserved_area_;
+-#ifdef __FILC__
+-  void* cage_start_ = nullptr;
+-#endif
+   // BoundedPageAllocator is thread-safe, no need to use external
+   // synchronization.
+   std::unique_ptr<AllocatorType> page_bounded_allocator_;
+diff --git a/src/3rdparty/chromium/v8/src/heap/cppgc/heap-object-header.h b/src/3rdparty/chromium/v8/src/heap/cppgc/heap-object-header.h
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/heap-object-header.h
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/heap-object-header.h
+@@ -329,6 +329,11 @@
+       CagedHeap::OffsetFromAddress(reinterpret_cast<void*>(cage_base_or_mask)));
+   return reinterpret_cast<HeapObjectHeader*>(
+       CompressedPointer::Decompress(next_unfinalized_, cage_base_or_mask));
++#elif defined(__FILC__)
++  DCHECK_EQ(cage_base_or_mask, CagedHeapBase::GetBase());
++  if (!next_unfinalized_) return nullptr;
++  auto* cage_base = static_cast<Address>(CagedHeapBase::GetBasePointer());
++  return reinterpret_cast<HeapObjectHeader*>(cage_base + next_unfinalized_);
+ #else   // !defined(CPPGC_POINTER_COMPRESSION)
+   DCHECK_EQ(0, CagedHeap::OffsetFromAddress(
+                    reinterpret_cast<void*>(cage_base_or_mask)));
+diff --git a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-page-allocator-smoke.cc
+@@ -6,12 +6,40 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <thread>
++#include <type_traits>
++#include <utility>
+
++#include "cppgc/member.h"
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/page-allocator.h"
+ #include "src/base/platform/platform.h"
+
+ namespace {
++
++using OilpanMember = cppgc::internal::BasicMember<
++    unsigned char, cppgc::internal::UntracedMemberTag,
++    cppgc::internal::NoWriteBarrierPolicy,
++    cppgc::internal::DisabledCheckingPolicy, cppgc::internal::DefaultMemberStorage>;
++
++static_assert(std::is_same_v<OilpanMember::RawStorage,
++                             cppgc::internal::RawPointer>);
++
++[[gnu::noinline]] unsigned char* ReadMember(const OilpanMember& member) {
++  return member.Get();
++}
++
++void TestMemberStorage(unsigned char* page) {
++  page[0] = 23;
++  OilpanMember source(page, OilpanMember::AtomicInitializerTag{});
++  OilpanMember copied;
++  copied = source;
++  OilpanMember moved;
++  moved = std::move(copied);
++  ZASSERT(!copied);
++  unsigned char* result = ReadMember(moved);
++  ZASSERT(zhasvalidcap(result));
++  ZASSERT(result == page && *result == 23);
++}
+
+ uintptr_t CheckStackBounds() {
+   const uintptr_t top = v8::base::Stack::GetStackStart();
+@@ -118,6 +146,7 @@
+         nullptr, page, page, v8::PageAllocator::kReadWrite));
+     ZASSERT(recycled && zhasvalidcap(recycled));
+     ZASSERT(recycled[0] == 0);
++    TestMemberStorage(recycled);
+     ZASSERT(bounded.FreePages(recycled, page));
+   }
+   ZASSERT(allocator.FreePages(reservation, capacity));
