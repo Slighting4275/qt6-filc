@@ -1,0 +1,295 @@
+diff --git a/src/3rdparty/chromium/v8/BUILD.gn b/src/3rdparty/chromium/v8/BUILD.gn
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -7530,6 +7530,12 @@
+       "src/heap/base/stack.cc",
+       "test/filc-stack-root-smoke.cc",
+     ]
++    if (v8_enable_pointer_compression) {
++      sources += [
++        "src/heap/filc-tagged-stack-root.h",
++        "test/filc-tagged-root-smoke.cc",
++      ]
++    }
+     defines = [ "V8_FILC_STACK_ROOT_PROBE" ]
+     cflags_cc = [
+       "-mllvm",
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.cc b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.cc
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+@@ -171,6 +171,24 @@
+ }  // namespace
+ 
+ #ifdef V8_FILC_STACK_ROOT_PROBE
++thread_local Stack::FilCRootScope* Stack::FilCRootScope::top_ = nullptr;
++
++Stack::FilCRootScope::FilCRootScope(Stack& stack, uintptr_t address)
++    : stack_(&stack), previous_(top_) {
++  CHECK_NOT_NULL(stack.filc_root_base_);
++  const auto base = reinterpret_cast<uintptr_t>(stack.filc_root_base_);
++  if (address >= base && address - base < stack.filc_root_size_) {
++    root_ = stack.filc_root_base_ + (address - base);
++    top_ = this;
++  }
++}
++
++Stack::FilCRootScope::~FilCRootScope() {
++  if (!root_) return;
++  CHECK_EQ(top_, this);
++  top_ = previous_;
++}
++
+ void Stack::SetFilCRootRangeForTesting(const void* base, size_t size) {
+   CHECK_NULL(filc_root_base_);
+   CHECK_NE(size, 0u);
+@@ -194,6 +212,11 @@
+   for (size_t i = 0; i < count; ++i) {
+     roots.push_back(filc_root_base_ + offsets[i]);
+   }
++  for (auto* scope = FilCRootScope::top_; scope; scope = scope->previous_) {
++    if (scope->stack_ == this) {
++      roots.push_back(scope->root_);
++    }
++  }
+   return roots;
+ }
+ #endif
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.h b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.h
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_HEAP_BASE_STACK_H_
+ #define V8_HEAP_BASE_STACK_H_
+ 
++#include <cstdint>
+ #include <map>
+ #include <utility>
+ #include <vector>
+@@ -122,6 +123,26 @@
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+   // Configure the arena before publishing this Stack to a worker thread.
+   void SetFilCRootRangeForTesting(const void* base, size_t size);
++
++  // Holds an explicitly registered root on the calling thread.
++  class FilCRootScope final {
++   public:
++    FilCRootScope(Stack& stack, uintptr_t address);
++    ~FilCRootScope();
++
++    FilCRootScope(const FilCRootScope&) = delete;
++    FilCRootScope& operator=(const FilCRootScope&) = delete;
++
++    bool registered() const { return root_ != nullptr; }
++
++   private:
++    friend class Stack;
++    static thread_local FilCRootScope* top_;
++
++    const Stack* stack_;
++    const void* root_ = nullptr;
++    FilCRootScope* previous_;
++  };
+ #endif
+ 
+   void SetScanSimulatorCallback(StackVisitorCallback callback) {
+diff --git a/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h b/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#ifndef V8_HEAP_FILC_TAGGED_STACK_ROOT_H_
++#define V8_HEAP_FILC_TAGGED_STACK_ROOT_H_
++
++#ifdef V8_FILC_STACK_ROOT_PROBE
++
++#include "src/heap/base/stack.h"
++// The standalone probe uses the tagged value type without building the
++// generated headers required by v8_internal_headers.
++#include "src/objects/tagged.h"  // nogncheck
++
++namespace v8::internal {
++
++// Explicitly registers a strong tagged root for an experimental Fil-C marker.
++class ScopedFilCTaggedRoot final {
++ public:
++  ScopedFilCTaggedRoot(heap::base::Stack& stack, Tagged<Object> tagged)
++      : root_(stack, StrongRootAddress(tagged.ptr())) {}
++
++#ifdef V8_COMPRESS_POINTERS
++  ScopedFilCTaggedRoot(heap::base::Stack& stack, Address cage_hint,
++                       Tagged_t compressed)
++      : root_(stack, StrongRootAddress(
++                         Internals::DecompressTaggedField(cage_hint, compressed))) {}
++#endif
++
++  bool registered() const { return root_.registered(); }
++
++ private:
++  static Address StrongRootAddress(Address tagged) {
++    return HAS_STRONG_HEAP_OBJECT_TAG(tagged) ? tagged - kHeapObjectTag : 0;
++  }
++
++  heap::base::Stack::FilCRootScope root_;
++};
++
++}  // namespace v8::internal
++
++#endif  // V8_FILC_STACK_ROOT_PROBE
++#endif  // V8_HEAP_FILC_TAGGED_STACK_ROOT_H_
+diff --git a/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc b/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
+@@ -7,6 +7,12 @@
+ #include <thread>
+ 
+ #include "src/heap/base/stack.h"
++
++#ifdef V8_COMPRESS_POINTERS
++namespace v8::internal {
++void TestFilCTaggedStackRoots();
++}  // namespace v8::internal
++#endif
+ 
+ namespace {
+ 
+@@ -127,5 +133,8 @@
+   stack.IterateBackgroundStacks(&after);
+   ZASSERT(after.mask == 0);
+ 
++#ifdef V8_COMPRESS_POINTERS
++  v8::internal::TestFilCTaggedStackRoots();
++#endif
+   std::puts("V8 Fil-C stack markers captured current and background roots");
+ }
+diff --git a/src/3rdparty/chromium/v8/test/filc-tagged-root-smoke.cc b/src/3rdparty/chromium/v8/test/filc-tagged-root-smoke.cc
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/test/filc-tagged-root-smoke.cc
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include <stdfil.h>
++
++#include <latch>
++#include <thread>
++
++#include "src/heap/filc-tagged-stack-root.h"
++
++namespace v8::internal {
++namespace {
++
++using heap::base::Stack;
++
++constexpr size_t kArenaSize = 128;
++constexpr size_t kFullOffset = 32;
++constexpr size_t kCompressedOffset = 64;
++
++class TaggedRootVisitor final : public heap::base::StackVisitor {
++ public:
++  explicit TaggedRootVisitor(Address arena) : arena_(arena) {}
++
++  void VisitPointer(const void* pointer) override {
++    ZASSERT(zhasvalidcap(const_cast<void*>(pointer)));
++    const Address address = reinterpret_cast<Address>(pointer);
++    ZASSERT(address >= arena_ && address - arena_ < kArenaSize);
++    if (address - arena_ == kFullOffset) mask |= 1;
++    if (address - arena_ == kCompressedOffset) mask |= 2;
++  }
++
++  unsigned mask = 0;
++
++ private:
++  Address arena_;
++};
++
++unsigned CurrentRoots(Stack& stack, Address arena) {
++  TaggedRootVisitor visitor(arena);
++  stack.SetMarkerAndCallback(
++      [&] { stack.IteratePointersUntilMarker(&visitor); });
++  return visitor.mask;
++}
++
++void CheckRejectedTags(Stack& stack, Address arena) {
++  const ScopedFilCTaggedRoot smi(stack, Tagged<Object>(arena + kFullOffset));
++  const ScopedFilCTaggedRoot weak(
++      stack, arena,
++      Internals::CompressTagged(arena + kCompressedOffset + kWeakHeapObjectTag));
++  const ScopedFilCTaggedRoot cleared(
++      stack, arena, static_cast<Tagged_t>(kClearedWeakHeapObjectLower32));
++  const ScopedFilCTaggedRoot outside(
++      stack, Tagged<Object>(arena + kArenaSize + kHeapObjectTag));
++  const Address other_cage =
++      Internals::GetPtrComprCageBaseFromOnHeapAddress(arena) ^
++      kPtrComprCageBaseAlignment;
++  const ScopedFilCTaggedRoot wrong_cage(
++      stack, other_cage,
++      Internals::CompressTagged(arena + kCompressedOffset + kHeapObjectTag));
++  ZASSERT(!smi.registered() && !weak.registered() && !cleared.registered());
++  ZASSERT(!outside.registered() && !wrong_cage.registered());
++  ZASSERT(CurrentRoots(stack, arena) == 0);
++}
++
++void CheckWorkerRoot(Stack& stack, Address arena, Tagged_t compressed) {
++  std::latch ready(1);
++  std::latch release(1);
++  std::thread worker([&] {
++    ScopedFilCTaggedRoot root(stack, arena, compressed);
++    ZASSERT(root.registered());
++    stack.SetMarkerForBackgroundThreadAndCallback(1, [&] {
++      ready.count_down();
++      release.wait();
++    });
++  });
++  ready.wait();
++  TaggedRootVisitor background(arena);
++  stack.IterateBackgroundStacks(&background);
++  ZASSERT(background.mask == 2);
++  ZASSERT(CurrentRoots(stack, arena) == 1);
++  release.count_down();
++  worker.join();
++  ZASSERT(!stack.IsMarkerSetForBackgroundThread(1));
++}
++
++[[gnu::noinline]] void CheckTaggedRoots(Stack& stack, Stack& other,
++                                         Address arena, Tagged<Object> full,
++                                         Tagged_t compressed) {
++  ZASSERT(CurrentRoots(stack, arena) == 0);
++  {
++    ScopedFilCTaggedRoot full_root(stack, full);
++    ZASSERT(full_root.registered());
++    ZASSERT(CurrentRoots(stack, arena) == 1);
++    ZASSERT(CurrentRoots(other, arena) == 0);
++    {
++      ScopedFilCTaggedRoot compressed_root(stack, arena, compressed);
++      ZASSERT(compressed_root.registered());
++      ZASSERT(CurrentRoots(stack, arena) == 3);
++    }
++    ZASSERT(CurrentRoots(stack, arena) == 1);
++    CheckWorkerRoot(stack, arena, compressed);
++  }
++  ZASSERT(CurrentRoots(stack, arena) == 0);
++}
++
++}  // namespace
++
++void TestFilCTaggedStackRoots() {
++  void* arena = zgc_alloc(kArenaSize);
++  const auto address = reinterpret_cast<Address>(arena);
++  ZASSERT(Internals::GetPtrComprCageBaseFromOnHeapAddress(address) ==
++          Internals::GetPtrComprCageBaseFromOnHeapAddress(address + kArenaSize - 1));
++  Stack stack;
++  stack.SetStackStart();
++  stack.SetFilCRootRangeForTesting(arena, kArenaSize);
++  Stack other;
++  other.SetStackStart();
++  other.SetFilCRootRangeForTesting(arena, kArenaSize);
++  CheckRejectedTags(stack, address);
++  CheckTaggedRoots(
++      stack, other, address,
++      Tagged<Object>(address + kFullOffset + kHeapObjectTag),
++      Internals::CompressTagged(address + kCompressedOffset + kHeapObjectTag));
++}
++
++}  // namespace v8::internal
