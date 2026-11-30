@@ -1,0 +1,65 @@
+diff --git a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -78,2 +78,3 @@
+ static constexpr unsigned StackRootLayoutAddressesV1 = 0x46524331;
++static constexpr unsigned StackRootLayoutAddressesV2 = 0x46524332;
+ static constexpr size_t GCMinAlign = 16;
+@@ -1760,3 +1761,6 @@
+     unsigned NumSetjmps = Setjmps.size();
++    unsigned StackRootLayout = 0;
++    if (recordRootAddresses)
++      StackRootLayout = NumSetjmps ? StackRootLayoutAddressesV2 : StackRootLayoutAddressesV1;
+
+     assert(FrameSize < UINT_MAX);
+@@ -1779,5 +1783,4 @@
+         ConstantInt::get(Int32Ty, NumSetjmps), ConstantInt::get(Int32Ty, NumStackAuxes),
+-        // Keep the existing count ABI. The flag occupies the old tail padding.
+-        // longjmp restores the lowers without restoring the address slots.
+-        ConstantInt::get(Int32Ty, recordRootAddresses && Setjmps.empty() ? StackRootLayoutAddressesV1 : 0) });
++        // V2 requires the runtime to restore recorded addresses along with the lowers.
++        ConstantInt::get(Int32Ty, StackRootLayout) });
+     GlobalVariable* Result = new GlobalVariable(
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7408,3 +7408,4 @@
+         const filc_function_origin* origin = filc_origin_get_function_origin(frame->origin);
+-        if (origin->stack_root_layout != FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1)
++        if (origin->stack_root_layout != FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1 &&
++            origin->stack_root_layout != FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2)
+             continue;
+@@ -7931,2 +7932,3 @@
+                                                       setjmp, yet. */
++    bool save_addresses = function_origin->stack_root_layout == FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2;
+     filc_jmp_buf* result;
+@@ -7954,3 +7956,3 @@
+                                       filc_mul_size(function_origin->base.num_lowers_ish,
+-                                                    sizeof(void*))),
++                                                    save_addresses ? 2 * sizeof(void*) : sizeof(void*))),
+                                   1,
+@@ -7975,2 +7977,6 @@
+         result->lowers[index] = frame->lowers[index];
++    }
++    if (save_addresses) {
++        memcpy(result->lowers + result->num_lowers, frame->lowers + result->num_lowers,
++               result->num_lowers * sizeof(void*));
+     }
+@@ -8060,2 +8066,6 @@
+         my_thread->top_frame->lowers[index] = jmp_buf->lowers[index];
++    }
++    if (function_origin->stack_root_layout == FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2) {
++        memcpy(my_thread->top_frame->lowers + jmp_buf->num_lowers,
++               jmp_buf->lowers + jmp_buf->num_lowers, jmp_buf->num_lowers * sizeof(void*));
+     }
+diff --git a/libpas/src/libpas/filc_runtime.h b/libpas/src/libpas/filc_runtime.h
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -526,2 +526,3 @@
+ #define FILC_STACK_ROOT_LAYOUT_ADDRESSES_V1 0x46524331u
++#define FILC_STACK_ROOT_LAYOUT_ADDRESSES_V2 0x46524332u
+ _Static_assert(offsetof(filc_function_origin, stack_root_layout) == 44,
+@@ -1374,2 +1375,3 @@
+     size_t num_lowers;
++    /* V2 frames append an address for each lower. The GC only visits the lowers. */
+     void* lowers[];
