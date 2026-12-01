@@ -1,0 +1,498 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 05d5e19a8cdb1f430db5849c3640c1a38e6ce6cb..94c5f5d05bcd4fd9a50283158f86fafe5f0f959d 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -620,6 +620,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_node_runner=\"${filc_generator_dir}/${filc_node_runner_target}\"")
++        set(filc_protoc_wrapper_target qt_filc_protoc_wrapper)
++        if(NOT TARGET ${filc_protoc_wrapper_target})
++            add_executable(${filc_protoc_wrapper_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_protoc_wrapper.cc")
++            target_compile_features(${filc_protoc_wrapper_target} PRIVATE cxx_std_20)
++            set_target_properties(${filc_protoc_wrapper_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_protoc_wrapper=\"${filc_generator_dir}/${filc_protoc_wrapper_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -685,6 +697,7 @@ function(add_gn_command)
+             ${filc_resource_tool_target}
+             ${filc_pkg_config_target}
+             ${filc_node_runner_target}
++            ${filc_protoc_wrapper_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 8a4f3aad83a37009842b0e05d7b7490ced00aae9..ffb28a99d06fd022921f10817f2c939a4c43f511 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -7,6 +7,7 @@ declare_args() {
+   qt_filc_resource_tool = ""
+   qt_filc_pkg_config = ""
+   qt_filc_node_runner = ""
++  qt_filc_protoc_wrapper = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_protoc_wrapper.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_protoc_wrapper.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e9d73f8854667fccc3a1ecec873717acb60c554
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_protoc_wrapper.cc
+@@ -0,0 +1,392 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <algorithm>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <regex>
++#include <sstream>
++#include <stdexcept>
++#include <string_view>
++
++#include "qt_filc_process.h"
++
++#ifndef __FILC__
++#error Build this wrapper with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++using qt_filc::Command;
++
++struct Options {
++  std::string protoc;
++  std::string proto_in;
++  std::string cc_out;
++  std::string python_out;
++  std::string js_out;
++  std::string js_plugin;
++  std::string ts_out;
++  std::string ts_plugin;
++  std::string plugin_out;
++  std::string plugin;
++  std::string plugin_options;
++  std::string cc_options;
++  std::string include;
++  std::string descriptor;
++  std::string depfile;
++  Command imports;
++  Command protos;
++  bool kythe = false;
++  bool exclude_imports = false;
++  bool fatal_warnings = false;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  struct TextOption {
++    std::string_view name;
++    std::string Options::* member;
++  };
++  constexpr TextOption text_options[] = {
++      {"--protoc", &Options::protoc},
++      {"--proto-in-dir", &Options::proto_in},
++      {"--cc-out-dir", &Options::cc_out},
++      {"--py-out-dir", &Options::python_out},
++      {"--js-out-dir", &Options::js_out},
++      {"--protoc-gen-js", &Options::js_plugin},
++      {"--ts-out-dir", &Options::ts_out},
++      {"--protoc-gen-ts", &Options::ts_plugin},
++      {"--plugin-out-dir", &Options::plugin_out},
++      {"--plugin", &Options::plugin},
++      {"--plugin-options", &Options::plugin_options},
++      {"--cc-options", &Options::cc_options},
++      {"--include", &Options::include},
++      {"--descriptor-set-out", &Options::descriptor},
++      {"--descriptor-set-dependency-file", &Options::depfile},
++  };
++  Options options;
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (arg == "--") {
++      options.protos.insert(options.protos.end(), argv + i + 1, argv + argc);
++      break;
++    }
++    if (!arg.starts_with("--")) {
++      options.protos.emplace_back(arg);
++    } else if (arg == "--enable-kythe-annotations" ||
++               arg == "--enable-kythe-annotation") {
++      options.kythe = true;
++    } else if (arg == "--exclude-imports") {
++      options.exclude_imports = true;
++    } else if (arg == "--fatal_warnings") {
++      options.fatal_warnings = true;
++    } else {
++      const auto equals = arg.find('=');
++      const auto name = arg.substr(0, equals);
++      if (equals == std::string_view::npos && i + 1 == argc) {
++        throw std::invalid_argument("Missing value for " + std::string(name));
++      }
++      const auto value = equals == std::string_view::npos
++                             ? std::string_view(argv[++i])
++                             : arg.substr(equals + 1);
++      if (name == "--import-dir") {
++        options.imports.emplace_back(value);
++      } else {
++        const auto entry =
++            std::ranges::find(text_options, name, &TextOption::name);
++        if (entry == std::end(text_options)) {
++          throw std::invalid_argument("Unknown protoc wrapper option " +
++                                      std::string(name));
++        }
++        options.*(entry->member) = value;
++      }
++    }
++  }
++  if (options.protoc.empty() || options.proto_in.empty() ||
++      options.protos.empty()) {
++    throw std::invalid_argument(
++        "Expected --protoc, --proto-in-dir, and input protos");
++  }
++  for (const auto& name : options.protos) {
++    if (name.find('-') != std::string::npos) {
++      throw std::invalid_argument("Proto file names must not contain hyphens");
++    }
++  }
++  return options;
++}
++
++fs::path RelativePath(const fs::path& path) {
++  auto normalized = fs::absolute(path).lexically_normal();
++  if (!normalized.has_filename() && normalized != normalized.root_path()) {
++    normalized = normalized.parent_path();
++  }
++  return normalized.lexically_relative(fs::current_path());
++}
++
++std::string RealPath(const fs::path& path) {
++  if (path.empty()) {
++    throw std::invalid_argument("Expected a protoc plugin executable");
++  }
++  return fs::weakly_canonical(fs::absolute(path)).string();
++}
++
++std::string GeneratorOptions(const std::string& options) {
++  return options.empty() || options.ends_with(':') ? options : options + ':';
++}
++
++Command BuildCommand(const Options& options) {
++  const fs::path proto_dir = RelativePath(options.proto_in);
++  Command command{RealPath(options.protoc)};
++  if (options.fatal_warnings) {
++    command.push_back("--fatal_warnings");
++  }
++  if (!options.python_out.empty()) {
++    command.insert(command.end(), {"--python_out", options.python_out});
++  }
++  if (!options.js_out.empty()) {
++    command.insert(
++        command.end(),
++        {"--js_out", "one_output_file_per_input_file,binary:" + options.js_out,
++         "--plugin=protoc-gen-js=" + RealPath(options.js_plugin)});
++  }
++  if (!options.ts_out.empty()) {
++    command.insert(
++        command.end(),
++        {"--ts_proto_out=" + options.ts_out,
++         "--ts_proto_opt=env=browser,esModuleInterop=true,importSuffix=.js",
++         "--ts_proto_opt=useOptionals=all",
++         "--plugin=protoc-gen-ts_proto=" + RealPath(options.ts_plugin)});
++  }
++  if (!options.cc_out.empty()) {
++    std::string cc_options;
++    if (options.kythe) {
++      cc_options =
++          "annotate_headers,annotation_pragma_name=kythe_metadata,"
++          "annotation_guard_name=KYTHE_IS_RUNNING";
++      if (!options.cc_options.empty()) {
++        cc_options += ',';
++      }
++    }
++    cc_options += options.cc_options;
++    command.insert(command.end(), {"--cpp_out", GeneratorOptions(cc_options) +
++                                                    options.cc_out});
++  }
++  if (!options.plugin_out.empty()) {
++    if (options.plugin.empty()) {
++      throw std::invalid_argument("Expected --plugin for --plugin-out-dir");
++    }
++    command.insert(
++        command.end(),
++        {"--plugin",
++         "protoc-gen-plugin=" + RelativePath(options.plugin).string(),
++         "--plugin_out",
++         GeneratorOptions(options.plugin_options) + options.plugin_out});
++  }
++  command.insert(command.end(), {"--proto_path", proto_dir.string()});
++  for (const auto& path : options.imports) {
++    if (fs::exists(path)) {
++      command.insert(command.end(), {"--proto_path", path});
++    }
++  }
++  for (const auto& proto : options.protos) {
++    command.push_back((proto_dir / proto).string());
++  }
++  if (!options.descriptor.empty()) {
++    command.insert(command.end(), {"--descriptor_set_out", options.descriptor});
++    if (!options.exclude_imports) {
++      command.push_back("--include_imports");
++    }
++    if (!options.depfile.empty()) {
++      command.insert(command.end(), {"--dependency_out", options.depfile});
++    }
++  }
++  return command;
++}
++
++fs::path OutputPath(const fs::path& directory,
++                    std::string_view proto,
++                    std::string_view extension) {
++  if (!proto.ends_with(".proto")) {
++    throw std::invalid_argument("Invalid proto filename extension: " +
++                                std::string(proto));
++  }
++  return directory / (std::string(proto.substr(0, proto.size() - 6)) +
++                      std::string(extension));
++}
++
++std::string ReadFile(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++void ReplaceFile(const fs::path& file, const std::string& text) {
++  auto temporary = file;
++  temporary += ".filc.tmp." + std::to_string(getpid());
++  try {
++    std::ofstream output(temporary, std::ios::binary);
++    output.exceptions(std::ios::failbit | std::ios::badbit);
++    output << text;
++    output.close();
++    fs::permissions(temporary, fs::status(file).permissions());
++    fs::rename(temporary, file);
++  } catch (...) {
++    std::error_code ignored;
++    fs::remove(temporary, ignored);
++    throw;
++  }
++}
++
++void AppendDepfilePath(std::string& result, std::string_view path) {
++  for (const char character : path) {
++    if (character == ' ' || character == '\t') {
++      result += '\\';
++    }
++    result += character;
++  }
++}
++
++void EscapeDescriptorDepfile(const Options& options) {
++  const auto text = ReadFile(options.depfile);
++  const std::string descriptor = options.descriptor + ':';
++  const auto descriptor_start = text.find(descriptor);
++  if (descriptor_start == std::string::npos ||
++      (descriptor_start != 0 && text[descriptor_start - 1] != '\n')) {
++    return;
++  }
++
++  // Protoc writes one output per continuation line and puts the descriptor
++  // last. Each input occupies one continuation line starting with one space.
++  // Escape whitespace within those paths without changing their separators.
++  constexpr std::string_view output_separator = " \\\n";
++  constexpr std::string_view input_separator = "\\\n";
++  const std::string_view contents(text);
++  auto outputs = contents.substr(0, descriptor_start);
++  std::string result;
++  while (!outputs.empty()) {
++    const auto end = outputs.find(output_separator);
++    if (end == std::string_view::npos) {
++      return;
++    }
++    AppendDepfilePath(result, outputs.substr(0, end));
++    result += output_separator;
++    outputs.remove_prefix(end + output_separator.size());
++  }
++  AppendDepfilePath(result, options.descriptor);
++  result += ':';
++
++  auto inputs = contents.substr(descriptor_start + descriptor.size());
++  while (!inputs.empty()) {
++    if (!inputs.starts_with(' ')) {
++      return;
++    }
++    result += ' ';
++    inputs.remove_prefix(1);
++    const auto end = inputs.find(input_separator);
++    AppendDepfilePath(result, inputs.substr(0, end));
++    if (end == std::string_view::npos) {
++      break;
++    }
++    result += input_separator;
++    inputs.remove_prefix(end + input_separator.size());
++  }
++  if (result != text) {
++    ReplaceFile(options.depfile, result);
++  }
++}
++
++void RewriteTypeScriptImports(const fs::path& file) {
++  if (!fs::exists(file)) {
++    std::cout << "Error: File not found at path: " << file.string() << '\n';
++    return;
++  }
++  static const std::regex import(R"('@bufbuild/protobuf/(\w+)')");
++  const auto text = ReadFile(file);
++  size_t end = 0;
++  for (int line = 0; line < 50 && end < text.size(); ++line) {
++    const auto newline = text.find('\n', end);
++    end = newline == std::string::npos ? text.size() : newline + 1;
++  }
++  const auto header = text.substr(0, end);
++  const auto rewritten =
++      std::regex_replace(header, import, "'/@bufbuild/protobuf/$1/index.js'");
++  if (rewritten != header) {
++    ReplaceFile(file, rewritten + text.substr(end));
++  }
++}
++
++void WriteInclude(const fs::path& header, const std::string& include) {
++  constexpr std::string_view insertion =
++      "// @@protoc_insertion_point(includes)";
++  constexpr std::string_view whitespace = " \t\n\r\f\v";
++  std::istringstream input(ReadFile(header));
++  std::string result;
++  std::string line;
++  bool found = false;
++  while (std::getline(input, line)) {
++    const auto first = line.find_first_not_of(whitespace);
++    const auto last = line.find_last_not_of(whitespace);
++    const auto trimmed =
++        first == std::string::npos
++            ? std::string_view{}
++            : std::string_view(line).substr(first, last - first + 1);
++    result += trimmed;
++    result += '\n';
++    if (trimmed == insertion) {
++      if (found) {
++        throw std::runtime_error("Multiple include points found in " +
++                                 header.string());
++      }
++      found = true;
++      result += "#include \"" + include + "\"\n";
++    }
++  }
++  if (!found) {
++    throw std::runtime_error("Include point not found in header: " +
++                             header.string());
++  }
++  ReplaceFile(header, result);
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto options = ParseOptions(argc, argv);
++    if (!options.ts_out.empty() || !options.cc_out.empty()) {
++      for (const auto& proto : options.protos) {
++        if (!proto.ends_with(".proto")) {
++          throw std::invalid_argument("Invalid proto filename extension: " +
++                                      proto);
++        }
++      }
++    }
++    const int status = qt_filc::Run(BuildCommand(options), environ);
++    if (status != 0) {
++      throw std::runtime_error("Protoc has returned non-zero status: " +
++                               std::to_string(status));
++    }
++    if (!options.descriptor.empty() && !options.depfile.empty()) {
++      EscapeDescriptorDepfile(options);
++    }
++    for (const auto& proto : options.protos) {
++      if (!options.ts_out.empty()) {
++        RewriteTypeScriptImports(OutputPath(options.ts_out, proto, ".ts"));
++      }
++      if (!options.include.empty() && !options.cc_out.empty()) {
++        WriteInclude(OutputPath(options.cc_out, proto, ".pb.h"),
++                     options.include);
++      }
++    }
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C protoc wrapper: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/openscreen/src/third_party/protobuf/proto_library.gni b/src/3rdparty/chromium/third_party/openscreen/src/third_party/protobuf/proto_library.gni
+index 458f51c930bf0aa1f82232e4b57214db507a38bc..4f7d6f05864e7cda96a01c7ddd13924f4e1c9581 100644
+--- a/src/3rdparty/chromium/third_party/openscreen/src/third_party/protobuf/proto_library.gni
++++ b/src/3rdparty/chromium/third_party/openscreen/src/third_party/protobuf/proto_library.gni
+@@ -135,6 +135,12 @@
+ import("//build/config/sanitizers/sanitizers.gni")
+ import("//build/toolchain/kythe.gni")
+ 
++_filc_protoc_wrapper = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_protoc_wrapper = qt_filc_protoc_wrapper
++}
++
+ if (host_os == "win") {
+   _host_executable_suffix = ".exe"
+ } else {
+@@ -337,7 +343,12 @@ template("proto_library") {
+       ":$py_runtime_name",
+       ":$source_set_name",
+     ]
+-    script = "//tools/protoc_wrapper/protoc_wrapper.py"
++    if (_filc_protoc_wrapper != "") {
++      script = _filc_protoc_wrapper
++      run_script_directly = true
++    } else {
++      script = "//tools/protoc_wrapper/protoc_wrapper.py"
++    }
+     args = protos
+ 
+     sources = proto_sources
+diff --git a/src/3rdparty/chromium/third_party/protobuf/proto_library.gni b/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
+index 6e045fd6002a76eadd2d92fdcfa6cc2a388fdb98..d9157536ff379d6e7408270f97822f767e8947b0 100644
+--- a/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
++++ b/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
+@@ -139,6 +139,7 @@ import("//build_overrides/protobuf.gni")
+ 
+ import("//build/config/compiler/compiler.gni")
+ import("//build/config/cronet/config.gni")
++import("//build/config/filc.gni")
+ import("//build/config/sanitizers/sanitizers.gni")
+ import("//build/toolchain/kythe.gni")
+ 
+@@ -464,7 +465,12 @@ template("proto_library") {
+   # Generate protobuf stubs.
+   _action_name = "${target_name}_gen"
+   action(_action_name) {
+-    script = "//tools/protoc_wrapper/protoc_wrapper.py"
++    if (qt_filc_protoc_wrapper != "") {
++      script = qt_filc_protoc_wrapper
++      run_script_directly = true
++    } else {
++      script = "//tools/protoc_wrapper/protoc_wrapper.py"
++    }
+     sources = _sources
+     inputs = [
+       # System protoc is not used so it's necessary to build a chromium one.
