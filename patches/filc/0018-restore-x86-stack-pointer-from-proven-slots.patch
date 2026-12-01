@@ -1,0 +1,283 @@
+diff --git a/projects/sarcasm/sarcasm/x86_64_frame.luau b/projects/sarcasm/sarcasm/x86_64_frame.luau
+--- a/projects/sarcasm/sarcasm/x86_64_frame.luau
++++ b/projects/sarcasm/sarcasm/x86_64_frame.luau
+@@ -693,6 +693,7 @@
+ 		st.x86_teardown = nil
+ 		st.x86_fp = nil
+ 		st.x86_spRecover = nil
++		st.x86_slotRecoverFrom = nil
+ 		st.x86_saveStore = nil
+ 		st.x86_carrierLoad = nil
+ 		st.x86_leaSave = nil
+@@ -1741,6 +1742,23 @@
+ 		if e and not e.redefined and not e.conflict then return e end
+ 		return nil
+ 	end
++	local function isSlotRecoverForm(st)
++		if st.kind ~= "insn" or st.localClone or st.b2clone or st.annotation then return false end
++		local dst, src = st.operands[1], st.operands[2]
++		return x86.baseMnemonic(string.lower(st.mnemonic)) == "mov"
++			and (dst and dst.rc == "sp" and dst.width == 64)
++			and (src and src.kind == "mem" and src.base and src.base.rc == "sp"
++				and not src.index and not src.dispSym)
++	end
++	-- Recover directly from an rsp-relative slot written with a live saved rsp.
++	-- The origin is kept only while the slot and its rsp base stay unchanged.
++	local function slotRecoverOf(st, smap, d)
++		if type(d) ~= "number" or not isSlotRecoverForm(st) then return nil end
++		local key = slotKeyOf(st.operands[2], d, st)
++		local e = smap[key]
++		if e and e.slot and e.rspRestoreOrigin and not e.redefined and not e.conflict then return e end
++		return nil
++	end
+ 	-- Is `st` a `movq K(%carrier), %dest` epilogue restore load through a saved-rsp
+ 	-- carrier (the perlasm movq-restore riding the recovered pointer)? The carrier's
+ 	-- parked depth minus K names the read save slot; it is a restore iff an
+@@ -1803,6 +1821,20 @@
+ 	-- local of this run, so a later run with different regions recomputes).
+ 	local leaSaveUsesMemoryOnly = nil
+ 	local leaMemOnlyCache = {}
++	local earlySlotRecovery = false
++	local privateStack = regions == nil or not next(regions)
++	for _, st in body do
++		if st.stackBufAnno then privateStack = false end
++		if regions == nil and isSlotRecoverForm(st) then earlySlotRecovery = true end
++	end
++	earlySlotRecovery = earlySlotRecovery and privateStack
++	-- The geometry pass needs the carrier to classify a slot recovery. The
++	-- region-aware pass repeats the proof before the rewrite can use it.
++	local function maySaveSp(st)
++		return x86.CALLEE_SAVED[st.operands[1].name] ~= nil or yoloCount > 0
++			or st.b2clone ~= nil or earlySlotRecovery
++			or (regions ~= nil and not regionOf(0, false))
++	end
+ 	local function transfer(st, d, sv, smap, fp, idx)
+ 		local ops = st.operands
+ 		-- A save form records its save wherever the depth is provable (a "dyn" or
+@@ -1819,9 +1851,7 @@
+ 		-- caller-saved otherwise only on the region-carrying run and outside the
+ 		-- rsp+0 region corner.)
+ 		local isSave = isSpSaveForm(st) and d ~= nil and not isDynDepth(d)
+-			and (x86.CALLEE_SAVED[ops[1].name] ~= nil or yoloCount > 0
+-				or st.b2clone ~= nil
+-				or (regions ~= nil and not regionOf(0, false)))
++			and maySaveSp(st)
+ 			and (idx < prologueEnd or not (st.allocaPlace or st.allocaOwned))
+ 		-- A saved-rsp materialization via lea. The yolo form (`leaq 0(%rsp), %reg`,
+ 		-- the aesni_ocb prologue shape) is an entry-rsp alias like the mov save. The
+@@ -2138,6 +2168,8 @@
+ 		-- callee-saved requirement: the recovery is dropped, so no clobber is
+ 		-- observable — the carrier discipline makes every other use a rejection.)
+ 		local recoverDepth = nil
++		local slotRecovery = not owned and slotRecoverOf(st, smap, d)
++		if slotRecovery then recoverDepth = slotRecovery.depth end
+ 		if not owned and isSpRecoverForm(st, usesRbp) then
+ 			local e = smap[ops[2].name]
+ 			if e and not e.redefined and not e.slot and not e.roff and not e.conflict then recoverDepth = e.depth end
+@@ -2170,15 +2202,44 @@
+ 		end
+ 		local roffCopySrc = (not owned and not rOff) and roffCopyOf(st, smap) or nil
+ 		local nd, nsv, nfp = transferCore(st, d, sv, fp, recoverDepth)
+-		-- An rsp write (of any form — including a recovery or a push/pop) shifts the
+-		-- "dyn"-space coordinates: slot carriers keyed in it cannot survive.
+-		local function clearDynSlots(out)
+-			if not insnWritesSp(st) then return out end
++		-- Keep a direct recovery proof only across register operations and
++		-- checked calls with arguments that fit in registers. Another stack
++		-- access may alias the phantom slot, and an rsp write changes its base.
++		local function clearDynSlots(out, newSlot)
++			local spWrite = insnWritesSp(st)
++			local bb = x86.baseMnemonic(string.lower(st.mnemonic))
++			local clearRestore = spWrite or bb == "leave"
++			for _, op in ops do
++				if op.kind == "mem" and op.base then
++					local carrier = smap[op.base.name]
++					if op.base.rc == "sp" or (usesRbp and op.base.name == "rbp")
++						or (carrier and not carrier.redefined and not carrier.conflict) then
++						clearRestore = true
++					end
++				end
++			end
++			if bb == "call" and not clearRestore then
++				for _, e in out do
++					if e.slot and e.rspRestoreOrigin then
++						clearRestore = st.localCall ~= nil or not st.annotation
++							or sig.parseSignature(st.annotation, st).argWords > 6
++						break
++					end
++				end
++			end
++			if not spWrite and not clearRestore then return out end
+ 			local cleaned = nil
+ 			for k, e in pairs(out) do
+-				if e.slot and e.space == "D" then
++				if e.slot and ((spWrite and e.space == "D")
++					or (clearRestore and e.rspRestoreOrigin and k ~= newSlot)) then
+ 					if not cleaned then cleaned = {} for k2, e2 in pairs(out) do cleaned[k2] = e2 end end
+-					cleaned[k] = nil
++					if spWrite and e.space == "D" then
++						cleaned[k] = nil
++					else
++						local entry = table.clone(e)
++						entry.rspRestoreOrigin = nil
++						cleaned[k] = entry
++					end
+ 				end
+ 			end
+ 			return cleaned or out
+@@ -2199,6 +2260,7 @@
+ 			end
+ 			out[ops[1].name] = { name = ops[1].name, num = ops[1].num,
+ 				depth = parkedDepth, saveIdx = idx,
++				rspRestoreOrigin = isSave and idx or nil,
+ 				redefined = false, form = leaSaveForm
+ 					or (isLeaSave and "leaq 0(%rsp)" or nil) }
+ 			return nd, nsv, clearDynSlots(out), nfp
+@@ -2224,10 +2286,19 @@
+ 		if storeSrc then
+ 			local out = {}
+ 			for k, e in pairs(smap) do out[k] = e end
++			local origin = nil
++			local disp = ops[1].dispVal or 0
++			if privateStack and type(d) == "number" and ops[1].base and ops[1].base.rc == "sp"
++				and not st.localClone and not st.b2clone and not st.annotation
++				and storeSrc.rspRestoreOrigin and storeOff + 8 <= 0
++				and disp >= 0 and disp + 8 <= d - storeSrc.depth then
++				origin = storeSrc.rspRestoreOrigin
++			end
+ 			out[storeKey] = { slot = true, name = "the frame slot", depth = storeSrc.depth,
+ 				saveIdx = storeSrc.saveIdx,
++				rspRestoreOrigin = origin,
+ 				redefined = false, off = storeOff, space = storeSpace }
+-			return nd, nsv, clearDynSlots(out), nfp
++			return nd, nsv, clearDynSlots(out, storeKey), nfp
+ 		end
+ 		if loadSrc then
+ 			local out = {}
+@@ -2657,18 +2728,18 @@
+ 				-- decides. Unknown (nil) counts as 0 (before everything) to
+ 				-- fail closed. Slot carriers (save-stores) merge the same way.
+ 				local es, fs = e.saveIdx, f.saveIdx
+-				if es ~= fs then
+-					local m = math.min(es or 0, fs or 0)
+-					if (es or 0) ~= m then
+-						if out == a then
+-							out = {}
+-							for k, v in pairs(a) do out[k] = v end
+-						end
+-						local ne = {}
+-						for k, v in pairs(e) do ne[k] = v end
+-						ne.saveIdx = m
+-						out[name] = ne
+-					end
++				local m = math.min(es or 0, fs or 0)
++				-- Clearing alignment slack requires the very same saved rsp on
++				-- every path, rather than just the same numeric depth.
++				local origin = e.rspRestoreOrigin == f.rspRestoreOrigin and e.rspRestoreOrigin or nil
++				if (es or 0) ~= m or origin ~= e.rspRestoreOrigin then
++					if out == a then
++						out = table.clone(a)
++					end
++					local ne = table.clone(e)
++					if (es or 0) ~= m then ne.saveIdx = m end
++					ne.rspRestoreOrigin = origin
++					out[name] = ne
+ 				end
+ 			end
+ 		end
+@@ -3323,6 +3394,11 @@
+ 			-- to redirect entry-time reads of the incoming yolo stack arguments
+ 			-- through an entry-rsp alias register (and to gate %rsp recoveries).
+ 			st.x86_smap = smapIn[i]
++			local slotRecovery = slotRecoverOf(st, smapIn[i] or {}, depthIn[i])
++			if slotRecovery then
++				st.x86_spRecover = true
++				st.x86_slotRecoverFrom = slotRecovery.rspRestoreOrigin
++			end
+ 			-- A `movq %rbx, %rsp` whose source register still holds an UNREDEFINED
+ 			-- prologue rsp save in the converged smap at this point recovers a
+ 			-- known-good stack pointer: the rewrite drops it and the transfer revived
+@@ -3359,9 +3435,7 @@
+ 				-- A recorded `movq %rsp, %reg` save carrier (the fixpoint's isSave,
+ 				-- recomputed exactly): dropped by the rewrite anywhere it appears.
+ 				if isSpSaveForm(st) and not isDynDepth(depthIn[i])
+-					and (x86.CALLEE_SAVED[st.operands[1].name] ~= nil or yoloCount > 0
+-						or st.b2clone ~= nil
+-						or (regions ~= nil and not regionOf(0, false)))
++					and maySaveSp(st)
+ 					and (st.x86_prologue or not (st.allocaPlace or st.allocaOwned)) then
+ 					st.x86_spSave = true
+ 				end
+@@ -3750,6 +3824,7 @@
+ 
+ 	local andDomOf = {}
+ 	local reachedFromAnd = {}  -- see the pre/post-`and` reachability walk below
++	local hasSlotRestoreEdges = false
+ 	-- Direct rsp-relative slot traffic positioned BEFORE the first mid-function
+ 	-- `and $-N, %rsp` keys pre-and numbering, which the and shifts by a dynamic
+ 	-- slack: the rewrite rejects it (alias-carrier and rbp-relative accesses are
+@@ -3824,18 +3899,35 @@
+ 			-- names two different real addresses for one key and stays rejected).
+ 			do
+ 				local work2 = {}
+-				for _, a in ipairs(andIdxs) do
+-					if not reachedFromAnd[a] then
+-						reachedFromAnd[a] = true; table.insert(work2, a)
++				local restoredSuccessors = {}
++				if not frameAndIdx then
++					for i, st in body do
++						local origin = st.x86_slotRecoverFrom
++						if origin then
++							hasSlotRestoreEdges = true
++							local targets = restoredSuccessors[origin] or {}
++							for _, target in successors(i) do table.insert(targets, target) end
++							restoredSuccessors[origin] = targets
++						end
++					end
++				end
++				local function mark(i)
++					if not reachedFromAnd[i] then
++						reachedFromAnd[i] = true
++						table.insert(work2, i)
+ 					end
+ 				end
++				for _, a in ipairs(andIdxs) do
++					mark(a)
++				end
+ 				while #work2 > 0 do
+ 					local j = table.remove(work2)
+-					for _, s in successors(j) do
+-						if not reachedFromAnd[s] then
+-							reachedFromAnd[s] = true; table.insert(work2, s)
+-						end
++					-- An rsp restore takes its alignment state from the save,
++					-- not from the current rsp at the load instruction.
++					if frameAndIdx or not body[j].x86_slotRecoverFrom then
++						for _, s in successors(j) do mark(s) end
+ 					end
++					for _, s in (restoredSuccessors[j] or {}) do mark(s) end
+ 				end
+ 				for j, st2 in body do
+ 					if st2.kind == "insn" and reachedFromAnd[j] and not isAnd[j] then
+@@ -5821,7 +5913,7 @@
+ 				-- the rewrite — no real memory exists for it — and an access landing
+ 				-- in a fixed alloca region rides the region pointer instead of a
+ 				-- frame slot (region coordinates never collide with cluster offsets).
+-				and not st.x86_saveStore and not st.x86_carrierLoad
++				and not st.x86_saveStore and not st.x86_carrierLoad and not st.x86_slotRecoverFrom
+ 				-- a lea-save is dropped by the rewrite too (no real memory exists
+ 				-- for its phantom 8-byte "read"), so it must not join a cluster
+ 				and not st.x86_leaSave
+@@ -5961,6 +6053,12 @@
+ 							else
+ 								keyed = "ambig"
+ 							end
++						elseif hasSlotRestoreEdges and mem.base.rc == "sp"
++							and not st.localClone and not st.b2clone and not st.x86_postAnd
++							and type(st.x86_depth) == "number" then
++							-- A proven return to the unrounded rsp shares the
++							-- entry-relative slots used before alignment.
++							keyed = "d0"
+ 						-- A direct rsp access at or below the note's depth executes at the
+ 						-- rounded (post-and) rsp; the access depth cancels in the residue
+ 						-- identity (the model's off carries disp + D0 - d). Pre-and-only
