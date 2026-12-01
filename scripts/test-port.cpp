@@ -206,6 +206,51 @@ void libdrmFourcc(const TestRun &test, const fs::path &gn)
     std::cout << "libdrm format and vendor tables passed\n";
 }
 
+void gpuWorkarounds(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/gpu/config/gpu_driver_bug_workaround_autogen.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "gpu-workarounds",
+            "The GPU workaround action must invoke the Fil-C generator directly");
+
+    const auto chromium = test.out / "chromium list.txt";
+    const auto skia = test.out / "skia list.txt";
+    const auto output = test.out / "generated files" / "workarounds.h";
+    writeFile(chromium, "  zeta_99 \r\n shared \r\n");
+    writeFile(skia, "\talpha_workaround\rshared");
+    const Args generate{command[0], command[1], output, chromium, skia};
+    execute(generate, gn);
+    const auto fixture = output.parent_path() / "check.cpp";
+    writeFile(fixture, R"cpp(
+#include <string_view>
+#include "workarounds.h"
+#define GPU_OP(upper, lower) upper,
+enum Workaround { GPU_DRIVER_BUG_WORKAROUNDS(GPU_OP) END };
+#undef GPU_OP
+#define GPU_OP(upper, lower) #lower,
+constexpr std::string_view names[] = {GPU_DRIVER_BUG_WORKAROUNDS(GPU_OP)};
+#undef GPU_OP
+static_assert(ALPHA_WORKAROUND == 0 && SHARED == 1 && ZETA_99 == 2 && END == 3);
+static_assert(names[0] == "alpha_workaround" && names[1] == "shared" &&
+              names[2] == "zeta_99");
+)cpp");
+    execute({test.fil / "bin/fil++", "-std=c++23", "-Werror", "-fsyntax-only", fixture});
+
+    const auto generated = readFile(output);
+    fs::last_write_time(output, fs::last_write_time(output) - std::chrono::seconds(10));
+    const auto timestamp = fs::last_write_time(output);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == timestamp, "Unchanged workaround header was rewritten");
+    writeFile(skia, "broken-token\n");
+    const auto failure = test.capture(generate, gn, true);
+    require(failure.status != 0 && failure.text.contains("Invalid GPU workaround") &&
+            readFile(output) == generated && fs::last_write_time(output) == timestamp,
+            "An invalid workaround did not preserve the previous header");
+    std::cout << "GPU workaround merge, macro expansion, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -759,6 +804,7 @@ void rootTests(const TestRun &test, std::string_view regression)
 constexpr auto usage =
     "Usage: build/qt-filc-test external-reference [--unoptimized | --native] GN_DIR V8_SOURCE\n"
     "       build/qt-filc-test libdrm-fourcc GN_DIR\n"
+    "       build/qt-filc-test gpu-workarounds GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -788,6 +834,8 @@ int main(int argc, char *argv[])
                                fs::absolute(arguments[argc - 1]), unoptimized, native);
         } else if (argc == 3 && command == "libdrm-fourcc") {
             libdrmFourcc(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "gpu-workarounds") {
+            gpuWorkarounds(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

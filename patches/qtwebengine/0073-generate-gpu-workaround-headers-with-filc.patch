@@ -1,0 +1,129 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index ebbbce1094ef19b6737ede35ae1ffe94083c1351..baf969094baf8be42beaf0d2a0424d8450aa7c9c 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -20,4 +20,6 @@
+ #include <limits>
+ #include <optional>
++#include <set>
++#include <span>
+ #include <sstream>
+ #include <stdexcept>
+@@ -771,4 +773,66 @@ std::string ReadNormalizedText(const fs::path& file) {
+ }
+
++void GenerateGpuWorkarounds(const fs::path& output,
++                            std::span<char* const> files) {
++  constexpr std::string_view whitespace = " \t\v\f";
++  constexpr std::string_view identifier_chars =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
++  std::set<std::string> names;
++  size_t longest = 0;
++  for (const auto* file : files) {
++    std::istringstream input(ReadNormalizedText(file));
++    size_t line_number = 0;
++    for (std::string line; std::getline(input, line);) {
++      ++line_number;
++      const auto start = line.find_first_not_of(whitespace);
++      const auto name =
++          start == line.npos
++              ? std::string_view{}
++              : std::string_view(line).substr(
++                    start, line.find_last_not_of(whitespace) - start + 1);
++      if (name.empty() || (name.front() >= '0' && name.front() <= '9') ||
++          name.find_first_not_of(identifier_chars) != name.npos) {
++        throw std::runtime_error("Invalid GPU workaround in " +
++                                 std::string(file) + ":" +
++                                 std::to_string(line_number));
++      }
++      longest = std::max(longest, name.size());
++      names.emplace(name);
++    }
++  }
++  if (names.empty()) {
++    throw std::runtime_error("GPU workaround lists are empty");
++  }
++
++  std::string text =
++      "// Copyright 2018 The Chromium Authors\n"
++      "// Use of this source code is governed by a BSD-style license that "
++      "can be\n"
++      "// found in the LICENSE file.\n\n"
++      "// Generated from the Chromium and Skia GPU workaround lists.\n"
++      "// DO NOT EDIT!\n\n";
++  constexpr std::string_view prefix = "  GPU_OP(";
++  const std::string indent(prefix.size(), ' ');
++  const auto width = prefix.size() + longest + 2;
++  const auto write_line = [&](std::string_view line) {
++    text.append(line);
++    if (line.size() < width) {
++      text.append(width - line.size(), ' ');
++    }
++    text.append("\\\n");
++  };
++  write_line("#define GPU_DRIVER_BUG_WORKAROUNDS(GPU_OP)");
++  for (const auto& name : names) {
++    std::string upper(name);
++    std::ranges::transform(upper, upper.begin(), [](unsigned char c) {
++      return static_cast<char>(std::toupper(c));
++    });
++    write_line(std::string(prefix) + upper + ",");
++    write_line(indent + name + ")");
++  }
++  text.append("// The End\n");
++  qt_filc::WriteGeneratedFile(output, text);
++}
++
+ void GenerateAngleProgramVersion(const fs::path& output,
+                                  const fs::path& response_file) {
+@@ -858,4 +922,6 @@ int main(int argc, char* argv[]) {
+       std::istringstream header(ReadNormalizedText(argv[2]));
+       qt_filc::WriteGeneratedFile(argv[3], qt_filc::RenderDrmFourccTables(header));
++    } else if (command == "gpu-workarounds" && argc >= 4) {
++      GenerateGpuWorkarounds(argv[2], std::span(argv + 3, argc - 3));
+     } else {
+       throw std::invalid_argument(
+@@ -863,5 +929,6 @@ int main(int argc, char* argv[]) {
+           "perfetto-buildflags, perfetto-proto-descriptor, build-date, "
+           "timestamp, version, accessibility-manifest, merge-jumbo, "
+-          "angle-program-version, metadata-parser-version, or libdrm-fourcc");
++          "angle-program-version, metadata-parser-version, libdrm-fourcc, "
++          "or gpu-workarounds");
+     }
+   } catch (const std::exception& error) {
+diff --git a/src/3rdparty/chromium/gpu/config/BUILD.gn b/src/3rdparty/chromium/gpu/config/BUILD.gn
+index 9a162ca8bedf65b13b5aa81811f4b05955e6437e..60dd3a8d54ad165fa6a05578f4ecd4a4c501491f 100644
+--- a/src/3rdparty/chromium/gpu/config/BUILD.gn
++++ b/src/3rdparty/chromium/gpu/config/BUILD.gn
+@@ -5,4 +5,5 @@
+ import("//build/config/cast.gni")
+ import("//build/config/chrome_build.gni")
++import("//build/config/filc.gni")
+ import("//build/config/ml.gni")
+ import("//build/config/ui.gni")
+@@ -62,6 +63,4 @@ action("process_json") {
+
+ action("workaround_list") {
+-  script = "build_workaround_header.py"
+-
+   skia_workaround_list = "//third_party/skia/src/gpu/gpu_workaround_list.txt"
+   inputs = [
+@@ -72,10 +71,12 @@ action("workaround_list") {
+   outputs = [ "$target_gen_dir/gpu_driver_bug_workaround_autogen.h" ]
+
+-  args = [
+-    "--output-file",
+-    rebase_path(outputs[0], root_build_dir),
+-  ]
+-  foreach(file, inputs) {
+-    args += [ rebase_path(file, root_build_dir) ]
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "gpu-workarounds" ] + rebase_path(outputs + inputs, root_build_dir)
++  } else {
++    script = "build_workaround_header.py"
++    args = [ "--output-file", rebase_path(outputs[0], root_build_dir) ]
++    args += rebase_path(inputs, root_build_dir)
+   }
+ }
