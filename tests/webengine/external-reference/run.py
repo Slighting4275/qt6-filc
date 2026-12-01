@@ -46,7 +46,7 @@ def main():
             compile_flags[compile_flags.index("-c") + 1] = unit
             compile_flags[compile_flags.index("-o") + 1] = obj
             if unit == test_dir / "fixture.cc":
-                # Exercise the private C++ builtin initializer in isolation.
+                # Exercise the private table initializers in isolation.
                 compile_flags.append("-fno-access-control")
             subprocess.run(
                 [*compile_flags, "-ffunction-sections", "-fdata-sections"],
@@ -58,6 +58,7 @@ def main():
             compiled = list(executor.map(compile_unit, (
                 source / "src/codegen/external-reference.cc",
                 source / "src/codegen/external-reference-table.cc",
+                source / "src/runtime/runtime.cc",
                 test_dir / "fixture.cc",
             )))
         subprocess.run(

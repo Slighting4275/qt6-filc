@@ -25,15 +25,15 @@ call_v8_new: ;! ptr(ptr, ptr)
     ret
 .size call_v8_new, .-call_v8_new
 
-.globl call_v8_cpp_builtin
-.type call_v8_cpp_builtin, @function
-call_v8_cpp_builtin: ;! unsigned long(ptr, ptr, ptr)
+.globl call_v8_cpp_function
+.type call_v8_cpp_function, @function
+call_v8_cpp_function: ;! unsigned long(ptr, ptr, ptr)
     subq $8, %rsp
     .byte 0x48, 0x8b, 0x07 ;! load ptr
     movl $2, %edi
     .byte 0xff, 0xd0 ;! unsigned long(int, ptr, ptr)
     addq $8, %rsp
     ret
-.size call_v8_cpp_builtin, .-call_v8_cpp_builtin
+.size call_v8_cpp_function, .-call_v8_cpp_function
 
 .section .note.GNU-stack,"",@progbits

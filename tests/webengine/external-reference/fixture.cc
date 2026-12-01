@@ -1,18 +1,21 @@
 #include <array>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <string_view>
 
 #include "src/codegen/external-reference-table.h"
 #include "src/deoptimizer/deoptimizer.h"
 #include "src/execution/isolate.h"
+#include "src/runtime/runtime-utils.h"
 
 namespace v8::internal {
 
 extern "C" Deoptimizer* call_v8_new(const void* slot, Isolate* isolate);
 extern "C" void call_v8_compute(const void* slot, Deoptimizer* deoptimizer);
-extern "C" Address call_v8_cpp_builtin(const void* slot, Address* args,
-                                       Isolate* isolate);
+extern "C" Address call_v8_cpp_function(const void* slot, Address* args,
+                                        Isolate* isolate);
 
 // The two entry points have the production signatures. The test supplies
 // their bodies so it can link before the V8 snapshot is buildable.
@@ -38,6 +41,23 @@ void Deoptimizer::ComputeOutputFrames(Deoptimizer* deoptimizer) {
   }
 BUILTIN_LIST_C(DEFINE_BUILTIN)
 #undef DEFINE_BUILTIN
+
+#define DEFINE_RUNTIME(Name, ...)                                           \
+  Address Runtime_##Name(int argc, Address* args, Isolate* isolate) {       \
+    return argc == 2 && isolate                                             \
+               ? args[0] + args[1] + static_cast<Address>(Runtime::k##Name) \
+               : 0;                                                         \
+  }
+FOR_EACH_INTRINSIC_RETURN_OBJECT(DEFINE_RUNTIME)
+#undef DEFINE_RUNTIME
+
+#define DEFINE_RUNTIME_PAIR(Name, ...)                                   \
+  ObjectPair Runtime_##Name(int argc, Address* args, Isolate* isolate) { \
+    if (argc != 2 || !isolate) return {};                                \
+    return {args[0] + static_cast<Address>(Runtime::k##Name), args[1]};  \
+  }
+FOR_EACH_INTRINSIC_RETURN_PAIR(DEFINE_RUNTIME_PAIR)
+#undef DEFINE_RUNTIME_PAIR
 
 template <typename Reference>
 int CheckTable(Reference create, Reference compute) {
@@ -115,8 +135,8 @@ int CheckCppBuiltins() {
   for (int i = 0; i < Table::kBuiltinsReferenceCount; ++i) {
     const int target = first + i;
     if (table.address(target) != FUNCTION_ADDR(functions[i]) ||
-        call_v8_cpp_builtin(entries + Table::OffsetOfEntry(target), args,
-                            isolate) != functions[i](2, args, isolate)) {
+        call_v8_cpp_function(entries + Table::OffsetOfEntry(target), args,
+                             isolate) != functions[i](2, args, isolate)) {
       return 4;
     }
   }
@@ -124,12 +144,75 @@ int CheckCppBuiltins() {
   return 0;
 }
 
+ObjectPair CallRuntimePair(const void* slot, Address* args, Isolate* isolate) {
+  ObjectPair (*function)(int, Address*, Isolate*);
+  std::memcpy(&function, slot, sizeof(function));
+  return function(2, args, isolate);
+}
+
+int CheckRuntimeFunctions() {
+  using Table = ExternalReferenceTable;
+  constexpr int first = Table::kSpecialReferenceCount +
+                        Table::kExternalReferenceCountIsolateIndependent +
+                        Table::kBuiltinsReferenceCount;
+  std::array<Table::Entry, Table::kSizeIsolateIndependent> shared{};
+  int index = first;
+  Table::AddRuntimeFunctions(&index, {shared.data(), shared.size()});
+  if (index != first + Table::kRuntimeReferenceCount) return 5;
+
+  static_assert(sizeof(Runtime::Function) == 32);
+  static_assert(offsetof(Runtime::Function, entry) == 16);
+  const auto table_reference =
+      ExternalReference::runtime_function_table_address_for_unittests(nullptr);
+  const auto* descriptor_table = static_cast<const Runtime::Function*>(
+      reinterpret_cast<const void*>(table_reference.table_entry()));
+  if (descriptor_table != Runtime::RuntimeFunctionTable(nullptr)) return 6;
+
+  Table table;
+  table.InitIsolateIndependent({shared.data(), shared.size()});
+  const auto* entries = reinterpret_cast<const char*>(&table);
+  Address args[] = {17, 25};
+  alignas(Isolate) unsigned char isolate_storage{};
+  auto* isolate = reinterpret_cast<Isolate*>(&isolate_storage);
+  for (int i = 0; i < Table::kRuntimeReferenceCount; ++i) {
+    const auto* descriptor = &descriptor_table[i];
+    const Address address = table.address(first + i);
+    if (Runtime::FunctionForEntry(address) != descriptor) return 7;
+    const auto* external_slot = entries + Table::OffsetOfEntry(first + i);
+    const auto* runtime_slot = reinterpret_cast<const char*>(descriptor) +
+                               offsetof(Runtime::Function, entry);
+    for (const void* slot : {external_slot, runtime_slot}) {
+      if (descriptor->result_size == 1) {
+        if (call_v8_cpp_function(slot, args, isolate) != args[0] + args[1] + i)
+          return 8;
+      } else {
+        const ObjectPair result = CallRuntimePair(slot, args, isolate);
+        if (result.x != args[0] + i || result.y != args[1]) return 9;
+      }
+    }
+  }
+  const auto* inline_descriptor =
+      Runtime::FunctionForId(Runtime::kInlineIncBlockCounter);
+  const auto* inline_slot = reinterpret_cast<const char*>(inline_descriptor) +
+                            offsetof(Runtime::Function, entry);
+  if (inline_descriptor->intrinsic_type != Runtime::INLINE ||
+      call_v8_cpp_function(inline_slot, args, isolate) !=
+          args[0] + args[1] + Runtime::kIncBlockCounter) {
+    return 10;
+  }
+  std::puts(
+      "V8 runtime descriptors and external-reference copies stayed callable");
+  return 0;
+}
+
 }  // namespace v8::internal
 
 int main() {
   using v8::internal::ExternalReference;
-  const int result = v8::internal::CheckTable(
+  int result = v8::internal::CheckTable(
       ExternalReference::new_deoptimizer_function(),
       ExternalReference::compute_output_frames_function());
-  return result ? result : v8::internal::CheckCppBuiltins();
+  if (result) return result;
+  result = v8::internal::CheckCppBuiltins();
+  return result ? result : v8::internal::CheckRuntimeFunctions();
 }
