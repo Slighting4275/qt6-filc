@@ -1,0 +1,450 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 1a10f2418e462fbd1bbac5828824270364ca6590..c57ed887eabaa04e8f5cd8b77865ef13432a389a 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -674,6 +674,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_mojo_files=\"${filc_generator_dir}/${filc_mojo_files_target}\"")
++        set(filc_pak_repack_target qt_filc_pak_repack)
++        if(NOT TARGET ${filc_pak_repack_target})
++            add_executable(${filc_pak_repack_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc")
++            target_compile_features(${filc_pak_repack_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_pak_repack_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_pak_repack=\"${filc_generator_dir}/${filc_pak_repack_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -743,6 +755,7 @@ function(add_gn_command)
+             ${filc_ts_proto_plugin_target}
+             ${filc_mojo_typemaps_target}
+             ${filc_mojo_files_target}
++            ${filc_pak_repack_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index d2153fa679e64c9aa198749b03fb9febfe8be563..4e560cb7b4639c04a0b30cec008a42b7d48b1aad 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -11,6 +11,7 @@ declare_args() {
+   qt_filc_ts_proto_plugin = ""
+   qt_filc_mojo_typemaps = ""
+   qt_filc_mojo_files = ""
++  qt_filc_pak_repack = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..63e0383254a393f70ecf79de887c8f3e261bd5cc
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc
+@@ -0,0 +1,375 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <charconv>
++#include <cstdint>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <unordered_map>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr uint8_t kBinary = 0;
++constexpr uint8_t kUtf16 = 2;
++constexpr size_t kVersion4HeaderSize = 9;
++constexpr size_t kVersion5HeaderSize = 12;
++constexpr size_t kEntrySize = 6;
++constexpr size_t kAliasSize = 4;
++
++template <typename T>
++T ReadLittleEndian(std::string_view bytes, size_t offset) {
++  if (offset > bytes.size() || bytes.size() - offset < sizeof(T)) {
++    throw std::runtime_error("truncated pack table");
++  }
++  uint32_t value = 0;
++  for (size_t i = 0; i < sizeof(T); ++i) {
++    value |= uint32_t{static_cast<uint8_t>(bytes[offset + i])} << (8 * i);
++  }
++  return static_cast<T>(value);
++}
++
++template <typename T>
++void AppendLittleEndian(std::string& bytes, T value) {
++  for (size_t i = 0; i < sizeof(T); ++i) {
++    bytes += static_cast<char>((value >> (8 * i)) & 0xff);
++  }
++}
++
++std::string ReadFile(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("cannot open " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++std::string ReadTextFile(const fs::path& path) {
++  auto contents = ReadFile(path);
++  size_t end = 0;
++  for (size_t pos = 0; pos < contents.size(); ++pos) {
++    const char ch = contents[pos];
++    contents[end++] = ch == '\r' ? '\n' : ch;
++    if (ch == '\r' && pos + 1 < contents.size() && contents[pos + 1] == '\n') {
++      ++pos;
++    }
++  }
++  contents.resize(end);
++  return contents;
++}
++
++struct Resource {
++  uint16_t id;
++  std::string_view bytes;
++};
++
++struct Pack {
++  uint8_t encoding;
++  std::vector<Resource> resources;
++};
++
++Pack ReadPack(std::string_view bytes) {
++  const auto version = ReadLittleEndian<uint32_t>(bytes, 0);
++  size_t header_size;
++  size_t resource_count;
++  size_t alias_count = 0;
++  Pack pack{};
++  if (version == 4) {
++    header_size = kVersion4HeaderSize;
++    resource_count = ReadLittleEndian<uint32_t>(bytes, 4);
++    pack.encoding = ReadLittleEndian<uint8_t>(bytes, 8);
++  } else if (version == 5) {
++    header_size = kVersion5HeaderSize;
++    pack.encoding = ReadLittleEndian<uint8_t>(bytes, 4);
++    resource_count = ReadLittleEndian<uint16_t>(bytes, 8);
++    alias_count = ReadLittleEndian<uint16_t>(bytes, 10);
++  } else {
++    throw std::runtime_error("unsupported pack version " +
++                             std::to_string(version));
++  }
++  if (pack.encoding > kUtf16) {
++    throw std::runtime_error("invalid pack encoding");
++  }
++  constexpr size_t kIdCount = size_t{1} << 16;
++  if (resource_count > kIdCount || alias_count > kIdCount - resource_count) {
++    throw std::runtime_error("pack has too many resource IDs");
++  }
++  const size_t alias_start = header_size + kEntrySize * (resource_count + 1);
++  const size_t data_start = alias_start + kAliasSize * alias_count;
++  if (data_start > bytes.size()) {
++    throw std::runtime_error("truncated pack index or alias table");
++  }
++
++  std::unordered_set<uint16_t> ids;
++  pack.resources.reserve(resource_count + alias_count);
++  auto add = [&](uint16_t id, std::string_view payload) {
++    if (!ids.insert(id).second) {
++      throw std::runtime_error("duplicate resource ID " + std::to_string(id));
++    }
++    pack.resources.push_back({id, payload});
++  };
++
++  size_t begin = ReadLittleEndian<uint32_t>(bytes, header_size + 2);
++  if (begin < data_start || begin > bytes.size()) {
++    throw std::runtime_error("pack payload starts outside the data region");
++  }
++  for (size_t i = 0; i < resource_count; ++i) {
++    const size_t entry = header_size + kEntrySize * i;
++    const auto id = ReadLittleEndian<uint16_t>(bytes, entry);
++    const size_t end = ReadLittleEndian<uint32_t>(bytes, entry + kEntrySize + 2);
++    if (end < begin || end > bytes.size()) {
++      throw std::runtime_error("pack resource has an invalid end offset");
++    }
++    add(id, bytes.substr(begin, end - begin));
++    begin = end;
++  }
++  for (size_t i = 0; i < alias_count; ++i) {
++    const size_t entry = alias_start + kAliasSize * i;
++    const auto id = ReadLittleEndian<uint16_t>(bytes, entry);
++    const auto index = ReadLittleEndian<uint16_t>(bytes, entry + 2);
++    if (index >= resource_count) {
++      throw std::runtime_error("pack alias index is out of range");
++    }
++    add(id, pack.resources[index].bytes);
++  }
++  return pack;
++}
++
++using Resources = std::map<uint16_t, std::string_view>;
++
++std::string BuildPack(const Resources& resources, uint8_t encoding) {
++  std::vector<Resource> entries;
++  std::vector<std::pair<uint16_t, size_t>> aliases;
++  std::unordered_map<std::string_view, size_t> index_by_payload;
++
++  // IDs are sorted, so each payload's lowest ID is its canonical entry.
++  for (const auto& [id, bytes] : resources) {
++    const auto [index, inserted] =
++        index_by_payload.try_emplace(bytes, entries.size());
++    if (inserted) {
++      entries.push_back({id, bytes});
++    } else {
++      aliases.emplace_back(id, index->second);
++    }
++  }
++  constexpr auto kMaxCount = std::numeric_limits<uint16_t>::max();
++  if (entries.size() > kMaxCount || aliases.size() > kMaxCount) {
++    throw std::runtime_error("repacked entries exceed the version 5 limits");
++  }
++  const size_t data_start = kVersion5HeaderSize +
++                            kEntrySize * (entries.size() + 1) +
++                            kAliasSize * aliases.size();
++  constexpr auto kMaxOffset = std::numeric_limits<uint32_t>::max();
++  size_t end = data_start;
++  for (const auto& entry : entries) {
++    if (entry.bytes.size() > kMaxOffset - end) {
++      throw std::runtime_error("repacked payload exceeds the version 5 limit");
++    }
++    end += entry.bytes.size();
++  }
++
++  std::string output;
++  output.reserve(end);
++  AppendLittleEndian(output, uint32_t{5});
++  output += static_cast<char>(encoding);
++  output.append(3, '\0');
++  AppendLittleEndian(output, static_cast<uint16_t>(entries.size()));
++  AppendLittleEndian(output, static_cast<uint16_t>(aliases.size()));
++  size_t offset = data_start;
++  for (const auto& entry : entries) {
++    AppendLittleEndian(output, entry.id);
++    AppendLittleEndian(output, static_cast<uint32_t>(offset));
++    offset += entry.bytes.size();
++  }
++  AppendLittleEndian(output, uint16_t{0});
++  AppendLittleEndian(output, static_cast<uint32_t>(offset));
++  for (const auto& [id, index] : aliases) {
++    AppendLittleEndian(output, id);
++    AppendLittleEndian(output, static_cast<uint16_t>(index));
++  }
++  for (const auto& entry : entries) {
++    output += entry.bytes;
++  }
++  return output;
++}
++
++struct Options {
++  fs::path allowlist;
++  fs::path output;
++  std::vector<fs::path> inputs;
++  bool suppress_removed_keys = false;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  if (argc < 2 || std::string_view(argv[1]) != "repack") {
++    throw std::invalid_argument("expected repack OUTPUT INPUT [INPUT...]");
++  }
++  Options options;
++  bool positional = false;
++  for (int i = 2; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (!positional && arg == "--") {
++      positional = true;
++    } else if (!positional && arg == "--suppress-removed-key-output") {
++      options.suppress_removed_keys = true;
++    } else if (!positional && arg == "--allowlist" && i + 1 < argc) {
++      options.allowlist = argv[++i];
++    } else if (!positional && arg.starts_with("--allowlist=")) {
++      options.allowlist = arg.substr(sizeof("--allowlist=") - 1);
++    } else if (!positional && arg.starts_with("-")) {
++      throw std::invalid_argument("unknown repack option " + std::string(arg));
++    } else if (options.output.empty()) {
++      options.output = arg;
++    } else {
++      options.inputs.emplace_back(arg);
++    }
++  }
++  if (options.output.empty() || options.inputs.empty()) {
++    throw std::invalid_argument("expected repack OUTPUT INPUT [INPUT...]");
++  }
++  return options;
++}
++
++std::string_view Trim(std::string_view text) {
++  constexpr std::string_view kWhitespace = " \t\r\n\f\v";
++  const size_t start = text.find_first_not_of(kWhitespace);
++  if (start == std::string_view::npos) {
++    return {};
++  }
++  return text.substr(start, text.find_last_not_of(kWhitespace) - start + 1);
++}
++
++std::unordered_set<int64_t> ReadAllowlist(const fs::path& path) {
++  const auto text = ReadTextFile(path);
++  auto lines = Trim(text);
++  if (lines.empty()) {
++    throw std::runtime_error("allowlist is empty: " + path.string());
++  }
++  std::unordered_set<int64_t> ids;
++  while (!lines.empty()) {
++    const size_t newline = lines.find('\n');
++    auto line = Trim(lines.substr(0, newline));
++    if (line.starts_with('+') && !line.starts_with("+-")) {
++      line.remove_prefix(1);
++    }
++    if (line.empty()) {
++      throw std::runtime_error("empty resource ID in " + path.string());
++    }
++    int64_t id = 0;
++    const auto last = line.data() + line.size();
++    const auto result = std::from_chars(line.data(), last, id);
++    if (result.ptr != last || result.ec == std::errc::invalid_argument) {
++      throw std::runtime_error("invalid resource ID in " + path.string());
++    }
++    if (result.ec == std::errc{}) {
++      ids.insert(id);
++    }
++    if (newline == std::string_view::npos) {
++      break;
++    }
++    lines.remove_prefix(newline + 1);
++  }
++  return ids;
++}
++
++struct StagingDirectory {
++  explicit StagingDirectory(const fs::path& output) {
++    auto name = output.string() + ".filc.XXXXXX";
++    if (!mkdtemp(name.data())) {
++      throw std::runtime_error("cannot stage output " + output.string());
++    }
++    path = name;
++  }
++
++  ~StagingDirectory() {
++    std::error_code ignored;
++    fs::remove_all(path, ignored);
++  }
++
++  fs::path path;
++};
++
++void WriteFile(const fs::path& path, std::string_view bytes) {
++  std::ofstream output(path, std::ios::binary);
++  output.exceptions(std::ios::badbit | std::ios::failbit);
++  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
++  output.close();
++}
++
++void Repack(const Options& options) {
++  const auto allowed = options.allowlist.empty()
++      ? std::unordered_set<int64_t>{}
++      : ReadAllowlist(options.allowlist);
++  std::vector<std::string> input_bytes;
++  // Keep the backing storage stable for resource and alias views.
++  input_bytes.reserve(options.inputs.size());
++  Resources merged;
++  std::string info;
++  uint8_t encoding = kBinary;
++  for (const auto& path : options.inputs) {
++    input_bytes.push_back(ReadFile(path));
++    Pack pack;
++    try {
++      pack = ReadPack(input_bytes.back());
++    } catch (const std::exception& error) {
++      throw std::runtime_error(path.string() + ": " + error.what());
++    }
++    if (encoding == kBinary) {
++      encoding = pack.encoding;
++    } else if (pack.encoding != kBinary && pack.encoding != encoding) {
++      throw std::runtime_error("inconsistent pack encoding in " + path.string());
++    }
++    for (const auto& [id, bytes] : pack.resources) {
++      if (options.allowlist.empty() || allowed.contains(id)) {
++        if (!merged.emplace(id, bytes).second) {
++          throw std::runtime_error("duplicate resource ID " +
++                                   std::to_string(id) + " in " + path.string());
++        }
++      } else if (!options.suppress_removed_keys) {
++        std::cout << "RePackFromDataPackStrings Removed Key: " << id << '\n';
++      }
++    }
++    info += ReadTextFile(path.string() + ".info");
++  }
++
++  const auto pack = BuildPack(merged, encoding);
++  const fs::path info_path = options.output.string() + ".info";
++  if (fs::is_directory(options.output) || fs::is_directory(info_path)) {
++    throw std::runtime_error("a directory occupies a repack output path");
++  }
++  const StagingDirectory staging(options.output);
++  WriteFile(staging.path / "pack", pack);
++  WriteFile(staging.path / "info", info);
++  fs::rename(staging.path / "info", info_path);
++  fs::rename(staging.path / "pack", options.output);
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    Repack(ParseOptions(argc, argv));
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_pak_repack: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/tools/grit/repack.gni b/src/3rdparty/chromium/tools/grit/repack.gni
+index f6e00d43d8b03e85d9aca748114068fe7da3237b..e7ca4fb3210ebd6ff6f39d1733d4a54c69735d96 100644
+--- a/src/3rdparty/chromium/tools/grit/repack.gni
++++ b/src/3rdparty/chromium/tools/grit/repack.gni
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//build/config/locales.gni")
+ import("//tools/grit/grit_rule.gni")
+ 
+@@ -55,7 +56,12 @@ template("repack") {
+     assert(defined(invoker.sources), "Need sources for $target_name")
+     assert(defined(invoker.output), "Need output for $target_name")
+ 
+-    script = "//tools/grit/pak_util.py"
++    if (qt_filc_pak_repack != "" && !_compress) {
++      script = qt_filc_pak_repack
++      run_script_directly = true
++    } else {
++      script = "//tools/grit/pak_util.py"
++    }
+ 
+     inputs = []
+     foreach(source, invoker.sources) {

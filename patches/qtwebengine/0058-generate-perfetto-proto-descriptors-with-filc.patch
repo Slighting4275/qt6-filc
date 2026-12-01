@@ -1,0 +1,177 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 9adeab9da5284e402100b1affbe2d8665b3e4b43..215bb857b2e4248193d83f3c19bf8c7085061266 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -251,6 +251,92 @@ std::time_t ParseUnixTimestamp(std::string_view text) {
+   return timestamp;
+ }
+ 
++std::string PerfettoDescriptorName(const fs::path& header) {
++  constexpr std::string_view suffix = ".descriptor.h";
++  const std::string filename = header.filename().string();
++  if (!filename.ends_with(suffix) || filename.size() == suffix.size()) {
++    throw std::invalid_argument("Expected a .descriptor.h file: " + filename);
++  }
++
++  std::string name = "k";
++  bool previous_is_letter = false;
++  for (unsigned char ch :
++       std::string_view(filename).substr(0, filename.size() - suffix.size())) {
++    if (ch != '_') {
++      if (!std::isalnum(ch)) {
++        throw std::invalid_argument("Invalid descriptor name: " + filename);
++      }
++      const int letter =
++          previous_is_letter ? std::tolower(ch) : std::toupper(ch);
++      name += static_cast<char>(letter);
++    }
++    previous_is_letter = std::isalpha(ch);
++  }
++  return name + "Descriptor";
++}
++
++void GeneratePerfettoProtoDescriptor(const fs::path& gen_dir,
++                                    const fs::path& header,
++                                    std::string_view proto_namespace,
++                                    const fs::path& descriptor) {
++  const auto name = PerfettoDescriptorName(header);
++  const auto root = fs::absolute(gen_dir).lexically_normal();
++  const auto relative = fs::absolute(header)
++                            .lexically_normal()
++                            .lexically_relative(root);
++  std::string guard;
++  for (unsigned char ch : relative.generic_string()) {
++    guard += std::isalnum(ch) ? static_cast<char>(std::toupper(ch)) : '_';
++  }
++  guard += '_';
++
++  std::ifstream input(descriptor, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open descriptor " + descriptor.string());
++  }
++  input.exceptions(std::ios::badbit);
++  const auto bytes = Read(input);
++
++  // Match the headers from Perfetto's gen_cc_proto_descriptor.py.
++  std::ostringstream output;
++  output << R"(/*
++ * Copyright (C) 2020 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++)"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include <stddef.h>\n#include <stdint.h>\n#include <array>\n\n"
++         << "namespace " << proto_namespace << " {\n\n"
++         << "inline constexpr std::array<uint8_t, " << bytes.size() << "> "
++         << name << "{\n    {";
++
++  // Twelve hex bytes with separators fit within the upstream 80-column wrap.
++  constexpr size_t kBytesPerLine = 12;
++  constexpr std::string_view hex = "0123456789abcdef";
++  for (size_t i = 0; i < bytes.size(); ++i) {
++    if (i != 0) {
++      output << (i % kBytesPerLine == 0 ? ",\n     " : ", ");
++    }
++    const auto byte = static_cast<unsigned char>(bytes[i]);
++    output << "0x" << hex[byte >> 4] << hex[byte & 0x0f];
++  }
++  output << "}};\n\n}  // namespace " << proto_namespace << "\n\n#endif  // "
++         << guard << '\n';
++  WriteIfChanged(header, output.str());
++}
++
+ void PrintBuildTimestamp(std::string_view build_type, const fs::path& file) {
+   std::ifstream input(file);
+   if (!input) {
+@@ -713,6 +799,8 @@ int main(int argc, char* argv[]) {
+                          command == "partition-buildflags");
+     } else if (command == "perfetto-buildflags" && argc == 4) {
+       GeneratePerfettoBuildflags(argv[2], argv[3]);
++    } else if (command == "perfetto-proto-descriptor" && argc == 6) {
++      GeneratePerfettoProtoDescriptor(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "build-date" && argc == 4) {
+       GenerateBuildDate(argv[2], argv[3]);
+     } else if (command == "timestamp" && argc == 4) {
+@@ -726,8 +814,8 @@ int main(int argc, char* argv[]) {
+     } else {
+       throw std::invalid_argument(
+           "Expected buildflags, partition-buildflags, "
+-          "perfetto-buildflags, build-date, timestamp, version, or "
+-          "accessibility-manifest, or merge-jumbo");
++          "perfetto-buildflags, perfetto-proto-descriptor, build-date, "
++          "timestamp, version, accessibility-manifest, or merge-jumbo");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_cc_proto_descriptor.gni b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_cc_proto_descriptor.gni
+index 7fe63b474a7a846715f89179b4accb219cdaa428..7d33415e1ac463ecc3a6cd773753c18201a1c7a4 100644
+--- a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_cc_proto_descriptor.gni
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_cc_proto_descriptor.gni
+@@ -14,6 +14,10 @@
+ 
+ import("perfetto.gni")
+ 
++if (perfetto_root_path != "//") {
++  import("//build/config/filc.gni")
++}
++
+ template("perfetto_cc_proto_descriptor") {
+   is_target = defined(invoker.descriptor_target)
+   is_path = defined(invoker.descriptor_path)
+@@ -43,18 +47,33 @@ template("perfetto_cc_proto_descriptor") {
+       deps = []
+     }
+ 
+-    script = "$perfetto_root_path/tools/gen_cc_proto_descriptor.py"
+-    args = [
+-      "--gen_dir",
+-      rebase_path(root_gen_dir, root_build_dir),
+-      "--cpp_out",
+-      rebase_path(generated_header, root_build_dir),
+-    ]
+-    if (defined(invoker.namespace)) {
+-      args += [
+-        "--namespace",
+-        invoker.namespace,
++    if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      descriptor_namespace = "perfetto"
++      if (defined(invoker.namespace)) {
++        descriptor_namespace = invoker.namespace
++      }
++      args = [
++        "perfetto-proto-descriptor",
++        rebase_path(root_gen_dir, root_build_dir),
++        rebase_path(generated_header, root_build_dir),
++        descriptor_namespace,
+       ]
++    } else {
++      script = "$perfetto_root_path/tools/gen_cc_proto_descriptor.py"
++      args = [
++        "--gen_dir",
++        rebase_path(root_gen_dir, root_build_dir),
++        "--cpp_out",
++        rebase_path(generated_header, root_build_dir),
++      ]
++      if (defined(invoker.namespace)) {
++        args += [
++          "--namespace",
++          invoker.namespace,
++        ]
++      }
+     }
+     args += [ rebase_path(descriptor_file_path, root_build_dir) ]
+     inputs = [ descriptor_file_path ]

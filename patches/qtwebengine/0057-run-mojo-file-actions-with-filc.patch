@@ -1,0 +1,471 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 141aa3cef4170f34ce610a2b30ac4edeadaba33d..1a10f2418e462fbd1bbac5828824270364ca6590 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -662,6 +662,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_mojo_typemaps=\"${filc_generator_dir}/${filc_mojo_typemaps_target}\"")
++        set(filc_mojo_files_target qt_filc_mojo_files)
++        if(NOT TARGET ${filc_mojo_files_target})
++            add_executable(${filc_mojo_files_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc")
++            target_compile_features(${filc_mojo_files_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_mojo_files_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_mojo_files=\"${filc_generator_dir}/${filc_mojo_files_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -730,6 +742,7 @@ function(add_gn_command)
+             ${filc_protoc_wrapper_target}
+             ${filc_ts_proto_plugin_target}
+             ${filc_mojo_typemaps_target}
++            ${filc_mojo_files_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 36b355c6d5e376bb79e9688adc4a63c863708628..d2153fa679e64c9aa198749b03fb9febfe8be563 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -10,6 +10,7 @@ declare_args() {
+   qt_filc_protoc_wrapper = ""
+   qt_filc_ts_proto_plugin = ""
+   qt_filc_mojo_typemaps = ""
++  qt_filc_mojo_files = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..14421759d276943e6c402a55db9325e1ed5cafc5
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -0,0 +1,159 @@
++// Copyright 2019 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <unistd.h>
++
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++std::string Read(std::istream& input) {
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++void WriteOutput(const fs::path& path, const std::string& content) {
++  if (std::ifstream existing(path, std::ios::binary);
++      existing && Read(existing) == content) {
++    return;
++  }
++
++  auto temporary = path;
++  temporary += ".filc.tmp." + std::to_string(getpid());
++  std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
++  if (!output) {
++    throw std::runtime_error("Cannot create " + temporary.string());
++  }
++  try {
++    output.exceptions(std::ios::badbit | std::ios::failbit);
++    output << content;
++    output.close();
++    fs::rename(temporary, path);
++  } catch (...) {
++    std::error_code ignored;
++    fs::remove(temporary, ignored);
++    throw;
++  }
++}
++
++void AppendClosureLine(std::string& output,
++                       const std::string& path,
++                       std::string_view line,
++                       bool terminated) {
++  if (line.starts_with("goog.require")) {
++    return;
++  }
++  if (!line.starts_with("goog.provide")) {
++    output += line;
++    if (terminated) {
++      output += '\n';
++    }
++    return;
++  }
++
++  constexpr std::string_view prefix = "goog.provide('";
++  const auto end = line.find('\'', prefix.size());
++  if (!line.starts_with(prefix) || end == std::string_view::npos ||
++      end == prefix.size() || !line.substr(end).starts_with("');")) {
++    throw std::runtime_error(path + ": invalid goog.provide line: " +
++                             std::string(line));
++  }
++  const auto module = line.substr(prefix.size(), end - prefix.size());
++  if (module == "mojo.internal") {
++    output += "self.mojo = { internal: {} };";
++  } else {
++    output += "mojo.internal.exportModule('";
++    output += module;
++    output += "');\n";
++  }
++}
++
++void AppendClosureFile(std::string& output,
++                       const std::string& path,
++                       std::string_view content) {
++  // Preserve the original text-mode processing of LF, CRLF and bare CR.
++  while (!content.empty()) {
++    const auto newline = content.find_first_of("\r\n");
++    const bool terminated = newline != std::string_view::npos;
++    AppendClosureLine(output, path, content.substr(0, newline), terminated);
++    if (!terminated) {
++      return;
++    }
++    const bool crlf = content.substr(newline).starts_with("\r\n");
++    content.remove_prefix(newline + (crlf ? 2 : 1));
++  }
++}
++
++void Concatenate(int argc, char* argv[], bool replace_exports) {
++  if (argc < 4) {
++    throw std::runtime_error("Expected at least one input and one output");
++  }
++  std::string output;
++  for (int i = 2; i < argc - 1; ++i) {
++    std::ifstream input(argv[i], std::ios::binary);
++    if (!input) {
++      throw std::runtime_error("Cannot open " + std::string(argv[i]));
++    }
++    const auto content = Read(input);
++    if (replace_exports) {
++      AppendClosureFile(output, argv[i], content);
++    } else {
++      output += content;
++    }
++  }
++  WriteOutput(argv[argc - 1], output);
++}
++
++void ListValidationData(const fs::path& directory, const fs::path& output) {
++  std::string contents;
++  // The upstream index uses directory enumeration order and a leading '.'
++  // regex match, which excludes names that start with a newline.
++  for (const auto& entry : fs::directory_iterator(directory)) {
++    const auto name = entry.path().filename().string();
++    if (!name.starts_with('\n')) {
++      contents += name;
++      contents += '\n';
++    }
++  }
++  if (contents.empty()) {
++    contents = "\n";
++  }
++  if (output.has_parent_path()) {
++    fs::create_directories(output.parent_path());
++  }
++  WriteOutput(output, contents);
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const std::string_view mode = argc > 1 ? argv[1] : "";
++    if (mode == "concatenate" || mode == "replace-closure-exports") {
++      Concatenate(argc, argv, mode == "replace-closure-exports");
++    } else if (mode == "list-validation-data" && argc == 4) {
++      ListValidationData(argv[2], argv[3]);
++    } else {
++      throw std::runtime_error(
++          "Expected concatenate, replace-closure-exports, or "
++          "list-validation-data with its input directory and output file");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_mojo_files: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/mojo/public/interfaces/bindings/tests/BUILD.gn b/src/3rdparty/chromium/mojo/public/interfaces/bindings/tests/BUILD.gn
+index 18f72b87405b746a005a5aeb3e45e75e310d2e2c..01f9f9747b3c894c14eb43609b93c40cdc1308a5 100644
+--- a/src/3rdparty/chromium/mojo/public/interfaces/bindings/tests/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/interfaces/bindings/tests/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//build/config/python.gni")
+ import("//mojo/public/interfaces/bindings/tests/validation_data_files.gni")
+ import("../../../tools/bindings/mojom.gni")
+@@ -36,16 +37,26 @@ copy("validation_test_data") {
+ 
+ action_foreach("validation_test_data_list") {
+   testonly = true
+-  script = "//mojo/public/tools/bindings/gen_data_files_list.py"
+-  inputs = mojom_generator_sources
+   sources = [ "data/validation" ]
+   outputs = [ "$root_gen_dir/layout_test_data/{{source_root_relative_dir}}/{{source_file_part}}_index.txt" ]
+-  args = [
+-    "-d",
+-    rebase_path(sources[0], root_build_dir),
+-    "-o",
+-    rebase_path(outputs[0], root_build_dir),
+-  ]
++  if (qt_filc_mojo_files != "") {
++    script = qt_filc_mojo_files
++    run_script_directly = true
++    args = [
++      "list-validation-data",
++      rebase_path(sources[0], root_build_dir),
++      rebase_path(outputs[0], root_build_dir),
++    ]
++  } else {
++    script = "//mojo/public/tools/bindings/gen_data_files_list.py"
++    inputs = mojom_generator_sources
++    args = [
++      "-d",
++      rebase_path(sources[0], root_build_dir),
++      "-o",
++      rebase_path(outputs[0], root_build_dir),
++    ]
++  }
+ }
+ 
+ mojom("test_deserializer_interface") {
+diff --git a/src/3rdparty/chromium/mojo/public/js/BUILD.gn b/src/3rdparty/chromium/mojo/public/js/BUILD.gn
+index 96e0f165265bc99f9d8ef38a90d1e698ebfc3ac1..2d6cba6508de7d49c7d2bc0efcd705c6bff4a281 100644
+--- a/src/3rdparty/chromium/mojo/public/js/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/js/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/python.gni")
++import("//mojo/public/tools/bindings/concatenate.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//third_party/closure_compiler/closure_args.gni")
+ import("//third_party/closure_compiler/compile_js.gni")
+@@ -14,8 +15,8 @@ import("//ui/webui/webui_features.gni")
+ 
+ interfaces_bindings_gen_dir = "$root_gen_dir/mojo/public/interfaces/bindings"
+ 
+-action("bindings") {
+-  bindings_js_files = [
++mojo_concatenate("bindings") {
++  sources = [
+     # This must be the first file in the list, because it initializes global
+     # variable |mojo| that the others need to refer to.
+     "base.js",
+@@ -39,35 +40,13 @@ action("bindings") {
+     "$interfaces_bindings_gen_dir/interface_control_messages.mojom.js",
+     "$interfaces_bindings_gen_dir/pipe_control_messages.mojom.js",
+   ]
+-  compiled_file = "$target_gen_dir/mojo_bindings.js"
++  output = "mojo_bindings.js"
+ 
+   # TODO(yzshen): Eventually we would like to use Closure Compiler to minify the
+   # bindings instead of simply concatenating the files.
+-  script = "//mojo/public/tools/bindings/concatenate-files.py"
+-
+-  sources = bindings_js_files
+-  outputs = [ compiled_file ]
+-
+-  args = rebase_path(bindings_js_files, root_build_dir)
+-  args += [ rebase_path(compiled_file, root_build_dir) ]
+-
+   deps = [ "//mojo/public/interfaces/bindings:bindings_js__generator" ]
+ }
+ 
+-template("concatenate_files") {
+-  action(target_name) {
+-    script = "//mojo/public/tools/bindings/concatenate-files.py"
+-    inputs = invoker.inputs
+-    output = "$target_gen_dir/${invoker.output}"
+-    outputs = [ output ]
+-    args = rebase_path(inputs, root_build_dir) +
+-           [ rebase_path(output, root_build_dir) ]
+-    if (defined(invoker.deps)) {
+-      deps = invoker.deps
+-    }
+-  }
+-}
+-
+ template("minify_file") {
+   node(target_name) {
+     script = "//mojo/public/tools/bindings/minify_with_terser.py"
+@@ -87,16 +66,16 @@ template("minify_file") {
+   }
+ }
+ 
+-concatenate_files("generate_mojo_internal_js") {
+-  inputs = [
++mojo_concatenate("generate_mojo_internal_js") {
++  sources = [
+     "mojo_internal_preamble.js.part",
+     "bindings_lite.js",
+   ]
+   output = "mojo_internal.js"
+ }
+ 
+-concatenate_files("generate_interface_support_js") {
+-  inputs = [
++mojo_concatenate("generate_interface_support_js") {
++  sources = [
+     "interface_support_preamble.js.part",
+     "interface_support.js",
+   ]
+@@ -122,8 +101,8 @@ if (generate_mojom_closure_libraries) {
+ # All generated mojom JS modules consume the API defined by this module. The
+ # uncompiled source is simply a concatenation of the various pieces listed
+ # below.
+-concatenate_files("bindings_uncompiled_module") {
+-  inputs = [
++mojo_concatenate("bindings_uncompiled_module") {
++  sources = [
+     "bindings_uncompiled_module_preamble.js.part",
+     "bindings_lite.js",
+     "$root_gen_dir/mojo/public/interfaces/bindings/interface_control_messages.mojom-lite.js",
+@@ -151,8 +130,8 @@ if (generate_mojom_closure_libraries) {
+                     ]
+   }
+ 
+-  concatenate_files("bindings_compiled_module") {
+-    inputs = [
++  mojo_concatenate("bindings_compiled_module") {
++    sources = [
+       "bindings_module_preamble.js.part",
+       "$target_gen_dir/mojo_bindings_lite.js",
+       "bindings_module_export.js.part",
+@@ -167,19 +146,15 @@ if (generate_mojom_closure_libraries) {
+     deps = [ ":bindings_compiled_module" ]
+   }
+ } else {
+-  action("bindings_lite") {
+-    inputs = [
++  mojo_concatenate("bindings_lite") {
++    sources = [
+       "$target_gen_dir/mojo_internal.js",
+       "$root_gen_dir/mojo/public/interfaces/bindings/interface_control_messages.mojom-lite-for-compile.js",
+       "$root_gen_dir/mojo/public/interfaces/bindings/pipe_control_messages.mojom-lite-for-compile.js",
+       "$target_gen_dir/interface_support.js",
+     ]
+-    script = "//mojo/public/tools/bindings/concatenate_and_replace_closure_exports.py"
+-    sources = inputs
+-    outputs = [ "$target_gen_dir/mojo_bindings_lite.js" ]
+-    args =
+-        rebase_path(inputs, root_build_dir) +
+-        [ rebase_path("$target_gen_dir/mojo_bindings_lite.js", root_build_dir) ]
++    replace_closure_exports = true
++    output = "mojo_bindings_lite.js"
+     deps = [
+       ":generate_interface_support_js",
+       ":generate_mojo_internal_js",
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/concatenate.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/concatenate.gni
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c4a3589add2eca36a53dd3df798a4dc418184b9
+--- /dev/null
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/concatenate.gni
+@@ -0,0 +1,35 @@
++# Copyright 2019 The Chromium Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/config/filc.gni")
++
++template("mojo_concatenate") {
++  action(target_name) {
++    forward_variables_from(invoker,
++                           [
++                             "deps",
++                             "sources",
++                           ])
++    output = "$target_gen_dir/${invoker.output}"
++    outputs = [ output ]
++    replace_exports = defined(invoker.replace_closure_exports) &&
++                      invoker.replace_closure_exports
++    args = []
++    if (qt_filc_mojo_files != "") {
++      script = qt_filc_mojo_files
++      run_script_directly = true
++      if (replace_exports) {
++        args += [ "replace-closure-exports" ]
++      } else {
++        args += [ "concatenate" ]
++      }
++    } else if (replace_exports) {
++      script = "//mojo/public/tools/bindings/concatenate_and_replace_closure_exports.py"
++    } else {
++      script = "//mojo/public/tools/bindings/concatenate-files.py"
++    }
++    args += rebase_path(sources, root_build_dir) +
++            [ rebase_path(output, root_build_dir) ]
++  }
++}
+diff --git a/src/3rdparty/chromium/services/accessibility/features/mojo/test/BUILD.gn b/src/3rdparty/chromium/services/accessibility/features/mojo/test/BUILD.gn
+index 4563958431d34a68c067dacdde50eaddb098c86b..4e32df520ac3db86ac94a83c70d0c5407ce5da7e 100644
+--- a/src/3rdparty/chromium/services/accessibility/features/mojo/test/BUILD.gn
++++ b/src/3rdparty/chromium/services/accessibility/features/mojo/test/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/buildflag_header.gni")
++import("//mojo/public/tools/bindings/concatenate.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("mojom_js_api") {
+@@ -36,26 +37,11 @@ group("test_support_data") {
+   ]
+ }
+ 
+-# Based on mojo/public/js/build.gn, this concatinates Javascript files.
+-template("concatenate_files") {
+-  action(target_name) {
+-    script = "//mojo/public/tools/bindings/concatenate_and_replace_closure_exports.py"
+-    inputs = invoker.inputs
+-    output = "$target_gen_dir/${invoker.output}"
+-    outputs = [ output ]
+-    args = rebase_path(inputs, root_build_dir) +
+-           [ rebase_path(output, root_build_dir) ]
+-    if (defined(invoker.deps)) {
+-      deps = invoker.deps
+-    }
+-  }
+-}
+-
+ # Concatinates the mojom JS bindings and generated mojo from test_api.test-mojom into
+ # one file as we haven't yet implemented module loading.
+ # TODO(b:262637071): Implement module loading.
+-concatenate_files("test_support_js") {
+-  inputs = [
++mojo_concatenate("test_support_js") {
++  sources = [
+     "shim.js",
+     "$root_gen_dir/mojo/public/js/mojo_bindings_lite.js",
+     "$root_gen_dir/services/accessibility/features/mojo/test/test_api.test-mojom-lite.js",
+@@ -66,5 +52,6 @@ concatenate_files("test_support_js") {
+     "//services/accessibility/features/mojo/test:mojom_js_api_js__generator",
+   ]
+ 
++  replace_closure_exports = true
+   output = "mojom_test_support.js"
+ }

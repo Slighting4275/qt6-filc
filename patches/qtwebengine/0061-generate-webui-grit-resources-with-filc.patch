@@ -1,0 +1,503 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 0f325050ae84f03632a53c87e0ceb192aecc7010..6f519541c3c3564cb6b3e8a6931f8157d0bc90b6 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -700,6 +700,20 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_webui_path_mappings=\"${filc_generator_dir}/${filc_webui_path_mappings_target}\"")
++        set(filc_webui_grd_target qt_filc_webui_grd)
++        if(NOT TARGET ${filc_webui_grd_target})
++            add_executable(${filc_webui_grd_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_webui_grd.cc")
++            target_compile_features(${filc_webui_grd_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_webui_grd_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            set_target_properties(${filc_webui_grd_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_webui_grd=\"${filc_generator_dir}/${filc_webui_grd_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -771,6 +785,7 @@ function(add_gn_command)
+             ${filc_mojo_files_target}
+             ${filc_pak_repack_target}
+             ${filc_webui_path_mappings_target}
++            ${filc_webui_grd_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 980dea82a1b1284e07497a5ad37066b54aa3fa8e..826e8c75aeb870f63467ea69be91c8b6ac0d8e6e 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -13,6 +13,7 @@ declare_args() {
+   qt_filc_mojo_files = ""
+   qt_filc_pak_repack = ""
+   qt_filc_webui_path_mappings = ""
++  qt_filc_webui_grd = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_grd.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_grd.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b26e26bd38b9982b32470fc063e2f1c850080309
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_grd.cc
+@@ -0,0 +1,302 @@
++// Copyright 2020 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++struct Options {
++  std::string output;
++  std::string grd_prefix;
++  std::string gen_root;
++  std::string input_base;
++  std::string output_base = "grit";
++  std::string resource_prefix;
++  std::vector<std::string> manifests;
++  std::vector<std::string> inputs;
++  std::vector<std::string> parts;
++  std::vector<std::string> rewrites;
++  bool has_inputs = false;
++  bool has_resource_prefix = false;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  Options options;
++  using Field = std::pair<std::string_view, std::string*>;
++  using List = std::pair<std::string_view, std::vector<std::string>*>;
++  const Field fields[] = {
++      {"--out-grd", &options.output},
++      {"--grd-prefix", &options.grd_prefix},
++      {"--root-gen-dir", &options.gen_root},
++      {"--input-files-base-dir", &options.input_base},
++      {"--output-files-base-dir", &options.output_base},
++      {"--resource-path-prefix", &options.resource_prefix},
++  };
++  const List lists[] = {
++      {"--manifest-files", &options.manifests},
++      {"--input-files", &options.inputs},
++      {"--grdp-files", &options.parts},
++      {"--resource-path-rewrites", &options.rewrites},
++  };
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    const auto list = std::ranges::find(lists, arg, &List::first);
++    if (list != std::end(lists)) {
++      options.has_inputs |= arg == "--input-files";
++      while (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) {
++        list->second->emplace_back(argv[++i]);
++      }
++      continue;
++    }
++    const auto field = std::ranges::find(fields, arg, &Field::first);
++    if (field == std::end(fields)) {
++      throw std::invalid_argument("Unknown option " + std::string(arg));
++    }
++    if (i + 1 == argc || std::string_view(argv[i + 1]).starts_with("--")) {
++      throw std::invalid_argument("Missing value for " + std::string(arg));
++    }
++    options.has_resource_prefix |= arg == "--resource-path-prefix";
++    *field->second = argv[++i];
++  }
++  const auto extension = fs::path(options.output).extension();
++  if ((extension != ".grd" && extension != ".grdp") ||
++      options.grd_prefix.empty() || options.gen_root.empty()) {
++    throw std::invalid_argument("Expected .grd or .grdp output, a GRD prefix, "
++                                "and a generated root directory");
++  }
++  if (options.has_inputs && options.input_base.empty()) {
++    throw std::invalid_argument("--input-files requires --input-files-base-dir");
++  }
++  if (extension == ".grdp" && !options.parts.empty()) {
++    throw std::invalid_argument("GRDP files cannot contain other GRDP parts");
++  }
++  std::ranges::replace(options.gen_root, '\\', '/');
++  std::ranges::replace(options.input_base, '\\', '/');
++  return options;
++}
++
++std::string XmlAttribute(std::string_view value) {
++  std::string escaped;
++  for (unsigned char ch : value) {
++    switch (ch) {
++      case '&': escaped += "&amp;"; break;
++      case '<': escaped += "&lt;"; break;
++      case '>': escaped += "&gt;"; break;
++      case '"': escaped += "&quot;"; break;
++      case '\r': escaped += "&#13;"; break;
++      case '\n': escaped += "&#10;"; break;
++      case '\t': escaped += "&#9;"; break;
++      default:
++        if (ch < 0x20) {
++          throw std::runtime_error("Invalid XML character in resource metadata");
++        }
++        escaped += static_cast<char>(ch);
++    }
++  }
++  return escaped;
++}
++
++std::string UpperAscii(std::string text) {
++  for (char& ch : text) {
++    if (ch >= 'a' && ch <= 'z') {
++      ch += 'A' - 'a';
++    }
++  }
++  return text;
++}
++
++std::string ResourceId(std::string_view prefix, std::string_view filename) {
++  std::string id = "IDR_" + std::string(prefix) + "_";
++  for (char ch : filename) {
++    if (ch == '@') {
++      id += "_AT_";
++    } else if (ch == '/' || ch == '.' || ch == '-') {
++      id += '_';
++    } else {
++      id += ch;
++    }
++  }
++  return UpperAscii(std::move(id));
++}
++
++fs::path AbsolutePath(const fs::path& path) {
++  return fs::absolute(path.empty() ? fs::path(".") : path).lexically_normal();
++}
++
++std::string RelativePath(const fs::path& path, const fs::path& base) {
++  return AbsolutePath(path).lexically_relative(AbsolutePath(base))
++      .generic_string();
++}
++
++rapidjson::Document ReadManifest(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open manifest " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  const std::string text(std::istreambuf_iterator<char>(input), {});
++  if (text.find('\0') != std::string::npos) {
++    throw std::runtime_error(path.string() + ": unexpected NUL in JSON");
++  }
++  rapidjson::Document manifest;
++  manifest.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(), text.size());
++  if (manifest.HasParseError()) {
++    const auto* message = rapidjson::GetParseError_En(manifest.GetParseError());
++    throw std::runtime_error(path.string() + ": " + message);
++  }
++  if (!manifest.IsObject() || !manifest.HasMember("base_dir") ||
++      !manifest["base_dir"].IsString() || !manifest.HasMember("files") ||
++      !manifest["files"].IsArray()) {
++    throw std::runtime_error(path.string() +
++                             ": expected a base_dir string and files array");
++  }
++  return manifest;
++}
++
++std::string JsonString(const rapidjson::Value& value, const std::string& path) {
++  if (!value.IsString()) {
++    throw std::runtime_error(path + ": expected file paths as strings");
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++void WriteBegin(std::ostream& out, const Options& options, bool is_part) {
++  out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
++  if (is_part) {
++    out << "<grit-part>\n";
++    return;
++  }
++  const auto stem =
++      XmlAttribute(options.output_base + "/" + options.grd_prefix + "_resources");
++  const auto pack = XmlAttribute(options.grd_prefix + "_resources.pak");
++  out << "<grit latest_public_release=\"0\" current_release=\"1\">\n"
++      << "  <outputs>\n"
++      << "    <output filename=\"" << stem << ".h\" type=\"rc_header\">\n"
++      << "      <emit emit_type='prepend'></emit>\n"
++      << "    </output>\n"
++      << "    <output filename=\"" << stem << "_map.cc\"\n"
++      << "            type=\"resource_file_map_source\" />\n"
++      << "    <output filename=\"" << stem << "_map.h\"\n"
++      << "            type=\"resource_map_header\" />\n"
++      << "    <output filename=\"" << pack << "\" type=\"data_package\" />\n"
++      << "  </outputs>\n"
++      << "  <release seq=\"1\">\n"
++      << "    <includes>\n";
++}
++
++using Rewrites = std::unordered_map<std::string, std::string>;
++
++Rewrites ParseRewrites(const std::vector<std::string>& pairs) {
++  Rewrites rewrites;
++  for (const auto& pair : pairs) {
++    const auto delimiter = pair.find('|');
++    if (delimiter == std::string::npos ||
++        pair.find('|', delimiter + 1) != std::string::npos) {
++      throw std::invalid_argument("Expected a resource path rewrite: " + pair);
++    }
++    rewrites[pair.substr(0, delimiter)] = pair.substr(delimiter + 1);
++  }
++  return rewrites;
++}
++
++void WriteInclude(std::ostream& out,
++                  const Options& options,
++                  const Rewrites& rewrites,
++                  const std::string& filename,
++                  std::string_view pathname) {
++  const auto rewrite = rewrites.find(filename);
++  auto path = rewrite == rewrites.end() ? filename : rewrite->second;
++  if (options.has_resource_prefix) {
++    path = options.resource_prefix + "/" + path;
++  }
++  if (filename.empty() || filename.find('\\') != std::string::npos ||
++      pathname.find('\\') != std::string_view::npos ||
++      path.find('\\') != std::string::npos) {
++    throw std::runtime_error("Invalid resource path for " + filename);
++  }
++  const auto extension = fs::path(filename).extension();
++  out << "      <include name=\""
++      << XmlAttribute(ResourceId(options.grd_prefix, filename)) << "\" file=\""
++      << XmlAttribute(pathname) << "\" resource_path=\"" << XmlAttribute(path)
++      << "\" use_base_dir=\"false\" type=\""
++      << (extension == ".html" || extension == ".js" ? "chrome_html" : "BINDATA")
++      << "\" />\n";
++}
++
++std::string Generate(const Options& options) {
++  const bool is_part = options.output.ends_with(".grdp");
++  const auto rewrites = ParseRewrites(options.rewrites);
++  std::ostringstream out;
++  WriteBegin(out, options, is_part);
++  for (const auto& part : options.parts) {
++    const auto rel = RelativePath(part, fs::path(options.output).parent_path());
++    out << "      <part file=\"" << XmlAttribute(rel) << "\" />\n";
++  }
++
++  if (options.has_inputs) {
++    auto base = fs::path("${root_src_dir}") / options.input_base;
++    const auto generated_prefix = options.gen_root + "/";
++    if (options.input_base.starts_with(generated_prefix)) {
++      base = "${root_gen_dir}/" +
++             options.input_base.substr(generated_prefix.size());
++    }
++    for (const auto& filename : options.inputs) {
++      const auto full = fs::path(options.input_base) / filename;
++      const auto rel = fs::path(RelativePath(full, options.input_base));
++      if (rel.empty() || *rel.begin() == "..") {
++        throw std::runtime_error("Input file outside its base: " + filename);
++      }
++      WriteInclude(out, options, rewrites, filename, (base / filename).string());
++    }
++  }
++
++  for (const auto& path : options.manifests) {
++    const auto manifest = ReadManifest(path);
++    const fs::path base(JsonString(manifest["base_dir"], path));
++    for (const auto& item : manifest["files"].GetArray()) {
++      const auto filename = JsonString(item, path);
++      const auto relative = RelativePath(base / filename, options.gen_root);
++      WriteInclude(out, options, rewrites, filename, "${root_gen_dir}/" + relative);
++    }
++  }
++  out << (is_part ? "</grit-part>\n" : "    </includes>\n  </release>\n</grit>\n");
++  return out.str();
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto options = ParseOptions(argc, argv);
++    qt_filc::WriteGeneratedFile(options.output, Generate(options));
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_webui_grd: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc
+index 8d505a5cada57dff9a93afee674e9d3ff20dd6f4..8cfb66395b23817b4ba5545af92e7dd7ddc68d69 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc
+@@ -8,22 +8,20 @@
+ #include <rapidjson/document.h>
+ #include <rapidjson/prettywriter.h>
+ #include <rapidjson/stringbuffer.h>
+-#include <unistd.h>
+ 
+ #include <algorithm>
+ #include <filesystem>
+-#include <fstream>
+ #include <initializer_list>
+ #include <iostream>
+-#include <iterator>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+-#include <system_error>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
++#include "qt_filc_write_generated_file.h"
++
+ #ifndef __FILC__
+ #error Build this tool with Fil-C.
+ #endif
+@@ -311,32 +309,6 @@ std::string Serialize(const rapidjson::Document& output, bool pretty) {
+   return text;
+ }
+ 
+-void WriteOutput(const fs::path& file, const std::string& content) {
+-  if (std::ifstream existing(file, std::ios::binary); existing) {
+-    existing.exceptions(std::ios::badbit);
+-    if (std::string(std::istreambuf_iterator<char>(existing), {}) == content) {
+-      return;
+-    }
+-  }
+-  fs::create_directories(file.parent_path());
+-  auto temporary = file;
+-  temporary += ".filc.tmp." + std::to_string(getpid());
+-  std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
+-  if (!output) {
+-    throw std::runtime_error("Cannot create " + temporary.string());
+-  }
+-  try {
+-    output.exceptions(std::ios::badbit | std::ios::failbit);
+-    output << content;
+-    output.close();
+-    fs::rename(temporary, file);
+-  } catch (...) {
+-    std::error_code ignored;
+-    fs::remove(temporary, ignored);
+-    throw;
+-  }
+-}
+-
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
+@@ -345,7 +317,7 @@ int main(int argc, char* argv[]) {
+     const auto mappings = GenerateMappings(options);
+     const auto file = fs::path(options.gen_dir) /
+                       ("path_mappings_" + options.output_suffix + ".json");
+-    WriteOutput(file, Serialize(mappings, options.pretty));
++    qt_filc::WriteGeneratedFile(file, Serialize(mappings, options.pretty));
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_webui_path_mappings: " << error.what() << '\n';
+     return 1;
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h b/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0909f5b1cabe6570521673829b48506113c720f3
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h
+@@ -0,0 +1,51 @@
++// Copyright 2023 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WRITE_GENERATED_FILE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WRITE_GENERATED_FILE_H_
++
++#include <unistd.h>
++
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <system_error>
++
++namespace qt_filc {
++
++inline void WriteGeneratedFile(const std::filesystem::path& file,
++                               const std::string& content) {
++  namespace fs = std::filesystem;
++  if (std::ifstream existing(file, std::ios::binary); existing) {
++    existing.exceptions(std::ios::badbit);
++    if (std::string(std::istreambuf_iterator<char>(existing), {}) == content) {
++      return;
++    }
++  }
++  if (file.has_parent_path()) {
++    fs::create_directories(file.parent_path());
++  }
++  auto temporary = file;
++  temporary += ".filc.tmp." + std::to_string(getpid());
++  std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
++  if (!output) {
++    throw std::runtime_error("Cannot create " + temporary.string());
++  }
++  try {
++    output.exceptions(std::ios::badbit | std::ios::failbit);
++    output << content;
++    output.close();
++    fs::rename(temporary, file);
++  } catch (...) {
++    std::error_code ignored;
++    fs::remove(temporary, ignored);
++    throw;
++  }
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WRITE_GENERATED_FILE_H_
+diff --git a/src/3rdparty/chromium/ui/webui/resources/tools/generate_grd.gni b/src/3rdparty/chromium/ui/webui/resources/tools/generate_grd.gni
+index 8a8a5d6d66815cf64ed12b6b77d8f440f1ab9dc9..d35af95079a87de9de2ff94dde411b286d446968 100644
+--- a/src/3rdparty/chromium/ui/webui/resources/tools/generate_grd.gni
++++ b/src/3rdparty/chromium/ui/webui/resources/tools/generate_grd.gni
+@@ -2,9 +2,16 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ template("generate_grd") {
+   action(target_name) {
+-    script = "//ui/webui/resources/tools/generate_grd.py"
++    if (qt_filc_webui_grd != "") {
++      script = qt_filc_webui_grd
++      run_script_directly = true
++    } else {
++      script = "//ui/webui/resources/tools/generate_grd.py"
++    }
+ 
+     forward_variables_from(invoker,
+                            [

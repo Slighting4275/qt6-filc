@@ -1,0 +1,203 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 6f519541c3c3564cb6b3e8a6931f8157d0bc90b6..12340877a882c93e90dbc8698f5817bf67c16ce8 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -714,6 +714,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_webui_grd=\"${filc_generator_dir}/${filc_webui_grd_target}\"")
++        set(filc_shim_headers_target qt_filc_shim_headers)
++        if(NOT TARGET ${filc_shim_headers_target})
++            add_executable(${filc_shim_headers_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_shim_headers.cc")
++            target_compile_features(${filc_shim_headers_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_shim_headers_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_shim_headers=\"${filc_generator_dir}/${filc_shim_headers_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -786,6 +798,7 @@ function(add_gn_command)
+             ${filc_pak_repack_target}
+             ${filc_webui_path_mappings_target}
+             ${filc_webui_grd_target}
++            ${filc_shim_headers_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 826e8c75aeb870f63467ea69be91c8b6ac0d8e6e..241942c21f69f254fda0501966d00b197da01a8f 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -14,6 +14,7 @@ declare_args() {
+   qt_filc_pak_repack = ""
+   qt_filc_webui_path_mappings = ""
+   qt_filc_webui_grd = ""
++  qt_filc_shim_headers = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/shim_headers.gni b/src/3rdparty/chromium/build/shim_headers.gni
+index 53efb32fb0b29c5c62976dec182e2c41960f5984..224992d6627948d7cdab0bb35592d3888c2c6169 100644
+--- a/src/3rdparty/chromium/build/shim_headers.gni
++++ b/src/3rdparty/chromium/build/shim_headers.gni
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ template("shim_headers") {
+   action_name = "gen_${target_name}"
+   config_name = "${target_name}_config"
+@@ -12,27 +14,53 @@ template("shim_headers") {
+   }
+ 
+   action(action_name) {
+-    script = "//tools/generate_shim_headers/generate_shim_headers.py"
+-    args = [
+-      "--generate",
+-      "--headers-root",
+-      rebase_path(invoker.root_path),
+-      "--output-directory",
+-      rebase_path(shim_headers_path),
+-    ]
+-    if (defined(invoker.prefix)) {
+-      args += [
+-        "--prefix",
+-        invoker.prefix,
++    if (qt_filc_shim_headers != "") {
++      script = qt_filc_shim_headers
++      run_script_directly = true
++      source_root = get_path_info(invoker.root_path, "abspath")
++      relative_root = rebase_path(source_root, "//")
++      output_root = "${shim_headers_path}/${relative_root}"
++      prefix = ""
++      if (defined(invoker.prefix)) {
++        prefix = invoker.prefix
++      }
++      args = [
++               rebase_path(output_root, root_build_dir),
++               "--prefix=$prefix",
++             ] + invoker.headers
++
++      # Keep nested header paths in the declarations as well as the output.
++      inputs = []
++      outputs = []
++      foreach(header, invoker.headers) {
++        inputs += [ "$source_root/$header" ]
++        outputs += [ "$output_root/$header" ]
++      }
++    } else {
++      script = "//tools/generate_shim_headers/generate_shim_headers.py"
++      args = [
++        "--generate",
++        "--headers-root",
++        rebase_path(invoker.root_path),
++        "--output-directory",
++        rebase_path(shim_headers_path),
+       ]
+-    }
+-    args += invoker.headers
++      if (defined(invoker.prefix)) {
++        args += [
++          "--prefix",
++          invoker.prefix,
++        ]
++      }
++      args += invoker.headers
+ 
+-    output_pattern = "$target_gen_dir/" + invoker.root_path + "/{{source_file_part}}"
+-    outputs = process_file_template(invoker.headers,output_pattern)
++      output_pattern =
++          "$target_gen_dir/" + invoker.root_path + "/{{source_file_part}}"
++      outputs = process_file_template(invoker.headers, output_pattern)
+ 
+-    input_pattern = "{{source_dir}}/" + invoker.root_path + "/{{source_file_part}}"
+-    inputs = process_file_template(invoker.headers, input_pattern)
++      input_pattern =
++          "{{source_dir}}/" + invoker.root_path + "/{{source_file_part}}"
++      inputs = process_file_template(invoker.headers, input_pattern)
++    }
+   }
+ 
+   group(target_name) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_shim_headers.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_shim_headers.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fcdf5cb67001857d7cb317ba9e4474083a96435
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_shim_headers.cc
+@@ -0,0 +1,69 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <algorithm>
++#include <filesystem>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr std::string_view kPrefixOption = "--prefix=";
++constexpr std::string_view kInvalidIncludeCharacters = "\r\n<>\\;";
++constexpr std::string_view kShimPreamble = R"(
++#if defined(GOOGLE_CHROME_BUILD) && defined(OFFICIAL_BUILD)
++#error shim headers must not be used in official Chrome builds!
++#endif
++)";
++
++void GenerateShims(int argc, char* argv[]) {
++  if (argc < 4 || std::string_view(argv[1]).empty() ||
++      !std::string_view(argv[2]).starts_with(kPrefixOption)) {
++    throw std::invalid_argument("Expected OUTPUT_DIR --prefix=PREFIX HEADER...");
++  }
++  const fs::path output_root(argv[1]);
++  const std::string prefix(argv[2] + kPrefixOption.size());
++  if (prefix.find_first_of(kInvalidIncludeCharacters) != std::string::npos) {
++    throw std::invalid_argument("Invalid shim include prefix");
++  }
++
++  for (int i = 3; i < argc; ++i) {
++    const std::string_view name(argv[i]);
++    const fs::path header(name);
++    if (!header.has_filename() || header.is_absolute() ||
++        name.find_first_of(kInvalidIncludeCharacters) != std::string::npos ||
++        std::ranges::find(header, fs::path(".")) != header.end() ||
++        std::ranges::find(header, fs::path("..")) != header.end()) {
++      throw std::invalid_argument("Invalid shim header " + std::string(name));
++    }
++  }
++
++  for (int i = 3; i < argc; ++i) {
++    const std::string name(argv[i]);
++    const auto content =
++        std::string(kShimPreamble) + "#include <" + prefix + name + ">\n";
++    qt_filc::WriteGeneratedFile(output_root / name, content);
++  }
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    GenerateShims(argc, argv);
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_shim_headers: " << error.what() << '\n';
++    return 1;
++  }
++}

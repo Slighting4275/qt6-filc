@@ -1,0 +1,448 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index c57ed887eabaa04e8f5cd8b77865ef13432a389a..0f325050ae84f03632a53c87e0ceb192aecc7010 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -686,6 +686,20 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_pak_repack=\"${filc_generator_dir}/${filc_pak_repack_target}\"")
++        set(filc_webui_path_mappings_target qt_filc_webui_path_mappings)
++        if(NOT TARGET ${filc_webui_path_mappings_target})
++            add_executable(${filc_webui_path_mappings_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc")
++            target_compile_features(${filc_webui_path_mappings_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_webui_path_mappings_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            set_target_properties(${filc_webui_path_mappings_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_webui_path_mappings=\"${filc_generator_dir}/${filc_webui_path_mappings_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -756,6 +770,7 @@ function(add_gn_command)
+             ${filc_mojo_typemaps_target}
+             ${filc_mojo_files_target}
+             ${filc_pak_repack_target}
++            ${filc_webui_path_mappings_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 4e560cb7b4639c04a0b30cec008a42b7d48b1aad..980dea82a1b1284e07497a5ad37066b54aa3fa8e 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -12,6 +12,7 @@ declare_args() {
+   qt_filc_mojo_typemaps = ""
+   qt_filc_mojo_files = ""
+   qt_filc_pak_repack = ""
++  qt_filc_webui_path_mappings = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d505a5cada57dff9a93afee674e9d3ff20dd6f4
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_path_mappings.cc
+@@ -0,0 +1,353 @@
++// Copyright 2023 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++
++#include <rapidjson/document.h>
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <initializer_list>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++struct Options {
++  std::string root_gen_dir;
++  std::string root_src_dir;
++  std::string gen_dir;
++  std::string output_suffix;
++  std::string context = "trusted";
++  std::string platform = "other";
++  std::vector<std::string> deps;
++  bool pretty = false;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  Options options;
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (arg == "--raw_deps") {
++      while (i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) {
++        options.deps.emplace_back(argv[++i]);
++      }
++      continue;
++    }
++    if (arg == "--pretty_print") {
++      options.pretty = true;
++      continue;
++    }
++    if (i + 1 == argc) {
++      throw std::invalid_argument("Missing value for " + std::string(arg));
++    }
++    const char* value = argv[++i];
++    if (arg == "--root_gen_dir") {
++      options.root_gen_dir = value;
++    } else if (arg == "--root_src_dir") {
++      options.root_src_dir = value;
++    } else if (arg == "--gen_dir") {
++      options.gen_dir = value;
++    } else if (arg == "--output_suffix") {
++      options.output_suffix = value;
++    } else if (arg == "--webui_context_type") {
++      options.context = value;
++    } else if (arg == "--platform") {
++      options.platform = value;
++    } else {
++      throw std::invalid_argument("Unknown option " + std::string(arg));
++    }
++  }
++  if (options.root_gen_dir.empty() || options.root_src_dir.empty() ||
++      options.gen_dir.empty() || options.output_suffix.empty() ||
++      options.output_suffix.find_first_of("/\\") != std::string::npos) {
++    throw std::invalid_argument("Expected root directories, a generation "
++                                "directory, and a filename suffix");
++  }
++  if (options.context != "trusted" && options.context != "untrusted" &&
++      options.context != "relative" && options.context != "trusted_only") {
++    throw std::invalid_argument("Invalid WebUI context " + options.context);
++  }
++  if (options.platform != "other" && options.platform != "ios" &&
++      options.platform != "chromeos_ash") {
++    throw std::invalid_argument("Invalid WebUI platform " + options.platform);
++  }
++  return options;
++}
++
++using Mapping = std::pair<std::string, std::string>;
++using DependencyMappings =
++    std::unordered_map<std::string, std::vector<Mapping>>;
++
++DependencyMappings BuildDependencyMappings(const Options& options) {
++  const auto& gen = options.root_gen_dir;
++  auto src = options.root_src_dir;
++  while (src.ends_with('/')) {
++    src.pop_back();
++  }
++  DependencyMappings mappings;
++
++  // Keep this list in sync with tools/typescript/path_mappings.py.
++  for (const std::string folder : {
++           "cr_elements", "js", "mojo",
++           "cr_components/app_management",
++           "cr_components/color_change_listener",
++           "cr_components/commerce",
++           "cr_components/cr_shortcut_input",
++           "cr_components/customize_color_scheme_mode",
++           "cr_components/customize_themes",
++           "cr_components/help_bubble",
++           "cr_components/history",
++           "cr_components/history_embeddings",
++           "cr_components/history_clusters",
++           "cr_components/localized_link",
++           "cr_components/managed_dialog",
++           "cr_components/managed_footnote",
++           "cr_components/most_visited",
++           "cr_components/page_image_service",
++           "cr_components/searchbox",
++           "cr_components/composebox",
++           "cr_components/settings_prefs",
++           "cr_components/theme_color_picker",
++       }) {
++    mappings["//ui/webui/resources/" + folder + ":build_ts"] = {
++        {"//resources/" + folder + "/*",
++         gen + "/ui/webui/resources/tsc/" + folder + "/*"}};
++  }
++
++  const auto polymer = src + "/third_party/polymer/v3_0/components-chromium";
++  mappings["//third_party/polymer/v3_0:library"] = {
++      {"//resources/polymer/v3_0/polymer/polymer_bundled.min.js",
++       polymer + "/polymer/polymer.d.ts"},
++      {"//resources/polymer/v3_0/*", polymer + "/*"}};
++  mappings["//third_party/d3:library"] = {
++      {"//resources/d3/d3.min.js", src + "/third_party/d3/src/d3.d.ts"}};
++  mappings["//third_party/lit/v3_0:build_ts"] = {
++      {"//resources/lit/v3_0/lit.rollup.js",
++       gen + "/third_party/lit/v3_0/lit.d.ts"}};
++
++  if (options.platform == "chromeos_ash") {
++    const auto ash = gen + "/ash/webui/common/resources/preprocessed";
++    mappings["//ash/webui/common/resources:build_ts"] = {
++        {"//resources/ash/common/*", ash + "/*"}};
++    for (const std::string folder :
++         {"cellular_setup", "cr_elements", "personalization", "sea_pen"}) {
++      mappings["//ash/webui/common/resources/" + folder + ":build_ts"] = {
++          {"//resources/ash/common/" + folder + "/*", ash + "/" + folder + "/*"}};
++    }
++    mappings["//third_party/cros-components:cros_components_ts"] = {
++        {"//resources/cros_components/*",
++         gen + "/ui/webui/resources/tsc/cros_components/to_be_rewritten/*"}};
++    const auto material = src + "/third_party/material_web_components";
++    mappings["//third_party/material_web_components:library"] = {
++        {"//resources/mwc/@material/*",
++         material + "/components-chromium/node_modules/@material/*"}};
++    mappings["//third_party/material_web_components:bundle_lit_ts"] = {
++        {"//resources/mwc/lit/index.js", material + "/lit_exports.d.ts"}};
++  }
++  return mappings;
++}
++
++std::string WithForwardSlashes(std::string path) {
++  std::ranges::replace(path, '\\', '/');
++  return path;
++}
++
++bool StartsWithAny(std::string_view path,
++                   std::initializer_list<std::string_view> prefixes) {
++  return std::ranges::any_of(prefixes, [path](std::string_view prefix) {
++    return path.starts_with(prefix);
++  });
++}
++
++bool IsAshPath(std::string_view path) {
++  if (path.starts_with("chrome/browser/resources/chromeos/kerberos")) {
++    return false;
++  }
++  return StartsWithAny(path, {"ash/webui", "chrome/browser/resources/ash",
++                              "chrome/browser/resources/chromeos",
++                              "chrome/browser/resources/dlp_internals",
++                              "ui/file_manager", "chrome/test/data/webui/chromeos",
++                              "chrome/test/data/webui/cr_components/chromeos"});
++}
++
++bool IsDependencyAllowed(std::string_view target_path,
++                         bool target_is_ash,
++                         std::string_view dep) {
++  if (target_is_ash && StartsWithAny(
++          dep, {"//ui/webui/resources/cr_elements",
++                "//ui/webui/resources/cr_components/localized_link",
++                "//ui/webui/resources/cr_components/managed_footnote"})) {
++    return target_path == "chrome/browser/resources/ash/print_preview" ||
++           target_path == "chrome/test/data/webui/chromeos/print_preview";
++  }
++  if (dep.starts_with("//")) {
++    dep.remove_prefix(2);
++  }
++  return !IsAshPath(dep) || target_is_ash ||
++         target_path == "chrome/browser/resources/settings";
++}
++
++void AddMapping(rapidjson::Document& output,
++                const std::string& url,
++                const std::string& path) {
++  auto& allocator = output.GetAllocator();
++  const auto name = rapidjson::StringRef(
++      url.data(), static_cast<rapidjson::SizeType>(url.size()));
++  auto member = output.FindMember(name);
++  if (member == output.MemberEnd()) {
++    output.AddMember(rapidjson::Value(name.s, name.length, allocator),
++                     rapidjson::Value(rapidjson::kArrayType), allocator);
++    member = output.MemberEnd() - 1;
++  }
++  member->value.PushBack(rapidjson::Value(
++      path.data(), static_cast<rapidjson::SizeType>(path.size()), allocator),
++      allocator);
++}
++
++rapidjson::Document GenerateMappings(const Options& options) {
++  const auto gen_dir = fs::absolute(options.gen_dir).lexically_normal();
++  const auto gen_root = (gen_dir / options.root_gen_dir).lexically_normal();
++  const auto target_path =
++      WithForwardSlashes(gen_dir.lexically_relative(gen_root).generic_string());
++  const bool target_is_ash = IsAshPath(target_path);
++  const auto dep_mappings = BuildDependencyMappings(options);
++  const std::string scheme =
++      options.context == "untrusted" ? "chrome-untrusted:" : "chrome:";
++
++  rapidjson::Document output(rapidjson::kObjectType);
++  AddMapping(output, "/strings.m.js",
++             WithForwardSlashes(options.root_src_dir +
++                                "/tools/typescript/definitions/strings.d.ts"));
++  for (const auto& dep : options.deps) {
++    if (!IsDependencyAllowed(target_path, target_is_ash, dep)) {
++      const std::string kind = target_is_ash ? "Browser-only" : "Ash-only";
++      throw std::runtime_error(target_path + " should not use " + kind +
++                               " dependency " + dep + ".");
++    }
++    const auto entry = dep_mappings.find(dep);
++    if (entry == dep_mappings.end()) {
++      if (dep.starts_with("//ui/webui/resources")) {
++        throw std::runtime_error("Missing path mapping for '" + dep + "'");
++      }
++      continue;
++    }
++    for (const auto& [url, path] : entry->second) {
++      const auto mapping =
++          WithForwardSlashes(path.starts_with('/') ? path : "./" + path);
++      if (options.context != "trusted_only") {
++        AddMapping(output, url, mapping);
++      }
++      if (options.context != "relative") {
++        AddMapping(output, scheme + url, mapping);
++      }
++    }
++  }
++  return output;
++}
++
++std::string Serialize(const rapidjson::Document& output, bool pretty) {
++  rapidjson::StringBuffer buffer;
++  bool success;
++  if (pretty) {
++    rapidjson::PrettyWriter<rapidjson::StringBuffer, rapidjson::UTF8<>,
++                            rapidjson::ASCII<>> writer(buffer);
++    writer.SetIndent(' ', 2);
++    success = output.Accept(writer);
++  } else {
++    rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>,
++                      rapidjson::ASCII<>> writer(buffer);
++    success = output.Accept(writer);
++  }
++  if (!success) {
++    throw std::runtime_error("Cannot serialize the WebUI path map");
++  }
++
++  // Match json.dumps spacing and ensure_ascii escapes.
++  const std::string_view encoded(buffer.GetString(), buffer.GetSize());
++  std::string text;
++  text.reserve(encoded.size());
++  bool in_string = false;
++  for (size_t i = 0; i < encoded.size(); ++i) {
++    const char ch = encoded[i];
++    if (in_string && ch == '\x7f') {
++      text += "\\u007f";
++    } else {
++      text += ch;
++      if (in_string && ch == '\\') {
++        text += encoded[++i];
++        if (encoded[i] == 'u') {
++          for (size_t digit = 0; digit < 4; ++digit) {
++            const char hex = encoded[++i];
++            text += (hex >= 'A' && hex <= 'F') ? hex + ('a' - 'A') : hex;
++          }
++        }
++      } else if (ch == '"') {
++        in_string = !in_string;
++      } else if (!pretty && !in_string && (ch == ',' || ch == ':')) {
++        text += ' ';
++      }
++    }
++  }
++  return text;
++}
++
++void WriteOutput(const fs::path& file, const std::string& content) {
++  if (std::ifstream existing(file, std::ios::binary); existing) {
++    existing.exceptions(std::ios::badbit);
++    if (std::string(std::istreambuf_iterator<char>(existing), {}) == content) {
++      return;
++    }
++  }
++  fs::create_directories(file.parent_path());
++  auto temporary = file;
++  temporary += ".filc.tmp." + std::to_string(getpid());
++  std::ofstream output(temporary, std::ios::binary | std::ios::noreplace);
++  if (!output) {
++    throw std::runtime_error("Cannot create " + temporary.string());
++  }
++  try {
++    output.exceptions(std::ios::badbit | std::ios::failbit);
++    output << content;
++    output.close();
++    fs::rename(temporary, file);
++  } catch (...) {
++    std::error_code ignored;
++    fs::remove(temporary, ignored);
++    throw;
++  }
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto options = ParseOptions(argc, argv);
++    const auto mappings = GenerateMappings(options);
++    const auto file = fs::path(options.gen_dir) /
++                      ("path_mappings_" + options.output_suffix + ".json");
++    WriteOutput(file, Serialize(mappings, options.pretty));
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_webui_path_mappings: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/tools/typescript/webui_path_mappings.gni b/src/3rdparty/chromium/tools/typescript/webui_path_mappings.gni
+index 5c479b43c93265fce2338d9fd387b14ac5e2c6a7..19dabb2745870a243eb461ae7868c435fa956e0d 100644
+--- a/src/3rdparty/chromium/tools/typescript/webui_path_mappings.gni
++++ b/src/3rdparty/chromium/tools/typescript/webui_path_mappings.gni
+@@ -2,11 +2,26 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//third_party/node/node.gni")
+ 
+ template("webui_path_mappings") {
+-  node(target_name) {
+-    script = "//tools/typescript/path_mappings.py"
++  _action_type = "node"
++  if (qt_filc_webui_path_mappings != "") {
++    _action_type = "action"
++  }
++
++  target(_action_type, target_name) {
++    if (qt_filc_webui_path_mappings != "") {
++      script = qt_filc_webui_path_mappings
++      run_script_directly = true
++    } else {
++      script = "//tools/typescript/path_mappings.py"
++      inputs = [
++        "//tools/typescript/path_mappings.py",
++        "//tools/typescript/path_utils.py",
++      ]
++    }
+ 
+     forward_variables_from(invoker,
+                            [
+@@ -16,10 +31,6 @@ template("webui_path_mappings") {
+                              "visibility",
+                            ])
+ 
+-    inputs = [
+-      "//tools/typescript/path_mappings.py",
+-      "//tools/typescript/path_utils.py",
+-    ]
+     outputs = [ "${target_gen_dir}/path_mappings_${target_name}.json" ]
+ 
+     args = [
