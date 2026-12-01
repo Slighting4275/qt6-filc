@@ -45,6 +45,9 @@ def main():
             compile_flags = flags.copy()
             compile_flags[compile_flags.index("-c") + 1] = unit
             compile_flags[compile_flags.index("-o") + 1] = obj
+            if unit == test_dir / "fixture.cc":
+                # Exercise the private C++ builtin initializer in isolation.
+                compile_flags.append("-fno-access-control")
             subprocess.run(
                 [*compile_flags, "-ffunction-sections", "-fdata-sections"],
                 cwd=gn_output, check=True,

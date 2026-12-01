@@ -1,0 +1,83 @@
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+@@ -197,14 +197,16 @@ void ExternalReferenceTable::AddBuiltins(
+   CHECK_EQ(kSpecialReferenceCount + kExternalReferenceCountIsolateIndependent,
+            *index);
+ 
+-  static const Address c_builtins[] = {
+-#define DEF_ENTRY(Name, ...) FUNCTION_ADDR(&Builtin_##Name),
++  using BuiltinFunction = Address (*)(int, Address*, Isolate*);
++  static constexpr BuiltinFunction c_builtins[] = {
++#define DEF_ENTRY(Name, ...) &Builtin_##Name,
+       BUILTIN_LIST_C(DEF_ENTRY)
+ #undef DEF_ENTRY
+   };
+-  for (Address addr : c_builtins) {
+-    AddIsolateIndependent(ExternalReference::Create(addr).table_entry(), index,
+-                          shared_external_references);
++  for (BuiltinFunction function : c_builtins) {
++    AddIsolateIndependent(
++        ExternalReference::FromFunction(function).table_entry(), index,
++        shared_external_references);
+   }
+ 
+   CHECK_EQ(kSpecialReferenceCount + kExternalReferenceCountIsolateIndependent +
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+@@ -469,15 +469,16 @@ struct IsValidExternalReferenceType<Result (Class::*)(Args...)> {
+     return ExternalReference(FUNCTION_ADDR(Target)); \
+   }
+ 
+-template <typename Function>
+-ExternalReference ExternalReference::FromFunction(Function* function,
+-                                                  Type type) {
+-#if defined(__FILC__) && !defined(USE_SIMULATOR)
+-  return ExternalReference(reinterpret_cast<void*>(function));
++#ifdef __FILC__
++ExternalReference ExternalReference::FromFunctionPointer(void* function,
++                                                         Type type) {
++#ifdef USE_SIMULATOR
++  return Create(FUNCTION_ADDR(function), type);
+ #else
+-  return ExternalReference(Redirect(FUNCTION_ADDR(function), type));
++  return ExternalReference(function);
+ #endif
+ }
++#endif
+ 
+ // .. for functions that will be called through CallCFunction.
+ #define FUNCTION_REFERENCE(Name, Target)                                   \
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference.h b/src/3rdparty/chromium/v8/src/codegen/external-reference.h
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.h
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.h
+@@ -634,6 +634,16 @@ class ExternalReference {
+   static V8_EXPORT_PRIVATE ExternalReference
+   Create(Address address, Type type = ExternalReference::BUILTIN_CALL);
+ 
++  template <typename Function>
++  static ExternalReference FromFunction(Function* function,
++                                        Type type = BUILTIN_CALL) {
++#ifdef __FILC__
++    return FromFunctionPointer(reinterpret_cast<void*>(function), type);
++#else
++    return Create(FUNCTION_ADDR(function), type);
++#endif
++  }
++
+   template <typename SubjectChar, typename PatternChar>
+   static ExternalReference search_string_raw();
+ 
+@@ -688,8 +698,9 @@ class ExternalReference {
+   static Address UnwrapRedirection(Address redirection_trampoline);
+ 
+  private:
+-  template <typename Function>
+-  static ExternalReference FromFunction(Function* function, Type type);
++#ifdef __FILC__
++  static ExternalReference FromFunctionPointer(void* function, Type type);
++#endif
+ 
+   explicit ExternalReference(Address address)
+       : raw_(TableEntryFromAddress(address)) {

@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdio>
+#include <iterator>
 #include <string_view>
 
 #include "src/codegen/external-reference-table.h"
@@ -10,6 +11,8 @@ namespace v8::internal {
 
 extern "C" Deoptimizer* call_v8_new(const void* slot, Isolate* isolate);
 extern "C" void call_v8_compute(const void* slot, Deoptimizer* deoptimizer);
+extern "C" Address call_v8_cpp_builtin(const void* slot, Address* args,
+                                       Isolate* isolate);
 
 // The two entry points have the production signatures. The test supplies
 // their bodies so it can link before the V8 snapshot is buildable.
@@ -25,6 +28,16 @@ Deoptimizer* Deoptimizer::New(Address function, DeoptimizeKind kind,
 void Deoptimizer::ComputeOutputFrames(Deoptimizer* deoptimizer) {
   ++*reinterpret_cast<int*>(deoptimizer);
 }
+
+// Supply the production symbols so the existing table initializer can link.
+#define DEFINE_BUILTIN(Name, ...)                                           \
+  Address Builtin_##Name(int argc, Address* args, Isolate* isolate) {       \
+    return argc == 2 && isolate                                             \
+               ? args[0] + args[1] + static_cast<Address>(Builtin::k##Name) \
+               : 0;                                                         \
+  }
+BUILTIN_LIST_C(DEFINE_BUILTIN)
+#undef DEFINE_BUILTIN
 
 template <typename Reference>
 int CheckTable(Reference create, Reference compute) {
@@ -77,11 +90,46 @@ int CheckTable(Reference create, Reference compute) {
   return 0;
 }
 
+int CheckCppBuiltins() {
+  using Table = ExternalReferenceTable;
+  constexpr int first = Table::kSpecialReferenceCount +
+                        Table::kExternalReferenceCountIsolateIndependent;
+  std::array<Table::Entry, Table::kSizeIsolateIndependent> shared{};
+  int index = first;
+  Table::AddBuiltins(&index, {shared.data(), shared.size()});
+  if (index != first + Table::kBuiltinsReferenceCount) return 3;
+
+  Table table;
+  table.InitIsolateIndependent({shared.data(), shared.size()});
+  using BuiltinFunction = Address (*)(int, Address*, Isolate*);
+  constexpr BuiltinFunction functions[] = {
+#define BUILTIN_POINTER(Name, ...) &Builtin_##Name,
+      BUILTIN_LIST_C(BUILTIN_POINTER)
+#undef BUILTIN_POINTER
+  };
+  static_assert(std::size(functions) == Table::kBuiltinsReferenceCount);
+  const auto* entries = reinterpret_cast<const char*>(&table);
+  Address args[] = {17, 25};
+  alignas(Isolate) unsigned char isolate_storage{};
+  auto* isolate = reinterpret_cast<Isolate*>(&isolate_storage);
+  for (int i = 0; i < Table::kBuiltinsReferenceCount; ++i) {
+    const int target = first + i;
+    if (table.address(target) != FUNCTION_ADDR(functions[i]) ||
+        call_v8_cpp_builtin(entries + Table::OffsetOfEntry(target), args,
+                            isolate) != functions[i](2, args, isolate)) {
+      return 4;
+    }
+  }
+  std::puts("V8 external-reference table preserved the C++ builtin targets");
+  return 0;
+}
+
 }  // namespace v8::internal
 
 int main() {
   using v8::internal::ExternalReference;
-  return v8::internal::CheckTable(
+  const int result = v8::internal::CheckTable(
       ExternalReference::new_deoptimizer_function(),
       ExternalReference::compute_output_frames_function());
+  return result ? result : v8::internal::CheckCppBuiltins();
 }
