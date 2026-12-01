@@ -512,6 +512,108 @@ int main()
     std::cout << "glslang version fields, intrinsic payloads, and output preservation passed\n";
 }
 
+void spirvMetadata(const TestRun &test, const fs::path &gn)
+{
+    const auto generator = [&](std::string_view name, std::string_view subcommand) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+            fs::path("gen/third_party/spirv-tools/src") / name}, gn));
+        require(command.size() == 4 &&
+                fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == subcommand,
+                "SPIRV-Tools must generate " + std::string(name) + " directly with Fil-C");
+        return command[0];
+    };
+    const auto versionTool = generator("build-version.inc", "spirv-build-version");
+    const auto registryTool = generator("generators.inc", "spirv-generator-registry");
+
+    const auto source = test.out / "source tree";
+    fs::create_directory(source);
+    const auto changes = source / "CHANGES";
+    const auto version = test.out / "build-version.inc";
+    const auto registry = test.out / "registry.xml";
+    const auto table = test.out / "generators.inc";
+    writeFile(changes, "v0.0 missing-date\r\nv2025.2-dev 2025-01-04\t\r\nv2024.4 2024-06-02\r\n");
+    const Args revision{"env", "-u", "FORCED_BUILD_VERSION_DESCRIPTION",
+                        "GIT_CEILING_DIRECTORIES=" + test.out.string(), "SOURCE_DATE_EPOCH=0",
+                        versionTool, "spirv-build-version", changes, version};
+    const std::string prefix = "\"v2025.2-dev\", \"SPIRV-Tools v2025.2-dev ";
+    execute(revision, gn);
+    require(readFile(version) == prefix + "unknown hash, 1970-01-01T00:00:00+00:00\"\n",
+            "The SPIRV-Tools version fallback must use SOURCE_DATE_EPOCH");
+    execute({"git", "init", "-q"}, source);
+    execute({"git", "-c", "user.name=Qt Fil-C", "-c", "user.email=qt-filc@example.invalid",
+             "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Fixture"}, source);
+    const auto head = test.output({"git", "rev-parse", "HEAD"}, source);
+    execute(revision, gn);
+    require(readFile(version) == prefix + head + "\"\n",
+            "The untagged SPIRV-Tools version must use Git HEAD");
+    execute({"git", "-c", "tag.gpgSign=false", "tag", "v2025.1"}, source);
+    const auto tag = test.output({"git", "describe", "--tags", "--match=v*", "--long"}, source);
+    execute(revision, gn);
+    require(readFile(version) == prefix + tag + "\"\n",
+            "The tagged SPIRV-Tools version must use Git describe");
+
+    const Args forced{"env", "FORCED_BUILD_VERSION_DESCRIPTION=release \"candidate\" \\ 1",
+                      versionTool, "spirv-build-version", changes, version};
+    execute(forced, gn);
+    writeFile(registry, R"xml(<registry>
+  <ids type="instruction"><id value="99"/></ids>
+  <ids type="vendor"><id value="7" vendor="Khronos"/>
+    <id value="2" vendor="A &amp; &#233;" tool="C &quot;Tool&quot;\path"/>
+    <id value="3" vendor="B" tool=""/>
+  </ids>
+</registry>)xml");
+    const Args generate{registryTool, "spirv-generator-registry", registry, table};
+    execute(generate, gn);
+    const auto fixture = test.out / "check.c";
+    const auto binary = test.out / "check";
+    writeFile(fixture, R"c(
+#include <string.h>
+static const char *version[] = {
+#include "build-version.inc"
+};
+static const struct { unsigned value; const char *vendor, *tool, *combined; } rows[] = {
+#include "generators.inc"
+};
+int main(void)
+{
+    return !(strcmp(version[0], "v2025.2-dev") == 0 &&
+             strcmp(version[1], "SPIRV-Tools v2025.2-dev release \"candidate\" \\ 1") == 0 &&
+             sizeof(rows) / sizeof(*rows) == 3 &&
+             rows[0].value == 7 && strcmp(rows[0].vendor, "Khronos") == 0 &&
+             strcmp(rows[0].tool, "") == 0 && strcmp(rows[0].combined, "Khronos") == 0 &&
+             rows[1].value == 2 && strcmp(rows[1].vendor, "A & é") == 0 &&
+             strcmp(rows[1].tool, "C \"Tool\"\\path") == 0 &&
+             strcmp(rows[1].combined, "A & é C \"Tool\"\\path") == 0 &&
+             rows[2].value == 3 && strcmp(rows[2].combined, "B ") == 0);
+}
+)c");
+    execute({test.cc, "-std=c23", "-Wall", "-Wextra", "-Werror", fixture, "-o", binary});
+    execute({binary});
+    execute({test.fil / "bin/fil++", "-x", "c++", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+             fixture, "-o", binary});
+    execute({binary});
+
+    const auto before = readFile(table);
+    fs::last_write_time(table, fs::last_write_time(table) - std::chrono::seconds(10));
+    const auto savedTime = fs::last_write_time(table);
+    execute(generate, gn);
+    require(fs::last_write_time(table) == savedTime, "The unchanged SPIR-V registry was rewritten");
+    writeFile(registry, "<ids type=\"vendor\"><id value=\"1\" vendor=\"A\"/>");
+    require(test.capture(generate, gn, true).status != 0 && readFile(table) == before,
+            "Invalid SPIR-V registry XML replaced the previous table");
+    writeFile(registry, "<ids type=\"vendor\"><id value=\"1\"/></ids>");
+    constexpr std::string_view missingVendor = "Missing SPIR-V registry attribute vendor";
+    const auto missing = test.capture(generate, gn, true);
+    require(missing.status != 0 && missing.text.contains(missingVendor) && readFile(table) == before,
+            "A missing vendor attribute must report the error and preserve the previous table");
+    const auto versionBefore = readFile(version);
+    writeFile(changes, "No release\n");
+    require(test.capture(forced, gn, true).status != 0 && readFile(version) == versionBefore,
+            "An invalid SPIRV-Tools changelog replaced the previous version");
+    std::cout << "SPIRV-Tools version, XML registry, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1071,6 +1173,7 @@ constexpr auto usage =
     "       build/qt-filc-test dafsa GN_DIR\n"
     "       build/qt-filc-test spirv-language-header GN_DIR\n"
     "       build/qt-filc-test glslang-headers GN_DIR\n"
+    "       build/qt-filc-test spirv-metadata GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1112,6 +1215,8 @@ int main(int argc, char *argv[])
             spirvLanguageHeader(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "glslang-headers") {
             glslangHeaders(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "spirv-metadata") {
+            spirvMetadata(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

@@ -1,0 +1,478 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 348c54d5d656fb71f600c8e4ee10977a067cc0e3..19452f620a0f5ccbb37fcab56a64f06cd7e41335 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -571,2 +571,4 @@ function(add_gn_command)
+         if(NOT TARGET ${filc_generator_target})
++            set(filc_expat_dir "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/expat")
++            set(filc_expat_lib "${filc_expat_dir}/src/expat/lib")
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+@@ -577,5 +579,14 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.cc"
++                "${filc_expat_lib}/xmlparse.c"
++                "${filc_expat_lib}/xmlrole.c"
++                "${filc_expat_lib}/xmltok.c"
++                "${filc_expat_lib}/random_dev_urandom.c"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+-            target_compile_features(${filc_generator_target} PRIVATE cxx_std_23)
++            target_compile_features(${filc_generator_target} PRIVATE c_std_11 cxx_std_23)
++            target_compile_definitions(${filc_generator_target} PRIVATE
++                XML_STATIC "$<$<COMPILE_LANGUAGE:C>:HAVE_EXPAT_CONFIG_H;_LIB>")
+             target_include_directories(${filc_generator_target} PRIVATE
++                "${filc_expat_dir}/include/expat_config"
++                "${filc_expat_lib}"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index a2c7dff195e409da56226e76810c0254f2f5857f..5b38d228dc29db7ea3ce036a43f4f494062e57d1 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -39,2 +39,3 @@
+ #include "toolchain/qt_filc_spirv_language.h"
++#include "toolchain/qt_filc_spirv_metadata.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+@@ -942,2 +943,6 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateSpirvLanguageHeader(argv[2], argv[3]);
++    } else if (command == "spirv-build-version" && argc == 4) {
++      qt_filc::GenerateSpirvBuildVersion(argv[2], argv[3]);
++    } else if (command == "spirv-generator-registry" && argc == 4) {
++      qt_filc::GenerateSpirvGeneratorRegistry(argv[2], argv[3]);
+     } else if (command == "glslang-build-info" && argc == 5) {
+@@ -953,4 +958,4 @@ int main(int argc, char* argv[]) {
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+-          "dafsa, spirv-language-header, glslang-build-info, or "
+-          "glslang-intrinsics");
++          "dafsa, spirv-language-header, spirv-build-version, "
++          "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+     }
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_process.h b/src/3rdparty/chromium/build/toolchain/qt_filc_process.h
+index 9d533ed0a67666d32a6d03604eaa9ef4eb4da655..772bfc1c8a0c44194e74a625053e86bf0fe54d18 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_process.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_process.h
+@@ -73,8 +73,17 @@ inline int Run(Command command,
+                char* const* environment,
+-               std::string* capture = nullptr) {
+-  if (!capture) {
++               std::string* capture = nullptr,
++               bool quiet_stderr = false) {
++  if (!capture && !quiet_stderr) {
+     return WaitForChild(Spawn(std::move(command), environment));
+   }
+-
+   SpawnFileActions actions;
++  if (quiet_stderr) {
++    Check(posix_spawn_file_actions_addopen(&actions.native, STDERR_FILENO,
++                                          "/dev/null", O_WRONLY, 0),
++          "redirect stderr");
++  }
++  if (!capture) {
++    return WaitForChild(Spawn(std::move(command), environment, &actions.native));
++  }
++
+   int pipe_fds[2];
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ad88b9be231a1f52f14f1334e02043cd2664368
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.cc
+@@ -0,0 +1,301 @@
++// Copyright (c) 2016 Google Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "toolchain/qt_filc_spirv_metadata.h"
++
++#include <expat.h>
++
++#include <charconv>
++#include <cstdlib>
++#include <ctime>
++#include <exception>
++#include <fstream>
++#include <initializer_list>
++#include <memory>
++#include <optional>
++#include <regex>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <type_traits>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_process.h"
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++std::string Quoted(std::string_view text) {
++  std::string literal = "\"";
++  for (const unsigned char c : text) {
++    if (c == '\\' || c == '"') {
++      literal += '\\';
++      literal += static_cast<char>(c);
++    } else if (c < 32 || c == 127) {
++      literal += '\\';
++      literal += static_cast<char>('0' + (c >> 6));
++      literal += static_cast<char>('0' + ((c >> 3) & 7));
++      literal += static_cast<char>('0' + (c & 7));
++    } else {
++      literal += static_cast<char>(c);
++    }
++  }
++  literal += '"';
++  return literal;
++}
++
++std::string Release(const fs::path& changes) {
++  std::ifstream file(changes);
++  if (!file) {
++    throw std::runtime_error("Cannot open " + changes.string());
++  }
++  file.exceptions(std::ios::badbit);
++  const std::regex release(
++      R"(^(v[0-9]+\.[0-9]+(?:-dev)?) [0-9]{4}-[0-9]{2}-[0-9]{2}\s*$)");
++  for (std::string line; std::getline(file, line);) {
++    std::smatch match;
++    if (std::regex_match(line, match, release)) {
++      return match[1].str();
++    }
++  }
++  throw std::runtime_error("No SPIRV-Tools release found in " +
++                           changes.string());
++}
++
++std::string UnknownRevision() {
++  auto epoch = std::time(nullptr);
++  if (const auto* environment = std::getenv("SOURCE_DATE_EPOCH")) {
++    const std::string_view timestamp(environment);
++    const auto* end = timestamp.data() + timestamp.size();
++    const auto [position, error] =
++        std::from_chars(timestamp.data(), end, epoch);
++    if (error != std::errc{} || position != end) {
++      throw std::runtime_error("Invalid SOURCE_DATE_EPOCH");
++    }
++  }
++  std::tm utc{};
++  char timestamp[32];
++  if (!gmtime_r(&epoch, &utc) ||
++      std::strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S+00:00",
++                    &utc) == 0) {
++    throw std::runtime_error("Cannot format SPIRV-Tools revision timestamp");
++  }
++  return std::string("unknown hash, ") + timestamp;
++}
++
++std::optional<std::string> ReadGit(const fs::path& directory,
++                                   std::initializer_list<std::string> args) {
++  Command command{"git", "-C", directory.string()};
++  command.insert(command.end(), args.begin(), args.end());
++  try {
++    std::string output;
++    if (Run(std::move(command), environ, &output, /*quiet_stderr=*/true) == 0) {
++      output.erase(output.find_last_not_of(" \t\r\n\v\f") + 1);
++      return output;
++    }
++  } catch (const std::system_error&) {
++    // Git may be absent when building from a source archive.
++  }
++  return std::nullopt;
++}
++
++std::string DescribeRevision(const fs::path& changes) {
++  if (const auto* description =
++          std::getenv("FORCED_BUILD_VERSION_DESCRIPTION")) {
++    return description;
++  }
++  const auto directory = fs::canonical(changes).parent_path();
++  if (ReadGit(directory, {"rev-parse", "--show-toplevel"})) {
++    if (auto tag = ReadGit(directory,
++                           {"describe", "--tags", "--match=v*", "--long"})) {
++      return *tag;
++    }
++    if (auto head = ReadGit(directory, {"rev-parse", "HEAD"})) {
++      return *head;
++    }
++  }
++  return UnknownRevision();
++}
++
++std::optional<std::string_view> Attribute(const XML_Char** attributes,
++                                          std::string_view name) {
++  for (auto p = attributes; *p; p += 2) {
++    if (name == p[0]) {
++      return p[1];
++    }
++  }
++  return std::nullopt;
++}
++
++std::string_view RequireAttribute(const XML_Char** attributes,
++                                  std::string_view name) {
++  if (const auto value = Attribute(attributes, name)) {
++    return *value;
++  }
++  throw std::runtime_error("Missing SPIR-V registry attribute " +
++                           std::string(name));
++}
++
++unsigned ToolId(std::string_view value) {
++  const bool hex = value.starts_with("0x") || value.starts_with("0X");
++  if (hex) {
++    value.remove_prefix(2);
++  }
++  unsigned id;
++  const auto* end = value.data() + value.size();
++  const auto [position, error] =
++      std::from_chars(value.data(), end, id, hex ? 16 : 10);
++  if (error != std::errc{} || position != end || id > 0xffff) {
++    throw std::runtime_error("Invalid SPIR-V registry tool ID " +
++                             std::string(value));
++  }
++  return id;
++}
++
++class VendorRegistry {
++ public:
++  explicit VendorRegistry(XML_Parser parser) : parser_(parser) {
++    XML_SetUserData(parser, this);
++    XML_SetElementHandler(parser, StartElement, EndElement);
++  }
++
++  void RethrowFailure() const {
++    if (failure_) {
++      std::rethrow_exception(failure_);
++    }
++  }
++
++  std::string Render() const {
++    std::string output;
++    for (const auto& group : groups_) {
++      for (const auto& row : group) {
++        if (!output.empty()) {
++          output += '\n';
++        }
++        output += row;
++      }
++    }
++    return output;
++  }
++
++ private:
++  static void XMLCALL StartElement(void* user_data,
++                                   const XML_Char* name,
++                                   const XML_Char** attributes) {
++    auto& self = *static_cast<VendorRegistry*>(user_data);
++    try {
++      self.AddElement(name, attributes);
++    } catch (...) {
++      // Re-throw after Expat has returned through its C stack frames.
++      self.failure_ = std::current_exception();
++      XML_StopParser(self.parser_, XML_FALSE);
++    }
++  }
++
++  static void XMLCALL EndElement(void* user_data, const XML_Char*) {
++    auto& self = *static_cast<VendorRegistry*>(user_data);
++    if (!self.active_groups_.empty() &&
++        self.active_groups_.back().first == self.depth_) {
++      self.active_groups_.pop_back();
++    }
++    --self.depth_;
++  }
++
++  void AddElement(std::string_view name, const XML_Char** attributes) {
++    ++depth_;
++    if (name == "ids" && RequireAttribute(attributes, "type") == "vendor") {
++      active_groups_.emplace_back(depth_, groups_.size());
++      groups_.emplace_back();
++    }
++    if (name != "id" || active_groups_.empty()) {
++      return;
++    }
++    const auto value = ToolId(RequireAttribute(attributes, "value"));
++    const auto vendor = RequireAttribute(attributes, "vendor");
++    const auto tool = Attribute(attributes, "tool");
++    std::string combined(vendor);
++    if (tool) {
++      combined += ' ';
++      combined += *tool;
++    }
++    const auto row = "{" + std::to_string(value) + ", " + Quoted(vendor) +
++                     ", " + Quoted(tool.value_or("")) + ", " +
++                     Quoted(combined) + "},";
++    for (const auto& group : active_groups_) {
++      groups_[group.second].push_back(row);
++    }
++  }
++
++  XML_Parser parser_;
++  std::exception_ptr failure_;
++  size_t depth_ = 0;
++  std::vector<std::pair<size_t, size_t>> active_groups_;
++  std::vector<std::vector<std::string>> groups_;
++};
++
++std::string ParseRegistry(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  const std::unique_ptr<std::remove_pointer_t<XML_Parser>,
++                        decltype(&XML_ParserFree)>
++      parser(XML_ParserCreateNS("UTF-8", '\x1f'), XML_ParserFree);
++  if (!parser) {
++    throw std::runtime_error("Cannot create SPIR-V registry parser");
++  }
++  VendorRegistry registry(parser.get());
++  constexpr int chunk_size = 8192;
++  do {
++    auto* buffer = static_cast<char*>(XML_GetBuffer(parser.get(), chunk_size));
++    if (!buffer) {
++      throw std::runtime_error("Cannot allocate SPIR-V registry parser buffer");
++    }
++    input.read(buffer, chunk_size);
++    if (XML_ParseBuffer(parser.get(), static_cast<int>(input.gcount()),
++                        input.eof()) == XML_STATUS_ERROR) {
++      registry.RethrowFailure();
++      throw std::runtime_error(
++          path.string() + ":" +
++          std::to_string(XML_GetCurrentLineNumber(parser.get())) + ": " +
++          XML_ErrorString(XML_GetErrorCode(parser.get())));
++    }
++  } while (!input.eof());
++  return registry.Render();
++}
++
++}  // namespace
++
++void GenerateSpirvBuildVersion(const fs::path& changes,
++                               const fs::path& output) {
++  const auto version = Release(changes);
++  WriteGeneratedFile(output, Quoted(version) + ", " +
++                                 Quoted("SPIRV-Tools " + version + " " +
++                                        DescribeRevision(changes)) +
++                                 '\n');
++}
++
++void GenerateSpirvGeneratorRegistry(const fs::path& registry,
++                                    const fs::path& output) {
++  WriteGeneratedFile(output, ParseRegistry(registry));
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.h b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e404240066263b3e2d594ea719b8d57f24ada697
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.h
+@@ -0,0 +1,28 @@
++// Copyright (c) 2016 Google Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_SPIRV_METADATA_H_
++#define BUILD_TOOLCHAIN_QT_FILC_SPIRV_METADATA_H_
++
++#include <filesystem>
++
++namespace qt_filc {
++
++void GenerateSpirvBuildVersion(const std::filesystem::path& changes,
++                               const std::filesystem::path& output);
++void GenerateSpirvGeneratorRegistry(const std::filesystem::path& registry,
++                                    const std::filesystem::path& output);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_SPIRV_METADATA_H_
+diff --git a/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn b/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
+index 566b33548556e4096cdc267d5e99aa7ca58496b4..525010deb8644adc13d14ac0f2fe918339d1e9be 100644
+--- a/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
+@@ -130,5 +130,2 @@ template("spvtools_language_header") {
+ action("spvtools_generators_inc") {
+-  script = "utils/generate_registry_tables.py"
+-
+-  # TODO(dsinclair): Make work for chrome
+   xml_file = "${spirv_headers}/include/spirv/spir-v.xml"
+@@ -138,8 +135,19 @@ action("spvtools_generators_inc") {
+   outputs = [ inc_file ]
+-  args = [
+-    "--xml",
+-    rebase_path(xml_file, root_build_dir),
+-    "--generator",
+-    rebase_path(inc_file, root_build_dir),
+-  ]
++  if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [
++      "spirv-generator-registry",
++      rebase_path(xml_file, root_build_dir),
++      rebase_path(inc_file, root_build_dir),
++    ]
++  } else {
++    script = "utils/generate_registry_tables.py"
++    args = [
++      "--xml",
++      rebase_path(xml_file, root_build_dir),
++      "--generator",
++      rebase_path(inc_file, root_build_dir),
++    ]
++  }
+ }
+@@ -147,4 +155,2 @@ action("spvtools_generators_inc") {
+ action("spvtools_build_version") {
+-  script = "utils/update_build_version.py"
+-
+   changes_file = "CHANGES"
+@@ -152,7 +158,19 @@ action("spvtools_build_version") {
+
++  inputs = [ changes_file ]
+   outputs = [ inc_file ]
+-  args = [
+-    rebase_path(changes_file, root_build_dir),
+-    rebase_path(inc_file, root_build_dir),
+-  ]
++  if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [
++      "spirv-build-version",
++      rebase_path(changes_file, root_build_dir),
++      rebase_path(inc_file, root_build_dir),
++    ]
++  } else {
++    script = "utils/update_build_version.py"
++    args = [
++      rebase_path(changes_file, root_build_dir),
++      rebase_path(inc_file, root_build_dir),
++    ]
++  }
+ }
