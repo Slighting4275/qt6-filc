@@ -1,0 +1,275 @@
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.cc b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.cc
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+@@ -184,11 +184,16 @@
+     : stack_(&stack),
+       stack_position_(reinterpret_cast<uintptr_t>(stack_position)),
+       previous_(top_) {
+-  CHECK_NOT_NULL(stack.filc_root_base_);
+-  const auto base = reinterpret_cast<uintptr_t>(stack.filc_root_base_);
+-  if (address >= base && address - base < stack.filc_root_size_) {
+-    offset_ = address - base;
+-    top_ = this;
++  CHECK(!stack.filc_root_ranges_.empty());
++  for (size_t i = 0; i < stack.filc_root_ranges_.size(); ++i) {
++    const auto& range = stack.filc_root_ranges_[i];
++    const auto base = reinterpret_cast<uintptr_t>(range.base);
++    if (address >= base && address - base < range.size) {
++      range_index_ = i;
++      offset_ = address - base;
++      top_ = this;
++      break;
++    }
+   }
+ }
+
+@@ -199,33 +204,52 @@
+ }
+
+ void Stack::SetFilCRootRange(const void* base, size_t size) {
+-  CHECK_NULL(filc_root_base_);
+-  CHECK_NE(size, 0u);
+-  CHECK(zvalinbounds(const_cast<void*>(base), size));
+-  filc_root_base_ = static_cast<const unsigned char*>(base);
+-  filc_root_size_ = size;
++  const FilCRootRange range{base, size};
++  SetFilCRootRanges({&range, 1});
++}
++
++void Stack::SetFilCRootRanges(std::span<const FilCRootRange> ranges) {
++  CHECK(filc_root_ranges_.empty());
++  CHECK(!ranges.empty());
++  filc_root_ranges_.reserve(ranges.size());
++  for (const auto& range : ranges) {
++    CHECK_NE(range.size, 0u);
++    CHECK(zvalinbounds(const_cast<void*>(range.base), range.size));
++    const auto base = reinterpret_cast<uintptr_t>(range.base);
++    for (const auto& previous : filc_root_ranges_) {
++      const auto previous_base = reinterpret_cast<uintptr_t>(previous.base);
++      const bool overlaps = base < previous_base
++                                ? previous_base - base < range.size
++                                : base - previous_base < previous.size;
++      CHECK(!overlaps);
++    }
++    filc_root_ranges_.push_back(range);
++  }
+ }
+
+ std::vector<Stack::FilCRoot> Stack::CaptureFilCRoots() const {
+-  CHECK_NOT_NULL(filc_root_base_);
++  CHECK(!filc_root_ranges_.empty());
+   std::vector<zstack_root_record> records(32);
+-  size_t count;
+-  for (;;) {
+-    count = zstack_root_records(filc_root_base_, filc_root_size_, records.data(),
+-                                records.size());
+-    if (count <= records.size()) break;
+-    records.resize(count);
+-  }
+   std::vector<FilCRoot> roots;
+-  roots.reserve(count);
+-  for (size_t i = 0; i < count; ++i) {
+-    roots.push_back({filc_root_base_ + records[i].offset,
+-                     records[i].frame_address});
++  for (const auto& range : filc_root_ranges_) {
++    size_t count;
++    for (;;) {
++      count = zstack_root_records(range.base, range.size, records.data(),
++                                  records.size());
++      if (count <= records.size()) break;
++      records.resize(count);
++    }
++    const auto* base = static_cast<const unsigned char*>(range.base);
++    roots.reserve(roots.size() + count);
++    for (size_t i = 0; i < count; ++i) {
++      roots.push_back({base + records[i].offset, records[i].frame_address});
++    }
+   }
+   for (auto* scope = FilCRootScope::top_; scope; scope = scope->previous_) {
+     if (scope->stack_ == this) {
+-      roots.push_back(
+-          {filc_root_base_ + *scope->offset_, scope->stack_position_});
++      const auto& range = filc_root_ranges_[*scope->range_index_];
++      const auto* base = static_cast<const unsigned char*>(range.base);
++      roots.push_back({base + scope->offset_, scope->stack_position_});
+     }
+   }
+   return roots;
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.h b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.h
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+@@ -17,6 +17,8 @@
+
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+ #include <stdfil.h>
++
++#include <span>
+ #endif
+
+ namespace heap::base {
+@@ -126,8 +128,15 @@
+   bool HasBackgroundStacks() const { return !background_stacks_.empty(); }
+
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+-  // Configure the arena before publishing this Stack to a worker thread.
++  struct FilCRootRange {
++    const void* base;
++    size_t size;
++  };
++
++  // Configure disjoint arenas before publishing this Stack to a worker thread.
++  // The backing reservations must outlive all uses of their stack snapshots.
+   void SetFilCRootRange(const void* base, size_t size);
++  void SetFilCRootRanges(std::span<const FilCRootRange> ranges);
+
+   // Holds an explicitly registered root on the calling thread.
+   class FilCRootScope final {
+@@ -139,7 +148,7 @@
+     FilCRootScope(const FilCRootScope&) = delete;
+     FilCRootScope& operator=(const FilCRootScope&) = delete;
+
+-    bool registered() const { return offset_.has_value(); }
++    bool registered() const { return range_index_.has_value(); }
+
+    private:
+     friend class Stack;
+@@ -147,7 +156,8 @@
+
+     const Stack* stack_;
+     // A pointer here would also be visible to the raw stack-root scan.
+-    std::optional<size_t> offset_;
++    std::optional<size_t> range_index_;
++    size_t offset_ = 0;
+     uintptr_t stack_position_;
+     FilCRootScope* previous_;
+   };
+@@ -278,8 +288,7 @@
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+   std::vector<FilCRoot> CaptureFilCRoots() const;
+
+-  const unsigned char* filc_root_base_ = nullptr;
+-  size_t filc_root_size_ = 0;
++  std::vector<FilCRootRange> filc_root_ranges_;
+ #endif
+
+   Segment current_segment_;
+diff --git a/src/3rdparty/chromium/v8/test/filc-cage-reservation-smoke.cc b/src/3rdparty/chromium/v8/test/filc-cage-reservation-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-cage-reservation-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-cage-reservation-smoke.cc
+@@ -3,6 +3,8 @@
+ #include <stdfil.h>
+
+ #include <cstdio>
++#include <latch>
++#include <thread>
+ #include <utility>
+
+ #include "include/v8-callbacks.h"
+@@ -47,7 +49,7 @@
+   explicit RootVisitor(const void* expected) : expected_(expected) {}
+   void VisitPointer(const void* address) override {
+     if (address == expected_) {
+-      ZASSERT(zhasvalidcap(const_cast<void*>(address)));
++      ZASSERT(zvalinbounds(const_cast<void*>(address), 1));
+       found = true;
+     }
+   }
+@@ -135,6 +137,90 @@
+   ZASSERT(!zhasvalidcap(first));
+ }
+
++void CheckMultipleRoots(Stack& stack, const unsigned char* first_root,
++                        const unsigned char* second_root,
++                        uintptr_t tagged_address,
++                        void (Stack::*scan)(StackVisitor*) const) {
++  RootVisitor primary(first_root);
++  RootVisitor secondary(second_root);
++  RootVisitor explicit_root(reinterpret_cast<const void*>(tagged_address));
++  (stack.*scan)(&primary);
++  (stack.*scan)(&secondary);
++  (stack.*scan)(&explicit_root);
++  ZASSERT(primary.found && secondary.found && explicit_root.found);
++}
++
++[[gnu::noinline]] void CheckCurrentRoots(Stack& stack, unsigned char* first,
++                                         unsigned char* second,
++                                         uintptr_t tagged_address) {
++  const auto* first_root = first + 17;
++  const auto* second_root = second + 17;
++  Stack::FilCRootScope tagged(stack, tagged_address);
++  ZASSERT(tagged.registered());
++  stack.SetMarkerAndCallback([&] {
++    CheckMultipleRoots(stack, first_root, second_root, tagged_address,
++                       &Stack::IteratePointersUntilMarker);
++  });
++  ZASSERT(ReadRoot(first_root) == 41 && ReadRoot(second_root) == 42);
++}
++
++[[gnu::noinline]] void HoldBackgroundRoots(Stack& stack, unsigned char* first,
++                                           unsigned char* second,
++                                           uintptr_t tagged_address,
++                                           std::latch& ready,
++                                           std::latch& release) {
++  const auto* first_root = first + 17;
++  const auto* second_root = second + 17;
++  Stack::FilCRootScope tagged(stack, tagged_address);
++  ZASSERT(tagged.registered());
++  stack.SetMarkerForBackgroundThreadAndCallback(1, [&] {
++    ready.count_down();
++    release.wait();
++  });
++  ZASSERT(ReadRoot(first_root) == 41 && ReadRoot(second_root) == 42);
++}
++
++void CheckMultipleReservations() {
++  v8::base::PageAllocator allocator;
++  const size_t page = allocator.AllocatePageSize();
++  VirtualMemory first(&allocator, page);
++  VirtualMemory second(&allocator, page);
++  ZASSERT(first.IsReserved() && second.IsReserved());
++  ZASSERT(
++      first.SetPermissions(first.address(), page, PageAllocator::kReadWrite));
++  ZASSERT(
++      second.SetPermissions(second.address(), page, PageAllocator::kReadWrite));
++  auto* first_pointer =
++      static_cast<unsigned char*>(first.PointerForRange(first.address(), page));
++  auto* second_pointer = static_cast<unsigned char*>(
++      second.PointerForRange(second.address(), page));
++  first_pointer[17] = 41;
++  second_pointer[17] = 42;
++  Stack stack;
++  stack.SetStackStart();
++  const Stack::FilCRootRange ranges[] = {
++      {first_pointer, page},
++      {second_pointer, page},
++  };
++  stack.SetFilCRootRanges(ranges);
++  const uintptr_t tagged_address = second.address() + 37;
++  CheckCurrentRoots(stack, first_pointer, second_pointer, tagged_address);
++
++  std::latch ready(1);
++  std::latch release(1);
++  std::thread worker([&] {
++    HoldBackgroundRoots(stack, first_pointer, second_pointer, tagged_address,
++                        ready, release);
++  });
++  ready.wait();
++  ZASSERT(stack.IsMarkerSetForBackgroundThread(1));
++  CheckMultipleRoots(stack, first_pointer + 17, second_pointer + 17,
++                     tagged_address, &Stack::IterateBackgroundStacks);
++  release.count_down();
++  worker.join();
++  ZASSERT(!stack.IsMarkerSetForBackgroundThread(1));
++}
++
+ void CheckAdoptedReservation() {
+   v8::base::VirtualAddressSpace parent;
+   const auto page = parent.allocation_granularity();
+@@ -194,6 +280,7 @@
+
+ int main() {
+   CheckOwnedReservation();
++  CheckMultipleReservations();
+   CheckAdoptedReservation();
+ #ifdef V8_ENABLE_SANDBOX
+   CheckSandboxCage(false);
