@@ -36,4 +36,12 @@ call_v8_cpp_function: ;! unsigned long(ptr, ptr, ptr)
     ret
 .size call_v8_cpp_function, .-call_v8_cpp_function
 
+.globl read_v8_bytecode_size
+.type read_v8_bytecode_size, @function
+read_v8_bytecode_size: ;! int(ptr, unsigned long)
+    .byte 0x48, 0x8b, 0x07 ;! load ptr
+    movzbl (%rax,%rsi), %eax
+    ret
+.size read_v8_bytecode_size, .-read_v8_bytecode_size
+
 .section .note.GNU-stack,"",@progbits

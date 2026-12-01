@@ -13,6 +13,8 @@ import tempfile
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--unoptimized", action="store_true",
+                        help="Compile probe sources at -O0")
     parser.add_argument("gn_output", type=Path, help="Configured x64 Fil-C GN output")
     parser.add_argument("v8_source", type=Path, help="V8 source used by the GN build")
     args = parser.parse_args()
@@ -33,6 +35,8 @@ def main():
     flags.remove("-MD")
     depfile = flags.index("-MF")
     del flags[depfile:depfile + 2]
+    if args.unoptimized:
+        flags.append("-O0")
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with tempfile.TemporaryDirectory(
@@ -58,9 +62,11 @@ def main():
             compiled = list(executor.map(compile_unit, (
                 source / "src/codegen/external-reference.cc",
                 source / "src/codegen/external-reference-table.cc",
+                source / "src/interpreter/bytecodes.cc",
                 source / "src/runtime/runtime.cc",
                 test_dir / "fixture.cc",
                 test_dir / "accessors.cc",
+                test_dir / "bytecode-sizes.cc",
             )))
         subprocess.run(
             [assembler, "--x86_64", test_dir / "call.s", "-o", out / "call.o"],
