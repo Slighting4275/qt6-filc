@@ -118,6 +118,8 @@ The Fil-C header generator also calculates Chromium's build timestamp during GN 
 
 WebEngine Core and Qt PDF use a Fil-C tool to size Ninja's action and link pools during GN generation. Both regenerated graphs kept their pool depths, and the Fil-C link pool calculation matched the upstream script for 18 RAM and ThinLTO cases. A separate fixture verified that the tool reads `memory.max` and `cpuset.cpus` when a legacy cgroup entry precedes the cgroup v2 entry. The logs are in `build/port-tests/webengine-filc-resource-pools`. [Ninja pool sizing patch](../patches/qtwebengine/0044-compute-ninja-pools-with-filc.patch)
 
+The Linux WebEngine Core and Qt PDF profiles use a Fil-C wrapper for executable and shared-library links. The shared-library wrapper uses the toolchain's `readelf` and `nm` to generate the `.TOC` that Ninja uses to track exported symbols. The linked fixtures and `.TOC` matched upstream byte for byte. The generated Ninja rules skipped a dependent link after an implementation-only change and relinked it after an export was added. Linker and symbol-tool failures preserved the existing `.TOC`. Linker-map generation and DWP debug packaging still use the upstream wrappers. The verification files are in `build/port-tests/webengine-filc-linker`. [Linker wrapper patch](../patches/qtwebengine/0045-link-chromium-targets-with-filc.patch)
+
 The WebEngine configuration still uses other native Qt host tools and upstream Python for GN bootstrap and other Chromium generation steps. The optional Mesa build still uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

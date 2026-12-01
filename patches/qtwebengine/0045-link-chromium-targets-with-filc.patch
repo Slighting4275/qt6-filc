@@ -1,0 +1,437 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index e4e5ea96c2e5b7192604dd5f59de2794fcfc3fe8..357b618131758adac1b9f4ea08463c3a79229549 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -591,6 +591,22 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_resource_tool=\"${filc_generator_dir}/${filc_resource_tool_target}\"")
++        set(filc_link_wrapper_target qt_filc_link_wrapper)
++        if(NOT TARGET ${filc_link_wrapper_target})
++            add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc")
++            target_compile_features(${filc_link_wrapper_target} PRIVATE cxx_std_20)
++            set_target_properties(${filc_link_wrapper_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_link_wrapper=\"${filc_generator_dir}/${filc_link_wrapper_target}\"")
++        get_filename_component(filc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
++        if(EXISTS "${filc_bin_dir}/readelf")
++            list(APPEND arg_GN_ARGS "qt_filc_readelf=\"${filc_bin_dir}/readelf\"")
++        endif()
+         if(arg_MODULE STREQUAL "core")
+             set(filc_source_tools_target qt_filc_source_tools)
+             if(NOT TARGET ${filc_source_tools_target})
+@@ -635,6 +651,7 @@ function(add_gn_command)
+             ${gnArgArgFile}
+             ${filc_generator_target}
+             ${filc_resource_tool_target}
++            ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+             "${WEBENGINE_ROOT_SOURCE_DIR}/src/${arg_MODULE}/configure/BUILD.root.gn.in"
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 9f60a25ed35e434ec1bba06322a8bfdfec68adc4..afcdfc5ac2b5d460c5f7b9e51378af59609d6b18 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -5,5 +5,7 @@ declare_args() {
+   use_filc = false
+   qt_filc_header_generators = ""
+   qt_filc_resource_tool = ""
++  qt_filc_link_wrapper = ""
++  qt_filc_readelf = ""
+   qt_filc_source_tools = ""
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni b/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni
+index 23da92d843e8e006b3b25405f8f1de7d4e42eeba..8db639fc4be8cadd3ba214c3ce438786eba97bd4 100644
+--- a/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni
++++ b/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni
+@@ -5,6 +5,7 @@
+ import("//build/config/clang/clang.gni")
+ import("//build/config/compiler/compiler.gni")
+ import("//build/config/coverage/coverage.gni")
++import("//build/config/filc.gni")
+ import("//build/config/rust.gni")
+ import("//build/config/sanitizers/sanitizers.gni")
+ import("//build/config/sysroot.gni")
+@@ -260,8 +261,16 @@ template("single_gcc_toolchain") {
+     asm = invoker.cc
+     ar = invoker.ar
+     ld = invoker.ld
++    enable_linker_map = defined(invoker.enable_linker_map) &&
++                        invoker.enable_linker_map && generate_linker_map
++
++    use_qt_filc_link_wrapper =
++        qt_filc_link_wrapper != "" && host_os == "linux" &&
++        current_os == "linux" && !enable_linker_map && !defined(invoker.dwp)
+     if (defined(invoker.readelf)) {
+       readelf = invoker.readelf
++    } else if (use_qt_filc_link_wrapper && qt_filc_readelf != "") {
++      readelf = qt_filc_readelf
+     } else {
+       readelf = "readelf"
+     }
+@@ -335,9 +344,6 @@ template("single_gcc_toolchain") {
+       md = "-MMD"
+     }
+ 
+-    enable_linker_map = defined(invoker.enable_linker_map) &&
+-                        invoker.enable_linker_map && generate_linker_map
+-
+     # These library switches can apply to all tools below.
+     lib_switch = "-l"
+     lib_dir_switch = "-L"
+@@ -455,14 +461,16 @@ template("single_gcc_toolchain") {
+       assert(defined(nm), "to solink you must have an nm")
+       strip_switch = ""
+       if (defined(invoker.strip)) {
+-        strip_switch = "--strip=${invoker.strip} "
++        strip_switch = "--strip=\"${invoker.strip}\" "
+       }
+ 
+-      # This needs a Python script to avoid using a complex shell command
+-      # requiring sh control structures, pipelines, and POSIX utilities.
+-      # The host might not have a POSIX shell and utilities (e.g. Windows).
+-      solink_wrapper =
+-          rebase_path("//build/toolchain/gcc_solink_wrapper.py", root_build_dir)
++      if (use_qt_filc_link_wrapper) {
++        solink_wrapper = "\"$qt_filc_link_wrapper\""
++      } else {
++        script =
++            rebase_path("//build/toolchain/gcc_solink_wrapper.py", root_build_dir)
++        solink_wrapper = "\"$python_path\" \"$script\""
++      }
+       solink_extra_flags = ""
+       if (current_os == "aix") {
+         # to be intercepted by solink_wrapper, so that we exit immediately
+@@ -470,7 +478,7 @@ template("single_gcc_toolchain") {
+         # (skipped on Aix)
+         solink_extra_flags = "--partitioned-library"
+       }
+-      command = "\"$python_path\" \"$solink_wrapper\" --readelf=\"$readelf\" --nm=\"$nm\" $strip_switch$dwp_switch --sofile=\"$unstripped_sofile\" --tocfile=\"$tocfile\"$map_switch --output=\"$sofile\" -- $link_command $solink_extra_flags"
++      command = "$solink_wrapper --readelf=\"$readelf\" --nm=\"$nm\" $strip_switch$dwp_switch --sofile=\"$unstripped_sofile\" --tocfile=\"$tocfile\"$map_switch --output=\"$sofile\" -- $link_command $solink_extra_flags"
+ 
+       if (target_cpu == "mipsel" && is_component_build && is_android) {
+         rspfile_content = "-Wl,--start-group -Wl,--whole-archive {{inputs}} {{solibs}} -Wl,--no-whole-archive {{libs}} -Wl,--end-group"
+@@ -636,9 +644,14 @@ template("single_gcc_toolchain") {
+         strip_switch = " --strip=\"${invoker.strip}\" --unstripped-file=\"$unstripped_outfile\""
+       }
+ 
+-      link_wrapper =
+-          rebase_path("//build/toolchain/gcc_link_wrapper.py", root_build_dir)
+-      command = "\"$python_path\" \"$link_wrapper\" --output=\"$outfile\"$strip_switch$map_switch$dwp_switch -- $link_command"
++      if (use_qt_filc_link_wrapper) {
++        link_wrapper = "\"$qt_filc_link_wrapper\""
++      } else {
++        script =
++            rebase_path("//build/toolchain/gcc_link_wrapper.py", root_build_dir)
++        link_wrapper = "\"$python_path\" \"$script\""
++      }
++      command = "$link_wrapper --output=\"$outfile\"$strip_switch$map_switch$dwp_switch -- $link_command"
+ 
+       description = "LINK $outfile"
+ 
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..171c1aca78b8c54cfc4c17fdeefd444e011f877c
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc
+@@ -0,0 +1,295 @@
++// Copyright 2015 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <fcntl.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this wrapper with Fil-C.
++#endif
++
++extern char** environ;
++
++namespace {
++
++namespace fs = std::filesystem;
++using Command = std::vector<std::string>;
++
++void Check(int error, const std::string& operation) {
++  if (error != 0) {
++    throw std::system_error(error, std::generic_category(), operation);
++  }
++}
++
++int WaitForChild(pid_t child) {
++  int status = 0;
++  while (waitpid(child, &status, 0) == -1) {
++    if (errno != EINTR) {
++      Check(errno, "waitpid");
++    }
++  }
++  return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
++}
++
++int Run(Command command,
++        char* const* environment,
++        std::string* capture = nullptr) {
++  std::vector<char*> argv;
++  for (auto& argument : command) {
++    argv.push_back(argument.data());
++  }
++  argv.push_back(nullptr);
++
++  pid_t child;
++  if (!capture) {
++    Check(posix_spawnp(&child, argv[0], nullptr, nullptr, argv.data(),
++                       environment),
++          command.front());
++    return WaitForChild(child);
++  }
++
++  posix_spawn_file_actions_t actions;
++  Check(posix_spawn_file_actions_init(&actions),
++        "posix_spawn_file_actions_init");
++  int pipe_fds[2];
++  if (pipe2(pipe_fds, O_CLOEXEC) == -1) {
++    const int error = errno;
++    posix_spawn_file_actions_destroy(&actions);
++    Check(error, "pipe2");
++  }
++  int error =
++      posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
++  if (!error) {
++    error = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(),
++                         environment);
++  }
++  posix_spawn_file_actions_destroy(&actions);
++  close(pipe_fds[1]);
++
++  if (error) {
++    close(pipe_fds[0]);
++    Check(error, command.front());
++  }
++
++  char buffer[8192];
++  try {
++    for (;;) {
++      const ssize_t count = read(pipe_fds[0], buffer, sizeof(buffer));
++      if (count > 0) {
++        capture->append(buffer, static_cast<size_t>(count));
++      } else if (count == 0) {
++        break;
++      } else if (errno != EINTR) {
++        Check(errno, "read " + command.front());
++      }
++    }
++  } catch (...) {
++    close(pipe_fds[0]);
++    WaitForChild(child);
++    throw;
++  }
++  close(pipe_fds[0]);
++  return WaitForChild(child);
++}
++
++struct Options {
++  std::string output;
++  std::string unstripped;
++  std::string readelf;
++  std::string nm;
++  std::string toc;
++  std::string strip;
++  Command command;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  Options options;
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (arg == "--") {
++      options.command.assign(argv + i + 1, argv + argc);
++      break;
++    }
++    const size_t equals = arg.find('=');
++    if (equals == std::string_view::npos || equals + 1 == arg.size()) {
++      throw std::invalid_argument("Expected --option=value: " +
++                                  std::string(arg));
++    }
++    const auto name = arg.substr(0, equals);
++    const auto value = arg.substr(equals + 1);
++    if (name == "--output") {
++      options.output = value;
++    } else if (name == "--sofile" || name == "--unstripped-file") {
++      options.unstripped = value;
++    } else if (name == "--readelf") {
++      options.readelf = value;
++    } else if (name == "--nm") {
++      options.nm = value;
++    } else if (name == "--tocfile") {
++      options.toc = value;
++    } else if (name == "--strip") {
++      options.strip = value;
++    } else {
++      throw std::invalid_argument("Unknown option " + std::string(name));
++    }
++  }
++  if (options.output.empty() || options.command.empty()) {
++    throw std::invalid_argument(
++        "Expected --output and a linker command after --");
++  }
++  if ((!options.toc.empty() || !options.strip.empty()) &&
++      options.unstripped.empty()) {
++    throw std::invalid_argument(
++        "Expected an unstripped output for TOC or strip");
++  }
++  if (!options.toc.empty() && (options.readelf.empty() || options.nm.empty())) {
++    throw std::invalid_argument("Expected --readelf and --nm with --tocfile");
++  }
++  return options;
++}
++
++Command AddWholeArchiveFlags(const Command& command) {
++  constexpr std::string_view marker = "-LinkWrapper,add-whole-archive=";
++  std::vector<std::string_view> libraries;
++  for (std::string_view arg : command) {
++    if (arg.starts_with(marker)) {
++      arg.remove_prefix(marker.size());
++      if (arg.empty()) {
++        throw std::invalid_argument("Missing whole-archive library");
++      }
++      libraries.push_back(arg);
++    }
++  }
++
++  Command result;
++  for (const auto& arg : command) {
++    if (arg.starts_with("-LinkWrapper,")) {
++      continue;
++    }
++    if (std::ranges::any_of(libraries,
++                            [&](auto name) { return arg.ends_with(name); })) {
++      result.insert(result.end(),
++                    {"-Wl,--whole-archive", arg, "-Wl,--no-whole-archive"});
++    } else {
++      result.push_back(arg);
++    }
++  }
++  if (result.empty()) {
++    throw std::invalid_argument("Missing linker command");
++  }
++  return result;
++}
++
++int Link(const Command& command) {
++  // Keep the linker's locale fixed without changing the environment of readelf.
++  char locale[] = "LC_ALL=C";
++  std::vector<char*> environment{locale};
++  for (char** item = environ; *item; ++item) {
++    if (!std::string_view(*item).starts_with("LC_ALL=")) {
++      environment.push_back(*item);
++    }
++  }
++  environment.push_back(nullptr);
++  return Run(AddWholeArchiveFlags(command), environment.data());
++}
++
++std::string_view TakeLine(std::string_view& text) {
++  const size_t end = text.find('\n');
++  const auto line =
++      text.substr(0, end == std::string_view::npos ? end : end + 1);
++  text.remove_prefix(line.size());
++  return line;
++}
++
++void WriteIfChanged(const fs::path& path, const std::string& text) {
++  if (std::ifstream input(path, std::ios::binary); input) {
++    if (text == std::string(std::istreambuf_iterator<char>(input), {})) {
++      return;
++    }
++  }
++  auto temporary = path;
++  temporary += ".tmp." + std::to_string(getpid());
++  try {
++    std::ofstream output(temporary, std::ios::binary);
++    output.exceptions(std::ios::badbit | std::ios::failbit);
++    output << text;
++    output.close();
++    fs::rename(temporary, path);
++  } catch (...) {
++    std::error_code ignored;
++    fs::remove(temporary, ignored);
++    throw;
++  }
++}
++
++int UpdateToc(const Options& options) {
++  std::string dynamic_section;
++  int status = Run({options.readelf, "-d", options.unstripped}, environ,
++                   &dynamic_section);
++  if (status != 0) {
++    return status;
++  }
++  std::string symbols;
++  status =
++      Run({options.nm, "--format=posix", "-g", "-D", "-p", options.unstripped},
++          environ, &symbols);
++  if (status != 0) {
++    return status;
++  }
++
++  std::string toc;
++  std::string_view dynamic_lines(dynamic_section);
++  while (!dynamic_lines.empty()) {
++    const auto line = TakeLine(dynamic_lines);
++    if (line.find("SONAME") != std::string_view::npos) {
++      toc.append(line);
++    }
++  }
++  std::string_view symbol_lines(symbols);
++  while (!symbol_lines.empty()) {
++    const auto line = TakeLine(symbol_lines);
++    const size_t first_space = line.find(' ');
++    const size_t second_space = first_space == std::string_view::npos
++                                    ? first_space
++                                    : line.find(' ', first_space + 1);
++    toc.append(line.substr(0, second_space));
++    toc += '\n';
++  }
++  WriteIfChanged(options.toc, toc);
++  return 0;
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto options = ParseOptions(argc, argv);
++    int status = Link(options.command);
++    if (status == 0 && !options.toc.empty()) {
++      status = UpdateToc(options);
++    }
++    if (status == 0 && !options.strip.empty()) {
++      status = Run({options.strip, "-o", options.output, options.unstripped},
++                   environ);
++    }
++    return status;
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C linker wrapper: " << error.what() << '\n';
++    return 1;
++  }
++}
