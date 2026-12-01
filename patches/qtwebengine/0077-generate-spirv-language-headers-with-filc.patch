@@ -1,0 +1,335 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 6313a58b69aa96f5cd12a445668053b0856b346a..639001df0f5b4f058f5351766abe6ec74c5e3e44 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -574,4 +574,5 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+             target_compile_features(${filc_generator_target} PRIVATE cxx_std_23)
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index fb3bd0e2647f45bd420fbea79e75e2f5731af8fe..74f37d21c58be19cebb53620a8f95f9553a1be0c 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -36,4 +36,5 @@
+ #include "toolchain/qt_filc_gpu_control_lists.h"
+ #include "toolchain/qt_filc_shell_words.h"
++#include "toolchain/qt_filc_spirv_language.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+
+@@ -937,4 +938,6 @@ int main(int argc, char* argv[]) {
+                std::string_view(argv[2]) == "--reverse") {
+       qt_filc::GenerateDafsa(argv[3], argv[4], true);
++    } else if (command == "spirv-language-header" && argc == 4) {
++      qt_filc::GenerateSpirvLanguageHeader(argv[2], argv[3]);
+     } else {
+       throw std::invalid_argument(
+@@ -944,5 +947,5 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+-          "or dafsa");
++          "dafsa, or spirv-language-header");
+     }
+   } catch (const std::exception& error) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d1bdf7f288bda50bb18711eae045d30470f510f3
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc
+@@ -0,0 +1,219 @@
++// Copyright (c) 2017 Google Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "toolchain/qt_filc_spirv_language.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <charconv>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++using Json = rapidjson::Value;
++
++const Json& Field(const Json& object, const char* name) {
++  if (object.IsObject()) {
++    const auto member = object.FindMember(name);
++    if (member != object.MemberEnd()) {
++      return member->value;
++    }
++  }
++  throw std::runtime_error("Expected field " + std::string(name));
++}
++
++const Json& Array(const Json& object, const char* name) {
++  const auto& value = Field(object, name);
++  if (!value.IsArray()) {
++    throw std::runtime_error("Expected an array for " + std::string(name));
++  }
++  return value;
++}
++
++std::string_view Text(const Json& value) {
++  if (!value.IsString()) {
++    throw std::runtime_error("Expected a string");
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++bool IsNameFragment(std::string_view name) {
++  constexpr std::string_view characters =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
++  return !name.empty() && name.find_first_not_of(characters) == name.npos;
++}
++
++std::string_view NameFragment(const Json& object, const char* field) {
++  const auto name = Text(Field(object, field));
++  if (!IsNameFragment(name)) {
++    throw std::runtime_error("Invalid C name in " + std::string(field));
++  }
++  return name;
++}
++
++std::string IntegerLiteral(const Json& value) {
++  if (value.IsUint64()) {
++    return std::to_string(value.GetUint64());
++  }
++  if (value.IsInt64()) {
++    return std::to_string(value.GetInt64());
++  }
++
++  const auto literal = Text(value);
++  auto digits = literal;
++  if (digits.starts_with('-') || digits.starts_with('+')) {
++    digits.remove_prefix(1);
++  }
++  int base = 10;
++  if (digits.starts_with("0x") || digits.starts_with("0X")) {
++    digits.remove_prefix(2);
++    base = 16;
++  } else if (digits.size() > 1 && digits.starts_with('0')) {
++    base = 8;
++  }
++  uint64_t number = 0;
++  if (!digits.empty()) {
++    const auto* const end = digits.data() + digits.size();
++    const auto [next, error] =
++        std::from_chars(digits.data(), end, number, base);
++    if (error == std::errc{} && next == end) {
++      return std::string(literal);
++    }
++  }
++  throw std::runtime_error("Expected a decimal, octal, or hexadecimal integer");
++}
++
++void WriteCopyright(std::ostream& output, std::string_view notice) {
++  if (notice.contains('\0')) {
++    throw std::runtime_error("Unexpected NUL in copyright notice");
++  }
++  for (;;) {
++    const auto end = notice.find_first_of("\r\n");
++    output << "// " << notice.substr(0, end) << '\n';
++    if (end == notice.npos) {
++      break;
++    }
++    const bool crlf = notice.substr(end).starts_with("\r\n");
++    notice.remove_prefix(end + (crlf ? 2 : 1));
++  }
++}
++
++void WriteConstant(std::ostream& output,
++                   std::string_view prefix,
++                   std::string_view name,
++                   const Json& value) {
++  if (!value.IsNull()) {
++    output << "enum { " << prefix << name << " = " << IntegerLiteral(value)
++           << ", " << prefix << name << "_BitWidthPadding = 0x7fffffff };\n";
++  }
++}
++
++void WriteEnum(std::ostream& output,
++               std::string_view prefix,
++               std::string_view kind,
++               const Json& items,
++               const char* name_field,
++               const char* value_field) {
++  output << "enum " << prefix << kind << " {\n";
++  for (const auto& item : items.GetArray()) {
++    const auto name = NameFragment(item, name_field);
++    const bool upper_case = name.front() >= 'A' && name.front() <= 'Z';
++    output << "    " << prefix << (upper_case ? "" : "_") << name << " = "
++           << IntegerLiteral(Field(item, value_field)) << ",\n";
++  }
++  // This sentinel matches the legacy SPIRV-Tools language-header generator.
++  output << "    " << prefix << kind << "Max = 0x7ffffff\n};\n\n";
++}
++
++std::string Render(const Json& grammar, std::string_view prefix) {
++  if (!IsNameFragment(prefix) ||
++      (prefix.front() >= '0' && prefix.front() <= '9')) {
++    throw std::runtime_error("Output filename must start with a C identifier");
++  }
++  const auto guard = "SPIRV_EXTINST_" + std::string(prefix) + "_H_";
++  std::ostringstream output;
++  for (const auto& notice : Array(grammar, "copyright").GetArray()) {
++    WriteCopyright(output, Text(notice));
++  }
++  output << "\n#ifndef " << guard << "\n#define " << guard
++         << "\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n";
++
++  const auto& version = Field(grammar, "version");
++  if (!version.IsNumber() || version.GetDouble() != 0) {
++    WriteConstant(output, prefix, "Version", version);
++  }
++  WriteConstant(output, prefix, "Revision", Field(grammar, "revision"));
++  output << '\n';
++
++  const auto& instructions = Array(grammar, "instructions");
++  if (!instructions.Empty()) {
++    WriteEnum(output, prefix, "Instructions", instructions, "opname", "opcode");
++    output << '\n';
++  }
++  const auto& kinds = Array(grammar, "operand_kinds");
++  for (const auto& kind : kinds.GetArray()) {
++    WriteEnum(output, prefix, NameFragment(kind, "kind"),
++              Array(kind, "enumerants"), "enumerant", "value");
++  }
++  if (!kinds.Empty()) {
++    output << '\n';
++  }
++  output << "#ifdef __cplusplus\n}\n#endif\n\n#endif // " << guard << '\n';
++  return output.str();
++}
++
++}  // namespace
++
++void GenerateSpirvLanguageHeader(const std::filesystem::path& grammar,
++                                 const std::filesystem::path& output) {
++  try {
++    std::ifstream input(grammar, std::ios::binary);
++    if (!input) {
++      throw std::runtime_error("Cannot open SPIR-V grammar");
++    }
++    input.exceptions(std::ios::badbit);
++    const std::string text{std::istreambuf_iterator<char>(input), {}};
++    if (text.contains('\0')) {
++      throw std::runtime_error("Unexpected NUL in SPIR-V grammar");
++    }
++    rapidjson::Document document;
++    document.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(),
++                                                          text.size());
++    if (document.HasParseError()) {
++      throw std::runtime_error(
++          "Invalid JSON at byte " + std::to_string(document.GetErrorOffset()) +
++          ": " + rapidjson::GetParseError_En(document.GetParseError()));
++    }
++    WriteGeneratedFile(output, Render(document, output.stem().string()));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(grammar.string() + ": " + error.what());
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.h b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c505a91111f89dec9f55ad90352d81930075a944
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.h
+@@ -0,0 +1,27 @@
++// Copyright (c) 2017 Google Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_SPIRV_LANGUAGE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_SPIRV_LANGUAGE_H_
++
++#include <filesystem>
++
++namespace qt_filc {
++
++void GenerateSpirvLanguageHeader(const std::filesystem::path& grammar,
++                                 const std::filesystem::path& output);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_SPIRV_LANGUAGE_H_
+diff --git a/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn b/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
+index 7cf33942741bf35cf46afd31a7f67e1b231d122f..566b33548556e4096cdc267d5e99aa7ca58496b4 100644
+--- a/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
+@@ -16,4 +16,5 @@ import("//build_overrides/build.gni")
+ import("//build_overrides/spirv_tools.gni")
+ if (build_with_chromium) {
++  import("//build/config/filc.gni")
+   import("//testing/test.gni")
+   import("//third_party/protobuf/proto_library.gni")
+@@ -102,15 +103,24 @@ template("spvtools_language_header") {
+
+   action("spvtools_language_header_" + target_name) {
+-    script = "utils/generate_language_headers.py"
+-
+     name = invoker.name
+     extinst_output_path = "${target_gen_dir}/${name}.h"
+
+-    args = [
+-      "--extinst-grammar",
+-      rebase_path(invoker.grammar_file, root_build_dir),
+-      "--extinst-output-path",
+-      rebase_path(extinst_output_path, root_build_dir),
+-    ]
++    if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [
++        "spirv-language-header",
++        rebase_path(invoker.grammar_file, root_build_dir),
++        rebase_path(extinst_output_path, root_build_dir),
++      ]
++    } else {
++      script = "utils/generate_language_headers.py"
++      args = [
++        "--extinst-grammar",
++        rebase_path(invoker.grammar_file, root_build_dir),
++        "--extinst-output-path",
++        rebase_path(extinst_output_path, root_build_dir),
++      ]
++    }
+     inputs = [ invoker.grammar_file ]
+     outputs = [ "${extinst_output_path}" ]

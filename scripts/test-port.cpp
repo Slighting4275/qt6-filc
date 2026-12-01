@@ -405,6 +405,56 @@ void dafsaTables(const TestRun &test, const fs::path &gn)
     std::cout << "DAFSA reference bytes, reverse mode, and output preservation passed\n";
 }
 
+void spirvLanguageHeader(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/third_party/spirv-tools/src/DebugInfo.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "spirv-language-header",
+            "The SPIR-V language-header action must invoke the Fil-C generator directly");
+
+    const auto grammar = test.out / "fixture grammar.json";
+    const auto header = test.out / "generated headers" / "Fixture.h";
+    const Args generate{command[0], command[1], grammar, header};
+    writeFile(grammar, R"json({
+  "copyright":["Fixture notice"], "version":0, "revision":0,
+  "instructions":[{"opname":"Show","opcode":7},{"opname":"1st","opcode":9}],
+  "operand_kinds":[{"kind":"Flags","enumerants":[{"enumerant":"Named","value":"0x04"}]}]
+})json");
+    execute(generate, gn);
+    const auto text = readFile(header);
+    require(text.contains("// Fixture notice") && text.contains("SPIRV_EXTINST_Fixture_H_") &&
+            !text.contains("FixtureVersion") && text.contains("FixtureRevision = 0") &&
+            text.contains("FixtureShow = 7") && text.contains("Fixture_1st = 9") &&
+            text.contains("FixtureNamed = 0x04") &&
+            text.contains("FixtureFlagsMax = 0x7ffffff"),
+            "SPIR-V header lost grammar metadata, values, or identifier spelling");
+    const auto fixture = header.parent_path() / "check.c";
+    writeFile(fixture, R"c(
+#ifndef __FILC__
+#error Build this fixture with Fil-C.
+#endif
+#include "Fixture.h"
+#include "Fixture.h"
+static_assert(FixtureShow == 7 && Fixture_1st == 9 && FixtureNamed == 4);
+)c");
+    execute({test.fil / "bin/filcc", "-std=c23", "-Werror", "-fsyntax-only", fixture});
+    execute({test.fil / "bin/fil++", "-x", "c++", "-std=c++23", "-Werror", "-fsyntax-only", fixture});
+    const auto timestamp = fs::last_write_time(header) - std::chrono::seconds(10);
+    fs::last_write_time(header, timestamp);
+    const auto savedTimestamp = fs::last_write_time(header);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == savedTimestamp, "Unchanged SPIR-V header was rewritten");
+    writeFile(grammar, R"json({
+  "copyright":[], "version":1, "revision":0, "instructions":[],
+  "operand_kinds":[{"kind":"Flags","enumerants":[{"enumerant":"Named","value":"0x04;"}]}]
+})json");
+    require(test.capture(generate, gn, true).status != 0 && readFile(header) == text,
+            "Invalid SPIR-V grammar replaced the previous header");
+    std::cout << "SPIR-V language header metadata, enums, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -962,6 +1012,7 @@ constexpr auto usage =
     "       build/qt-filc-test gpu-control-lists GN_DIR\n"
     "       build/qt-filc-test v8-tool-runner GN_DIR\n"
     "       build/qt-filc-test dafsa GN_DIR\n"
+    "       build/qt-filc-test spirv-language-header GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -999,6 +1050,8 @@ int main(int argc, char *argv[])
             v8ToolRunner(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "dafsa") {
             dafsaTables(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "spirv-language-header") {
+            spirvLanguageHeader(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
