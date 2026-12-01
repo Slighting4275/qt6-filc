@@ -12,6 +12,8 @@
 
 namespace v8::internal {
 
+int CheckAccessors();
+
 extern "C" Deoptimizer* call_v8_new(const void* slot, Isolate* isolate);
 extern "C" void call_v8_compute(const void* slot, Deoptimizer* deoptimizer);
 extern "C" Address call_v8_cpp_function(const void* slot, Address* args,
@@ -214,5 +216,7 @@ int main() {
       ExternalReference::compute_output_frames_function());
   if (result) return result;
   result = v8::internal::CheckCppBuiltins();
-  return result ? result : v8::internal::CheckRuntimeFunctions();
+  if (result) return result;
+  result = v8::internal::CheckRuntimeFunctions();
+  return result ? result : v8::internal::CheckAccessors();
 }
