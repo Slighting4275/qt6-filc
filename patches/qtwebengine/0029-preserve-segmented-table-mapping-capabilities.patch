@@ -1,0 +1,155 @@
+diff --git a/src/3rdparty/chromium/v8/include/v8-platform.h b/src/3rdparty/chromium/v8/include/v8-platform.h
+--- a/src/3rdparty/chromium/v8/include/v8-platform.h
++++ b/src/3rdparty/chromium/v8/include/v8-platform.h
+@@ -1105,6 +1105,12 @@
+   virtual V8_WARN_UNUSED_RESULT bool DecommitPages(Address address,
+                                                    size_t size) = 0;
+ 
++#if defined(__FILC__)
++  // Returns a borrowed pointer carrying the capability for a fully backed
++  // reservation, or nullptr. Access depends on the permissions of its pages.
++  virtual void* ReservationBasePointer() const { return nullptr; }
++#endif
++
+  private:
+ #if defined(__FILC__)
+   friend class base::EmulatedVirtualAddressSubspace;
+diff --git a/src/3rdparty/chromium/v8/src/base/virtual-address-space.h b/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
+--- a/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
++++ b/src/3rdparty/chromium/v8/src/base/virtual-address-space.h
+@@ -160,6 +160,8 @@
+   friend class v8::base::VirtualAddressSpace;
+ 
+ #if defined(__FILC__)
++  void* ReservationBasePointer() const override { return reservation_.base(); }
++
+   void* AllocatePagesForPageAllocator(Address hint,
+                                       size_t size,
+                                       size_t alignment,
+diff --git a/src/3rdparty/chromium/v8/src/base/emulated-virtual-address-subspace.h b/src/3rdparty/chromium/v8/src/base/emulated-virtual-address-subspace.h
+--- a/src/3rdparty/chromium/v8/src/base/emulated-virtual-address-subspace.h
++++ b/src/3rdparty/chromium/v8/src/base/emulated-virtual-address-subspace.h
+@@ -93,6 +93,10 @@
+                                    PagePermissions permissions);
+ 
+ #if defined(__FILC__)
++  void* ReservationBasePointer() const override {
++    return mapped_size() == size() ? mapped_pointer_ : nullptr;
++  }
++
+   void* AllocatePagesForPageAllocator(Address hint,
+                                       size_t size,
+                                       size_t alignment,
+diff --git a/src/3rdparty/chromium/v8/src/common/segmented-table-inl.h b/src/3rdparty/chromium/v8/src/common/segmented-table-inl.h
+--- a/src/3rdparty/chromium/v8/src/common/segmented-table-inl.h
++++ b/src/3rdparty/chromium/v8/src/common/segmented-table-inl.h
+@@ -114,7 +114,12 @@
+   vas_ = root_space;
+ #endif
+ 
++#if defined(__FILC__) && defined(V8_TARGET_ARCH_64_BIT)
++  base_ = static_cast<Entry*>(vas_->ReservationBasePointer());
++  CHECK_NOT_NULL(base_);
++#else
+   base_ = reinterpret_cast<Entry*>(vas_->base());
++#endif
+ 
+   if (kUseSegmentPool) {
+     for (size_t i = 0; i < kSegmentPoolSize; ++i) {
+diff --git a/src/3rdparty/chromium/v8/BUILD.gn b/src/3rdparty/chromium/v8/BUILD.gn
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -7537,6 +7537,21 @@
+     configs = [ ":internal_config" ]
+     deps = [ ":v8_libbase" ]
+   }
++
++  if (v8_enable_sandbox) {
++    v8_executable("v8_filc_pointer_table_smoke") {
++      testonly = true
++      sources = [ "test/filc-pointer-table-smoke.cc" ]
++      configs = [ ":internal_config" ]
++      deps = [
++        ":v8_libbase",
++        "//third_party/fp16",
++      ]
++      # The pointer table headers are owned by v8_internal_headers, which
++      # would pull in generated builtins that this standalone test does not use.
++      check_includes = false
++    }
++  }
+ }
+ 
+ if (use_filc && is_linux && current_toolchain == default_toolchain &&
+diff --git a/src/3rdparty/chromium/v8/test/filc-pointer-table-smoke.cc b/src/3rdparty/chromium/v8/test/filc-pointer-table-smoke.cc
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/test/filc-pointer-table-smoke.cc
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: BSD-3-Clause
++
++#include <stdfil.h>
++
++#include <cstdio>
++#include <cstring>
++
++#include "src/base/virtual-address-space.h"
++#include "src/sandbox/code-pointer-table-inl.h"
++
++namespace v8::internal {
++namespace {
++class EmulatedSubspaceRoot final : public base::VirtualAddressSpace {
++ public:
++  bool CanAllocateSubspaces() override { return false; }
++};
++
++bool use_emulated_subspace = false;
++}  // namespace
++
++// Keep the probe independent of generated builtins and the full V8 platform.
++const OOMDetails V8::kNoOOMDetails{};
++FlagValues v8_flags;
++ThreadIsolation::TrustedData ThreadIsolation::trusted_data_;
++[[noreturn]] void V8::FatalProcessOutOfMemory(Isolate*, const char* where,
++                                              const OOMDetails&) {
++  zerrorf("Unexpected V8 allocation failure: %s", where);
++  __builtin_unreachable();
++}
++bool ThreadIsolation::Enabled() { return false; }
++
++VirtualAddressSpace* GetPlatformVirtualAddressSpace() {
++  static base::VirtualAddressSpace root;
++  static EmulatedSubspaceRoot emulated_root;
++  return use_emulated_subspace ? &emulated_root : &root;
++}
++}  // namespace v8::internal
++
++int main(int argc, char** argv) {
++  using namespace v8::internal;
++  ZASSERT(argc == 1 || (argc == 2 && std::strcmp(argv[1], "--emulated") == 0));
++  use_emulated_subspace = argc == 2;
++  ZASSERT(GetPlatformVirtualAddressSpace()->CanAllocateSubspaces() !=
++          use_emulated_subspace);
++
++  CodePointerTable table;
++  table.Initialize();
++  // The handle marker encodes entry index zero.
++  ZASSERT(table.GetEntrypoint(kCodePointerHandleMarker,
++                             kDefaultCodeEntrypointTag) == kNullAddress);
++
++  CodePointerTable::Space space;
++  table.InitializeSpace(&space);
++  constexpr Address code = 0x1000;
++  constexpr Address entrypoint = 0x2000;
++  auto handle = table.AllocateAndInitializeEntry(
++      &space, code, entrypoint, kDefaultCodeEntrypointTag);
++  ZASSERT(table.GetEntrypoint(handle, kDefaultCodeEntrypointTag) == entrypoint);
++  ZASSERT(table.GetCodeObject(handle) == (code | kHeapObjectTag));
++  table.SetEntrypoint(handle, entrypoint + 1, kDefaultCodeEntrypointTag);
++  ZASSERT(table.GetEntrypoint(handle, kDefaultCodeEntrypointTag) ==
++          entrypoint + 1);
++
++  table.TearDownSpace(&space);
++  table.TearDown();
++  std::puts("V8 code pointer table read, write, and teardown passed");
++}

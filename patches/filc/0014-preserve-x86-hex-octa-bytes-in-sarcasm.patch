@@ -1,0 +1,65 @@
+diff --git a/projects/sarcasm/sarcasm/sarcasm.luau b/projects/sarcasm/sarcasm/sarcasm.luau
+--- a/projects/sarcasm/sarcasm/sarcasm.luau
++++ b/projects/sarcasm/sarcasm/sarcasm.luau
+@@ -1061,6 +1061,7 @@
+ function sarcasm.compile(stmts, fileDirective, debug, target)
+ 	target = target or makeTarget("arm64", nil)
+ 	stmts = expandRept(stmts)
++	if target.arch == "x86_64" then x86_64_parse.expandOcta(stmts) end
+ 	local glue = target.glue
+ 	-- The .globl/.hidden sets: needed by splitFunctions (a .globl no-signature
+ 	-- function always errors) and by local-subroutine discovery (a .globl label
+diff --git a/projects/sarcasm/sarcasm/x86_64_parse.luau b/projects/sarcasm/sarcasm/x86_64_parse.luau
+--- a/projects/sarcasm/sarcasm/x86_64_parse.luau
++++ b/projects/sarcasm/sarcasm/x86_64_parse.luau
+@@ -2406,6 +2406,7 @@
+ 	[".byte"] = 1, [".word"] = 2, [".short"] = 2, [".2byte"] = 2,
+ 	[".long"] = 4, [".int"] = 4, [".4byte"] = 4,
+ 	[".quad"] = 8, [".8byte"] = 8,
++	[".octa"] = 16,
+ }
+ 
+ -- Parse a directive's argument list into little-endian bytes, or nil when any
+@@ -2425,8 +2426,7 @@
+ 		local field = nil
+ 		local hexdigits = string.match(t, "^0[xX]([%x]+)$")
+ 		if hexdigits then
+-			-- parse hex as TEXT: doubles are inexact past 2^53, and an 8-byte
+-			-- constant (a movabsq immediate) must decode byte-exactly
++			-- Parse hex as text so even 128-bit constants decode byte-exactly.
+ 			if #hexdigits > size * 2 or neg then return nil end
+ 			if #hexdigits % 2 == 1 then hexdigits = "0" .. hexdigits end
+ 			local le = {}
+@@ -2435,6 +2435,7 @@
+ 			end
+ 			field = le
+ 		else
++			if name == ".octa" then return nil end
+ 			local v
+ 			if string.match(t, "^%d+$") or string.match(t, "^0[bB][01]+$") then
+ 				v = tonumber(t)
+@@ -2461,6 +2462,24 @@
+ 	return bytes
+ end
+ 
++-- Normalize .octa before code and data processing so both validate the same
++-- byte sequence. In particular, an unrecognized code directive can be dropped.
++function x86parse.expandOcta(stmts)
++	for _, st in stmts do
++		if st.kind == "directive" and string.lower(st.name) == ".octa" then
++			local args = st.args or ""
++			local bytes = not string.match(args, ",%s*$") and dataArgBytes(".octa", args)
++			if not bytes then
++				err.at(st, "expected unsigned hexadecimal .octa literals of at most 128 bits: "
++					.. (st.raw or st.name))
++			end
++			st.name = ".byte"
++			st.args = table.concat(bytes, ", ")
++			st.raw = st.name .. " " .. st.args
++		end
++	end
++end
++
+ -- Find the longest table entry matching `bytes` at `pos` (first-listed wins a
+ -- length tie). Returns the entry and its length, or nil.
+ local function matchBytes(bytes, pos)
