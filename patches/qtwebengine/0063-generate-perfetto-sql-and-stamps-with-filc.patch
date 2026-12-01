@@ -1,0 +1,535 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 12340877a882c93e90dbc8698f5817bf67c16ce8..0506af37cbec3952259851d9536516f695f436d2 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -726,6 +726,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_shim_headers=\"${filc_generator_dir}/${filc_shim_headers_target}\"")
++        set(filc_perfetto_sql_target qt_filc_perfetto_sql)
++        if(NOT TARGET ${filc_perfetto_sql_target})
++            add_executable(${filc_perfetto_sql_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_sql.cc")
++            target_compile_features(${filc_perfetto_sql_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_perfetto_sql_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_perfetto_sql=\"${filc_generator_dir}/${filc_perfetto_sql_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -799,6 +811,7 @@ function(add_gn_command)
+             ${filc_webui_path_mappings_target}
+             ${filc_webui_grd_target}
+             ${filc_shim_headers_target}
++            ${filc_perfetto_sql_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/base/test/BUILD.gn b/src/3rdparty/chromium/base/test/BUILD.gn
+index 16525ac87d2bec86ea93c636bb06d8056df95f57..732b2571c2075eb4090e4cf7dd95f4a89d8db87a 100644
+--- a/src/3rdparty/chromium/base/test/BUILD.gn
++++ b/src/3rdparty/chromium/base/test/BUILD.gn
+@@ -604,8 +604,14 @@ perfetto_cc_proto_descriptor("gen_cc_chrome_track_event_descriptor") {
+ }
+ 
+ import("//base/tracing/stdlib/chrome/perfetto_sql_files.gni")
++import("//build/config/filc.gni")
+ action("amalgamated_perfetto_sql_stdlib") {
+-  script = "//third_party/perfetto/tools/gen_amalgamated_sql.py"
++  if (qt_filc_perfetto_sql != "") {
++    script = qt_filc_perfetto_sql
++    run_script_directly = true
++  } else {
++    script = "//third_party/perfetto/tools/gen_amalgamated_sql.py"
++  }
+   sources =
+       rebase_path(chrome_stdlib_sql_files, ".", "//base/tracing/stdlib/chrome")
+   stdlib_header = "$root_gen_dir/base/test/perfetto_sql_stdlib.h"
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 241942c21f69f254fda0501966d00b197da01a8f..0ab788d15b13de0ebda2b74b1bcbdb5f60d12c6d 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -15,6 +15,7 @@ declare_args() {
+   qt_filc_webui_path_mappings = ""
+   qt_filc_webui_grd = ""
+   qt_filc_shim_headers = ""
++  qt_filc_perfetto_sql = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_sql.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_sql.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..01a5f0aa8ed07f631c877c32b7abffa60608d100
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_sql.cc
+@@ -0,0 +1,263 @@
++// Copyright (C) 2019 The Android Open Source Project
++// SPDX-License-Identifier: Apache-2.0
++
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cctype>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <iterator>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <unordered_set>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr std::string_view kPreamble = R"(/*
++ * Copyright (C) 2023 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/*
++ *******************************************************************************
++ * AUTOGENERATED BY tools/gen_amalgamated_sql.py - DO NOT EDIT
++ *******************************************************************************
++ */
++
++ #include <string.h>
++)";
++
++void Touch(const fs::path& path) {
++  const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
++  if (fd == -1) {
++    throw std::system_error(errno, std::generic_category(), path.string());
++  }
++  if (futimens(fd, nullptr) == -1) {
++    const int error = errno;
++    close(fd);
++    throw std::system_error(error, std::generic_category(), path.string());
++  }
++  if (close(fd) == -1) {
++    throw std::system_error(errno, std::generic_category(), path.string());
++  }
++}
++
++std::string ReadText(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  std::string text(std::istreambuf_iterator<char>(input), {});
++  size_t out = 0;
++  for (size_t i = 0; i < text.size(); ++i) {
++    const char ch = text[i];
++    text[out++] = ch == '\r' ? '\n' : ch;
++    if (ch == '\r' && i + 1 < text.size() && text[i + 1] == '\n') {
++      ++i;
++    }
++  }
++  text.resize(out);
++  return text;
++}
++
++struct Options {
++  std::string name_space;
++  fs::path output;
++  fs::path root;
++  fs::path list;
++  std::vector<fs::path> inputs;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  Options options;
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (!arg.starts_with("--")) {
++      options.inputs.emplace_back(arg);
++      continue;
++    }
++    if (i + 1 == argc || std::string_view(argv[i + 1]).starts_with("--")) {
++      throw std::invalid_argument("Missing value for " + std::string(arg));
++    }
++    const char* value = argv[++i];
++    if (arg == "--namespace") {
++      options.name_space = value;
++    } else if (arg == "--cpp-out") {
++      options.output = value;
++    } else if (arg == "--root-dir") {
++      options.root = value;
++    } else if (arg == "--input-list-file") {
++      options.list = value;
++    } else {
++      throw std::invalid_argument("Unknown option " + std::string(arg));
++    }
++  }
++  if (options.name_space.empty() || options.output.empty()) {
++    throw std::invalid_argument("Expected --namespace and --cpp-out");
++  }
++  if (!options.list.empty()) {
++    if (!options.inputs.empty()) {
++      throw std::invalid_argument("Supply either --input-list-file or inputs");
++    }
++    std::istringstream list(ReadText(options.list));
++    std::string entry;
++    while (std::getline(list, entry)) {
++      if (entry.empty()) {
++        throw std::invalid_argument("Empty filename in " + options.list.string());
++      }
++      options.inputs.emplace_back(entry);
++    }
++  }
++  if (options.inputs.empty()) {
++    throw std::invalid_argument("Expected at least one SQL input file");
++  }
++  for (auto& input : options.inputs) {
++    input = fs::absolute(input).lexically_normal();
++  }
++  return options;
++}
++
++bool IsBelow(const fs::path& relative) {
++  return !relative.empty() && relative != "." && *relative.begin() != "..";
++}
++
++fs::path FindRoot(const Options& options) {
++  if (!options.root.empty()) {
++    return fs::absolute(options.root).lexically_normal();
++  }
++  auto root = options.inputs.front().parent_path();
++  for (const auto& path : options.inputs) {
++    while (!IsBelow(path.lexically_relative(root))) {
++      if (root == root.root_path()) {
++        throw std::runtime_error("Cannot determine a common SQL input directory");
++      }
++      root = root.parent_path();
++    }
++  }
++  return root;
++}
++
++std::string VariableName(fs::path relative) {
++  relative.replace_extension();
++  std::string result = "k";
++  bool first = true;
++  for (unsigned char ch : relative.generic_string()) {
++    if (std::isalnum(ch)) {
++      result += static_cast<char>(first ? std::toupper(ch) : std::tolower(ch));
++      first = false;
++    } else {
++      first = true;
++    }
++  }
++  return result;
++}
++
++void WriteRawLiteral(std::ostream& output, std::string_view text) {
++  std::string delimiter = "_d3l1m1t3r_";
++  for (size_t i = 0; text.find(")" + delimiter + "\"") != text.npos; ++i) {
++    delimiter = "_pf_" + std::to_string(i) + "_";
++  }
++  output << "R\"" << delimiter << "(" << text << ")" << delimiter << "\"\n";
++}
++
++void WriteSql(std::ostream& output, std::string_view sql) {
++  std::string chunk;
++  size_t characters = 0;
++  for (;;) {
++    const auto newline = sql.find('\n');
++    const auto line = sql.substr(0, newline);
++    chunk += line;
++    chunk += '\n';
++    characters += 1 + std::ranges::count_if(line, [](unsigned char ch) {
++      return (ch & 0xc0) != 0x80;
++    });
++    if (characters > 1000) {
++      WriteRawLiteral(output, chunk);
++      chunk.clear();
++      characters = 0;
++    }
++    if (newline == sql.npos) {
++      break;
++    }
++    sql.remove_prefix(newline + 1);
++  }
++  WriteRawLiteral(output, chunk);
++  output << ";\n";
++}
++
++void GenerateSql(const Options& options) {
++  const auto root = FindRoot(options);
++  std::unordered_set<std::string> paths;
++  std::unordered_set<std::string> variables;
++  std::ostringstream output;
++  std::ostringstream file_map;
++  output << kPreamble << "\nnamespace perfetto {\nnamespace trace_processor {\n"
++         << "namespace " << options.name_space << " {\n";
++  for (const auto& input : options.inputs) {
++    const auto relative = input.lexically_relative(root);
++    if (!IsBelow(relative)) {
++      throw std::runtime_error("SQL input is outside the root: " + input.string());
++    }
++    const auto path = relative.generic_string();
++    if (!paths.insert(path).second) {
++      continue;
++    }
++    const auto variable = VariableName(relative);
++    if (!variables.insert(variable).second) {
++      throw std::runtime_error("Duplicate SQL variable " + variable);
++    }
++    output << "\nconst char " << variable << "[] = ";
++    WriteSql(output, ReadText(input));
++    file_map << "\n  {" << std::quoted(path) << ", " << variable << "},\n";
++  }
++  output << "\nstruct FileToSql {\n  const char* path;\n  const char* sql;\n};\n"
++         << "\nconst FileToSql kFileToSql[] = {" << file_map.str() << "};\n\n"
++         << "}  // namespace " << options.name_space << '\n'
++         << "}  // namespace trace_processor\n}  // namespace perfetto\n";
++  qt_filc::WriteGeneratedFile(options.output, output.str());
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    if (argc == 3 && std::string_view(argv[1]) == "--touch") {
++      Touch(argv[2]);
++    } else {
++      GenerateSql(ParseOptions(argc, argv));
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_perfetto_sql: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_android_sdk.gni b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_android_sdk.gni
+index 61d18a4b3ac198eb442bc58ea794e5a49da72ac3..4f6403a43995720bc6fb2eafef09e3d55c8d5847 100644
+--- a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_android_sdk.gni
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_android_sdk.gni
+@@ -12,7 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-import("perfetto.gni")
++import("perfetto_stamp.gni")
+ 
+ # Actions defined in this file are used to generate Android.bp and Bazel
+ # targets, they don't produce any output during the GN build process.
+@@ -49,17 +49,10 @@ template("perfetto_android_library") {
+     "testonly",
+     "visibility",
+   ]
+-  action(target_name) {
++  perfetto_stamp(target_name) {
+     forward_variables_from(invoker, _vars_to_forward)
+     out_file_name = target_name + "_stub.txt"
+     out_path = "$target_gen_dir/" + out_file_name
+-    rebased_out_path =
+-        rebase_path(target_gen_dir, root_build_dir) + "/" + out_file_name
+-    script = "$perfetto_root_path/tools/touch_file.py"
+-    args = [
+-      "--output",
+-      rebased_out_path,
+-    ]
+     outputs = [ out_path ]
+     metadata = {
+       perfetto_action_type_for_generator = [ "perfetto_android_library" ]
+@@ -89,17 +82,10 @@ template("perfetto_android_app") {
+     "testonly",
+     "visibility",
+   ]
+-  action(target_name) {
++  perfetto_stamp(target_name) {
+     forward_variables_from(invoker, _vars_to_forward)
+     out_file_name = target_name + "_stub.txt"
+     out_path = "$target_gen_dir/" + out_file_name
+-    rebased_out_path =
+-        rebase_path(target_gen_dir, root_build_dir) + "/" + out_file_name
+-    script = "$perfetto_root_path/tools/touch_file.py"
+-    args = [
+-      "--output",
+-      rebased_out_path,
+-    ]
+     outputs = [ out_path ]
+     metadata = {
+       perfetto_action_type_for_generator = [ "perfetto_android_app" ]
+@@ -121,17 +107,10 @@ template("perfetto_android_instrumentation_test") {
+     "testonly",
+     "visibility",
+   ]
+-  action(target_name) {
++  perfetto_stamp(target_name) {
+     forward_variables_from(invoker, _vars_to_forward)
+     out_file_name = target_name + "_stub.txt"
+     out_path = "$target_gen_dir/" + out_file_name
+-    rebased_out_path =
+-        rebase_path(target_gen_dir, root_build_dir) + "/" + out_file_name
+-    script = "$perfetto_root_path/tools/touch_file.py"
+-    args = [
+-      "--output",
+-      rebased_out_path,
+-    ]
+ 
+     # Build generators ignore this 'deps' variable and read metada instead.
+     # We create this variable to tell GN that this test depends on two android
+diff --git a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_python.gni b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_python.gni
+index fe9264d0c13d92cb27b04c54d7a647cb9eb9bede..6feb8948ec83b6a5aa3c89b899f7842db063384b 100644
+--- a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_python.gni
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_python.gni
+@@ -12,10 +12,10 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-import("perfetto.gni")
++import("perfetto_stamp.gni")
+ 
+ template("perfetto_py_library") {
+-  action(target_name) {
++  perfetto_stamp(target_name) {
+     forward_variables_from(invoker, [ "deps" ])
+ 
+     data = []
+@@ -24,18 +24,11 @@ template("perfetto_py_library") {
+     }
+ 
+     out_path = "$target_gen_dir/" + target_name
+-    rebased_out_path =
+-        rebase_path(target_gen_dir, root_build_dir) + "/" + target_name
+ 
+     sources = []
+     if (defined(invoker.sources)) {
+       sources += invoker.sources
+     }
+-    script = "$perfetto_root_path/tools/touch_file.py"
+-    args = [
+-      "--output",
+-      rebased_out_path,
+-    ]
+     outputs = [ out_path ]
+     metadata = {
+       perfetto_action_type_for_generator = [ "python_library" ]
+@@ -45,7 +38,7 @@ template("perfetto_py_library") {
+ }
+ 
+ template("perfetto_py_binary") {
+-  action(target_name) {
++  perfetto_stamp(target_name) {
+     forward_variables_from(invoker, [ "deps" ])
+ 
+     data = []
+@@ -54,15 +47,8 @@ template("perfetto_py_binary") {
+     }
+ 
+     out_path = "$target_gen_dir/" + target_name
+-    rebased_out_path =
+-        rebase_path(target_gen_dir, root_build_dir) + "/" + target_name
+ 
+     sources = invoker.sources
+-    script = "$perfetto_root_path/tools/touch_file.py"
+-    args = [
+-      "--output",
+-      rebased_out_path,
+-    ]
+     outputs = [ out_path ]
+     metadata = {
+       perfetto_action_type_for_generator = [ "python_binary" ]
+diff --git a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_sql.gni b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_sql.gni
+index d50864da6d43412e2f077c8e1b78c9439a83b810..41db053750b25ef5d5f5a6a3dcc1c220a8ec42d8 100644
+--- a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_sql.gni
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_sql.gni
+@@ -12,21 +12,13 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
+-import("perfetto.gni")
++import("perfetto_stamp.gni")
+ 
+ template("perfetto_sql_source_set") {
+-  action("${target_name}") {
++  perfetto_stamp(target_name) {
+     forward_variables_from(invoker, [ "deps" ])
+ 
+     out_path = "$target_gen_dir/" + target_name
+-    rebased_out_path =
+-        rebase_path(target_gen_dir, root_build_dir) + "/" + target_name
+-
+-    script = "$perfetto_root_path/tools/touch_file.py"
+-    args = [
+-      "--output",
+-      rebased_out_path,
+-    ]
+     inputs = invoker.sources
+     outputs = [ out_path ]
+     metadata = {
+@@ -55,7 +47,12 @@ template("perfetto_amalgamated_sql_header") {
+     deps = [ ":${invoker_target}_generated_file" ]
+     deps += invoker.deps
+ 
+-    script = "$perfetto_root_path/tools/gen_amalgamated_sql.py"
++    if (defined(qt_filc_perfetto_sql) && qt_filc_perfetto_sql != "") {
++      script = qt_filc_perfetto_sql
++      run_script_directly = true
++    } else {
++      script = "$perfetto_root_path/tools/gen_amalgamated_sql.py"
++    }
+     generated_file = "${target_gen_dir}/" + invoker.generated_header
+     args = [
+       "--namespace",
+diff --git a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_stamp.gni b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_stamp.gni
+new file mode 100644
+index 0000000000000000000000000000000000000000..6ced17f7f24ce5a0994fc6a271b99bde95b3b4c1
+--- /dev/null
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_stamp.gni
+@@ -0,0 +1,24 @@
++# Copyright (C) 2022 The Android Open Source Project
++# SPDX-License-Identifier: Apache-2.0
++
++import("perfetto.gni")
++
++if (perfetto_root_path != "//") {
++  import("//build/config/filc.gni")
++}
++
++template("perfetto_stamp") {
++  action(target_name) {
++    forward_variables_from(invoker, "*", [ "testonly", "visibility" ])
++    forward_variables_from(invoker, [ "testonly", "visibility" ])
++    output_path = rebase_path(outputs[0], root_build_dir)
++    if (defined(qt_filc_perfetto_sql) && qt_filc_perfetto_sql != "") {
++      script = qt_filc_perfetto_sql
++      run_script_directly = true
++      args = [ "--touch", output_path ]
++    } else {
++      script = "$perfetto_root_path/tools/touch_file.py"
++      args = [ "--output", output_path ]
++    }
++  }
++}
