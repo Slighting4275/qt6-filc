@@ -753,6 +753,87 @@ void lookupTables(const TestRun &test, const fs::path &gn)
     std::cout << "Blink entity and USB identifier table fixtures passed\n";
 }
 
+void breadcrumbActions(const TestRun &test, const fs::path &gn)
+{
+    const auto generator = [&](std::string_view name) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+            fs::path("gen/components/breadcrumbs/core") / name}, gn));
+        require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == "breadcrumb-actions", "The breadcrumbs action must invoke Fil-C directly");
+        return command[0];
+    };
+    const auto tool = generator("application_breadcrumbs_not_user_action.inc");
+    require(tool == generator("application_breadcrumbs_not_user_action_test.inc"),
+            "Production and test breadcrumbs actions must use the same generator");
+
+    const auto input = test.out / "action names.xml";
+    const auto output = test.out / "generated files/actions.inc";
+    fs::create_directories(output.parent_path());
+    const Args generate{tool, "breadcrumb-actions", input, output};
+    writeFile(input, R"xml(<?xml version="1.0" encoding="UTF-8"?>
+<actions xmlns:test="urn:breadcrumbs-test">
+  <action name="Zulu" not_user_triggered="true"><description><obsolete/></description></action>
+  <action name="A &quot;quoted&quot; \ &amp; &#233;&#x9;end" not_user_triggered="true"/>
+  <action name="Gone" not_user_triggered="true"><obsolete/></action>
+  <action name="User" not_user_triggered="false"/>
+  <action not_user_triggered="true"><obsolete/></action>
+  <action name="Middle" not_user_triggered="true"><test:obsolete/></action>
+  <action-suffix><action name="Nested" not_user_triggered="true"/></action-suffix>
+</actions>)xml");
+    execute(generate, gn);
+    const auto generated = readFile(output);
+    const auto probe = output.parent_path() / "check.cpp";
+    const auto binary = test.out / "check-breadcrumbs";
+    writeFile(probe, R"cpp(
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include "actions.inc"
+
+int main()
+{
+    const std::string expected = "A \"quoted\" \\ & é\tend";
+    const auto first = std::begin(kNotUserTriggeredActions);
+    const auto last = std::end(kNotUserTriggeredActions);
+    return !(std::size(kNotUserTriggeredActions) == 3 && first[0] == expected &&
+             std::binary_search(first, last, std::string("Middle")) &&
+             std::binary_search(first, last, std::string("Zulu")) &&
+             !std::binary_search(first, last, std::string("Gone")));
+}
+)cpp");
+    const Args compile{test.fil / "bin/fil++", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+                       probe, "-o", binary};
+    execute(compile);
+    execute({binary});
+    fs::last_write_time(output, fs::last_write_time(output) - std::chrono::seconds(10));
+    const auto timestamp = fs::last_write_time(output);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == timestamp, "An unchanged breadcrumbs table was rewritten");
+    for (const auto *invalid : {"<actions><action name=\"Partial\" not_user_triggered=\"true\"/>",
+                                "<actions><action not_user_triggered=\"true\"/></actions>"}) {
+        writeFile(input, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == generated,
+                "Invalid breadcrumbs XML replaced the existing table");
+    }
+    writeFile(input, "<actions><action name=\"UserOnly\"/></actions>\n");
+    execute(generate, gn);
+    writeFile(probe, R"cpp(
+#include <algorithm>
+#include <iterator>
+#include <string>
+#include "actions.inc"
+int main()
+{
+    return std::size(kNotUserTriggeredActions) != 0 ||
+           std::binary_search(std::begin(kNotUserTriggeredActions),
+                              std::end(kNotUserTriggeredActions), std::string("UserOnly"));
+}
+)cpp");
+    execute(compile);
+    execute({binary});
+    std::cout << "Breadcrumb filtering, sorting, XML decoding, and empty lookup passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1315,6 +1396,7 @@ constexpr auto usage =
     "       build/qt-filc-test spirv-metadata GN_DIR\n"
     "       build/qt-filc-test spirv-core-tables GN_DIR CHROMIUM_SOURCE\n"
     "       build/qt-filc-test lookup-tables GN_DIR\n"
+    "       build/qt-filc-test breadcrumb-actions GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1362,6 +1444,8 @@ int main(int argc, char *argv[])
             spirvCoreTables(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "lookup-tables") {
             lookupTables(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "breadcrumb-actions") {
+            breadcrumbActions(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
