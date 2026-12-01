@@ -1,0 +1,231 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 717bf635b3efb09d0c461eae7d42b4ac7be82884..05d5e19a8cdb1f430db5849c3640c1a38e6ce6cb 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -608,6 +608,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_pkg_config=\"${filc_generator_dir}/${filc_pkg_config_target}\"")
++        set(filc_node_runner_target qt_filc_node_runner)
++        if(NOT TARGET ${filc_node_runner_target})
++            add_executable(${filc_node_runner_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_node_runner.cc")
++            target_compile_features(${filc_node_runner_target} PRIVATE cxx_std_20)
++            set_target_properties(${filc_node_runner_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_node_runner=\"${filc_generator_dir}/${filc_node_runner_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -672,6 +684,7 @@ function(add_gn_command)
+             ${filc_generator_target}
+             ${filc_resource_tool_target}
+             ${filc_pkg_config_target}
++            ${filc_node_runner_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index bd1fa651a58b4d91c10c5e196755615eee606d01..8a4f3aad83a37009842b0e05d7b7490ced00aae9 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -6,6 +6,7 @@ declare_args() {
+   qt_filc_header_generators = ""
+   qt_filc_resource_tool = ""
+   qt_filc_pkg_config = ""
++  qt_filc_node_runner = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_node_runner.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_node_runner.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cb39237b7c7b6283bfff815867b6c5051562321
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_node_runner.cc
+@@ -0,0 +1,144 @@
++// Copyright 2017 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <poll.h>
++
++#include <array>
++#include <cstdlib>
++#include <iostream>
++#include <stdexcept>
++#include <string>
++#include <utility>
++
++#include "qt_filc_process.h"
++
++#ifndef __FILC__
++#error Build this launcher with Fil-C.
++#endif
++
++namespace {
++
++class OutputPipe {
++ public:
++  OutputPipe() {
++    if (pipe2(descriptors_, O_CLOEXEC) == -1) {
++      qt_filc::Check(errno, "pipe2");
++    }
++  }
++
++  ~OutputPipe() {
++    CloseRead();
++    CloseWrite();
++  }
++
++  OutputPipe(const OutputPipe&) = delete;
++  OutputPipe& operator=(const OutputPipe&) = delete;
++
++  int read_descriptor() const { return descriptors_[0]; }
++
++  void Redirect(qt_filc::SpawnFileActions& actions, int stream) const {
++    qt_filc::Check(posix_spawn_file_actions_adddup2(&actions.native,
++                                                    descriptors_[1], stream),
++                   "redirect Node.js output");
++  }
++
++  void CloseRead() { Close(descriptors_[0]); }
++  void CloseWrite() { Close(descriptors_[1]); }
++
++ private:
++  static void Close(int& descriptor) {
++    if (descriptor != -1) {
++      close(std::exchange(descriptor, -1));
++    }
++  }
++
++  int descriptors_[2] = {-1, -1};
++};
++
++std::array<std::string, 2> CaptureOutput(int standard_output,
++                                         int standard_error) {
++  std::array<pollfd, 2> descriptors = {
++      pollfd{standard_output, POLLIN, 0},
++      pollfd{standard_error, POLLIN, 0},
++  };
++  std::array<std::string, 2> output;
++  char buffer[8192];
++
++  // Drain both streams while Node runs so a full pipe cannot block it.
++  while (descriptors[0].fd != -1 || descriptors[1].fd != -1) {
++    if (poll(descriptors.data(), descriptors.size(), -1) == -1) {
++      if (errno == EINTR) {
++        continue;
++      }
++      qt_filc::Check(errno, "poll Node.js output");
++    }
++    for (size_t i = 0; i < descriptors.size(); ++i) {
++      auto& descriptor = descriptors[i];
++      if (descriptor.revents == 0) {
++        continue;
++      }
++      const ssize_t count = read(descriptor.fd, buffer, sizeof(buffer));
++      if (count > 0) {
++        output[i].append(buffer, static_cast<size_t>(count));
++      } else if (count == 0) {
++        descriptor.fd = -1;
++      } else if (errno != EINTR) {
++        qt_filc::Check(errno, "read Node.js output");
++      }
++    }
++  }
++  return output;
++}
++
++int RunNode(qt_filc::Command command) {
++  OutputPipe standard_output;
++  OutputPipe standard_error;
++  qt_filc::SpawnFileActions actions;
++  standard_output.Redirect(actions, STDOUT_FILENO);
++  standard_error.Redirect(actions, STDERR_FILENO);
++  const pid_t child =
++      qt_filc::Spawn(std::move(command), environ, &actions.native);
++  standard_output.CloseWrite();
++  standard_error.CloseWrite();
++
++  std::array<std::string, 2> output;
++  try {
++    output = CaptureOutput(standard_output.read_descriptor(),
++                           standard_error.read_descriptor());
++  } catch (...) {
++    standard_output.CloseRead();
++    standard_error.CloseRead();
++    qt_filc::WaitForChild(child);
++    throw;
++  }
++  const int status = qt_filc::WaitForChild(child);
++  if (status == 0) {
++    return 0;
++  }
++  std::cerr << "Node.js action failed with exit status " << status << '\n';
++  const auto& diagnostic = output[1].empty() ? output[0] : output[1];
++  std::cerr << diagnostic;
++  if (!diagnostic.empty() && diagnostic.back() != '\n') {
++    std::cerr << '\n';
++  }
++  return 1;
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const char* node = std::getenv("NODEJS_EXECUTABLE");
++    if (!node || !*node) {
++      throw std::invalid_argument(
++          "NODEJS_EXECUTABLE must be set to the nodejs executable");
++    }
++    qt_filc::Command command{node};
++    command.insert(command.end(), argv + 1, argv + argc);
++    return RunNode(std::move(command));
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C Node.js launcher: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
+index 6e772dfeb33f1685cf7e1ae944b69fbf7e9690ce..45d74ca286408f36af13e946cb0f3a7aa06d43f6 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
+@@ -4,13 +4,17 @@
+ 
+ import("./vars.gni")
+ 
++_filc_node_runner = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_node_runner = qt_filc_node_runner
++}
++
+ template("node_action") {
+   assert(defined(invoker.script),
+          "You must define the 'script' for a Node action")
+ 
+   action(target_name) {
+-    script = "//third_party/node/node.py"
+-
+     forward_variables_from(invoker,
+                            "*",
+                            [
+@@ -18,6 +22,13 @@ template("node_action") {
+                              "script",
+                            ])
+ 
++    if (_filc_node_runner != "") {
++      script = _filc_node_runner
++      run_script_directly = true
++    } else {
++      script = "//third_party/node/node.py"
++    }
++
+     _full_script_location = devtools_location_prepend + invoker.script
+ 
+     inputs += [
