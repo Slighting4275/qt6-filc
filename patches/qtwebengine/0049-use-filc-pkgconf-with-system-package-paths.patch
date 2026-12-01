@@ -1,0 +1,247 @@
+diff --git a/cmake/QtToolchainHelpers.cmake b/cmake/QtToolchainHelpers.cmake
+index 02515d3134f9cd6bd127daa49e663b49e132731a..35a5cce90d44882bad61e33193710edf6f8c73a1 100644
+--- a/cmake/QtToolchainHelpers.cmake
++++ b/cmake/QtToolchainHelpers.cmake
+@@ -664,12 +664,59 @@ macro(append_toolchain_setup)
+     unset(cpu)
+ endmacro()
+ 
++function(qt_webengine_filc_pkg_config_personality result backend)
++    if(NOT EXISTS "${backend}")
++        return()
++    endif()
++    execute_process(COMMAND /usr/bin/pkg-config --dump-personality
++        RESULT_VARIABLE status OUTPUT_VARIABLE system_personality ERROR_QUIET TIMEOUT 5)
++    if(NOT status STREQUAL "0" OR NOT system_personality MATCHES "^Triplet:")
++        return()
++    endif()
++
++    set(directory "${WEBENGINE_ROOT_BUILD_DIR}/.qt-filc-tools")
++    set(personality "${directory}/system-pkg-config.personality")
++    file(MAKE_DIRECTORY "${directory}")
++    file(CONFIGURE OUTPUT "${personality}" CONTENT "@system_personality@" @ONLY)
++    execute_process(COMMAND "${backend}" "--personality=${personality}" --dump-personality
++        RESULT_VARIABLE status OUTPUT_VARIABLE backend_personality ERROR_QUIET TIMEOUT 5)
++    if(status STREQUAL "0" AND backend_personality STREQUAL system_personality)
++        set(${result} "${personality}" PARENT_SCOPE)
++    endif()
++endfunction()
++
++function(qt_webengine_append_pkg_config_executables output)
++    set(args "${${output}}")
++    set(target "${PKG_CONFIG_EXECUTABLE}")
++    set(host "${PKG_CONFIG_HOST_EXECUTABLE}")
++    if((QT_FILC_WEBENGINE OR QT_FILC_PDF) AND EXISTS "/usr/bin/pkg-config")
++        get_filename_component(system_path "/usr/bin/pkg-config" REALPATH)
++        get_filename_component(target_path "${target}" REALPATH)
++        get_filename_component(host_path "${host}" REALPATH)
++        if(target_path STREQUAL system_path OR host_path STREQUAL system_path)
++            get_filename_component(compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
++            set(backend "${compiler_dir}/pkg-config")
++            set(personality "")
++            qt_webengine_filc_pkg_config_personality(personality "${backend}")
++            if(personality)
++                if(target_path STREQUAL system_path)
++                    set(target "${backend}")
++                    list(APPEND args "qt_filc_pkg_config_personality=\"${personality}\"")
++                endif()
++                if(host_path STREQUAL system_path)
++                    set(host "${backend}")
++                    list(APPEND args "qt_filc_host_pkg_config_personality=\"${personality}\"")
++                endif()
++            endif()
++        endif()
++    endif()
++    list(APPEND args "pkg_config=\"${target}\"" "host_pkg_config=\"${host}\"")
++    set(${output} "${args}" PARENT_SCOPE)
++endfunction()
++
+ macro(append_pkg_config_setup)
+     if(PkgConfig_FOUND)
+-        list(APPEND gnArgArg
+-            pkg_config="${PKG_CONFIG_EXECUTABLE}"
+-            host_pkg_config="${PKG_CONFIG_HOST_EXECUTABLE}"
+-        )
++        qt_webengine_append_pkg_config_executables(gnArgArg)
+         if(CMAKE_CROSSCOMPILING AND (QT_FILC_WEBENGINE OR QT_FILC_PDF))
+             list(APPEND gnArgArg qt_filc_clean_host_pkg_config=true)
+         endif()
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index c7ba20f2b9be838f8d5e65d4db5a3193450eecd6..bd1fa651a58b4d91c10c5e196755615eee606d01 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -6,6 +6,8 @@ declare_args() {
+   qt_filc_header_generators = ""
+   qt_filc_resource_tool = ""
+   qt_filc_pkg_config = ""
++  qt_filc_pkg_config_personality = ""
++  qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+   qt_filc_link_wrapper = ""
+   qt_filc_readelf = ""
+diff --git a/src/3rdparty/chromium/build/config/linux/atk/BUILD.gn b/src/3rdparty/chromium/build/config/linux/atk/BUILD.gn
+index 0b0de4dd56ab6963a5d73e9e8b2196fb8fdc0753..146a5b97302fb68ee2a5f984970323ab4f05e027 100644
+--- a/src/3rdparty/chromium/build/config/linux/atk/BUILD.gn
++++ b/src/3rdparty/chromium/build/config/linux/atk/BUILD.gn
+@@ -27,7 +27,8 @@ pkg_config("atk") {
+                                   "--libdir",
+                                   "atk",
+                                 ],
+-                            "string", [], pkg_config_run_directly)
++                            "string", pkg_config_dependencies,
++                            pkg_config_run_directly)
+   defines = [
+     "ATK_LIB_DIR=\"$atk_lib_dir\"",
+     "USE_ATK_BRIDGE",
+diff --git a/src/3rdparty/chromium/build/config/linux/atspi2/BUILD.gn b/src/3rdparty/chromium/build/config/linux/atspi2/BUILD.gn
+index fcceb2c3c863db53bd4e0b0c49d5fb4ce9708164..969ff4037e5e3f915374ab7be8c2ea44d27677d5 100644
+--- a/src/3rdparty/chromium/build/config/linux/atspi2/BUILD.gn
++++ b/src/3rdparty/chromium/build/config/linux/atspi2/BUILD.gn
+@@ -16,7 +16,8 @@ if (use_atk) {
+                                       "atspi-2",
+                                       "--version-as-components",
+                                     ],
+-                                "value", [], pkg_config_run_directly)
++                                "value", pkg_config_dependencies,
++                                pkg_config_run_directly)
+     major = atspi_version[0]
+     minor = atspi_version[1]
+     micro = atspi_version[2]
+diff --git a/src/3rdparty/chromium/build/config/linux/dri/BUILD.gn b/src/3rdparty/chromium/build/config/linux/dri/BUILD.gn
+index 122e37e158d6c19b05e47437cc6a152fa757a6b8..d2a1ed4231effbbc6bda653046e361ffd650e53c 100644
+--- a/src/3rdparty/chromium/build/config/linux/dri/BUILD.gn
++++ b/src/3rdparty/chromium/build/config/linux/dri/BUILD.gn
+@@ -13,6 +13,7 @@ pkg_config("dri") {
+                                      "--dridriverdir",
+                                      "dri",
+                                    ],
+-                               "string", [], pkg_config_run_directly)
++                               "string", pkg_config_dependencies,
++                               pkg_config_run_directly)
+   defines = [ "DRI_DRIVER_DIR=\"$dri_driver_dir\"" ]
+ }
+diff --git a/src/3rdparty/chromium/build/config/linux/pkg_config.gni b/src/3rdparty/chromium/build/config/linux/pkg_config.gni
+index 55c2034bf827d140a8ad18eaa57d987395b69ec8..51bc8b7fd497853f4ec10d0474bdf125c47280dc 100644
+--- a/src/3rdparty/chromium/build/config/linux/pkg_config.gni
++++ b/src/3rdparty/chromium/build/config/linux/pkg_config.gni
+@@ -58,6 +58,8 @@ if (pkg_config_run_directly) {
+   pkg_config_script = "//build/config/linux/pkg-config.py"
+ }
+ 
++pkg_config_dependencies = []
++
+ # Define the args we pass to the pkg-config script for other build files that
+ # need to invoke it manually.
+ pkg_config_args = []
+@@ -100,6 +102,13 @@ if (pkg_config != "") {
+     "-p",
+     pkg_config,
+   ]
++  if (pkg_config_run_directly && qt_filc_pkg_config_personality != "") {
++    pkg_config_args += [
++      "--pkg-config-personality",
++      qt_filc_pkg_config_personality,
++    ]
++    pkg_config_dependencies += [ pkg_config, qt_filc_pkg_config_personality ]
++  }
+ }
+ 
+ # Only use the custom libdir when building with the target sysroot.
+@@ -119,6 +128,14 @@ if (host_pkg_config != "") {
+     _host_option,
+     host_pkg_config,
+   ]
++  if (pkg_config_run_directly && qt_filc_host_pkg_config_personality != "") {
++    host_pkg_config_args += [
++      "--pkg-config-personality",
++      qt_filc_host_pkg_config_personality,
++    ]
++    pkg_config_dependencies +=
++        [ host_pkg_config, qt_filc_host_pkg_config_personality ]
++  }
+ } else {
+   host_pkg_config_args = pkg_config_args
+ }
+@@ -159,8 +176,8 @@ template("pkg_config") {
+ 
+     if (!defined(pkgresult)) {
+       _script_args = common_pkg_config_args + _cache_args
+-      pkgresult = exec_script(pkg_config_script, _script_args, "json", [],
+-                              pkg_config_run_directly)
++      pkgresult = exec_script(pkg_config_script, _script_args, "json",
++                              pkg_config_dependencies, pkg_config_run_directly)
+       if (defined(_expected_cache_hit) && _expected_cache_hit) {
+         print("sysroot=$_rebased_sysroot")
+         print("      {")
+@@ -175,7 +192,8 @@ template("pkg_config") {
+       # Generally, only bots add this arg. Use it to ensure cache is not stale.
+       _script_args = common_pkg_config_args + _cache_args
+       _expected_pkgresult = exec_script(pkg_config_script, _script_args, "json",
+-                                        [], pkg_config_run_directly)
++                                        pkg_config_dependencies,
++                                        pkg_config_run_directly)
+       if (pkgresult != _expected_pkgresult) {
+         print("sysroot=$_rebased_sysroot")
+         print("      {")
+diff --git a/src/3rdparty/chromium/build/config/linux/qt_filc_pkg_config.cc b/src/3rdparty/chromium/build/config/linux/qt_filc_pkg_config.cc
+index 4dfefd3570fd701ea4b9e80e55cbeee4989c908e..f685db94dcffc946e7a31f8fb39c413d79d9634b 100644
+--- a/src/3rdparty/chromium/build/config/linux/qt_filc_pkg_config.cc
++++ b/src/3rdparty/chromium/build/config/linux/qt_filc_pkg_config.cc
+@@ -30,6 +30,7 @@ using qt_filc::Run;
+ 
+ struct Options {
+   std::string pkg_config = "pkg-config";
++  std::string personality;
+   std::string sysroot;
+   std::string arch;
+   std::string system_libdir = "lib";
+@@ -51,6 +52,7 @@ Options ParseOptions(int argc, char* argv[]) {
+     kLibdir,
+     kDriverdir,
+     kHostPkgConfig,
++    kPersonality,
+   };
+   constexpr option long_options[] = {
+       {"debug", no_argument, nullptr, 'd'},
+@@ -60,6 +62,7 @@ Options ParseOptions(int argc, char* argv[]) {
+       {"libdir", no_argument, nullptr, kLibdir},
+       {"dridriverdir", no_argument, nullptr, kDriverdir},
+       {"host-pkg-config", required_argument, nullptr, kHostPkgConfig},
++      {"pkg-config-personality", required_argument, nullptr, kPersonality},
+       {},
+   };
+ 
+@@ -84,6 +87,9 @@ Options ParseOptions(int argc, char* argv[]) {
+       case 'v':
+         options.filters.emplace_back(optarg);
+         break;
++      case kPersonality:
++        options.personality = optarg;
++        break;
+       case 's':
+         options.sysroot = optarg;
+         break;
+@@ -144,6 +150,9 @@ int Query(const Options& options,
+           std::initializer_list<std::string_view> switches,
+           std::string* output) {
+   Command command{options.pkg_config};
++  if (!options.personality.empty()) {
++    command.push_back("--personality=" + options.personality);
++  }
+   for (auto flag : switches) {
+     command.emplace_back(flag);
+   }
+diff --git a/src/3rdparty/chromium/third_party/minigbm/BUILD.gn b/src/3rdparty/chromium/third_party/minigbm/BUILD.gn
+index 47b2f624ad4e30aa7c85a8594175873bfd72077f..8b92e6ee0f301060b2b6977b839ed87c05ac5cdd 100644
+--- a/src/3rdparty/chromium/third_party/minigbm/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/minigbm/BUILD.gn
+@@ -108,7 +108,8 @@ if (use_system_minigbm) {
+                                             "gbm",
+                                             "--atleast-version=21.1.0",
+                                           ],
+-                                      "value", [], pkg_config_run_directly)
++                                      "value", pkg_config_dependencies,
++                                      pkg_config_run_directly)
+     if (gbm_atleast_version) {
+       defines = [ "HAVE_GBM_BO_GET_FD_FOR_PLANE" ]
+     }
