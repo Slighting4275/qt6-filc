@@ -1,0 +1,183 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 6cdf2b974e7e801a5b36261b3c7c005fbe586a81..ebbbce1094ef19b6737ede35ae1ffe94083c1351 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -27,6 +27,7 @@
+ #include <vector>
+
+ #include "base/md5.h"
++#include "toolchain/qt_filc_drm_fourcc.h"
+ #include "toolchain/qt_filc_shell_words.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+
+@@ -853,12 +854,15 @@ int main(int argc, char* argv[]) {
+       GenerateAngleProgramVersion(argv[2], argv[3]);
+     } else if (command == "metadata-parser-version" && argc == 5) {
+       GenerateMetadataParserVersion(argv[2], argv[3], argv[4]);
++    } else if (command == "libdrm-fourcc" && argc == 4) {
++      std::istringstream header(ReadNormalizedText(argv[2]));
++      qt_filc::WriteGeneratedFile(argv[3], qt_filc::RenderDrmFourccTables(header));
+     } else {
+       throw std::invalid_argument(
+           "Expected buildflags, partition-buildflags, "
+           "perfetto-buildflags, perfetto-proto-descriptor, build-date, "
+           "timestamp, version, accessibility-manifest, merge-jumbo, "
+-          "angle-program-version, or metadata-parser-version");
++          "angle-program-version, metadata-parser-version, or libdrm-fourcc");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_drm_fourcc.h b/src/3rdparty/chromium/build/toolchain/qt_filc_drm_fourcc.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..26b2199a7ec85beeae580b11bd9e58dcc2845ce4
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_drm_fourcc.h
+@@ -0,0 +1,110 @@
++// Copyright 2021 Collabora, Ltd.
++//
++// Permission is hereby granted, free of charge, to any person obtaining
++// a copy of this software and associated documentation files (the
++// "Software"), to deal in the Software without restriction, including
++// without limitation the rights to use, copy, modify, merge, publish,
++// distribute, sublicense, and/or sell copies of the Software, and to
++// permit persons to whom the Software is furnished to do so, subject to
++// the following conditions:
++//
++// The above copyright notice and this permission notice (including the
++// next paragraph) shall be included in all copies or substantial
++// portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++// EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++// MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++// NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++// BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++// ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++// CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++// SOFTWARE.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DRM_FOURCC_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DRM_FOURCC_H_
++
++#include <algorithm>
++#include <array>
++#include <sstream>
++#include <string>
++#include <string_view>
++
++namespace qt_filc {
++
++inline std::string RenderDrmFourccTables(std::istream& header) {
++  constexpr std::string_view define_prefix = "#define ";
++  constexpr std::string_view intel_prefix = "I915_FORMAT_MOD_";
++  constexpr std::string_view modifier_prefix = "DRM_FORMAT_MOD_";
++  constexpr std::string_view vendor_prefix = "VENDOR_";
++  constexpr std::string_view identifier_chars =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
++  constexpr std::string_view whitespace = " \t\f\v";
++  constexpr std::array<std::string_view, 7> simple_vendors{
++      "ARM", "SAMSUNG", "QCOM", "VIVANTE", "NVIDIA", "BROADCOM", "ALLWINNER"};
++
++  std::ostringstream intel, modifiers, vendors;
++  for (std::string line; std::getline(header, line);) {
++    std::string_view definition(line);
++    if (!definition.starts_with(define_prefix)) {
++      continue;
++    }
++    definition.remove_prefix(define_prefix.size());
++    const auto name_end = definition.find_first_not_of(identifier_chars);
++    const auto name = definition.substr(0, name_end);
++    if (name.starts_with(intel_prefix) && name.size() > intel_prefix.size()) {
++      const auto token = name.substr(intel_prefix.size());
++      intel << "    { DRM_MODIFIER_INTEL(" << token << ", " << token << ") },\n";
++      continue;
++    }
++    if (!name.starts_with(modifier_prefix)) {
++      continue;
++    }
++    const auto suffix = name.substr(modifier_prefix.size());
++    if (suffix.starts_with(vendor_prefix) &&
++        suffix.size() > vendor_prefix.size()) {
++      vendors << "    { " << name << ", \"" << suffix.substr(vendor_prefix.size())
++              << "\" },\n";
++      continue;
++    }
++
++    // A function-like macro takes parameters and cannot be a table entry.
++    const bool has_space = name_end == definition.npos
++                               ? !header.eof()
++                               : whitespace.contains(definition[name_end]);
++    const auto separator = suffix.find('_');
++    if (!has_space || separator == suffix.npos ||
++        separator + 1 == suffix.size()) {
++      continue;
++    }
++    const auto vendor = suffix.substr(0, separator);
++    if (std::ranges::find(simple_vendors, vendor) == simple_vendors.end()) {
++      continue;
++    }
++    const auto token = suffix.substr(separator + 1);
++    if (vendor == "ARM" &&
++        (token == "TYPE_AFBC" || token == "TYPE_MISC" || token == "TYPE_AFRC")) {
++      continue;
++    }
++    modifiers << "    { DRM_MODIFIER(" << vendor << ", " << token << ", "
++              << token << ") },\n";
++  }
++
++  std::string contents =
++      "/* Automatically generated from drm_fourcc.h. Do not edit. */\n"
++      "static const struct drmFormatModifierInfo drm_format_modifier_table[] = {\n"
++      "    { DRM_MODIFIER_INVALID(NONE, INVALID) },\n"
++      "    { DRM_MODIFIER_LINEAR(NONE, LINEAR) },\n";
++  contents.append(intel.view())
++      .append(modifiers.view())
++      .append("};\n"
++              "static const struct drmFormatModifierVendorInfo "
++              "drm_format_modifier_vendor_table[] = {\n")
++      .append(vendors.view())
++      .append("};\n");
++  return contents;
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DRM_FOURCC_H_
+diff --git a/src/3rdparty/chromium/third_party/libdrm/BUILD.gn b/src/3rdparty/chromium/third_party/libdrm/BUILD.gn
+index 16ce474e5cdb91d8a6e55f2f1aa771a47c141239..1550224ea2ae91264d46d6d8368a13fdfe29d2ee 100644
+--- a/src/3rdparty/chromium/third_party/libdrm/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/libdrm/BUILD.gn
+@@ -1,6 +1,8 @@
+ # Copyright 2016 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
++import("//build/config/filc.gni")
++
+ assert(is_linux || is_chromeos)
+
+ generated_static_table_fourcc_file =
+@@ -8,11 +10,19 @@ generated_static_table_fourcc_file =
+ fourcc_file = "src/include/drm/drm_fourcc.h"
+
+ action("make_generated_static_table_fourcc") {
+-  script = "src/gen_table_fourcc.py"
+-  args = [
+-    rebase_path(fourcc_file, root_build_dir),
+-    rebase_path(generated_static_table_fourcc_file),
+-  ]
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "libdrm-fourcc" ] +
++           rebase_path([ fourcc_file, generated_static_table_fourcc_file ],
++                       root_build_dir)
++  } else {
++    script = "src/gen_table_fourcc.py"
++    args = [
++      rebase_path(fourcc_file, root_build_dir),
++      rebase_path(generated_static_table_fourcc_file),
++    ]
++  }
+   outputs = [ generated_static_table_fourcc_file ]
+   inputs = [ fourcc_file ]
+ }

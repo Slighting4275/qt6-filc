@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <fstream>
 #include <future>
 #include <initializer_list>
@@ -156,6 +157,53 @@ Args::iterator option(Args &args, std::string_view name)
     require(found != args.end() && std::next(found) != args.end(),
             "Ninja compiler command is missing " + std::string(name));
     return found;
+}
+
+void libdrmFourcc(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/third_party/libdrm/src/generated_static_table_fourcc.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "libdrm-fourcc",
+            "The libdrm format table must invoke the Fil-C generator directly");
+
+    const auto input = test.out / "drm input.h";
+    const auto output = test.out / "format tables" / "generated.h";
+    writeFile(input,
+              "#define DRM_FORMAT_MOD_VENDOR_NVIDIA 3\r\n"
+              "#define DRM_FORMAT_MOD_ARM_TYPE_MISC 1\r\n"
+              "#define DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(c, s, g, k, h) 0\r\n"
+              "#define DRM_FORMAT_MOD_NVIDIA_16BX2_BLOCK_ONE_GOB \\\r\n"
+              "        1\r\n"
+              "#define I915_FORMAT_MOD_Yf_TILED 2\r\n"
+              "#define DRM_FORMAT_MOD_VENDOR_INTEL 1");
+    const Args generate{command[0], command[1], input, output};
+    execute(generate, gn);
+    const auto generated = readFile(output);
+    const auto table = generated.find("static const struct");
+    require(table != generated.npos && generated.substr(table) ==
+            "static const struct drmFormatModifierInfo drm_format_modifier_table[] = {\n"
+            "    { DRM_MODIFIER_INVALID(NONE, INVALID) },\n"
+            "    { DRM_MODIFIER_LINEAR(NONE, LINEAR) },\n"
+            "    { DRM_MODIFIER_INTEL(Yf_TILED, Yf_TILED) },\n"
+            "    { DRM_MODIFIER(NVIDIA, 16BX2_BLOCK_ONE_GOB, 16BX2_BLOCK_ONE_GOB) },\n"
+            "};\n"
+            "static const struct drmFormatModifierVendorInfo drm_format_modifier_vendor_table[] = {\n"
+            "    { DRM_FORMAT_MOD_VENDOR_NVIDIA, \"NVIDIA\" },\n"
+            "    { DRM_FORMAT_MOD_VENDOR_INTEL, \"INTEL\" },\n"
+            "};\n", "Incorrect libdrm modifier or vendor table");
+
+    const auto timestamp = fs::last_write_time(output) - std::chrono::seconds(10);
+    fs::last_write_time(output, timestamp);
+    const auto savedTimestamp = fs::last_write_time(output);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == savedTimestamp,
+            "Unchanged libdrm output was rewritten");
+    fs::remove(input);
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == generated,
+            "Unreadable libdrm input did not preserve the existing output");
+    std::cout << "libdrm format and vendor tables passed\n";
 }
 
 void externalReferences(const TestRun &test, const fs::path &gn, const fs::path &source,
@@ -659,6 +707,7 @@ void rootTests(const TestRun &test, std::string_view regression)
 
 constexpr auto usage =
     "Usage: build/qt-filc-test external-reference [--unoptimized | --native] GN_DIR V8_SOURCE\n"
+    "       build/qt-filc-test libdrm-fourcc GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
     "       build/qt-filc-test stack-root CASE\n";
@@ -685,6 +734,8 @@ int main(int argc, char *argv[])
             require(argc == 4 || unoptimized || native, usage);
             externalReferences(TestRun{}, fs::absolute(arguments[argc - 2]),
                                fs::absolute(arguments[argc - 1]), unoptimized, native);
+        } else if (argc == 3 && command == "libdrm-fourcc") {
+            libdrmFourcc(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "profiler-marker") {
             profilerMarker(TestRun{}, arguments[2]);
         } else if (argc == 3 && command == "sarcasm") {
