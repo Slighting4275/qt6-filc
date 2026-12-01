@@ -1,0 +1,224 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index ecf9dbb830c5e9fbad092bd7c1f1b8dfb3759035..77f4a16db472630787a1851e7f2b2e6fc0728167 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -572,7 +572,7 @@ function(add_gn_command)
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+-            target_compile_features(${filc_generator_target} PRIVATE cxx_std_20)
++            target_compile_features(${filc_generator_target} PRIVATE cxx_std_23)
+             target_include_directories(${filc_generator_target} PRIVATE
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src")
+             target_include_directories(${filc_generator_target} SYSTEM PRIVATE
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 80997a173cd2235295f283385e57799144dfbaed..6cdf2b974e7e801a5b36261b3c7c005fbe586a81 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -28,6 +28,7 @@
+ 
+ #include "base/md5.h"
+ #include "toolchain/qt_filc_shell_words.h"
++#include "toolchain/qt_filc_write_generated_file.h"
+ 
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -742,6 +743,90 @@ void GenerateJumbo(int argc, char* argv[]) {
+   }
+ }
+ 
++std::string ReadNormalizedText(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  auto text = Read(input);
++  size_t output = text.find('\r');
++  if (output == text.npos) {
++    return text;
++  }
++  // Match universal newline handling before hashing or rendering text.
++  for (size_t i = output; i < text.size(); ++i) {
++    if (text[i] == '\r') {
++      text[output++] = '\n';
++      if (i + 1 < text.size() && text[i + 1] == '\n') {
++        ++i;
++      }
++    } else {
++      text[output++] = text[i];
++    }
++  }
++  text.resize(output);
++  return text;
++}
++
++void GenerateAngleProgramVersion(const fs::path& output,
++                                 const fs::path& response_file) {
++  const auto files =
++      qt_filc::SplitShellWords(ReadNormalizedText(response_file));
++  base::MD5Context context;
++  base::MD5Init(&context);
++  for (const auto& file : files) {
++    base::MD5Update(&context, file);
++    base::MD5Update(&context, ReadNormalizedText(file));
++  }
++  base::MD5Digest digest;
++  base::MD5Final(&digest, &context);
++  qt_filc::WriteGeneratedFile(
++      output, "#define ANGLE_PROGRAM_VERSION \"" +
++                  base::MD5DigestToBase16(digest) +
++                  "\"\n#define ANGLE_PROGRAM_VERSION_HASH_SIZE " +
++                  std::to_string(sizeof(digest.a)) + "\n");
++}
++
++std::string ReadMetadataVersion(const fs::path& file) {
++  constexpr std::string_view marker = "Schema Semantic version:";
++  constexpr std::string_view whitespace = " \t\v\f";
++  std::istringstream schema(ReadNormalizedText(file));
++  for (std::string line; std::getline(schema, line);) {
++    const auto match = line.find(marker);
++    if (match == line.npos) {
++      continue;
++    }
++    const auto version = std::string_view(line).substr(match + marker.size());
++    const auto start = version.find_first_not_of(whitespace);
++    if (start != version.npos) {
++      return std::string(version.substr(
++          start, version.find_last_not_of(whitespace) - start + 1));
++    }
++    break;
++  }
++  throw std::runtime_error("Missing schema semantic version in " +
++                           file.string());
++}
++
++void GenerateMetadataParserVersion(const fs::path& schema,
++                                   const fs::path& template_file,
++                                   const fs::path& output) {
++  constexpr std::string_view marker = "{LATEST_METADATA_PARSER_VERSION}";
++  const auto version = ReadMetadataVersion(schema);
++  auto contents = ReadNormalizedText(template_file);
++  auto match = contents.find(marker);
++  if (match == contents.npos) {
++    throw std::runtime_error("Missing metadata version placeholder in " +
++                             template_file.string());
++  }
++  do {
++    contents.replace(match, marker.size(), version);
++    match = contents.find(marker, match + version.size());
++  } while (match != contents.npos);
++  qt_filc::WriteGeneratedFile(output, contents);
++}
++
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
+@@ -764,11 +849,16 @@ int main(int argc, char* argv[]) {
+       GenerateAccessibilityManifest(ParseVersionArguments(argc - 2, argv + 2));
+     } else if (command == "merge-jumbo") {
+       GenerateJumbo(argc - 2, argv + 2);
++    } else if (command == "angle-program-version" && argc == 4) {
++      GenerateAngleProgramVersion(argv[2], argv[3]);
++    } else if (command == "metadata-parser-version" && argc == 5) {
++      GenerateMetadataParserVersion(argv[2], argv[3], argv[4]);
+     } else {
+       throw std::invalid_argument(
+           "Expected buildflags, partition-buildflags, "
+           "perfetto-buildflags, perfetto-proto-descriptor, build-date, "
+-          "timestamp, version, accessibility-manifest, or merge-jumbo");
++          "timestamp, version, accessibility-manifest, merge-jumbo, "
++          "angle-program-version, or metadata-parser-version");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/third_party/angle/BUILD.gn b/src/3rdparty/chromium/third_party/angle/BUILD.gn
+index db51082a218c669a55832d63c511cf17d0910530..c8cf1ae02ec39c87ba233a6889d4fb2c8beccddf 100644
+--- a/src/3rdparty/chromium/third_party/angle/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/angle/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ # import the ozone_platform_x11 variable
++import("//build/config/filc.gni")
+ import("gni/angle.gni")
+ if (angle_enable_vulkan) {
+   import("//build_overrides//vulkan_headers.gni")
+@@ -867,7 +868,14 @@ action("angle_program_version_id") {
+       rebase_path(angle_code_affecting_program_serialize, root_build_dir)
+ 
+   _program_version_header = "$root_gen_dir/angle/ANGLEShaderProgramVersion.h"
+-  script = "src/program_serialize_data_version.py"
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "angle-program-version" ]
++  } else {
++    script = "src/program_serialize_data_version.py"
++    args = []
++  }
+   outputs = [ _program_version_header ]
+ 
+   visibility = [ ":angle_version" ]
+@@ -875,7 +883,7 @@ action("angle_program_version_id") {
+   inputs = angle_code_affecting_program_serialize
+   deps = angle_dependencies_affecting_program_serialize
+ 
+-  args = [
++  args += [
+     rebase_path(_program_version_header, root_build_dir),
+     "{{response_file_name}}",
+   ]
+diff --git a/src/3rdparty/chromium/third_party/mediapipe/BUILD.gn b/src/3rdparty/chromium/third_party/mediapipe/BUILD.gn
+index bbb9b58e17107ecd6646cd8697c3d338a6eb8a39..197de91a45ca8d6e4a9a93446aeb24822e41ff3b 100644
+--- a/src/3rdparty/chromium/third_party/mediapipe/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/mediapipe/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/buildflag_header.gni")
++import("//build/config/filc.gni")
+ import("//third_party/flatbuffers/flatbuffer.gni")
+ import("//third_party/mediapipe/features.gni")
+ import("//third_party/protobuf/proto_library.gni")
+@@ -17,8 +18,6 @@ buildflag_header("buildflags") {
+ }
+ 
+ action("stamp_metadata_parser_version") {
+-  script = "stamp_metadata_parser_version.py"
+-
+   _template_file = "src/mediapipe/tasks/cc/metadata/metadata_parser.h.template"
+   _schema_file = "src/mediapipe/tasks/metadata/metadata_schema.fbs"
+   _output_file =
+@@ -26,14 +25,23 @@ action("stamp_metadata_parser_version") {
+ 
+   outputs = [ _output_file ]
+ 
+-  args = [
+-    "--schema",
+-    rebase_path(_schema_file, root_build_dir),
+-    "--template",
+-    rebase_path(_template_file, root_build_dir),
+-    "--output",
+-    rebase_path(_output_file, root_build_dir),
+-  ]
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "metadata-parser-version" ] +
++           rebase_path([ _schema_file, _template_file, _output_file ],
++                       root_build_dir)
++  } else {
++    script = "stamp_metadata_parser_version.py"
++    args = [
++      "--schema",
++      rebase_path(_schema_file, root_build_dir),
++      "--template",
++      rebase_path(_template_file, root_build_dir),
++      "--output",
++      rebase_path(_output_file, root_build_dir),
++    ]
++  }
+ 
+   sources = [
+     _schema_file,
