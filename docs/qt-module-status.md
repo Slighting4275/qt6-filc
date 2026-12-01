@@ -112,7 +112,11 @@ The WebEngine GN build also ran a Fil-C `moc` on a header and a C++ source. Both
 
 The same QtBase configuration built the `rcc_native` and `uic_native` targets with Fil-C. The resource and widget fixtures produced byte-identical outputs with Fil-C and native Qt 6.12.1 when invoked using matching output filenames.
 
-The WebEngine configuration still uses other native Qt host tools and upstream Python for GN bootstrap, GN-time source discovery, and other Chromium generation steps. The optional Mesa build still uses its upstream generators. The verification logs are in `build/port-tests/webengine-filc-buildflags`.
+GN calls a Fil-C executable directly to discover the WebEngine Core headers and C++ sources that need `moc` and to read Chromium's version. The regenerated graph contained the same 13 `moc` outputs and Chromium version. With GN's script interpreter set to `/usr/bin/false`, adding `Q_OBJECT` to an input header triggered Ninja regeneration and added the header to the `moc` list. Those logs are in `build/port-tests/webengine-filc-source-tools`. [Source discovery and version patch](../patches/qtwebengine/0042-run-gn-source-discovery-with-filc.patch)
+
+The Fil-C header generator also calculates Chromium's build timestamp during GN generation. It matched the upstream script for both build modes across the 05:00 UTC cutoff, month and year boundaries, and leap day. The regenerated WebEngine graph kept the same `build-date` action and tracks changes to `LASTCHANGE.committime`. [Build timestamp patch](../patches/qtwebengine/0043-compute-chromium-build-timestamp-with-filc.patch)
+
+The WebEngine configuration still uses other native Qt host tools and upstream Python for GN bootstrap and other Chromium generation steps. The optional Mesa build still uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
 

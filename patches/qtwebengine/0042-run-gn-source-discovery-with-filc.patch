@@ -1,0 +1,312 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index ca9567b..0ca2f5e 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -579,6 +579,20 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_header_generators=\"${filc_generator_dir}/${filc_generator_target}\"")
++        if(arg_MODULE STREQUAL "core")
++            set(filc_source_tools_target qt_filc_source_tools)
++            if(NOT TARGET ${filc_source_tools_target})
++                add_executable(${filc_source_tools_target} EXCLUDE_FROM_ALL
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/tools/qt_filc_source_tools.cpp")
++                target_compile_features(${filc_source_tools_target} PRIVATE cxx_std_20)
++                set_target_properties(${filc_source_tools_target} PROPERTIES
++                    AUTOMOC OFF
++                    RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++                )
++            endif()
++            list(APPEND arg_GN_ARGS
++                "qt_filc_source_tools=\"${filc_generator_dir}/${filc_source_tools_target}\"")
++        endif()
+     endif()
+ 
+     list(JOIN arg_GN_ARGS "\n" arg_GN_ARGS)
+@@ -608,6 +622,7 @@ function(add_gn_command)
+         DEPENDS
+             ${gnArgArgFile}
+             ${filc_generator_target}
++            ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+             "${WEBENGINE_ROOT_SOURCE_DIR}/src/${arg_MODULE}/configure/BUILD.root.gn.in"
+             "${WEBENGINE_ROOT_SOURCE_DIR}/cmake/QtGnGen.cmake"
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 9cf9a51..15332b7 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -4,4 +4,5 @@
+ declare_args() {
+   use_filc = false
+   qt_filc_header_generators = ""
++  qt_filc_source_tools = ""
+ }
+diff --git a/src/3rdparty/gn/src/gn/function_exec_script.cc b/src/3rdparty/gn/src/gn/function_exec_script.cc
+index 6f8bdf5..3a0fd98 100644
+--- a/src/3rdparty/gn/src/gn/function_exec_script.cc
++++ b/src/3rdparty/gn/src/gn/function_exec_script.cc
+@@ -68,7 +68,8 @@ const char kExecScript_Help[] =
+   exec_script(filename,
+               arguments = [],
+               input_conversion = "",
+-              file_dependencies = [])
++              file_dependencies = [],
++              run_script_directly = false)
+ 
+   Runs the given script, returning the stdout of the script. The build
+   generation will fail if the script does not exist or returns a nonzero exit
+@@ -99,7 +100,7 @@ Arguments:
+       If unspecified, defaults to the empty string which causes the script
+       result to be discarded. exec script will return None.
+ 
+-  dependencies:
++  file_dependencies:
+       (Optional) A list of files that this script reads or otherwise depends
+       on. These dependencies will be added to the build result such that if any
+       of them change, the build will be regenerated and the script will be
+@@ -108,6 +109,10 @@ Arguments:
+       The script itself will be an implicit dependency so you do not need to
+       list it.
+ 
++  run_script_directly:
++      If true, run the file as an executable using the given arguments.
++      The configured script interpreter is used by default.
++
+ Example
+ 
+   all_lines = exec_script(
+@@ -123,9 +128,9 @@ Value RunExecScript(Scope* scope,
+                     const FunctionCallNode* function,
+                     const std::vector<Value>& args,
+                     Err* err) {
+-  if (args.size() < 1 || args.size() > 4) {
++  if (args.size() < 1 || args.size() > 5) {
+     *err = Err(function->function(), "Wrong number of arguments to exec_script",
+-               "I expected between one and four arguments.");
++               "I expected between one and five arguments.");
+     return Value();
+   }
+ 
+@@ -136,6 +141,10 @@ Value RunExecScript(Scope* scope,
+   if (!CheckExecScriptPermissions(build_settings, function, err))
+     return Value();
+ 
++  if (args.size() == 5 && !args[4].VerifyTypeIs(Value::BOOLEAN, err))
++    return Value();
++  const bool run_script_directly = args.size() == 5 && args[4].boolean_value();
++
+   // Find the script to run.
+   std::string script_source_path = cur_dir.ResolveRelativeAs(
+       true, args[0], err,
+@@ -157,7 +166,7 @@ Value RunExecScript(Scope* scope,
+   // Add all dependencies of this script, including the script itself, to the
+   // build deps.
+   g_scheduler->AddGenDependency(script_path);
+-  if (args.size() == 4) {
++  if (args.size() >= 4) {
+     const Value& deps_value = args[3];
+     if (!deps_value.VerifyTypeIs(Value::LIST, err))
+       return Value();
+@@ -182,11 +191,11 @@ Value RunExecScript(Scope* scope,
+   // that the arguments will be passed through exactly as specified.
+   cmdline.SetParseSwitches(false);
+ 
+-  // If an interpreter path is set, initialize it as the first entry and
++  // When using an interpreter, initialize it as the first entry and
+   // pass script_path as the first argument. Otherwise, set the
+   // program to script_path directly.
+   const base::FilePath& interpreter_path = build_settings->python_path();
+-  if (!interpreter_path.empty()) {
++  if (!run_script_directly && !interpreter_path.empty()) {
+     cmdline.SetProgram(interpreter_path);
+     cmdline.AppendArgPath(script_path);
+   } else {
+@@ -237,9 +246,9 @@ Value RunExecScript(Scope* scope,
+   {
+     if (!internal::ExecProcess(cmdline, startup_dir, &output, &stderr_output,
+                                &exit_code)) {
+-      *err = Err(function->function(), "Could not execute interpreter.",
++      *err = Err(function->function(), "Could not execute program.",
+                  "I was trying to execute \"" +
+-                     FilePathToUTF8(interpreter_path) + "\".");
++                     FilePathToUTF8(cmdline.GetProgram()) + "\".");
+       return Value();
+     }
+   }
+diff --git a/src/core/configure/BUILD.root.gn.in b/src/core/configure/BUILD.root.gn.in
+index d32a4da..2330cc9 100644
+--- a/src/core/configure/BUILD.root.gn.in
++++ b/src/core/configure/BUILD.root.gn.in
+@@ -14,22 +14,39 @@ import("//extensions/buildflags/buildflags.gni")
+ import("//ui/ozone/ozone.gni")
+ import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
+ 
+-# Workaround for cmake configure_file command. Words wrapped with @ characters are
+-# handled as variables in this file.
+-chromium_version_template = string_replace("atMAJORat.atMINORat.atBUILDat.atPATCHat", "at", "@")
+-chromium_version = exec_script("//build/util/version.py",
+-  [ "-f", rebase_path("//chrome/VERSION"), "-t", chromium_version_template], "list lines")
+-
+-moc_source_h_files = exec_script("@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_find_mocables.py",
+-  [
++_moc_headers = [
+   @GN_HEADERS@
+-  ], "list lines", ["@WEBENGINE_ROOT_SOURCE_DIR@/src/core/CMakeLists.txt"]
+-)
+-moc_source_cpp_files = exec_script("@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_find_mocables.py",
+-  [
++]
++_moc_sources = [
+   @GN_SOURCES@
+-  ], "list lines", ["@WEBENGINE_ROOT_SOURCE_DIR@/src/core/CMakeLists.txt"]
+-)
++]
++_moc_config = [ "@WEBENGINE_ROOT_SOURCE_DIR@/src/core/CMakeLists.txt" ]
++if (qt_filc_source_tools != "") {
++  chromium_version = exec_script(qt_filc_source_tools,
++      [ "version", rebase_path("//chrome/VERSION", root_build_dir) ],
++      "list lines", [ "//chrome/VERSION" ], true)
++
++  _moc_inputs = _moc_config
++  foreach(file, _moc_headers + _moc_sources) {
++    if (path_exists(file)) {
++      _moc_inputs += [ file ]
++    }
++  }
++  moc_source_h_files = exec_script(qt_filc_source_tools,
++      [ "mocables" ] + _moc_headers, "list lines", _moc_inputs, true)
++  moc_source_cpp_files = exec_script(qt_filc_source_tools,
++      [ "mocables" ] + _moc_sources, "list lines", _moc_inputs, true)
++} else {
++  # Words wrapped with @ characters are handled by configure_file.
++  chromium_version_template = string_replace("atMAJORat.atMINORat.atBUILDat.atPATCHat", "at", "@")
++  chromium_version = exec_script("//build/util/version.py",
++      [ "-f", rebase_path("//chrome/VERSION"), "-t", chromium_version_template ],
++      "list lines")
++  moc_source_h_files = exec_script("@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_find_mocables.py",
++      _moc_headers, "list lines", _moc_config)
++  moc_source_cpp_files = exec_script("@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_find_mocables.py",
++      _moc_sources, "list lines", _moc_config)
++}
+ if (moc_source_h_files != []) {
+   action_foreach("generate_h_mocs") {
+     if (qt_filc_header_generators != "") {
+diff --git a/tools/qt_filc_source_tools.cpp b/tools/qt_filc_source_tools.cpp
+new file mode 100644
+index 0000000..e85108e
+--- /dev/null
++++ b/tools/qt_filc_source_tools.cpp
+@@ -0,0 +1,113 @@
++// Copyright (C) 2016 The Qt Company Ltd.
++// SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only WITH Qt-GPL-exception-1.0
++
++#include <array>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <regex>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++#ifndef __FILC__
++#error Build these tools with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++std::ifstream openInput(const fs::path &path)
++{
++    std::ifstream input(path);
++    if (!input)
++        throw std::runtime_error("Cannot open " + path.string());
++    input.exceptions(std::ios::badbit);
++    return input;
++}
++
++void findMocables(int argc, char *argv[])
++{
++    static const std::regex includedMoc(R"pattern(#include "(moc_\w+.cpp)")pattern");
++    std::set<std::string> mocables;
++    for (int i = 0; i < argc; ++i) {
++        const fs::path path(argv[i]);
++        if (!fs::is_regular_file(path))
++            continue;
++        auto input = openInput(path);
++        bool inBlockComment = false;
++        std::string line;
++        while (std::getline(input, line)) {
++            std::string_view code(line);
++            if (code.find("/*") != std::string_view::npos)
++                inBlockComment = true;
++            if (inBlockComment) {
++                const auto end = code.find("*/");
++                if (end == std::string_view::npos)
++                    continue;
++                inBlockComment = false;
++                code.remove_prefix(end + 2);
++            }
++            code = code.substr(0, code.find("//"));
++            if (code.find("Q_OBJECT") != std::string_view::npos)
++                mocables.insert(path.string());
++            if (std::match_results<std::string_view::const_iterator> match;
++                std::regex_search(code.begin(), code.end(), match, includedMoc)) {
++                throw std::runtime_error("Included moc " + match[1].str()
++                                         + " is not supported in " + path.string());
++            }
++        }
++    }
++
++    for (const auto &path : mocables)
++        std::cout << path << '\n';
++}
++
++void readVersion(const fs::path &path)
++{
++    constexpr std::array<std::string_view, 4> keys{"MAJOR", "MINOR", "BUILD", "PATCH"};
++    std::array<std::string, keys.size()> values;
++    auto input = openInput(path);
++    std::string line;
++    while (std::getline(input, line)) {
++        if (line.ends_with('\r'))
++            line.pop_back();
++        const auto equals = line.find('=');
++        if (equals == std::string::npos)
++            throw std::runtime_error("Expected KEY=VALUE in " + path.string());
++
++        const std::string_view key(line.data(), equals);
++        for (size_t i = 0; i < keys.size(); ++i) {
++            if (key == keys[i]) {
++                values[i] = line.substr(equals + 1);
++                break;
++            }
++        }
++    }
++    for (size_t i = 0; i < keys.size(); ++i) {
++        if (values[i].empty())
++            throw std::runtime_error("Missing " + std::string(keys[i]) + " in " + path.string());
++    }
++    std::cout << values[0] << '.' << values[1] << '.' << values[2] << '.' << values[3] << '\n';
++}
++
++} // namespace
++
++int main(int argc, char *argv[])
++{
++    try {
++        const std::string_view command = argc >= 2 ? argv[1] : "";
++        if (command == "mocables")
++            findMocables(argc - 2, argv + 2);
++        else if (command == "version" && argc == 3)
++            readVersion(argv[2]);
++        else
++            throw std::invalid_argument("Expected mocables [FILE ...] or version VERSION_FILE");
++        return std::cout ? 0 : 1;
++    } catch (const std::exception &error) {
++        std::cerr << "Qt Fil-C source tools: " << error.what() << '\n';
++        return 1;
++    }
++}

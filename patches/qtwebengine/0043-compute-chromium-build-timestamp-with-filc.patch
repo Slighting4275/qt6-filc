@@ -1,0 +1,129 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 11d14103814034a4f3b68fb5da53380ab68e49f8..b1eb3b0148116056084b23cc48c363685b7bbcf8 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -5,6 +5,7 @@
+ #include <algorithm>
+ #include <charconv>
+ #include <cctype>
++#include <chrono>
+ #include <ctime>
+ #include <filesystem>
+ #include <fstream>
+@@ -227,7 +228,7 @@ void GeneratePerfettoBuildflags(std::string_view file,
+   WriteIfChanged(file, output.str());
+ }
+ 
+-void GenerateBuildDate(const fs::path& file, std::string_view text) {
++std::time_t ParseUnixTimestamp(std::string_view text) {
+   if (text.starts_with('+')) {
+     text.remove_prefix(1);
+   }
+@@ -237,6 +238,56 @@ void GenerateBuildDate(const fs::path& file, std::string_view text) {
+   if (result.ec != std::errc() || result.ptr != text.data() + text.size()) {
+     throw std::invalid_argument("Expected a Unix timestamp");
+   }
++  return timestamp;
++}
++
++void PrintBuildTimestamp(std::string_view build_type, const fs::path& file) {
++  std::ifstream input(file);
++  if (!input) {
++    throw std::runtime_error("Cannot open commit time file " + file.string());
++  }
++  const auto contents = Read(input);
++  constexpr std::string_view whitespace = " \t\r\n\v\f";
++  const auto first = contents.find_first_not_of(whitespace);
++  if (first == std::string::npos) {
++    throw std::invalid_argument("Missing commit timestamp in " + file.string());
++  }
++  const auto last = contents.find_last_not_of(whitespace);
++
++  using namespace std::chrono;
++  const auto timestamp = ParseUnixTimestamp(
++      std::string_view(contents).substr(first, last - first + 1));
++  const sys_seconds revision{seconds{timestamp}};
++  const sys_days minimum_date{year{1} / January / 1};
++  const sys_days maximum_date{year{10000} / January / 1};
++  if (revision < minimum_date || revision >= maximum_date) {
++    throw std::invalid_argument("Commit timestamp is outside the supported range");
++  }
++  if (build_type == "official") {
++    std::cout << timestamp << '\n';
++    return;
++  }
++  if (build_type != "default") {
++    throw std::invalid_argument("Expected an official or default build");
++  }
++
++  // Refresh the build date on the first Sunday of each month at 05:00 UTC.
++  const year_month_day date{floor<days>(revision - hours{5})};
++  const auto month = date.year() / date.month();
++  const auto first_sunday = Sunday[1];
++  auto build_date = sys_days{month / first_sunday} + hours{5};
++  if (build_date > revision) {
++    build_date = sys_days{(month - months{1}) / first_sunday} + hours{5};
++  }
++  if (build_date < minimum_date) {
++    throw std::invalid_argument("Build timestamp is outside the supported range");
++  }
++  std::cout << duration_cast<seconds>(build_date.time_since_epoch()).count()
++            << '\n';
++}
++
++void GenerateBuildDate(const fs::path& file, std::string_view text) {
++  const std::time_t timestamp = ParseUnixTimestamp(text);
+   std::tm date;
+   char formatted[64];
+   if (!gmtime_r(&timestamp, &date) ||
+@@ -265,9 +316,11 @@ int main(int argc, char* argv[]) {
+       GeneratePerfettoBuildflags(argv[2], argv[3]);
+     } else if (command == "build-date" && argc == 4) {
+       GenerateBuildDate(argv[2], argv[3]);
++    } else if (command == "timestamp" && argc == 4) {
++      PrintBuildTimestamp(argv[2], argv[3]);
+     } else {
+       throw std::invalid_argument("Expected buildflags, partition-buildflags, "
+-                                  "perfetto-buildflags, or build-date");
++                                  "perfetto-buildflags, build-date, or timestamp");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/build/timestamp.gni b/src/3rdparty/chromium/build/timestamp.gni
+index 5bb7ccc743e965ce71badf07dcbf5b4a312e2850..e5cf53bfa88d24d991ab86df4c9f47a632c16484 100644
+--- a/src/3rdparty/chromium/build/timestamp.gni
++++ b/src/3rdparty/chromium/build/timestamp.gni
+@@ -4,6 +4,7 @@
+ #
+ # Defines the build_timestamp variable.
+ 
++import("//build/config/filc.gni")
+ import("//build/util/lastchange.gni")
+ 
+ if (is_android) {
+@@ -40,7 +41,21 @@ if (is_official_build) {
+ # changes to keep this up to date.  (Bots run gn on each build, and for devs
+ # the timestamp being 100% accurate doesn't matter.)
+ # See compute_build_timestamp.py for tradeoffs for picking the timestamp.
+-build_timestamp = exec_script(compute_build_timestamp,
+-                              [ official_name ],
+-                              "trim string",
+-                              [ lastchange_file ])
++if (qt_filc_header_generators != "" &&
++    compute_build_timestamp == "compute_build_timestamp.py") {
++  _commit_time = "//build/util/LASTCHANGE.committime"
++  build_timestamp = exec_script(qt_filc_header_generators,
++                                [
++                                  "timestamp",
++                                  official_name,
++                                  rebase_path(_commit_time, root_build_dir),
++                                ],
++                                "trim string",
++                                [ lastchange_file, _commit_time ],
++                                true)
++} else {
++  build_timestamp = exec_script(compute_build_timestamp,
++                                [ official_name ],
++                                "trim string",
++                                [ lastchange_file ])
++}
