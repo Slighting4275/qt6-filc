@@ -1,0 +1,230 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 2cffe74485643db192454f901510557cb1f0e3b6..717bf635b3efb09d0c461eae7d42b4ac7be82884 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -570,8 +570,11 @@ function(add_gn_command)
+         set(filc_gn_arguments "-DGn_EXECUTABLE=${Gn_EXECUTABLE}")
+         if(NOT TARGET ${filc_generator_target})
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+-                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc")
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+             target_compile_features(${filc_generator_target} PRIVATE cxx_std_20)
++            target_include_directories(${filc_generator_target} PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src")
+             target_include_directories(${filc_generator_target} SYSTEM PRIVATE
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             set_target_properties(${filc_generator_target} PROPERTIES
+diff --git a/src/3rdparty/chromium/build/config/jumbo.gni b/src/3rdparty/chromium/build/config/jumbo.gni
+index c8f69a9e54f663b7ae0a6b27cccdf82c282d568c..9f0e5837356136a62c8c14eca6ec66f01488dd12 100644
+--- a/src/3rdparty/chromium/build/config/jumbo.gni
++++ b/src/3rdparty/chromium/build/config/jumbo.gni
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ declare_args() {
+   # If true, use a jumbo build (files compiled together) to speed up
+   # compilation.
+@@ -164,13 +166,20 @@ template("internal_jumbo_target") {
+ 
+     # Create an action that calls a script that merges all the source files.
+     action(merge_action_name) {
+-      script = "//build/config/merge_for_jumbo.py"
++      if (qt_filc_header_generators != "") {
++        script = qt_filc_header_generators
++        run_script_directly = true
++        args = [ "merge-jumbo" ]
++      } else {
++        script = "//build/config/merge_for_jumbo.py"
++        args = []
++      }
+       response_file_contents = [ "--inputs" ]
+       response_file_contents += rebase_path(sources_in_jumbo_files, root_build_dir)
+       response_file_contents += [ "--outputs" ]
+       outputs = jumbo_files
+       response_file_contents += rebase_path(outputs, root_build_dir)
+-      args = [ "--param-list={{response_file_name}}" ]
++      args += [ "--param-list={{response_file_name}}" ]
+ 
+ 
+       # For the "gn analyze" step to work, gn needs to know about the
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 82c840a4ac51d49b6093a4e6e3715e77c2d6a915..9adeab9da5284e402100b1affbe2d8665b3e4b43 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -6,6 +6,7 @@
+ #include <rapidjson/reader.h>
+ 
+ #include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <charconv>
+ #include <chrono>
+@@ -25,6 +26,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/md5.h"
++
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+ #endif
+@@ -566,6 +569,140 @@ void GenerateAccessibilityManifest(const VersionArguments& options) {
+   WriteIfChanged(options.output, text);
+ }
+ 
++enum JumboLanguage { kCxx, kC, kObjectiveCxx, kJumboLanguageCount };
++
++struct JumboFiles {
++  std::vector<std::string_view> inputs;
++  std::vector<std::string_view> outputs;
++};
++
++JumboLanguage GetJumboLanguage(std::string_view file) {
++  if (file.ends_with(".cc") || file.ends_with(".cpp")) {
++    return kCxx;
++  }
++  if (file.ends_with(".c")) {
++    return kC;
++  }
++  if (file.ends_with(".mm")) {
++    return kObjectiveCxx;
++  }
++  throw std::invalid_argument("Unsupported jumbo file " + std::string(file));
++}
++
++std::vector<size_t> JumboChunkStops(const JumboFiles& files) {
++  const size_t input_count = files.inputs.size();
++  const size_t output_count = files.outputs.size();
++  std::vector<size_t> stops;
++  for (size_t i = 1; i <= output_count; ++i) {
++    stops.push_back((i * input_count + output_count - 1) / output_count);
++  }
++  if (input_count <= output_count) {
++    return stops;
++  }
++
++  // Use the same stable path ranks as the upstream merger so inserting or
++  // removing a source usually affects only its own chunk.
++  std::vector<std::string> ranks;
++  ranks.reserve(input_count);
++  for (const auto path : files.inputs) {
++    ranks.push_back(base::MD5String(path));
++  }
++
++  std::vector<size_t> centers;
++  size_t start = 0;
++  for (size_t stop : stops) {
++    const auto center =
++        std::min_element(ranks.begin() + start, ranks.begin() + stop);
++    centers.push_back(static_cast<size_t>(center - ranks.begin()));
++    start = stop;
++  }
++  for (size_t i = 1; i < centers.size(); ++i) {
++    const auto boundary = std::max_element(ranks.begin() + centers[i - 1],
++                                           ranks.begin() + centers[i]);
++    stops[i - 1] = static_cast<size_t>(boundary - ranks.begin());
++  }
++  return stops;
++}
++
++void WriteJumboGroup(const JumboFiles& files) {
++  const auto stops = JumboChunkStops(files);
++  size_t input = 0;
++  for (size_t i = 0; i < files.outputs.size(); ++i) {
++    // Keep the upstream banner so the generator switch leaves existing
++    // translation units byte-identical.
++    std::ostringstream contents;
++    contents << "/* This is a Jumbo file. Don't edit. */\n\n"
++                "/* Generated with merge_for_jumbo.py. */\n\n";
++    while (input < stops[i]) {
++      contents << "#include \"" << files.inputs[input++] << "\"\n";
++    }
++    WriteIfChanged(files.outputs[i], contents.str());
++  }
++}
++
++void GenerateJumbo(int argc, char* argv[]) {
++  constexpr std::string_view param_prefix = "--param-list=";
++  fs::path params;
++  bool verbose = false;
++  for (int i = 0; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (arg.starts_with(param_prefix)) {
++      params = arg.substr(param_prefix.size());
++    } else if (arg == "--param-list" && i + 1 < argc) {
++      params = argv[++i];
++    } else if (arg == "--verbose") {
++      verbose = true;
++    } else {
++      throw std::invalid_argument("Unexpected jumbo option " +
++                                  std::string(arg));
++    }
++  }
++  if (params.empty()) {
++    throw std::invalid_argument("Expected --param-list for jumbo merge");
++  }
++  std::ifstream input(params, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open jumbo parameters " + params.string());
++  }
++  input.exceptions(std::ios::badbit);
++  const auto entries = SplitDefinitions(Read(input));
++
++  std::array<JumboFiles, kJumboLanguageCount> groups;
++  bool reading_outputs = false;
++  for (const auto& entry : entries) {
++    if (entry == "--inputs") {
++      reading_outputs = false;
++    } else if (entry == "--outputs") {
++      reading_outputs = true;
++    } else {
++      auto& group = groups[GetJumboLanguage(entry)];
++      if (reading_outputs) {
++        group.outputs.push_back(entry);
++      } else {
++        if (entry.find_first_of("\"\r\n") != std::string::npos) {
++          throw std::invalid_argument(
++              "Invalid source path in jumbo parameters");
++        }
++        group.inputs.push_back(entry);
++      }
++    }
++  }
++  for (const auto& group : groups) {
++    if (!group.inputs.empty() && group.outputs.empty()) {
++      throw std::invalid_argument("Missing jumbo output for " +
++                                  std::string(group.inputs.front()));
++    }
++  }
++  for (const auto& group : groups) {
++    if (!group.outputs.empty()) {
++      WriteJumboGroup(group);
++    }
++  }
++  if (verbose) {
++    std::cout << "Generated jumbo sources from " << params << '\n';
++  }
++}
++
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
+@@ -584,11 +721,13 @@ int main(int argc, char* argv[]) {
+       GenerateVersion(ParseVersionArguments(argc - 2, argv + 2));
+     } else if (command == "accessibility-manifest") {
+       GenerateAccessibilityManifest(ParseVersionArguments(argc - 2, argv + 2));
++    } else if (command == "merge-jumbo") {
++      GenerateJumbo(argc - 2, argv + 2);
+     } else {
+       throw std::invalid_argument(
+           "Expected buildflags, partition-buildflags, "
+           "perfetto-buildflags, build-date, timestamp, version, or "
+-          "accessibility-manifest");
++          "accessibility-manifest, or merge-jumbo");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
