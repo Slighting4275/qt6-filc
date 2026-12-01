@@ -1,0 +1,133 @@
+diff --git a/projects/sarcasm/sarcasm/x86_64_parse.luau b/projects/sarcasm/sarcasm/x86_64_parse.luau
+--- a/projects/sarcasm/sarcasm/x86_64_parse.luau
++++ b/projects/sarcasm/sarcasm/x86_64_parse.luau
+@@ -1481,10 +1481,17 @@
+ 		return ((subop == 0) and "incb " or "decb ") .. rmT, np - pos
+ 	elseif c == 0xFF then
+ 		local subop = regNumAt(b, p + 1, pf.rexR)
++		if subop == 2 then
++			-- Near register-indirect call. The normal call checker still
++			-- requires a signature annotation and a function pointer.
++			if b[p + 1] < 0xC0 or osz or f2 or f3 or pf.hint
++				or (rex ~= 0 and b[p - 1] ~= rex) then return nil end
++			local reg, np = RM(8)
++			return "call *" .. reg, np - pos
++		end
+ 		local rmT, np = RM(w)
+ 		if not rmT then return nil end
+-		-- /2 call, /3, /4 jmp, /5 far forms and /7 are not modeled (call/jmp
+-		-- targets cannot be expressed; leave them data)
++		-- Far calls and jumps, indirect jumps, and /7 stay undecoded.
+ 		if subop == 0 then return "inc" .. suf .. " " .. rmT, np - pos end
+ 		if subop == 1 then return "dec" .. suf .. " " .. rmT, np - pos end
+ 		if subop == 6 then return (osz and "pushw " or "pushq ") .. rmT, np - pos end
+@@ -2517,7 +2524,7 @@
+ -- Returns nil when any instruction text does not re-parse or a branch target is
+ -- not an instruction boundary inside the run (the whole run then stays data —
+ -- a decoded text must be exactly as parseable as a spelled one).
+-local function buildRunStatements(insns, bytes, lines, file)
++local function buildRunStatements(insns, bytes, lines, file, annotations)
+ 	-- Every relative target must be an instruction boundary inside the run.
+ 	local starts = {}
+ 	for _, in_ in insns do starts[in_.start] = true end
+@@ -2549,8 +2556,17 @@
+ 		if not ok then return nil end
+ 		insn.line = in_.line
+ 		insn.file = file
++		local annotationOffset = in_.start
++		if in_.lockStart and annotations[in_.lockStart] then
++			if annotations[annotationOffset] then return nil end
++			annotationOffset = in_.lockStart
++		end
++		insn.annotation = annotations[annotationOffset]
++		annotations[annotationOffset] = nil
+ 		table.insert(out, insn)
+ 	end
++	-- An annotation inside an instruction must never apply to a different one.
++	if next(annotations) then return nil end
+ 	return out
+ end
+ 
+@@ -2563,7 +2579,7 @@
+ -- stamped on the run's source statements (carried onto the decoded ones). A
+ -- second return value is
+ -- the buffer position of an unjoined trailing lock byte (nil otherwise).
+-local function decodeRunStatements(bytes, lines, file)
++local function decodeRunStatements(bytes, lines, file, annotations)
+ 	local insns = {}
+ 	local pos = 1
+ 	local lockPos = nil   -- buffer position of a pending (unjoined) lock byte
+@@ -2595,18 +2611,20 @@
+ 			if t2 then text, len, rel, ripDestination = "lock " .. t2, l2 + 1, r2, dst2 end
+ 		end
+ 		if not text or not len or len <= 0 then return nil end
++		local lockStart = lockPos
+ 		if lockPos then
+ 			text = "lock " .. text
+ 			lockPos = nil
+ 		end
+ 		table.insert(insns, { start = pos, text = text, len = len,
+-			line = lines[pos], rel = rel, ripDestination = ripDestination })
++			line = lines[pos], rel = rel, ripDestination = ripDestination,
++			lockStart = lockStart })
+ 		pos += len
+ 	end
+ 	-- a lock byte pending at the run's end never joined anything: report it so
+ 	-- the caller can try joining it with the spelled instruction that follows
+ 	if lockPos then return nil, lockPos end
+-	return buildRunStatements(insns, bytes, lines, file)
++	return buildRunStatements(insns, bytes, lines, file, annotations)
+ end
+ 
+ 
+@@ -2644,31 +2662,23 @@
+ 			-- Accumulate the run's byte values (tracking the source line of each
+ 			-- byte for the decoded instructions' origins). A statement whose
+ 			-- args are not all plain literal values leaves the WHOLE run data.
+-			local bytes, lines = {}, {}
++			local bytes, lines, annotations = {}, {}, {}
+ 			local overflow = nil
+ 			for k = i, j do
+ 				local vals = dataArgBytes(body[k].name, body[k].args)
+ 				if not vals then overflow = k break end
++				annotations[#bytes + 1] = body[k].annotation
+ 				for _, v in vals do
+ 					table.insert(bytes, v)
+ 					table.insert(lines, body[k].line)
+ 				end
+ 			end
+-			-- An annotation on the run TRANSFERS to the first decoded
+-			-- instruction (`.long 0x9066A4F3 #! stack buffer (...)` is a decoded
+-			-- rep with its annotation). Two or more annotations on one run are
+-			-- ambiguous — the run stays data (and is rejected downstream with
+-			-- its annotation error).
+-			local ann, annCount = nil, 0
+-			for k = i, j do
+-				if body[k].annotation then annCount += 1; ann = body[k].annotation end
+-			end
+ 			-- A lone lock byte joins the SPELLED instruction following the run
+ 			-- (OpenSSL's `.byte 0xf0` + `cmpxchgl ...` idiom): tag it exactly
+ 			-- like the parser's spelled-`lock` path does. Any non-instruction
+ 			-- follower leaves the lock byte as data (it is rejected below).
+ 			local lockJoined = false
+-			if not overflow and #bytes == 1 and bytes[1] == 0xF0 and annCount == 0 then
++			if not overflow and #bytes == 1 and bytes[1] == 0xF0 and not next(annotations) then
+ 				local nxt = body[j + 1]
+ 				if nxt and nxt.kind == "insn" then
+ 					nxt.lockPrefix = true
+@@ -2676,14 +2686,9 @@
+ 				end
+ 			end
+ 			local decoded = (not overflow and #bytes > 0 and not lockJoined)
+-				and decodeRunStatements(bytes, lines, body[i].file) or nil
++				and decodeRunStatements(bytes, lines, body[i].file, annotations) or nil
+ 			if decoded then
+ 				for _, dst in decoded do table.insert(out, dst) end
+-				if ann then
+-					for _, dst in decoded do
+-						if dst.kind == "insn" then dst.annotation = ann break end
+-					end
+-				end
+ 			elseif lockJoined then
+ 				-- the lone lock byte moved onto the spelled instruction that
+ 				-- follows the run: emit nothing for the run itself (exactly what
