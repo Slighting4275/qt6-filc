@@ -1,0 +1,517 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index a4fc2e815d9d51d57eeb5b651d37846a353bf7c9..6313a58b69aa96f5cd12a445668053b0856b346a 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -572,4 +572,5 @@ function(add_gn_command)
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index f56d659d70f969ef902a51106d99a0f1b3bb630f..fb3bd0e2647f45bd420fbea79e75e2f5731af8fe 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -32,4 +32,5 @@
+
+ #include "base/md5.h"
++#include "toolchain/qt_filc_dafsa.h"
+ #include "toolchain/qt_filc_drm_fourcc.h"
+ #include "toolchain/qt_filc_gpu_control_lists.h"
+@@ -931,4 +932,9 @@ int main(int argc, char* argv[]) {
+     } else if (command == "gpu-control-lists-testing" && argc == 4) {
+       qt_filc::GenerateGpuControlListTesting(argv[2], argv[3]);
++    } else if (command == "dafsa" && argc == 4) {
++      qt_filc::GenerateDafsa(argv[2], argv[3], false);
++    } else if (command == "dafsa" && argc == 5 &&
++               std::string_view(argv[2]) == "--reverse") {
++      qt_filc::GenerateDafsa(argv[3], argv[4], true);
+     } else {
+       throw std::invalid_argument(
+@@ -937,5 +943,6 @@ int main(int argc, char* argv[]) {
+           "timestamp, version, accessibility-manifest, merge-jumbo, "
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+-          "gpu-workarounds, gpu-control-lists, or gpu-control-lists-testing");
++          "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
++          "or dafsa");
+     }
+   } catch (const std::exception& error) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..f23732d20ac1d3c0e05aaf2b33baf605ce3730c8
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc
+@@ -0,0 +1,372 @@
++// Copyright 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_dafsa.h"
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using NodeId = size_t;
++using Links = std::vector<NodeId>;
++using Bytes = std::vector<uint8_t>;
++constexpr NodeId kSink = 0;
++
++struct Node {
++  std::string label;
++  Links children;
++};
++
++struct Graph {
++  NodeId Add(std::string label, Links children) {
++    nodes.push_back({std::move(label), std::move(children)});
++    return nodes.size() - 1;
++  }
++
++  std::vector<Node> nodes{{}};
++  Links roots;
++};
++
++std::string_view Trim(std::string_view text) {
++  constexpr std::string_view whitespace = " \t\r\n\v\f";
++  const auto first = text.find_first_not_of(whitespace);
++  return first == text.npos
++             ? std::string_view{}
++             : text.substr(first,
++                           text.find_last_not_of(whitespace) - first + 1);
++}
++
++std::vector<std::string> ReadWords(const fs::path& file, bool reverse_words) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  const std::string text{std::istreambuf_iterator<char>(input), {}};
++  std::vector<std::string> words;
++  std::map<std::string, char> codes;
++  bool inside = false;
++  size_t start = 0;
++  size_t line_number = 0;
++  while (start < text.size()) {
++    ++line_number;
++    const auto newline = text.find_first_of("\r\n", start);
++    const auto end = std::min(newline, text.size());
++    const auto line = Trim(std::string_view(text).substr(start, end - start));
++    start = end;
++    if (start < text.size()) {
++      ++start;
++      if (text[end] == '\r' && start < text.size() && text[start] == '\n') {
++        ++start;
++      }
++    }
++    if (line == "%%") {
++      if (inside) {
++        if (words.empty()) {
++          throw std::runtime_error("The DAFSA word list must not be empty");
++        }
++        return words;
++      }
++      inside = true;
++      continue;
++    }
++    if (!inside) {
++      continue;
++    }
++    if (line.size() < 3 || line.substr(line.size() - 3, 2) != ", " ||
++        line.back() < '0' || line.back() > '7') {
++      throw std::runtime_error("Expected a word and return code 0-7 at line " +
++                               std::to_string(line_number));
++    }
++    const auto word = line.substr(0, line.size() - 3);
++    if (std::ranges::any_of(
++            word, [](unsigned char c) { return c < 0x20 || c >= 0x80; })) {
++      throw std::runtime_error("Expected 7-bit ASCII at line " +
++                               std::to_string(line_number));
++    }
++    const char code = line.back() - '0';
++    const auto [position, inserted] =
++        codes.try_emplace(std::string(word), code);
++    if (!inserted) {
++      if (position->second != code) {
++        throw std::runtime_error("Conflicting DAFSA return codes at line " +
++                                 std::to_string(line_number));
++      }
++      continue;
++    }
++    words.emplace_back(word);
++    if (reverse_words) {
++      std::ranges::reverse(words.back());
++    }
++    words.back().push_back(code);
++  }
++  throw std::runtime_error("Missing DAFSA word-list delimiter (%%)");
++}
++
++Graph ExpandWords(const std::vector<std::string>& words) {
++  Graph graph;
++  for (const auto& word : words) {
++    NodeId child = kSink;
++    for (auto byte = word.rbegin(); byte != word.rend(); ++byte) {
++      child = graph.Add(std::string(1, *byte), {child});
++    }
++    graph.roots.push_back(child);
++  }
++  return graph;
++}
++
++Graph Reverse(const Graph& graph) {
++  Graph reversed;
++  Links node_map(graph.nodes.size());
++  const auto visit = [&](auto&& self, NodeId id, NodeId parent) -> void {
++    if (id == kSink) {
++      reversed.roots.push_back(parent);
++    } else if (node_map[id] != kSink) {
++      reversed.nodes[node_map[id]].children.push_back(parent);
++    } else {
++      const auto& node = graph.nodes[id];
++      node_map[id] = reversed.Add(
++          std::string(node.label.rbegin(), node.label.rend()), {parent});
++      for (const auto child : node.children) {
++        self(self, child, node_map[id]);
++      }
++    }
++  };
++  for (const auto root : graph.roots) {
++    visit(visit, root, kSink);
++  }
++  return reversed;
++}
++
++Graph JoinSuffixes(const Graph& graph) {
++  Graph joined;
++  Links node_map(graph.nodes.size());
++  std::map<std::pair<std::string, Links>, NodeId> equivalent;
++  const auto join = [&](auto&& self, NodeId id) -> NodeId {
++    if (id == kSink || node_map[id] != kSink) {
++      return node_map[id];
++    }
++    const auto& node = graph.nodes[id];
++    Links children;
++    for (const auto child : node.children) {
++      children.push_back(self(self, child));
++    }
++
++    // These graphs have one-byte labels and deterministic outgoing edges.
++    // Equal labels and equal sets of canonical children encode equal suffixes.
++    // Sort only the comparison key so the first representative keeps its edge
++    // order for encoding.
++    auto signature = children;
++    std::ranges::sort(signature);
++    const auto duplicates = std::ranges::unique(signature);
++    signature.erase(duplicates.begin(), duplicates.end());
++    const auto [representative, inserted] =
++        equivalent.try_emplace({node.label, std::move(signature)}, kSink);
++    if (inserted) {
++      representative->second = joined.Add(node.label, std::move(children));
++    }
++    return node_map[id] = representative->second;
++  };
++  for (const auto root : graph.roots) {
++    joined.roots.push_back(join(join, root));
++  }
++  return joined;
++}
++
++std::vector<size_t> InDegrees(const Graph& graph) {
++  std::vector<size_t> incoming(graph.nodes.size());
++  for (const auto& node : graph.nodes) {
++    for (const auto child : node.children) {
++      ++incoming[child];
++    }
++  }
++  return incoming;
++}
++
++Graph JoinLabels(const Graph& graph) {
++  auto incoming = InDegrees(graph);
++  for (const auto root : graph.roots) {
++    ++incoming[root];
++  }
++  Graph joined;
++  Links node_map(graph.nodes.size());
++  const auto join = [&](auto&& self, NodeId id) -> NodeId {
++    if (id == kSink || node_map[id] != kSink) {
++      return node_map[id];
++    }
++    std::string label = graph.nodes[id].label;
++    auto tail = id;
++    while (graph.nodes[tail].children.size() == 1) {
++      const auto child = graph.nodes[tail].children.front();
++      if (child == kSink || incoming[child] != 1) {
++        break;
++      }
++      label += graph.nodes[child].label;
++      tail = child;
++    }
++    Links children;
++    for (const auto child : graph.nodes[tail].children) {
++      children.push_back(self(self, child));
++    }
++    return node_map[id] = joined.Add(std::move(label), std::move(children));
++  };
++  for (const auto root : graph.roots) {
++    joined.roots.push_back(join(join, root));
++  }
++  return joined;
++}
++
++Links TopologicalOrder(const Graph& graph) {
++  auto incoming = InDegrees(graph);
++  Links waiting;
++  for (const auto root : graph.roots) {
++    if (incoming[root] == 0) {
++      waiting.push_back(root);
++    }
++  }
++  Links order;
++  while (!waiting.empty()) {
++    const auto id = waiting.back();
++    waiting.pop_back();
++    order.push_back(id);
++    for (const auto child : graph.nodes[id].children) {
++      if (child != kSink && --incoming[child] == 0) {
++        waiting.push_back(child);
++      }
++    }
++  }
++  if (order.size() != graph.nodes.size() - 1) {
++    throw std::logic_error("Invalid DAFSA graph order");
++  }
++  return order;
++}
++
++void EncodeLinks(Links children,
++                 const std::vector<size_t>& offsets,
++                 Bytes& output) {
++  if (children.size() == 1 && children.front() == kSink) {
++    return;
++  }
++  if (children.empty() ||
++      std::ranges::find(children, kSink) != children.end()) {
++    throw std::logic_error("Invalid DAFSA node links");
++  }
++
++  std::ranges::sort(
++      children, [&](NodeId a, NodeId b) { return offsets[a] > offsets[b]; });
++  size_t guess = 3 * children.size();
++  Bytes links;
++  for (;;) {
++    links.clear();
++    size_t cursor = output.size() + guess;
++    size_t last = 0;
++    for (const auto child : children) {
++      const auto next = offsets[child];
++      if (cursor <= next || cursor - next >= (1u << 21)) {
++        throw std::runtime_error(
++            "DAFSA child offset is outside the encoding range");
++      }
++      const auto distance = cursor - next;
++      cursor = next;
++      last = links.size();
++      if (distance < (1u << 6)) {
++        links.push_back(static_cast<uint8_t>(distance));
++      } else if (distance < (1u << 13)) {
++        links.push_back(static_cast<uint8_t>(0x40 | (distance >> 8)));
++        links.push_back(static_cast<uint8_t>(distance));
++      } else {
++        links.push_back(static_cast<uint8_t>(0x60 | (distance >> 16)));
++        links.push_back(static_cast<uint8_t>(distance >> 8));
++        links.push_back(static_cast<uint8_t>(distance));
++      }
++    }
++    // The first offset starts at this record. Its width can depend on the
++    // total encoded link length, so retry until that length stops shrinking.
++    if (links.size() == guess) {
++      links[last] |= 0x80;
++      output.insert(output.end(), links.rbegin(), links.rend());
++      return;
++    }
++    guess = links.size();
++  }
++}
++
++Bytes Encode(const Graph& graph) {
++  Bytes result;
++  std::vector<size_t> offsets(graph.nodes.size());
++  const auto order = TopologicalOrder(graph);
++  for (auto item = order.rbegin(); item != order.rend(); ++item) {
++    const auto& node = graph.nodes[*item];
++    const bool prefix = node.children.size() == 1 &&
++                        node.children.front() != kSink &&
++                        offsets[node.children.front()] == result.size();
++    if (!prefix) {
++      EncodeLinks(node.children, offsets, result);
++    }
++    const auto label_end = result.size();
++    result.insert(result.end(), node.label.rbegin(), node.label.rend());
++    if (!prefix) {
++      result[label_end] |= 0x80;
++    }
++    offsets[*item] = result.size();
++  }
++  EncodeLinks(graph.roots, offsets, result);
++  std::ranges::reverse(result);
++  return result;
++}
++
++std::string Render(const Bytes& data) {
++  std::string result =
++      "/* This file is generated. DO NOT EDIT!\n\n"
++      "The byte array encodes effective tld names. See make_dafsa.py for "
++      "documentation.*/\n\n"
++      "const unsigned char kDafsa[" +
++      std::to_string(data.size()) + "] = {\n";
++  constexpr std::string_view hex = "0123456789abcdef";
++  for (size_t i = 0; i < data.size(); ++i) {
++    result += i % 12 == 0 ? "  0x" : " 0x";
++    result += hex[data[i] >> 4];
++    result += hex[data[i] & 0xf];
++    result += ',';
++    if (i % 12 == 11 || i + 1 == data.size()) {
++      result += '\n';
++    }
++  }
++  return result + "};\n";
++}
++
++}  // namespace
++
++void GenerateDafsa(const fs::path& input,
++                   const fs::path& output,
++                   bool reverse_words) {
++  try {
++    const auto expanded = ExpandWords(ReadWords(input, reverse_words));
++    const auto prefix_trie = Reverse(JoinSuffixes(Reverse(expanded)));
++    const auto compressed = JoinLabels(JoinSuffixes(prefix_trie));
++    WriteGeneratedFile(output, Render(Encode(compressed)));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(input.string() + ": " + error.what());
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..01830ed941d4aaa2e506f5629d7a41649af307d3
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.h
+@@ -0,0 +1,18 @@
++// Copyright 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAFSA_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAFSA_H_
++
++#include <filesystem>
++
++namespace qt_filc {
++
++void GenerateDafsa(const std::filesystem::path& input,
++                   const std::filesystem::path& output,
++                   bool reverse_words);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAFSA_H_
+diff --git a/src/3rdparty/chromium/components/url_formatter/spoof_checks/common_words/BUILD.gn b/src/3rdparty/chromium/components/url_formatter/spoof_checks/common_words/BUILD.gn
+index 06b126f0d10322a26416fe0728945d22bf68b63b..5c9ac78c02ff89407bbbb93d09e844610fc4a71c 100644
+--- a/src/3rdparty/chromium/components/url_formatter/spoof_checks/common_words/BUILD.gn
++++ b/src/3rdparty/chromium/components/url_formatter/spoof_checks/common_words/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+
++import("//build/config/filc.gni")
++
+ action_foreach("common_words_dafsa") {
+-  script = "//net/tools/dafsa/make_dafsa.py"
+   sources = [
+     "data/common_words.gperf",
+@@ -10,5 +11,13 @@ action_foreach("common_words_dafsa") {
+   ]
+   outputs = [ "${target_gen_dir}/{{source_name_part}}-inc.cc" ]
+-  args = [
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "dafsa" ]
++  } else {
++    script = "//net/tools/dafsa/make_dafsa.py"
++    args = []
++  }
++  args += [
+     "{{source}}",
+     rebase_path("${target_gen_dir}/{{source_name_part}}-inc.cc",
+diff --git a/src/3rdparty/chromium/net/base/registry_controlled_domains/BUILD.gn b/src/3rdparty/chromium/net/base/registry_controlled_domains/BUILD.gn
+index a39438129bdd2eb6488c9bc33c96306043dbc179..53cb2e73259595e9d7f4bd6c2ab92e689c6804ce 100644
+--- a/src/3rdparty/chromium/net/base/registry_controlled_domains/BUILD.gn
++++ b/src/3rdparty/chromium/net/base/registry_controlled_domains/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+
++import("//build/config/filc.gni")
++
+ action_foreach("registry_controlled_domains") {
+-  script = "//net/tools/dafsa/make_dafsa.py"
+   sources = [
+     "effective_tld_names.gperf",
+@@ -15,5 +16,13 @@ action_foreach("registry_controlled_domains") {
+   ]
+   outputs = [ "${target_gen_dir}/{{source_name_part}}-reversed-inc.cc" ]
+-  args = [
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "dafsa" ]
++  } else {
++    script = "//net/tools/dafsa/make_dafsa.py"
++    args = []
++  }
++  args += [
+     "--reverse",
+     "{{source}}",
+@@ -24,5 +33,4 @@ action_foreach("registry_controlled_domains") {
+
+ action_foreach("lookup_strings_test_sets") {
+-  script = "//net/tools/dafsa/make_dafsa.py"
+   sources = [
+     "effective_tld_names.gperf",
+@@ -35,5 +43,13 @@ action_foreach("lookup_strings_test_sets") {
+   ]
+   outputs = [ "${target_gen_dir}/{{source_name_part}}-inc.cc" ]
+-  args = [
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "dafsa" ]
++  } else {
++    script = "//net/tools/dafsa/make_dafsa.py"
++    args = []
++  }
++  args += [
+     "{{source}}",
+     rebase_path("${target_gen_dir}/{{source_name_part}}-inc.cc",

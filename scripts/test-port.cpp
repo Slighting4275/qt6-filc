@@ -370,6 +370,41 @@ int main(int argc, char **argv)
     std::cout << "V8 tool arguments, stdout capture and failure propagation passed\n";
 }
 
+void dafsaTables(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/net/base/registry_controlled_domains/effective_tld_names-inc.cc";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "dafsa", "The DAFSA action must invoke the Fil-C generator directly");
+
+    const auto input = test.out / "word list.gperf";
+    const auto output = test.out / "generated tables" / "words-inc.cc";
+    const Args generate{command[0], command[1], input, output};
+    writeFile(input, "ignored declarations\r\n%%\r\naa, 1\r\na, 2\r\n%%\r\n");
+    execute(generate, gn);
+    require(readFile(output).contains("0x81, 0xe1, 0x02, 0x81, 0x82, 0x61, 0x81,"),
+            "DAFSA bytes differ from the upstream prefix-sharing example");
+    writeFile(input, "%%\naa, 1\nbbb, 2\nbaa, 1\n%%\n");
+    execute(generate, gn);
+    require(readFile(output).contains(
+                "0x02, 0x83, 0xe2, 0x02, 0x83, 0x61, 0x61, 0x81, 0x62, 0x62, 0x82,"),
+            "DAFSA bytes differ from the upstream suffix-sharing example");
+    writeFile(input, "%%\ncom, 0\n%%\n");
+    execute({command[0], command[1], "--reverse", input, output}, gn);
+    const auto reversed = readFile(output);
+    require(reversed.contains("0x81, 0x6d, 0x6f, 0x63, 0x80,"),
+            "DAFSA reverse mode changed the return code or key order");
+    for (const char *invalid : {"%%\ncom, 0\n", "%%\ncom, 8\n%%\n",
+                                "%%\ncom, 0\ncom, 1\n%%\n",
+                                "%%\nnon-ascii-\xc3\xa9, 0\n%%\n"}) {
+        writeFile(input, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == reversed,
+                "Malformed DAFSA input replaced the previous table");
+    }
+    std::cout << "DAFSA reference bytes, reverse mode, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -926,6 +961,7 @@ constexpr auto usage =
     "       build/qt-filc-test gpu-workarounds GN_DIR\n"
     "       build/qt-filc-test gpu-control-lists GN_DIR\n"
     "       build/qt-filc-test v8-tool-runner GN_DIR\n"
+    "       build/qt-filc-test dafsa GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -961,6 +997,8 @@ int main(int argc, char *argv[])
             gpuControlLists(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "v8-tool-runner") {
             v8ToolRunner(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "dafsa") {
+            dafsaTables(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
