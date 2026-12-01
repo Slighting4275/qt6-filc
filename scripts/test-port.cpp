@@ -1,0 +1,700 @@
+#include "process.h"
+#include "../tests/sarcasm/inputs.h"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <future>
+#include <initializer_list>
+#include <iostream>
+#include <span>
+#include <sstream>
+#include <string_view>
+#include <utility>
+
+#include <sys/resource.h>
+#include <sys/utsname.h>
+
+#ifndef __FILC__
+#error Build this program with fil++.
+#endif
+
+namespace {
+
+std::string readFile(const fs::path &path)
+{
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        throw std::runtime_error("Cannot read " + path.string());
+    const auto length = file.tellg();
+    if (length < 0)
+        throw std::runtime_error("Cannot size " + path.string());
+    std::string result(static_cast<size_t>(length), '\0');
+    file.seekg(0);
+    if (!file.read(result.data(), result.size()))
+        throw std::runtime_error("Cannot read " + path.string());
+    return result;
+}
+
+void writeFile(const fs::path &path, std::string_view contents)
+{
+    std::ofstream file(path, std::ios::binary);
+    file << contents;
+    if (!file)
+        throw std::runtime_error("Cannot write " + path.string());
+}
+
+std::string replace(std::string_view input, std::string_view from, std::string_view to)
+{
+    std::string result(input);
+    const auto offset = result.find(from);
+    if (offset == std::string::npos)
+        throw std::runtime_error("Missing fixture text " + std::string(from));
+    return result.replace(offset, from.size(), to);
+}
+
+void require(bool condition, std::string message)
+{
+    if (!condition)
+        throw std::runtime_error(std::move(message));
+}
+
+struct TestRun
+{
+    const fs::path root = fs::read_symlink("/proc/self/exe").parent_path().parent_path();
+    const fs::path fil = env("FILC_ROOT", "/opt/fil");
+    const fs::path cc = fil / "bin/filcc";
+    const std::string native = env("NATIVE_CC", "clang");
+    TemporaryDirectory scratch{root / "build/port-tests"};
+    const fs::path out = scratch.path;
+
+    struct Result {
+        int status;
+        std::string text;
+    };
+
+    Result capture(const Args &args, const fs::path &directory = {}, bool combine = false) const
+    {
+        const auto log = out / "output";
+        const auto status = run(args, directory, log, combine);
+        return {status, readFile(log)};
+    }
+
+    std::string output(const Args &args, const fs::path &directory = {}) const
+    {
+        auto result = capture(args, directory);
+        require(result.status == 0, args.front() + " exited with status " +
+                std::to_string(result.status) + "\n" + result.text);
+        while (!result.text.empty() && result.text.back() == '\n')
+            result.text.pop_back();
+        return result.text;
+    }
+
+    void expect(const Args &args, int status, std::string_view expected) const
+    {
+        auto result = capture(args);
+        while (!result.text.empty() && result.text.back() == '\n')
+            result.text.pop_back();
+        require(result.status == status && result.text == expected,
+                args.front() + " exited with status " + std::to_string(result.status) +
+                "\n" + result.text + "\nExpected " + std::string(expected));
+    }
+
+    void reject(const Args &args, std::span<const std::string_view> diagnostics) const
+    {
+        const auto result = capture(args, {}, true);
+        require(result.status != 0 &&
+                std::ranges::any_of(diagnostics, [&](std::string_view diagnostic) {
+                    return result.text.contains(diagnostic);
+                }), "Unexpected result from " + args.front() + " (exit " +
+                std::to_string(result.status) + ")\n" + result.text);
+    }
+};
+
+Args splitCommand(std::string_view command)
+{
+    Args args;
+    std::string word;
+    char quote = 0;
+    bool escaped = false;
+    bool started = false;
+    for (const char character : command) {
+        if (escaped) {
+            word += character;
+            escaped = false;
+        } else if (character == '\\' && quote != '\'') {
+            escaped = true;
+            started = true;
+        } else if (quote) {
+            if (character == quote)
+                quote = 0;
+            else
+                word += character;
+        } else if (character == '\'' || character == '"') {
+            quote = character;
+            started = true;
+        } else if (std::isspace(static_cast<unsigned char>(character))) {
+            if (started) {
+                args.push_back(std::move(word));
+                word.clear();
+                started = false;
+            }
+        } else {
+            word += character;
+            started = true;
+        }
+    }
+    require(!escaped && !quote, "Incomplete quoted argument from Ninja");
+    if (started)
+        args.push_back(std::move(word));
+    return args;
+}
+
+Args::iterator option(Args &args, std::string_view name)
+{
+    const auto found = std::ranges::find(args, name);
+    require(found != args.end() && std::next(found) != args.end(),
+            "Ninja compiler command is missing " + std::string(name));
+    return found;
+}
+
+void externalReferences(const TestRun &test, const fs::path &gn, const fs::path &source,
+                        bool unoptimized, bool native)
+{
+    const auto fixture = test.root / "tests/webengine/external-reference";
+    const fs::path toolchain = native ? "v8" : "";
+    const auto objects = toolchain / "obj/v8/v8_base_without_compiler";
+    std::vector<fs::path> jumbo;
+    for (const auto &entry : fs::directory_iterator(gn / toolchain / "gen/v8")) {
+        if (entry.path().filename().string().starts_with("v8_base_without_compiler_jumbo_") &&
+            entry.path().extension() == ".cc")
+            jumbo.push_back(entry.path().stem());
+    }
+    std::ranges::sort(jumbo);
+    const auto filename = jumbo.empty() ? "external-reference.o" : jumbo.front().string() + ".o";
+    auto flags = splitCommand(test.output({"ninja", "-t", "commands", "-s", objects / filename}, gn));
+    std::erase(flags, "-MD");
+    const auto depfile = option(flags, "-MF");
+    flags.erase(depfile, std::next(depfile, 2));
+    if (unoptimized)
+        flags.push_back("-O0");
+
+    Args link{native ? env("NATIVE_CXX", "c++") : (test.fil / "bin/fil++").string(),
+              "-Wl,--gc-sections"};
+    std::vector<std::future<void>> builds;
+    for (const auto &unit : {source / "src/codegen/external-reference.cc",
+                            source / "src/codegen/external-reference-table.cc",
+                            source / "src/ic/stub-cache.cc",
+                            source / "src/interpreter/bytecodes.cc",
+                            source / "src/runtime/runtime.cc",
+                            fixture / "fixture.cc", fixture / "accessors.cc",
+                            fixture / "bytecode-sizes.cc", fixture / "table-loads.cc",
+                            fixture / "stub-cache-entries.cc"}) {
+        auto args = flags;
+        const auto object = test.out / unit.filename().replace_extension(".o");
+        *std::next(option(args, "-c")) = unit;
+        *std::next(option(args, "-o")) = object;
+        if (unit.parent_path() == fixture)
+            args.push_back("-fno-access-control");
+        args.insert(args.end(), {"-ffunction-sections", "-fdata-sections"});
+        link.push_back(object);
+        builds.push_back(std::async(std::launch::async, [args, &gn] { execute(args, gn); }));
+        if (builds.size() == 3) {
+            for (auto &build : builds)
+                build.get();
+            builds.clear();
+        }
+    }
+    for (auto &build : builds)
+        build.get();
+    const auto executable = test.out / "fixture";
+    link.insert(link.end(), {gn / toolchain / "obj/v8/libv8_libbase.a", "-pthread", "-ldl",
+                             "-lrt", "-o", executable});
+    execute(link, gn);
+    execute({executable});
+}
+
+void profilerMarker(const TestRun &test, const fs::path &embedded)
+{
+    const auto generated = readFile(embedded);
+    constexpr std::string_view section = ".section .text\n";
+    auto start = size_t{0};
+    if (!generated.starts_with(section)) {
+        start = generated.find("\n.section .text\n");
+        require(start != std::string::npos, "Snapshot has no .text section");
+        ++start;
+    }
+    const auto alignment = generated.find("\n.balign ", start);
+    require(alignment != std::string::npos, "Snapshot has no code alignment");
+    const auto end = generated.find('\n', alignment + 1);
+    require(end != std::string::npos, "Snapshot code alignment directive is incomplete");
+    const auto marker = test.out / "marker.S";
+    writeFile(marker, std::string_view(generated).substr(start, end - start + 1));
+    execute({test.cc, "-c", marker, "-o", test.out / "marker.o"});
+
+    const auto nativeSource = test.out / "native.s";
+    const auto filSource = test.out / "filc.s";
+    execute({test.native, "-E", "-P", embedded, "-o", nativeSource});
+    execute({test.cc, "-E", "-P", embedded, "-o", filSource});
+    require(readFile(nativeSource).contains("\nv8_code_start_for_profiler_:\n"),
+            "Missing native profiler marker");
+    require(!readFile(filSource).contains("v8_code_start_for_profiler_"),
+            "Fil-C output contains the profiler marker");
+
+    // Compare the native encoding of both preprocessed streams.
+    const auto readSections = [&](const fs::path &source) {
+        auto object = source;
+        object.replace_extension(".o");
+        execute({test.native, "-c", source, "-o", object});
+        std::istringstream symbols(test.output({"nm", "--defined-only", object}));
+        std::string row;
+        constexpr std::string_view symbol = " v8_Default_embedded_blob_code_";
+        while (std::getline(symbols, row) && !row.ends_with(symbol)) {}
+        require(row.ends_with(symbol), "Snapshot code symbol is missing");
+        const auto offset = std::stoull(row, nullptr, 16);
+
+        const auto code = test.out / "code";
+        const auto metadata = test.out / "metadata";
+        execute({"objcopy", "--dump-section", ".text=" + code.string(), "--dump-section",
+                 ".rodata=" + metadata.string(), object});
+        const auto bytes = readFile(code);
+        require(offset < bytes.size() && offset % 4096 == 0,
+                "Snapshot code offset is outside its section or lacks page alignment");
+        return std::pair{bytes.substr(offset), readFile(metadata)};
+    };
+    require(readSections(nativeSource) == readSections(filSource),
+            "Snapshot builtin bytes or metadata changed");
+    std::cout << "Profiler marker stayed native-only and builtin bytes retained page alignment\n";
+}
+
+void assemblerTests(const TestRun &test, std::string_view regression)
+{
+    using namespace SarcasmInput;
+    const auto assembler = env("FILC_SARCASM", test.fil / "bin/sarcasm");
+    const auto input = test.out / "input.s";
+    const auto object = test.out / "input.o";
+    const Args assemble{assembler, "--x86_64", input, "-o", object};
+    const auto fixture = test.root / "tests/sarcasm" / regression / "fixture.c";
+    const auto executable = test.out / "fixture";
+    const auto checkInput = [&](std::string_view contents, Args linkOptions = {}) {
+        writeFile(input, contents);
+        execute(assemble);
+        Args link{test.cc, fixture, object, "-o", executable};
+        link.insert(link.end(), linkOptions.begin(), linkOptions.end());
+        execute(link);
+        execute({executable});
+    };
+    const auto rejectInput = [&](std::string_view contents,
+                                 std::initializer_list<std::string_view> diagnostics) {
+        writeFile(input, contents);
+        test.reject(assemble, diagnostics);
+    };
+
+    constexpr std::string_view unsupported = "data in a function body is not supported";
+    if (regression == "octa") {
+        checkInput(OctaCode);
+        checkInput(OctaData, {"-DTEST_DATA"});
+        rejectInput(replace(OctaCode, "0x90909090909090909090900000002ab8",
+                            "0x100000000000000000000000000000000"),
+                    {"expected unsigned hexadecimal .octa literals of at most 128 bits"});
+    } else if (regression == "pop-memory") {
+        checkInput(PopMemory);
+        constexpr auto diagnostic = "memory pop requires a proven spill and a non-stack destination";
+        rejectInput(replace(PopMemory, "    pushq %rdx\n", ""), {diagnostic});
+        rejectInput(replace(PopMemory, "0x8f, 0x02", "0x8f, 0x04, 0x24"), {diagnostic});
+        rejectInput(replace(PopMemory, "0x8f, 0x02", "0x66, 0x8f, 0x02"), {diagnostic});
+        const auto result = test.capture({executable, "bounds"}, {}, true);
+        require(result.status && result.text.contains("cannot write pointer with ptr >= upper") &&
+                result.text.contains("expected 8 writable bytes"), "Unexpected bounds result\n" + result.text);
+    } else if (regression == "raw-indirect-call") {
+        checkInput(RawIndirectCall);
+        rejectInput(replace(RawIndirectCall, " ;! int(int)\n", "\n"),
+                    {"indirect call has no signature annotation"});
+        rejectInput(replace(RawIndirectCall, ".byte 0xff, 0xd0 ;! int(int)",
+                            ".byte 0xff\n    .byte 0xd0 ;! int(int)"), {unsupported});
+        rejectInput(replace(RawIndirectCall, "0xff, 0xd0 ;! int(int)",
+                            "0xff, 0x10 ;! int(int)"), {unsupported});
+        rejectInput(replace(RawIndirectCall, ";! int(ptr, int)", ";! int(long, int)"),
+                    {"indirect call target must be a function pointer value"});
+        constexpr std::string_view diagnostic{"cannot access pointer with null object"};
+        test.reject({executable, "null"}, std::span{&diagnostic, 1});
+    } else if (regression == "rex-packed-move") {
+        checkInput(RexPackedMove);
+        rejectInput(replace(RexPackedMove, "0xf3, 0x48, 0x0f", "0x48, 0xf3, 0x0f"), {unsupported});
+    } else if (regression == "rip-relative-lea") {
+        checkInput(RipRelativeLea);
+        rejectInput(replace(RipRelativeLea, "0x15, 0x10,", "0x15, 0x12,"), {unsupported});
+        rejectInput(replace(RipRelativeLea, "0x15, 0x10,", "0x15, 0x7f,"), {unsupported});
+    } else if (regression == "stack-slot-restore") {
+        const auto reuseInput = test.out / "reuse.s";
+        const auto reuseObject = test.out / "reuse.o";
+        writeFile(reuseInput, StackSlotReuse);
+        execute({assembler, "--x86_64", reuseInput, "-o", reuseObject});
+        checkInput(StackSlotRestore, {reuseObject});
+        const std::initializer_list<std::string_view> diagnostics{
+            "restoring %rsp", "stack access before a mid-function", "stack access into a frame slot"};
+        constexpr auto restore = "    movq (%rsp), %rsp";
+        for (const auto &replacement : {
+                "    movl $0, 4(%rsp)\n    movq (%rsp), %rsp",
+                "    subq $8, %rsp\n    movq (%rsp), %rsp",
+                "    testl %eax, %eax\n    je .Lrestore\n    movl $0, 4(%rsp)\n.Lrestore:\n    movq (%rsp), %rsp"}) {
+            rejectInput(replace(StackSlotRestore, restore, replacement), diagnostics);
+        }
+        rejectInput(replace(StackSlotRestore, "    call *%rdi",
+                            "    movl $0, -4(%r10)\n    call *%rdi"), diagnostics);
+        auto outside = replace(StackSlotReuse, "movq %r10, (%rsp)", "movq %r10, 8(%rsp)");
+        rejectInput(replace(outside, "movq (%rsp), %rsp", "movq 8(%rsp), %rsp"), diagnostics);
+    } else {
+        throw std::invalid_argument("Unknown assembler regression " + std::string(regression));
+    }
+    std::cout << regression << " passed\n";
+}
+
+std::string requiredEnv(const char *name)
+{
+    auto value = env(name);
+    require(!value.empty(), "Set " + std::string(name) + " to run this regression");
+    return value;
+}
+
+struct RootCase
+{
+    std::string_view name;
+    int expected;
+    int observed = -1;
+};
+
+struct StackRoots
+{
+    const TestRun &test;
+    const fs::path path;
+    const std::string compiler = requiredEnv("FILC_PROBE_CC");
+    const std::string library = requiredEnv("FILC_RUNTIME_LIBDIR");
+    const std::string include = requiredEnv("FILC_RUNTIME_INCLUDE");
+    const fs::path loader = test.fil / "lib" / ("ld-fil1-" + architecture() + ".so");
+
+    static std::string architecture()
+    {
+        utsname info;
+        if (uname(&info) != 0)
+            check(errno, "uname");
+        return info.machine;
+    }
+
+    Args invocation(const fs::path &executable, std::string_view scenario = {},
+                    std::string alternateLibrary = {}) const
+    {
+        const auto &lib = alternateLibrary.empty() ? library : alternateLibrary;
+        Args args{loader, "--library-path", lib + ":" + (test.fil / "lib").string(), executable};
+        if (!scenario.empty())
+            args.emplace_back(scenario);
+        return args;
+    }
+
+    void compileHarness() const
+    {
+        execute({test.cc, "-I", include, "-O2", "-c", path / "fixture.c",
+                 "-o", test.out / "fixture.o"});
+    }
+
+    void build(const std::string &cc, std::string_view optimization,
+               const fs::path &source, const fs::path &executable, bool instrument = true) const
+    {
+        const auto object = test.out / "probe.o";
+        Args command{cc, std::string(optimization), "-isystem", test.fil / "include",
+                     "-c", path / source, "-o", object};
+        if (instrument)
+            command.insert(command.end(), {"-mllvm", "-filc-probe-root-addresses"});
+        execute(command);
+        execute({test.cc, "-L" + library, test.out / "fixture.o", object, "-o", executable});
+    }
+
+    void checkMasks(const fs::path &executable, std::span<const RootCase> cases) const
+    {
+        for (const auto &item : cases) {
+            const int observed = item.observed < 0 ? item.expected : item.observed;
+            const auto summary = std::string(item.name) + " root mask " + std::to_string(observed) +
+                                 ", expected " + std::to_string(item.expected);
+            test.expect(invocation(executable, item.name), observed != item.expected, summary);
+        }
+    }
+};
+
+void copiedRoots(const StackRoots &roots)
+{
+    roots.compileHarness();
+    const auto baseline = roots.test.out / "baseline";
+    const auto experiment = roots.test.out / "experiment";
+    const auto verifyBaseline = [&](const char *variable, std::initializer_list<std::string_view> levels,
+                                    std::initializer_list<RootCase> cases) {
+        const auto cc = env(variable);
+        if (cc.empty())
+            return;
+        for (const auto level : levels) {
+            roots.build(cc, level, "copy.c", baseline);
+            roots.checkMasks(baseline, cases);
+        }
+        std::cout << variable << " baseline passed\n";
+    };
+    verifyBaseline("FILC_BEFORE_COPIES_CC", {"-O0"},
+                   {{"single", 1, 0}, {"pair", 3, 0}, {"overlap", 3, 0},
+                    {"integer", 0}, {"partial", 0}});
+    verifyBaseline("FILC_BEFORE_COPIES_CC", {"-O2"},
+                   {{"single", 1}, {"pair", 3}, {"overlap", 3, 0}, {"integer", 0}});
+    verifyBaseline("FILC_BEFORE_SCALAR_CC", {"-O0", "-O2"},
+                   {{"byte-store", 4, 0}, {"word-store", 4, 0}, {"capless-store", 0}});
+    verifyBaseline("FILC_BEFORE_LIFETIME_CC", {"-O1", "-O2"},
+                   {{"scope", 7 | (4 << 3), 3 | (3 << 3)}});
+    verifyBaseline("FILC_BEFORE_PROMOTED_CC", {"-O0", "-O2"},
+                   {{"promoted", 1, 0}, {"promoted-atomic", 1, 0}, {"promoted-overlap", 3, 0},
+                    {"promoted-integer", 0}, {"ordinary-heap", 0}});
+    verifyBaseline("FILC_BEFORE_PROMOTED_LIFETIME_CC", {"-O1", "-O2"},
+                   {{"promoted-scope", 1 | (2 << 6), 1 | (1 << 3) | (2 << 6) | (2 << 9)}});
+    verifyBaseline("FILC_BEFORE_DIRECT_ROOT_LIVENESS_CC", {"-O1", "-O2"},
+                   {{"loaded-roots", 3 | (2 << 3), 3 | (3 << 3)}});
+
+    constexpr RootCase common[]{
+        {"single", 1}, {"pair", 3}, {"overlap", 3}, {"integer", 0},
+        {"byte-store", 4}, {"word-store", 4}, {"capless-store", 0},
+        {"promoted", 1}, {"promoted-atomic", 1}, {"promoted-overlap", 3},
+        {"promoted-integer", 0}, {"ordinary-heap", 0},
+    };
+    constexpr RootCase partial[]{{"partial", 0}};
+    constexpr RootCase lifetime[]{
+        {"scope", 7 | (4 << 3)}, {"promoted-scope", 1 | (2 << 6)}, {"loaded-roots", 3 | (2 << 3)},
+    };
+    for (const std::string_view optimization : {"-O0", "-O1", "-O2"}) {
+        roots.build(roots.compiler, optimization, "copy.c", experiment);
+        for (int round = 0; round < 20; ++round) {
+            roots.checkMasks(experiment, common);
+            // Optimized builds emit lifetime markers. At -O0 the partial copy stays a copy.
+            roots.checkMasks(experiment, optimization == "-O0" ? std::span<const RootCase>(partial)
+                                                                 : std::span<const RootCase>(lifetime));
+        }
+        std::cout << optimization << " passed 20 rounds of copied-root checks\n";
+    }
+}
+
+void incomingRoots(const StackRoots &roots)
+{
+    roots.compileHarness();
+    const auto probe = roots.test.out / "probe";
+    constexpr RootCase expected[]{{"direct", 1}, {"pair", 3}, {"variadic", 2}};
+    if (const auto before = env("FILC_BEFORE_INCOMING_CC"); !before.empty()) {
+        constexpr RootCase baseline[]{{"direct", 1, 0}, {"pair", 3, 0}, {"variadic", 2, 0}};
+        roots.build(before, "-O2", "holder.c", probe);
+        roots.checkMasks(probe, baseline);
+    }
+
+    for (const auto optimization : {"-O0", "-O2"}) {
+        roots.build(roots.compiler, optimization, "holder.c", probe);
+        for (int round = 0; round < 20; ++round)
+            roots.checkMasks(probe, expected);
+        std::cout << optimization << " passed 20 rounds of incoming-root checks\n";
+    }
+}
+
+void rematerializedRoots(const StackRoots &roots)
+{
+    roots.compileHarness();
+    const auto probe = roots.test.out / "probe";
+    const auto expectRoot = [&](std::string_view scenario, bool found) {
+        roots.test.expect(roots.invocation(probe, scenario), found ? 0 : 1,
+                          found ? "interior root captured" : "interior root missing");
+    };
+    if (const auto before = env("FILC_PRE_HOIST_CC"); !before.empty()) {
+        roots.build(before, "-O2", "holder.c", probe);
+        expectRoot("optional", false);
+        expectRoot("two-arms", false);
+        expectRoot("straight", true);
+    }
+
+    for (const auto optimization : {"-O0", "-O2"}) {
+        roots.build(roots.compiler, optimization, "holder.c", probe);
+        for (int round = 0; round < 20; ++round) {
+            for (const auto scenario : {"optional", "two-arms", "straight"})
+                expectRoot(scenario, true);
+            for (const auto scenario : {"reload", "other-path", "loop"})
+                expectRoot(scenario, false);
+        }
+        std::cout << optimization << " passed 20 rounds of rematerialized-root checks\n";
+    }
+}
+
+void runtimeRoots(const StackRoots &roots)
+{
+    const auto &test = roots.test;
+    const auto executable = test.out / "fixture";
+    const auto object = test.out / "fixture.o";
+    const auto legacy = test.out / "legacy.o";
+    const auto use = test.out / "use.o";
+    const auto compile = [&](const std::string &cc, const char *level) {
+        execute({cc, level, "-isystem", test.fil / "include", "-I", roots.include,
+                 "-mllvm", "-filc-probe-root-addresses", "-c", roots.path / "fixture.c", "-o", object});
+        execute({test.cc, "-pthread", "-L" + roots.library, object, legacy, use, "-o", executable});
+    };
+    const auto reject = [&](std::string_view scenario, std::string_view diagnostic) {
+        test.reject(roots.invocation(executable, scenario), std::span{&diagnostic, 1});
+    };
+
+    for (const auto level : {"-O0", "-O2"}) {
+        execute({test.cc, level, "-c", roots.path / "legacy.c", "-o", legacy});
+        execute({test.cc, level, "-c", roots.path / "../stack-root-snapshot/use.c", "-o", use});
+        if (const auto before = env("FILC_PRE_MARKER_CC"); !before.empty()) {
+            compile(before, level);
+            reject({}, "mixed stack root mask 0, expected 3");
+        }
+
+        compile(roots.compiler, level);
+        std::string summary;
+        for (int round = 0; round < 20; ++round)
+            summary = test.output(roots.invocation(executable));
+        std::cout << level << " passed 20 rounds. " << summary << '\n';
+        reject("invalid-range", "cannot read 128 bytes when upper - ptr = 111");
+        reject("invalid-output", "cannot write 16 bytes when upper - ptr = 8");
+        reject("invalid-record-output", "cannot write 32 bytes when upper - ptr = 16");
+        reject("overflow-record-output", "stack root output capacity overflows");
+        reject("invalid-capability", "cannot read arena pointer with null object");
+    }
+}
+
+void setjmpRoots(const StackRoots &roots)
+{
+    roots.compileHarness();
+    const auto probe = roots.test.out / "probe";
+    const auto check = [&](std::string_view scenario, std::string_view expected,
+                           const std::string &library = {}) {
+        roots.test.expect(roots.invocation(probe, scenario, library), 0, expected);
+    };
+    const auto checkBaseline = [&](const std::string &library = {}) {
+        check("plain", "plain root mask 1", library);
+        check("setjmp", "setjmp root mask 0", library);
+        check("setjmp-at-call", "setjmp root mask 0", library);
+        check("longjmp", "saved 0, changed 0, child 4, resumed 0", library);
+    };
+
+    for (const std::string_view level : {"-O0", "-O1", "-O2"}) {
+        if (const auto before = env("FILC_BEFORE_SETJMP_CC"); !before.empty()) {
+            roots.build(before, level, "jump.c", probe);
+            checkBaseline();
+        }
+        roots.build(roots.compiler, level, "jump.c", probe);
+        for (int round = 0; round < 20; ++round) {
+            check("plain", "plain root mask 1");
+            check("setjmp-at-call", "setjmp root mask 1");
+            if (level != "-O0") {
+                check("setjmp", "setjmp root mask 1");
+                check("longjmp", "saved 1, changed 2, child 6, resumed 1");
+            }
+        }
+        if (const auto before = env("FILC_BEFORE_SETJMP_LIBDIR"); !before.empty())
+            checkBaseline(before);
+        roots.build(roots.test.cc, level, "jump.c", probe, false);
+        check("longjmp", "saved 0, changed 0, child 0, resumed 0");
+        std::cout << level << " passed 20 rounds of setjmp-root checks\n";
+    }
+}
+
+void snapshotRoots(const TestRun &test)
+{
+    const auto fixture = test.root / "tests/filc/stack-root-snapshot";
+    const fs::path runtime = env("FILC_RUNTIME_PROBE_BUILD", test.root / "build/port-tests/filc-large-reservation");
+    const auto baseline = env("FILC_CC", test.cc);
+    const auto compiler = requiredEnv("FILC_PROBE_CC");
+    const auto include = env("FILC_INCLUDE", test.fil / "include");
+    const auto observer = test.out / "observer.o";
+    const auto use = test.out / "use.o";
+    execute({test.native, "-fPIC", "-pthread", "-nostdinc",
+             "-isystem", runtime / "yolo/include", "-isystem", runtime / "os-include",
+             "-isystem", runtime / "source/filc/include",
+             "-isystem", fs::path(test.output({test.native, "-print-resource-dir"})) / "include",
+             "-I", runtime / "source/libpas/src/libpas", "-DPAS_FILC=1", "-O2",
+             "-c", fixture / "observer.c", "-o", observer});
+    execute({baseline, "-O2", "-c", fixture / "use.c", "-o", use});
+    const auto output = test.out / "fixture";
+    const auto object = test.out / "fixture.o";
+    const auto build = [&](const std::string &cc, const char *optimization, bool instrument) {
+        Args args{cc, optimization, "-isystem", include,
+                  instrument ? "-DV8_PROBE_HAS_ROOT_ADDRESSES=1" : "-DV8_PROBE_HAS_ROOT_ADDRESSES=0",
+                  "-mllvm", "-yolo-assembler", "-c", fixture / "fixture.c", "-o", object};
+        if (instrument)
+            args.insert(args.end(), {"-mllvm", "-filc-probe-root-addresses"});
+        execute(args);
+        execute({baseline, "-pthread", object, use, observer, "-o", output});
+    };
+
+    for (const auto optimization : {"-O0", "-O2"}) {
+        build(baseline, optimization, false);
+        test.expect({output}, 1, "current frame returned root mask 0, expected 3");
+        build(compiler, optimization, true);
+        std::string summary;
+        for (int round = 0; round < 20; ++round)
+            summary = test.output({output});
+        std::cout << optimization << " passed 20 rounds. " << summary << '\n';
+    }
+}
+
+void rootTests(const TestRun &test, std::string_view regression)
+{
+    if (regression == "snapshot") {
+        snapshotRoots(test);
+        return;
+    }
+    const auto path = test.root / "tests/filc" / ("stack-root-" + std::string(regression));
+    const StackRoots roots{test, path};
+    if (regression == "copies")
+        copiedRoots(roots);
+    else if (regression == "incoming-arguments")
+        incomingRoots(roots);
+    else if (regression == "rematerialization")
+        rematerializedRoots(roots);
+    else if (regression == "runtime")
+        runtimeRoots(roots);
+    else if (regression == "setjmp")
+        setjmpRoots(roots);
+    else
+        throw std::invalid_argument("Unknown stack-root regression " + std::string(regression));
+}
+
+constexpr auto usage =
+    "Usage: build/qt-filc-test external-reference [--unoptimized | --native] GN_DIR V8_SOURCE\n"
+    "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
+    "       build/qt-filc-test sarcasm CASE\n"
+    "       build/qt-filc-test stack-root CASE\n";
+
+}  // namespace
+
+int main(int argc, char *argv[])
+{
+    if (argc == 2 && std::string_view(argv[1]) == "--help") {
+        std::cout << usage;
+        return 0;
+    }
+    try {
+        const rlimit coreLimit{0, 0};
+        if (setrlimit(RLIMIT_CORE, &coreLimit) != 0)
+            check(errno, "setrlimit");
+        const std::span arguments(argv, argc);
+        if (argc < 2)
+            throw std::invalid_argument(usage);
+        const std::string_view command = arguments[1];
+        if (command == "external-reference") {
+            const bool unoptimized = argc == 5 && std::string_view(arguments[2]) == "--unoptimized";
+            const bool native = argc == 5 && std::string_view(arguments[2]) == "--native";
+            require(argc == 4 || unoptimized || native, usage);
+            externalReferences(TestRun{}, fs::absolute(arguments[argc - 2]),
+                               fs::absolute(arguments[argc - 1]), unoptimized, native);
+        } else if (argc == 3 && command == "profiler-marker") {
+            profilerMarker(TestRun{}, arguments[2]);
+        } else if (argc == 3 && command == "sarcasm") {
+            assemblerTests(TestRun{}, arguments[2]);
+        } else if (argc == 3 && command == "stack-root") {
+            rootTests(TestRun{}, arguments[2]);
+        } else {
+            throw std::invalid_argument(usage);
+        }
+    } catch (const std::exception &failure) {
+        std::cerr << failure.what() << '\n';
+        return 1;
+    }
+}

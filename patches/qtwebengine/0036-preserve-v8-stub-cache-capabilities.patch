@@ -1,0 +1,127 @@
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+index a3eebcd..a3022e9 100644
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+@@ -106,7 +106,9 @@ void ExternalReferenceTable::Init(Isolate* isolate) {
+   int index = kSizeIsolateIndependent;
+   AddIsolateDependentReferences(isolate, &index);
+   AddIsolateAddresses(isolate, &index);
+-  AddStubCache(isolate, &index);
++  AddStubCache(*isolate->load_stub_cache(), &index);
++  AddStubCache(*isolate->store_stub_cache(), &index);
++  AddStubCache(*isolate->define_own_stub_cache(), &index);
+   AddNativeCodeStatsCounters(isolate, &index);
+   CHECK_EQ(kSize, index);
+ 
+@@ -296,28 +298,14 @@ void ExternalReferenceTable::AddAccessors(
+            *index);
+ }
+ 
+-void ExternalReferenceTable::AddStubCache(Isolate* isolate, int* index) {
+-  CHECK_EQ(kSizeIsolateIndependent + kExternalReferenceCountIsolateDependent +
+-               kIsolateAddressReferenceCount,
+-           *index);
+-
+-  // Stub cache tables
+-  std::array<StubCache*, 3> stub_caches{isolate->load_stub_cache(),
+-                                        isolate->store_stub_cache(),
+-                                        isolate->define_own_stub_cache()};
+-
+-  for (StubCache* stub_cache : stub_caches) {
+-    Add(stub_cache->key_reference(StubCache::kPrimary).address(), index);
+-    Add(stub_cache->value_reference(StubCache::kPrimary).address(), index);
+-    Add(stub_cache->map_reference(StubCache::kPrimary).address(), index);
+-    Add(stub_cache->key_reference(StubCache::kSecondary).address(), index);
+-    Add(stub_cache->value_reference(StubCache::kSecondary).address(), index);
+-    Add(stub_cache->map_reference(StubCache::kSecondary).address(), index);
++void ExternalReferenceTable::AddStubCache(StubCache& stub_cache, int* index) {
++  for (auto table : {StubCache::kPrimary, StubCache::kSecondary}) {
++    for (const auto& reference : {stub_cache.key_reference(table),
++                                  stub_cache.value_reference(table),
++                                  stub_cache.map_reference(table)}) {
++      ref_addr_[(*index)++] = ExternalReference::Create(reference).table_entry();
++    }
+   }
+-
+-  CHECK_EQ(kSizeIsolateIndependent + kExternalReferenceCountIsolateDependent +
+-               kIsolateAddressReferenceCount + kStubCacheReferenceCount,
+-           *index);
+ }
+ 
+ Address ExternalReferenceTable::GetStatsCounterAddress(StatsCounter* counter) {
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h
+index da464a4..923e7e9 100644
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h
+@@ -15,6 +15,7 @@ namespace v8 {
+ namespace internal {
+ 
+ class Isolate;
++class StubCache;
+ 
+ // ExternalReferenceTable is a helper class that defines the relationship
+ // between external references and their encodings. It is used to build
+@@ -113,7 +114,7 @@ class ExternalReferenceTable {
+       int* index, MemorySpan<Entry> shared_external_references);
+   void AddIsolateDependentReferences(Isolate* isolate, int* index);
+   void AddIsolateAddresses(Isolate* isolate, int* index);
+-  void AddStubCache(Isolate* isolate, int* index);
++  void AddStubCache(StubCache& stub_cache, int* index);
+ 
+   Address GetStatsCounterAddress(StatsCounter* counter);
+   void AddNativeCodeStatsCounters(Isolate* isolate, int* index);
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+index 1a6c073..daa6cee 100644
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+@@ -429,7 +429,7 @@ ExternalReference ExternalReference::Create(IsolateAddressId id,
+ 
+ // static
+ ExternalReference ExternalReference::Create(const SCTableReference& table_ref) {
+-  return ExternalReference(table_ref.address());
++  return ExternalReference(table_ref.pointer());
+ }
+ 
+ namespace {
+diff --git a/src/3rdparty/chromium/v8/src/ic/stub-cache.h b/src/3rdparty/chromium/v8/src/ic/stub-cache.h
+index b3d449d..c28341d 100644
+--- a/src/3rdparty/chromium/v8/src/ic/stub-cache.h
++++ b/src/3rdparty/chromium/v8/src/ic/stub-cache.h
+@@ -19,12 +19,12 @@ namespace internal {
+ 
+ class SCTableReference {
+  public:
+-  Address address() const { return address_; }
++  void* pointer() const { return pointer_; }
+ 
+  private:
+-  explicit SCTableReference(Address address) : address_(address) {}
++  explicit SCTableReference(void* pointer) : pointer_(pointer) {}
+ 
+-  Address address_;
++  void* pointer_;
+ 
+   friend class StubCache;
+ };
+@@ -52,18 +52,15 @@ class V8_EXPORT_PRIVATE StubCache {
+   enum Table { kPrimary, kSecondary };
+ 
+   SCTableReference key_reference(StubCache::Table table) {
+-    return SCTableReference(
+-        reinterpret_cast<Address>(&first_entry(table)->key));
++    return SCTableReference(&first_entry(table)->key);
+   }
+ 
+   SCTableReference map_reference(StubCache::Table table) {
+-    return SCTableReference(
+-        reinterpret_cast<Address>(&first_entry(table)->map));
++    return SCTableReference(&first_entry(table)->map);
+   }
+ 
+   SCTableReference value_reference(StubCache::Table table) {
+-    return SCTableReference(
+-        reinterpret_cast<Address>(&first_entry(table)->value));
++    return SCTableReference(&first_entry(table)->value);
+   }
+ 
+   StubCache::Entry* first_entry(StubCache::Table table) {

@@ -14,6 +14,7 @@ namespace v8::internal {
 
 int CheckAccessors();
 int CheckBytecodeSizes();
+int CheckStubCache();
 
 extern "C" Deoptimizer* call_v8_new(const void* slot, Isolate* isolate);
 extern "C" void call_v8_compute(const void* slot, Deoptimizer* deoptimizer);
@@ -221,5 +222,7 @@ int main() {
   result = v8::internal::CheckRuntimeFunctions();
   if (result) return result;
   result = v8::internal::CheckAccessors();
-  return result ? result : v8::internal::CheckBytecodeSizes();
+  if (result) return result;
+  result = v8::internal::CheckBytecodeSizes();
+  return result ? result : v8::internal::CheckStubCache();
 }
