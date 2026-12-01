@@ -1,0 +1,239 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 75fccb5a608c11641a348a478b5968710bc00cb0..2cffe74485643db192454f901510557cb1f0e3b6 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -572,6 +572,8 @@ function(add_gn_command)
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc")
+             target_compile_features(${filc_generator_target} PRIVATE cxx_std_20)
++            target_include_directories(${filc_generator_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             set_target_properties(${filc_generator_target} PROPERTIES
+                 AUTOMOC OFF
+                 RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 79d47cfc5ba97d3041be6517f5916cc1a9bbf9f9..82c840a4ac51d49b6093a4e6e3715e77c2d6a915 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -2,6 +2,9 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include <rapidjson/memorystream.h>
++#include <rapidjson/reader.h>
++
+ #include <algorithm>
+ #include <cctype>
+ #include <charconv>
+@@ -314,6 +317,7 @@ struct VersionArguments {
+   fs::path input;
+   fs::path output;
+   std::optional<std::string_view> text;
++  std::optional<std::string_view> manifest_key;
+   bool official = false;
+   bool executable = false;
+   bool revision_hash = false;
+@@ -345,6 +349,8 @@ VersionArguments ParseVersionArguments(int argc, char* argv[]) {
+         options.output = value;
+       } else if (arg == "-t") {
+         options.text = value;
++      } else if (arg == "--key") {
++        options.manifest_key = value;
+       } else if (arg == "--lastchange-dir") {
+         options.lastchange_dir = value;
+       } else if (arg != "--os" || value != "linux") {
+@@ -442,7 +448,7 @@ std::string ReadVersionTemplate(const VersionArguments& options) {
+   return text;
+ }
+ 
+-void GenerateVersion(const VersionArguments& options) {
++VersionValues LoadVersionValues(const VersionArguments& options) {
+   const char* build_type = std::getenv("CHROME_BUILD_TYPE");
+   const bool official =
+       options.official ||
+@@ -458,6 +464,11 @@ void GenerateVersion(const VersionArguments& options) {
+   for (auto& entry : values) {
+     entry.second = SubstituteVersion(std::move(entry.second), lastchange);
+   }
++  return values;
++}
++
++void GenerateVersion(const VersionArguments& options) {
++  auto values = LoadVersionValues(options);
+   if (options.revision_hash) {
+     const auto revision =
+         std::ranges::find(values, "LASTCHANGE", &VersionEntry::first);
+@@ -496,6 +507,65 @@ void GenerateVersion(const VersionArguments& options) {
+   }
+ }
+ 
++void ReplaceManifestToken(std::string& text,
++                          std::string_view token,
++                          std::string_view value) {
++  const auto pos = text.find(token);
++  if (pos == std::string::npos) {
++    throw std::invalid_argument("Missing manifest template token " +
++                                std::string(token));
++  }
++  text.replace(pos, token.size(), value);
++}
++
++void GenerateAccessibilityManifest(const VersionArguments& options) {
++  if (options.input.empty() || options.output.empty()) {
++    throw std::invalid_argument("Expected a manifest template and output");
++  }
++  auto text = ReadVersionTemplate(options);
++  constexpr std::string_view key_start = "{%if key is defined %}\n";
++  constexpr std::string_view key_end = "{% endif %}\n";
++  const auto begin = text.find(key_start);
++  const auto end = text.find(key_end);
++  if (begin == std::string::npos || end == std::string::npos ||
++      end < begin + key_start.size()) {
++    throw std::invalid_argument(
++        "Expected the accessibility manifest key block");
++  }
++  const auto content = begin + key_start.size();
++  std::string key_block;
++  if (options.manifest_key) {
++    key_block = text.substr(content, end - content);
++    ReplaceManifestToken(key_block, "{{key}}", *options.manifest_key);
++  }
++  text.replace(begin, end + key_end.size() - begin, key_block);
++
++  const auto version = SubstituteVersion("@MAJOR@.@MINOR@.@BUILD@.@PATCH@",
++                                         LoadVersionValues(options));
++  if (version.find('@') != std::string::npos) {
++    throw std::invalid_argument("Incomplete Chromium version for manifest");
++  }
++  ReplaceManifestToken(text, "{{set_version}}", version);
++  if (text.find("{%") != std::string::npos ||
++      text.find("{{") != std::string::npos) {
++    throw std::invalid_argument("Unsupported accessibility manifest template");
++  }
++  // Jinja's default behavior omits the final line break.
++  if (text.ends_with('\n')) {
++    text.pop_back();
++  }
++
++  rapidjson::MemoryStream input(text.data(), text.size());
++  rapidjson::Reader reader;
++  rapidjson::BaseReaderHandler<rapidjson::UTF8<>> handler;
++  if (text.find('\0') != std::string::npos ||
++      !reader.Parse<rapidjson::kParseValidateEncodingFlag>(input, handler)) {
++    throw std::invalid_argument("Invalid manifest JSON at byte " +
++                                std::to_string(reader.GetErrorOffset()));
++  }
++  WriteIfChanged(options.output, text);
++}
++
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
+@@ -512,10 +582,13 @@ int main(int argc, char* argv[]) {
+       PrintBuildTimestamp(argv[2], argv[3]);
+     } else if (command == "version") {
+       GenerateVersion(ParseVersionArguments(argc - 2, argv + 2));
++    } else if (command == "accessibility-manifest") {
++      GenerateAccessibilityManifest(ParseVersionArguments(argc - 2, argv + 2));
+     } else {
+       throw std::invalid_argument(
+           "Expected buildflags, partition-buildflags, "
+-          "perfetto-buildflags, build-date, timestamp, or version");
++          "perfetto-buildflags, build-date, timestamp, version, or "
++          "accessibility-manifest");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/chrome/browser/resources/accessibility/BUILD.gn b/src/3rdparty/chromium/chrome/browser/resources/accessibility/BUILD.gn
+index d277fc6dd8d6fb4d051e7d39afa294fd71ff8b91..57a232c2b68b722a519a1b9a6460b61d4b868ba9 100644
+--- a/src/3rdparty/chromium/chrome/browser/resources/accessibility/BUILD.gn
++++ b/src/3rdparty/chromium/chrome/browser/resources/accessibility/BUILD.gn
+@@ -31,6 +31,7 @@ group("reading_mode_gdocs_extension_resources") {
+ }
+ 
+ manifest("reading_mode_gdocs_helper_manifest") {
++  filc_simple_manifest = true
+   input_file = "reading_mode_gdocs_helper_manifest.json.jinja2"
+   output_file = "$accessibility_out_dir/reading_mode_gdocs_helper_manifest.json"
+ 
+diff --git a/src/3rdparty/chromium/chrome/browser/resources/accessibility/tools/manifest.gni b/src/3rdparty/chromium/chrome/browser/resources/accessibility/tools/manifest.gni
+index 077ecf10bc275ce17a244654c2c1e78f11e0f060..21a305cf0ab2cf7b6ed8ecb89cf9aab9025a30c4 100644
+--- a/src/3rdparty/chromium/chrome/browser/resources/accessibility/tools/manifest.gni
++++ b/src/3rdparty/chromium/chrome/browser/resources/accessibility/tools/manifest.gni
+@@ -2,35 +2,58 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/util/filc_version.gni")
++
+ # Generates a manifest.json with some arguments.
+ template("manifest") {
+   version_file = "//chrome/VERSION"
+-  version_script = "//build/util/version.py"
+   template_file = invoker.input_file
+   output_file = invoker.output_file
+   key = invoker.key
+   action(target_name) {
+-    script =
+-        "//chrome/browser/resources/accessibility/tools/generate_manifest.py"
+-    inputs = [
+-      version_file,
+-      version_script,
+-    ]
+     sources = [ template_file ]
+     outputs = [ output_file ]
+     data = [ output_file ]
+-    args = [
+-      "--key=$key",
+-      "--version_file=" + rebase_path(version_file, root_build_dir),
+-      "--output_manifest=" + rebase_path(output_file, root_build_dir),
+-    ]
+-    if (defined(invoker.is_guest_manifest) && invoker.is_guest_manifest) {
+-      args += [ "--is_guest_manifest=1" ]
+-    }
+-    if (defined(invoker.is_manifest_v3) && invoker.is_manifest_v3) {
+-      args += [ "--is_manifest_v3=1" ]
++    _guest = defined(invoker.is_guest_manifest) && invoker.is_guest_manifest
++    _v3 = defined(invoker.is_manifest_v3) && invoker.is_manifest_v3
++    _simple = defined(invoker.filc_simple_manifest) && invoker.filc_simple_manifest
++    if (_simple && use_filc_version && !_guest && !_v3) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs = filc_version_inputs + [ version_file ]
++      args = [
++        "accessibility-manifest",
++        "--lastchange-dir",
++        rebase_path("//build/util", root_build_dir),
++        "-f",
++        rebase_path(version_file, root_build_dir),
++        "-i",
++        rebase_path(template_file, root_build_dir),
++        "-o",
++        rebase_path(output_file, root_build_dir),
++        "--key",
++        key,
++      ]
++    } else {
++      script =
++          "//chrome/browser/resources/accessibility/tools/generate_manifest.py"
++      inputs = [
++        version_file,
++        "//build/util/version.py",
++      ]
++      args = [
++        "--key=$key",
++        "--version_file=" + rebase_path(version_file, root_build_dir),
++        "--output_manifest=" + rebase_path(output_file, root_build_dir),
++      ]
++      if (_guest) {
++        args += [ "--is_guest_manifest=1" ]
++      }
++      if (_v3) {
++        args += [ "--is_manifest_v3=1" ]
++      }
++      args += rebase_path(sources, root_build_dir)
+     }
+-    args += rebase_path(sources, root_build_dir)
+   }
+ }
+ 
