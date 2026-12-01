@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <csignal>
 #include <fstream>
 #include <future>
 #include <initializer_list>
@@ -305,6 +306,68 @@ void gpuControlLists(const TestRun &test, const fs::path &gn)
             readFile(softwareData) == previousSoftware,
             "Invalid GPU control-list input did not preserve the previous output");
     std::cout << "GPU control-list filtering, features, exceptions and output preservation passed\n";
+}
+
+void v8ToolRunner(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/v8/builtins-generated/bytecodes-builtins-list.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 3 &&
+            fs::path(command[0]).filename() == "qt_filc_v8_tool_runner" &&
+            fs::path(command[1]).filename() == "bytecode_builtins_list_generator",
+            "The V8 action must invoke the Fil-C tool runner directly");
+
+    const auto source = test.out / "child tool.cpp";
+    const auto child = test.out / "child tool";
+    const auto output = test.out / "captured output" / "stdout.log";
+    writeFile(source, R"cpp(
+#include <csignal>
+#include <iostream>
+#include <string_view>
+
+int main(int argc, char **argv)
+{
+    if (argc != 3 || std::string_view(argv[1]) != "argument with spaces")
+        return 91;
+    const std::string_view mode(argv[2]);
+    if (mode == "signal")
+        std::raise(SIGTERM);
+    std::cout << "stdout\n";
+    if (mode == "large")
+        for (int i = 0; i < 100000; ++i)
+            std::cout.put('x');
+    std::cerr << "stderr\n";
+    return mode == "fail" ? 23 : 0;
+}
+)cpp");
+    execute({test.fil / "bin/fil++", "-std=c++23", source, "-o", child});
+
+    const auto& runner = command[0];
+    const auto run = [&](std::string_view mode, bool redirect) {
+        Args args{runner};
+        if (redirect)
+            args.insert(args.end(), {"--redirect-stdout", output});
+        args.insert(args.end(), {child, "argument with spaces", std::string(mode)});
+        return test.capture(args, gn, true);
+    };
+    const auto direct = run("ok", false);
+    require(direct.status == 0 && direct.text == "stdout\nstderr\n",
+            "V8 runner changed child arguments or inherited streams");
+    const auto captured = run("large", true);
+    require(captured.status == 0 && captured.text == "stderr\n" &&
+            readFile(output) == "stdout\n" + std::string(100000, 'x'),
+            "V8 runner did not capture all stdout while preserving stderr");
+    const auto failure = run("fail", true);
+    require(failure.status == 23 && failure.text.contains("Return code is 23") &&
+            readFile(output) == "stdout\n",
+            "V8 runner lost the child exit status or its captured diagnostics");
+    const auto launched = test.capture({runner, "--redirect-stdout", output,
+                                        test.out / "missing executable"}, gn, true);
+    require(launched.status != 0 && readFile(output) == "stdout\n",
+            "Failed V8 tool launch replaced the previous stdout capture");
+    require(run("signal", false).status == 128 + SIGTERM,
+            "V8 runner did not report signal termination");
+    std::cout << "V8 tool arguments, stdout capture and failure propagation passed\n";
 }
 
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
@@ -862,6 +925,7 @@ constexpr auto usage =
     "       build/qt-filc-test libdrm-fourcc GN_DIR\n"
     "       build/qt-filc-test gpu-workarounds GN_DIR\n"
     "       build/qt-filc-test gpu-control-lists GN_DIR\n"
+    "       build/qt-filc-test v8-tool-runner GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -895,6 +959,8 @@ int main(int argc, char *argv[])
             gpuWorkarounds(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "gpu-control-lists") {
             gpuControlLists(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "v8-tool-runner") {
+            v8ToolRunner(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
