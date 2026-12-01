@@ -1,0 +1,242 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index f4490bf1f4ecc88107bcc8ad3e32cc989b1cc52c..c15882891af35b9273666b697dfc635b933e689f 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -797,6 +797,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_ozone_lists=\"${filc_generator_dir}/${filc_ozone_lists_target}\"")
++        set(filc_localization_target qt_filc_localization)
++        if(NOT TARGET ${filc_localization_target})
++            add_executable(${filc_localization_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_localization.cc")
++            target_compile_features(${filc_localization_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_localization_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_localization=\"${filc_generator_dir}/${filc_localization_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -874,6 +886,7 @@ function(add_gn_command)
+             ${filc_dawn_extract_target}
+             ${filc_metrics_allowlist_target}
+             ${filc_ozone_lists_target}
++            ${filc_localization_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index f6a4defa0e03b39f916f175bffee7bf18006b7e0..6c1a857ed6087cf9a87b20ed6afa821175f4c95b 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -20,6 +20,7 @@ declare_args() {
+   qt_filc_dawn_extract = ""
+   qt_filc_metrics_allowlist = ""
+   qt_filc_ozone_lists = ""
++  qt_filc_localization = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_localization.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_localization.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..2de5ad4ca8aa4f529533242edaed6cae55c76a23
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_localization.cc
+@@ -0,0 +1,114 @@
++// Copyright 2014, 2021 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <algorithm>
++#include <filesystem>
++#include <iostream>
++#include <set>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++void GenerateLocales(const fs::path& output, std::span<char*> locales) {
++  const std::set<std::string_view> ordered(locales.begin(), locales.end());
++  std::string content;
++  constexpr std::string_view valid =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-";
++  for (const auto locale : ordered) {
++    if (locale.find_first_not_of(valid) != locale.npos ||
++        locale.find_first_not_of('-') == locale.npos) {
++      throw std::invalid_argument("Invalid locale: " + std::string(locale));
++    }
++    if (!content.empty()) {
++      content += '\n';
++    }
++    content += "    PLATFORM_LOCALE(";
++    content += locale;
++    content += ')';
++  }
++  qt_filc::WriteGeneratedFile(output, content);
++}
++
++void AppendDepfilePath(std::string& depfile, const std::string& path) {
++  for (char ch : path) {
++    switch (ch) {
++      case '\t':
++      case '\n':
++      case '\r':
++        throw std::invalid_argument("Ninja depfile cannot represent path: " +
++                                    path);
++      case '$':
++        depfile += '$';
++        break;
++      case ' ':
++      case '#':
++      case ':':
++        depfile += '\\';
++        break;
++      default:
++        break;
++    }
++    depfile += ch;
++  }
++}
++
++void StampGritSources(const fs::path& root,
++                      const fs::path& stamp,
++                      const fs::path& depfile) {
++  std::vector<std::string> sources;
++  for (const auto& entry : fs::recursive_directory_iterator(root)) {
++    const auto name = entry.path().filename().string();
++    if (name.ends_with(".py") && !name.ends_with("_unittest.py") &&
++        entry.is_regular_file()) {
++      sources.push_back(entry.path().generic_string());
++    }
++  }
++  std::ranges::sort(sources);
++
++  std::string dependencies;
++  AppendDepfilePath(dependencies, stamp.generic_string());
++  dependencies += ':';
++  for (const auto& source : sources) {
++    dependencies += ' ';
++    AppendDepfilePath(dependencies, source);
++  }
++  dependencies += '\n';
++  qt_filc::WriteGeneratedFile(depfile, dependencies);
++  qt_filc::WriteGeneratedFile(stamp, {});
++  // A changed GRIT source must invalidate downstream actions even if the
++  // dependency list has the same contents.
++  fs::last_write_time(stamp, fs::file_time_type::clock::now());
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto args = std::span(argv, static_cast<size_t>(argc)).subspan(1);
++    if (args.size() >= 2 && std::string_view(args[0]) == "locales") {
++      GenerateLocales(args[1], args.subspan(2));
++    } else if (args.size() == 4 && std::string_view(args[0]) == "grit-stamp") {
++      StampGritSources(args[1], args[2], args[3]);
++    } else {
++      throw std::invalid_argument(
++          "Expected locales <output> [locale ...] or "
++          "grit-stamp <source dir> <stamp> <depfile>");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_localization: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/tools/grit/BUILD.gn b/src/3rdparty/chromium/tools/grit/BUILD.gn
+index 49cdbd99f414bd18a43af97c24ea6d21fba8463d..aad27efcb501abd06fdadd3c96e27bba8fe7bc95 100644
+--- a/src/3rdparty/chromium/tools/grit/BUILD.gn
++++ b/src/3rdparty/chromium/tools/grit/BUILD.gn
+@@ -6,11 +6,19 @@
+ # directory. By depending on this, a target can force itself to be rebuilt if
+ # grit itself changes.
+ 
++import("//build/config/filc.gni")
+ import("//build/config/sanitizers/sanitizers.gni")
+ 
+ action("grit_sources") {
+   depfile = "$target_out_dir/grit_sources.d"
+-  script = "stamp_grit_sources.py"
++  if (qt_filc_localization != "") {
++    script = qt_filc_localization
++    run_script_directly = true
++    args = [ "grit-stamp" ]
++  } else {
++    script = "stamp_grit_sources.py"
++    args = []
++  }
+ 
+   inputs = [ "grit.py" ]
+ 
+@@ -18,7 +26,7 @@ action("grit_sources") {
+   # implicitly created by GN for script actions.
+   outputs = [ "$target_out_dir/grit_sources.script.stamp" ]
+ 
+-  args = [
++  args += [
+     rebase_path("//tools/grit", root_build_dir),
+     rebase_path(outputs[0], root_build_dir),
+     rebase_path(depfile, root_build_dir),
+diff --git a/src/3rdparty/chromium/ui/base/BUILD.gn b/src/3rdparty/chromium/ui/base/BUILD.gn
+index 82fc48ff003795aa1918d3d10264b45479b6817b..c691e665d1b109da52a6d299d23842d48f01db7d 100644
+--- a/src/3rdparty/chromium/ui/base/BUILD.gn
++++ b/src/3rdparty/chromium/ui/base/BUILD.gn
+@@ -6,6 +6,7 @@ import("//build/buildflag_header.gni")
+ import("//build/config/compiler/compiler.gni")
+ import("//build/config/dcheck_always_on.gni")
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//build/config/jumbo.gni")
+ import("//build/config/linux/gtk/gtk.gni")
+ import("//build/config/linux/pangocairo/pangocairo.gni")
+@@ -1463,9 +1464,16 @@ if (is_apple) {
+ }
+ 
+ action("locales_list_gen") {
+-  script = "//tools/l10n/generate_locales_list.py"
++  if (qt_filc_localization != "") {
++    script = qt_filc_localization
++    run_script_directly = true
++    args = [ "locales" ]
++  } else {
++    script = "//tools/l10n/generate_locales_list.py"
++    args = []
++  }
+   outputs = [ "$root_gen_dir/ui/base/l10n/l10n_util_locales_list.inc" ]
+-  args = rebase_path(outputs, root_build_dir) + locales_for_platform_list
++  args += rebase_path(outputs, root_build_dir) + locales_for_platform_list
+ }
+ 
+ source_set("locales_list") {
+diff --git a/src/3rdparty/chromium/ui/base/l10n/l10n_util.cc b/src/3rdparty/chromium/ui/base/l10n/l10n_util.cc
+index aee11884861e510a49503ce9bd8cccbada1cb1cc..68fe1164c7871197129fa3b0aa4f969494df6e76 100644
+--- a/src/3rdparty/chromium/ui/base/l10n/l10n_util.cc
++++ b/src/3rdparty/chromium/ui/base/l10n/l10n_util.cc
+@@ -279,8 +279,7 @@ constexpr auto kAcceptLanguageList = base::MakeFixedFlatSet<std::string_view>({
+ // on disk instead (requires I/O).
+ constexpr auto kPlatformLocales = base::MakeFixedFlatSet<std::string_view>({
+ #define PLATFORM_LOCALE(locale) #locale,
+-// The below is generated by tools/l10n/generate_locales_list.py, which is
+-// run in the //ui/base:locales_list_gen build rule.
++// Generated by the //ui/base:locales_list_gen build rule.
+ #include "ui/base/l10n/l10n_util_locales_list.inc"
+ #undef PLATFORM_LOCALE
+ });
