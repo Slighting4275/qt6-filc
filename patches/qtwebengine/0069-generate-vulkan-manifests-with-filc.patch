@@ -1,0 +1,393 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index c15882891af35b9273666b697dfc635b933e689f..ecf9dbb830c5e9fbad092bd7c1f1b8dfb3759035 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -809,6 +809,20 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_localization=\"${filc_generator_dir}/${filc_localization_target}\"")
++        set(filc_vulkan_manifests_target qt_filc_vulkan_manifests)
++        if(NOT TARGET ${filc_vulkan_manifests_target})
++            add_executable(${filc_vulkan_manifests_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_vulkan_manifests.cc")
++            target_compile_features(${filc_vulkan_manifests_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_vulkan_manifests_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            set_target_properties(${filc_vulkan_manifests_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_vulkan_manifests=\"${filc_generator_dir}/${filc_vulkan_manifests_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -887,6 +901,7 @@ function(add_gn_command)
+             ${filc_metrics_allowlist_target}
+             ${filc_ozone_lists_target}
+             ${filc_localization_target}
++            ${filc_vulkan_manifests_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 6c1a857ed6087cf9a87b20ed6afa821175f4c95b..d8516760953acba6a88b8c829de979e819c0ff16 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -21,6 +21,7 @@ declare_args() {
+   qt_filc_metrics_allowlist = ""
+   qt_filc_ozone_lists = ""
+   qt_filc_localization = ""
++  qt_filc_vulkan_manifests = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_vulkan_manifests.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_vulkan_manifests.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed81636ce4b8a67944886438b1a17c4d649aea3c
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_vulkan_manifests.cc
+@@ -0,0 +1,275 @@
++// Copyright 2019 The SwiftShader Authors. All Rights Reserved.
++// Copyright 2016 The ANGLE Project Authors.
++// Copyright 2022-2024 LunarG, Inc.
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     https://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++#include <rapidjson/stringbuffer.h>
++#include <rapidjson/writer.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <map>
++#include <set>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++std::string ReadFile(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++rapidjson::Document Parse(std::string_view text, const fs::path& file) {
++  if (text.find('\0') != text.npos) {
++    throw std::runtime_error("NUL byte in JSON: " + file.string());
++  }
++  rapidjson::Document doc;
++  doc.Parse<rapidjson::kParseValidateEncodingFlag |
++            rapidjson::kParseFullPrecisionFlag>(text.data(), text.size());
++  if (doc.HasParseError()) {
++    throw std::runtime_error(file.string() + ": " +
++                             rapidjson::GetParseError_En(doc.GetParseError()));
++  }
++  return doc;
++}
++
++std::string Serialize(const rapidjson::Value& value) {
++  rapidjson::StringBuffer buffer;
++  rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++  if (!value.Accept(writer)) {
++    throw std::runtime_error("Cannot serialize Vulkan manifest");
++  }
++  return {buffer.GetString(), buffer.GetSize()};
++}
++
++rapidjson::Value& ManifestObject(rapidjson::Document& doc,
++                                 const char* key,
++                                 const fs::path& file) {
++  if (!doc.IsObject() || !doc.HasMember(key) || !doc[key].IsObject()) {
++    throw std::runtime_error(file.string() + ": expected object " + key);
++  }
++  return doc[key];
++}
++
++void SetLibraryPath(rapidjson::Document& doc,
++                    rapidjson::Value& object,
++                    std::string_view path) {
++  auto& allocator = doc.GetAllocator();
++  rapidjson::Value value(
++      path.data(), static_cast<rapidjson::SizeType>(path.size()), allocator);
++  if (object.HasMember("library_path")) {
++    object["library_path"] = std::move(value);
++  } else {
++    object.AddMember(rapidjson::StringRef("library_path"), value, allocator);
++  }
++}
++
++void WriteSwiftShaderIcd(std::span<char*> args) {
++  const char* input = nullptr;
++  const char* output = nullptr;
++  const char* library_path = nullptr;
++  const std::pair<std::string_view, const char**> options[] = {
++      {"--input", &input},
++      {"--output", &output},
++      {"--library_path", &library_path}};
++  for (size_t i = 0; i < args.size(); i += 2) {
++    const auto option =
++        std::ranges::find(options, std::string_view(args[i]),
++                          &std::pair<std::string_view, const char**>::first);
++    if (option == std::end(options) || i + 1 == args.size()) {
++      throw std::invalid_argument("Invalid SwiftShader manifest option: " +
++                                  std::string(args[i]));
++    }
++    *option->second = args[i + 1];
++  }
++  if (!input || !output || !library_path) {
++    throw std::invalid_argument(
++        "Expected --input, --output and --library_path");
++  }
++  auto doc = Parse(ReadFile(input), input);
++  SetLibraryPath(doc, ManifestObject(doc, "ICD", input), library_path);
++  qt_filc::WriteGeneratedFile(output, Serialize(doc));
++}
++
++struct LayerOptions {
++  std::string_view platform = "Linux";
++  bool icd = false;
++  bool no_prefix = false;
++  std::vector<fs::path> paths;
++};
++
++LayerOptions ParseLayerOptions(std::span<char*> args) {
++  LayerOptions options;
++  for (size_t i = 0; i < args.size(); ++i) {
++    const std::string_view arg(args[i]);
++    if (arg == "--platform" && i + 1 < args.size()) {
++      options.platform = args[++i];
++    } else if (arg.starts_with("--platform=")) {
++      options.platform = arg.substr(std::string_view("--platform=").size());
++    } else if (arg == "--icd") {
++      options.icd = true;
++    } else if (arg == "--no-path-prefix") {
++      options.no_prefix = true;
++    } else if (arg.starts_with('-')) {
++      throw std::invalid_argument("Invalid layer manifest option: " +
++                                  std::string(arg));
++    } else {
++      options.paths.emplace_back(arg);
++    }
++  }
++  if (options.paths.size() < 2) {
++    throw std::invalid_argument("Expected layer source and output directories");
++  }
++  return options;
++}
++
++bool IsManifest(std::string_view name) {
++  return !name.starts_with('.') &&
++         (name.ends_with(".json") || name.ends_with(".json.in"));
++}
++
++void ReplaceAll(std::string& text,
++                std::string_view token,
++                std::string_view replacement) {
++  for (size_t offset = text.find(token); offset != text.npos;
++       offset = text.find(token, offset + replacement.size())) {
++    text.replace(offset, token.size(), replacement);
++  }
++}
++
++std::string RenderTemplate(const fs::path& input,
++                           const fs::path& output,
++                           const LayerOptions& options) {
++  std::string library_path;
++  if (!options.no_prefix) {
++    library_path = options.platform == "Windows" ? "..\\" : "../lib";
++  }
++  library_path += output.stem().string();
++  if (options.platform == "Windows") {
++    library_path += ".dll";
++  } else if (options.platform == "Darwin") {
++    library_path += ".dylib";
++  } else {
++    library_path += ".so";
++  }
++
++  rapidjson::Value path(library_path.data(),
++                        static_cast<rapidjson::SizeType>(library_path.size()));
++  const auto quoted = Serialize(path);
++  auto text = ReadFile(input);
++  ReplaceAll(text, "@JSON_LIBRARY_PATH@",
++             std::string_view(quoted).substr(1, quoted.size() - 2));
++  ReplaceAll(text, "@JSON_LAYER_NAME@", "VK_LAYER_KHRONOS_validation");
++  Parse(text, input);
++  return text;
++}
++
++std::string CopyManifest(const fs::path& input, bool icd) {
++  auto doc = Parse(ReadFile(input), input);
++  auto& object = ManifestObject(doc, icd ? "ICD" : "layer", input);
++  if (object.HasMember("library_path")) {
++    const auto& field = object["library_path"];
++    if (!field.IsString()) {
++      throw std::runtime_error(input.string() +
++                               ": expected string library_path");
++    }
++    const std::string_view path(field.GetString(), field.GetStringLength());
++    const auto basename = path.substr(path.find_last_of("/\\") + 1);
++    SetLibraryPath(doc, object, basename);
++  }
++  return Serialize(doc);
++}
++
++void GenerateLayerManifests(std::span<char*> args) {
++  const auto options = ParseLayerOptions(args);
++  const auto& target_dir = options.paths[1];
++  std::set<fs::path> listed;
++  for (const auto& file : std::span(options.paths).subspan(2)) {
++    if (!listed.insert(fs::absolute(file).lexically_normal()).second) {
++      throw std::invalid_argument("Duplicate input manifest: " + file.string());
++    }
++  }
++
++  std::set<fs::path> found;
++  for (const auto& entry : fs::directory_iterator(options.paths.front())) {
++    if (IsManifest(entry.path().filename().string())) {
++      found.insert(fs::absolute(entry.path()).lexically_normal());
++    }
++  }
++  if (listed != found) {
++    throw std::runtime_error("Manifest list in GN is out of date for " +
++                             options.paths.front().string());
++  }
++
++  std::map<fs::path, std::string> outputs;
++  for (const auto& file : listed) {
++    auto output = file.filename();
++    std::string content;
++    if (file.extension() == ".in") {
++      output.replace_extension();
++      content = RenderTemplate(file, output, options);
++    } else {
++      content = CopyManifest(file, options.icd);
++    }
++    if (!outputs.emplace(output, std::move(content)).second) {
++      throw std::runtime_error("Duplicate output manifest: " + output.string());
++    }
++  }
++  for (const auto& [file, content] : outputs) {
++    qt_filc::WriteGeneratedFile(target_dir / file, content);
++  }
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto args = std::span(argv, static_cast<size_t>(argc)).subspan(1);
++    if (!args.empty() && std::string_view(args[0]) == "swiftshader") {
++      WriteSwiftShaderIcd(args.subspan(1));
++    } else if (!args.empty() && std::string_view(args[0]) == "layers") {
++      GenerateLayerManifests(args.subspan(1));
++    } else {
++      throw std::invalid_argument("Expected swiftshader or layers");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_vulkan_manifests: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/swiftshader/src/Vulkan/BUILD.gn b/src/3rdparty/chromium/third_party/swiftshader/src/Vulkan/BUILD.gn
+index 852068cade0a9d3f400bd18cce29e909193fc8d6..af8b61aa8ef68be2309d6cd91485bbb423a0affb 100644
+--- a/src/3rdparty/chromium/third_party/swiftshader/src/Vulkan/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/swiftshader/src/Vulkan/BUILD.gn
+@@ -12,6 +12,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import("//build/config/filc.gni")
+ import("//build/config/ozone.gni")
+ import("//build_overrides/build.gni")
+ import("//build_overrides/wayland.gni")
+@@ -252,8 +253,15 @@ action("icd_file") {
+     library_path = "./libvk_swiftshader.so"
+   }
+ 
+-  script = "write_icd_json.py"
+-  args = [
++  if (qt_filc_vulkan_manifests != "") {
++    script = qt_filc_vulkan_manifests
++    run_script_directly = true
++    args = [ "swiftshader" ]
++  } else {
++    script = "write_icd_json.py"
++    args = []
++  }
++  args += [
+     "--input",
+     rebase_path(input_file, root_build_dir),
+     "--output",
+diff --git a/src/3rdparty/chromium/third_party/vulkan-validation-layers/src/BUILD.gn b/src/3rdparty/chromium/third_party/vulkan-validation-layers/src/BUILD.gn
+index f5a1f352ffba39ecda6a16fd9cf496494795f4df..d21d2ab7fa0e4c3970028efc0108907c008982d4 100644
+--- a/src/3rdparty/chromium/third_party/vulkan-validation-layers/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/vulkan-validation-layers/src/BUILD.gn
+@@ -13,6 +13,7 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import("//build/config/filc.gni")
+ import("//build_overrides/vulkan_validation_layers.gni")
+ 
+ vulkan_undefine_configs = []
+@@ -480,7 +481,14 @@ if (!is_android) {
+   action("vulkan_gen_json_files") {
+     vulkan_data_dir = "$root_out_dir/$vulkan_data_subdir"
+ 
+-    script = "scripts/gn/generate_vulkan_layers_json.py"
++    if (qt_filc_vulkan_manifests != "") {
++      script = qt_filc_vulkan_manifests
++      run_script_directly = true
++      args = [ "layers" ]
++    } else {
++      script = "scripts/gn/generate_vulkan_layers_json.py"
++      args = []
++    }
+ 
+     deps = [ "$vulkan_headers_dir:vulkan_headers" ]
+ 
+@@ -500,7 +508,7 @@ if (!is_android) {
+       _platform = "Other"
+     }
+ 
+-    args = [
++    args += [
+              "--platform",
+              _platform,
+              rebase_path("layers/", root_build_dir),
