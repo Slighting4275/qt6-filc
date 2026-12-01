@@ -251,6 +251,62 @@ static_assert(names[0] == "alpha_workaround" && names[1] == "shared" &&
     std::cout << "GPU workaround merge, macro expansion, and output preservation passed\n";
 }
 
+void gpuControlLists(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/gpu/config/gpu_driver_bug_list_autogen.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "gpu-control-lists",
+            "The GPU control-list action must invoke the Fil-C generator directly");
+
+    const auto source = test.out / "gpu inputs";
+    const auto output = test.out / "gpu outputs";
+    fs::create_directory(source);
+    fs::create_directory(output);
+    writeFile(source / "gpu_feature_type.h",
+              "enum GpuFeatureType {\n  GPU_FEATURE_TYPE_SAMPLE,\n"
+              "  NUMBER_OF_GPU_FEATURE_TYPES\n};\n");
+    writeFile(output / "gpu_driver_bug_workaround_autogen.h",
+              "#define GPU_DRIVER_BUG_WORKAROUNDS(GPU_OP) \\\n"
+              "  GPU_OP(SAMPLE, \\\n         sample) \\\n// The End\n");
+    const auto softwareInput = source / "software_rendering_list.json";
+    writeFile(softwareInput, R"json(
+{"entries":[{"id":10,"description":"Software", "features":["sample"]}]}
+)json");
+    const auto driver = source / "gpu_driver_bug_list.json";
+    writeFile(driver, R"json(
+{"entries":[
+  {"id":20,"description":"Linux entry","os":{"type":"linux"},"vendor_id":"0x8086",
+   "features":["sample"],"exceptions":[{"device_id":["0x1234"]}]},
+  {"id":21,"description":"Windows entry","os":{"type":"win"}}
+]}
+)json");
+    const Args generate{command[0], command[1], source, output, "linux"};
+    execute(generate, gn);
+    const auto data = output / "gpu_driver_bug_list_autogen.cc";
+    const auto exceptions = readFile(output / "gpu_driver_bug_list_exceptions_autogen.h");
+    const auto generated = readFile(data);
+    const auto softwareData = output / "software_rendering_list_autogen.cc";
+    const auto previousSoftware = readFile(softwareData);
+    const auto software = readFile(output / "software_rendering_list_arrays_and_structs_autogen.h");
+    require(generated.contains("Linux entry") && !generated.contains("Windows entry") &&
+            exceptions.contains("0x8086") && software.contains("GPU_FEATURE_TYPE_SAMPLE"),
+            "GPU control-list OS filtering, features, or exception vendor inheritance failed");
+    const auto timestamp = fs::last_write_time(data) - std::chrono::seconds(10);
+    fs::last_write_time(data, timestamp);
+    const auto savedTimestamp = fs::last_write_time(data);
+    execute(generate, gn);
+    require(fs::last_write_time(data) == savedTimestamp,
+            "Unchanged GPU control-list output was rewritten");
+    writeFile(softwareInput, R"json({"entries":[{"id":11,"description":"Changed"}]})json");
+    writeFile(driver, R"json({"entries":[{"id":1,"description":"Bad","vendor_id":"xyz"}]})json");
+    require(test.capture(generate, gn, true).status != 0 && readFile(data) == generated &&
+            readFile(softwareData) == previousSoftware,
+            "Invalid GPU control-list input did not preserve the previous output");
+    std::cout << "GPU control-list filtering, features, exceptions and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -805,6 +861,7 @@ constexpr auto usage =
     "Usage: build/qt-filc-test external-reference [--unoptimized | --native] GN_DIR V8_SOURCE\n"
     "       build/qt-filc-test libdrm-fourcc GN_DIR\n"
     "       build/qt-filc-test gpu-workarounds GN_DIR\n"
+    "       build/qt-filc-test gpu-control-lists GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -836,6 +893,8 @@ int main(int argc, char *argv[])
             libdrmFourcc(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "gpu-workarounds") {
             gpuWorkarounds(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "gpu-control-lists") {
+            gpuControlLists(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

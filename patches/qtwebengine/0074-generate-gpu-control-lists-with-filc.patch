@@ -1,0 +1,1114 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 77f4a16db472630787a1851e7f2b2e6fc0728167..8f7797d57b1330fcc502be26ef79f4f218970d7e 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -572,7 +572,9 @@ function(add_gn_command)
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+             target_compile_features(${filc_generator_target} PRIVATE cxx_std_23)
+             target_include_directories(${filc_generator_target} PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src")
+             target_include_directories(${filc_generator_target} SYSTEM PRIVATE
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index baf969094baf8be42beaf0d2a0424d8450aa7c9c..f56d659d70f969ef902a51106d99a0f1b3bb630f 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -3,4 +3,6 @@
+ // found in the LICENSE file.
+
++// Pointer packing discards Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
+ #include <rapidjson/memorystream.h>
+ #include <rapidjson/reader.h>
+@@ -31,4 +33,5 @@
+ #include "base/md5.h"
+ #include "toolchain/qt_filc_drm_fourcc.h"
++#include "toolchain/qt_filc_gpu_control_lists.h"
+ #include "toolchain/qt_filc_shell_words.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+@@ -924,4 +927,8 @@ int main(int argc, char* argv[]) {
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+       GenerateGpuWorkarounds(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "gpu-control-lists" && argc == 5) {
++      qt_filc::GenerateGpuControlLists(argv[2], argv[3], argv[4]);
++    } else if (command == "gpu-control-lists-testing" && argc == 4) {
++      qt_filc::GenerateGpuControlListTesting(argv[2], argv[3]);
+     } else {
+       throw std::invalid_argument(
+@@ -930,5 +937,5 @@ int main(int argc, char* argv[]) {
+           "timestamp, version, accessibility-manifest, merge-jumbo, "
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+-          "or gpu-workarounds");
++          "gpu-workarounds, gpu-control-lists, or gpu-control-lists-testing");
+     }
+   } catch (const std::exception& error) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6f1fce276072a9c44503133bf7ce8ab561491e11
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc
+@@ -0,0 +1,974 @@
++// Copyright 2017 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_gpu_control_lists.h"
++
++// Pointer packing discards Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <cctype>
++#include <charconv>
++#include <cstdint>
++#include <fstream>
++#include <initializer_list>
++#include <iterator>
++#include <optional>
++#include <ranges>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using Json = rapidjson::Value;
++using Names = std::vector<std::string>;
++
++void Require(bool condition, std::string_view error) {
++  if (!condition) {
++    throw std::runtime_error(std::string(error));
++  }
++}
++
++std::ifstream Open(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  Require(input.is_open(), "Cannot read " + path.string());
++  input.exceptions(std::ios::badbit);
++  return input;
++}
++
++rapidjson::Document ReadJson(const fs::path& path) {
++  auto input = Open(path);
++  const std::string text{std::istreambuf_iterator<char>(input), {}};
++  Require(!text.contains('\0'), "Unexpected NUL in " + path.string());
++  rapidjson::Document document;
++  document.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(),
++                                                        text.size());
++  if (document.HasParseError()) {
++    throw std::runtime_error(
++        path.string() + ": invalid JSON at byte " +
++        std::to_string(document.GetErrorOffset()) + ": " +
++        rapidjson::GetParseError_En(document.GetParseError()));
++  }
++  return document;
++}
++
++const Json* Find(const Json& object, const char* name) {
++  Require(object.IsObject(), "Expected an object");
++  const auto found = object.FindMember(name);
++  return found == object.MemberEnd() ? nullptr : &found->value;
++}
++
++const Json& Required(const Json& object, const char* name) {
++  const auto* value = Find(object, name);
++  Require(value != nullptr, "Missing field " + std::string(name));
++  return *value;
++}
++
++std::string_view Text(const Json& value, std::string_view field) {
++  Require(value.IsString(), std::string(field) + " must be a string");
++  return {value.GetString(), value.GetStringLength()};
++}
++
++std::string_view TextField(const Json& object, const char* field) {
++  const auto* value = Find(object, field);
++  return value ? Text(*value, field) : std::string_view{};
++}
++
++template <typename Render>
++Names List(const Json& object, const char* field, Render render) {
++  Names result;
++  if (const auto* value = Find(object, field)) {
++    Require(value->IsArray(), std::string(field) + " must be an array");
++    result.reserve(value->Size());
++    for (const auto& item : value->GetArray()) {
++      result.push_back(render(item));
++    }
++  }
++  return result;
++}
++
++std::string Upper(std::string_view text) {
++  std::string result(text);
++  std::ranges::transform(result, result.begin(), [](unsigned char c) {
++    return static_cast<char>(std::toupper(c));
++  });
++  return result;
++}
++
++std::string Lower(std::string_view text) {
++  std::string result(text);
++  std::ranges::transform(result, result.begin(), [](unsigned char c) {
++    return static_cast<char>(std::tolower(c));
++  });
++  return result;
++}
++
++bool Identifier(std::string_view value) {
++  constexpr std::string_view letters =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
++  constexpr std::string_view alphanumeric =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
++  return !value.empty() && letters.contains(value.front()) &&
++         value.find_first_not_of(alphanumeric) == value.npos;
++}
++
++std::string_view Trim(std::string_view text) {
++  constexpr std::string_view space = " \t\r\n\v\f";
++  const auto first = text.find_first_not_of(space);
++  return first == text.npos
++             ? std::string_view{}
++             : text.substr(first, text.find_last_not_of(space) - first + 1);
++}
++
++Names SoftwareFeatures(const fs::path& header) {
++  Names result;
++  auto input = Open(header);
++  for (std::string line; std::getline(input, line);) {
++    if (Trim(line) != "enum GpuFeatureType {") {
++      continue;
++    }
++    while (std::getline(input, line)) {
++      constexpr std::string_view prefix = "GPU_FEATURE_TYPE_";
++      auto token = Trim(line);
++      token = token.substr(0, token.find_first_of(" ,=\t"));
++      if (token == "NUMBER_OF_GPU_FEATURE_TYPES" && !result.empty()) {
++        return result;
++      }
++      Require(
++          token.starts_with(prefix) && Identifier(token.substr(prefix.size())),
++          "Invalid GPU feature enum in " + header.string());
++      result.push_back(Lower(token.substr(prefix.size())));
++    }
++  }
++  throw std::runtime_error("Missing GPU feature enum in " + header.string());
++}
++
++Names DriverFeatures(const fs::path& header) {
++  Names result;
++  auto input = Open(header);
++  for (std::string line; std::getline(input, line);) {
++    if (!line.starts_with("#define GPU_DRIVER_BUG_WORKAROUNDS(GPU_OP)")) {
++      continue;
++    }
++    while (std::getline(input, line)) {
++      constexpr std::string_view prefix = "GPU_OP(";
++      const auto macro = Trim(line);
++      if (!macro.starts_with(prefix)) {
++        Require(macro.starts_with("//") && !result.empty(),
++                "Invalid end of GPU workaround macro");
++        return result;
++      }
++      const auto comma = macro.find(',');
++      Require(comma != macro.npos, "Expected a GPU workaround macro argument");
++      const std::string symbol(
++          macro.substr(prefix.size(), comma - prefix.size()));
++      Require(static_cast<bool>(std::getline(input, line)),
++              "Missing GPU workaround name");
++      const auto close = line.find(')');
++      Require(close != line.npos, "Unterminated GPU workaround macro");
++      const auto name = Trim(std::string_view(line).substr(0, close));
++      Require(Identifier(name) && Upper(name) == symbol,
++              "Inconsistent GPU workaround name");
++      result.emplace_back(name);
++    }
++  }
++  throw std::runtime_error("Missing GPU workaround macro in " +
++                           header.string());
++}
++
++std::string Quoted(std::string_view text) {
++  std::string literal = "\"";
++  for (const unsigned char c : text) {
++    if (c == '\\' || c == '"') {
++      literal += '\\';
++      literal += static_cast<char>(c);
++    } else if (c < 32 || c == 127) {
++      literal += '\\';
++      literal += static_cast<char>('0' + (c >> 6));
++      literal += static_cast<char>('0' + ((c >> 3) & 7));
++      literal += static_cast<char>('0' + (c & 7));
++    } else {
++      literal += static_cast<char>(c);
++    }
++  }
++  literal += '"';
++  return literal;
++}
++
++std::string NullableString(std::string_view value) {
++  return value.empty() ? "nullptr" : Quoted(value);
++}
++
++uint32_t Uint(const Json& value, std::string_view field) {
++  Require(value.IsUint(), std::string(field) + " must be an unsigned integer");
++  return value.GetUint();
++}
++
++uint32_t ParseInteger(std::string_view text, std::string_view field) {
++  const bool hex = text.starts_with("0x") || text.starts_with("0X");
++  if (hex) {
++    text.remove_prefix(2);
++  }
++  Require(!text.empty(), "Missing integer in " + std::string(field));
++  uint32_t value = 0;
++  const auto* end = text.data() + text.size();
++  const auto [next, error] =
++      std::from_chars(text.data(), end, value, hex ? 16 : 10);
++  Require(error == std::errc{} && next == end,
++          "Invalid integer in " + std::string(field));
++  return value;
++}
++
++std::string IntegerLiteral(const Json& value, std::string_view field) {
++  if (value.IsUint()) {
++    return std::to_string(value.GetUint());
++  }
++  const auto text = Text(value, field);
++  const auto integer = ParseInteger(text, field);
++  return text.starts_with("0x") || text.starts_with("0X")
++             ? std::string(text)
++             : std::to_string(integer);
++}
++
++std::string Hex(uint32_t value) {
++  char buffer[8];
++  const auto converted =
++      std::to_chars(std::begin(buffer), std::end(buffer), value, 16);
++  return std::string(value < 16 ? "0x0" : "0x") +
++         std::string(buffer, converted.ptr);
++}
++
++using EnumNames =
++    std::initializer_list<std::pair<std::string_view, std::string_view>>;
++
++std::string Enum(std::string_view field,
++                 std::string_view value,
++                 EnumNames names,
++                 std::string_view scope = "GpuControlList::") {
++  for (const auto& [input, output] : names) {
++    if (input == value) {
++      return std::string(scope) + std::string(output);
++    }
++  }
++  throw std::runtime_error("Unknown " + std::string(field) + " value " +
++                           std::string(value));
++}
++
++std::string Os(std::string_view name) {
++  return Enum("OS type", name,
++              {{"win", "kOsWin"},
++               {"macosx", "kOsMacosx"},
++               {"android", "kOsAndroid"},
++               {"linux", "kOsLinux"},
++               {"chromeos", "kOsChromeOS"},
++               {"fuchsia", "kOsFuchsia"},
++               {"", "kOsAny"}});
++}
++
++std::string Version(const Json* value) {
++  const auto op =
++      value ? Text(Required(*value, "op"), "op") : std::string_view{};
++  const auto style = value ? TextField(*value, "style") : std::string_view{};
++  const auto schema = value ? TextField(*value, "schema") : std::string_view{};
++  const auto first =
++      value ? Text(Required(*value, "value"), "value") : std::string_view{};
++  const auto second = value ? TextField(*value, "value2") : std::string_view{};
++  return "{" +
++         Enum("version operator", op,
++              {{"=", "kEQ"},
++               {"<", "kLT"},
++               {"<=", "kLE"},
++               {">", "kGT"},
++               {">=", "kGE"},
++               {"any", "kAny"},
++               {"between", "kBetween"},
++               {"", "kUnknown"}}) +
++         ", " +
++         Enum("version style", style,
++              {{"", "kVersionStyleNumerical"},
++               {"numerical", "kVersionStyleNumerical"},
++               {"lexical", "kVersionStyleLexical"}}) +
++         ", " +
++         Enum("version schema", schema,
++              {{"", "kVersionSchemaCommon"},
++               {"common", "kVersionSchemaCommon"},
++               {"intel_driver", "kVersionSchemaIntelDriver"},
++               {"nvidia_driver", "kVersionSchemaNvidiaDriver"}}) +
++         ", " + NullableString(first) + ", " + NullableString(second) + "}";
++}
++
++std::string IntelSeries(const Json& value) {
++  const auto name = Text(value, "intel_gpu_series");
++  return Enum("Intel GPU series", name,
++              {{"broadwater", "kBroadwater"}, {"eaglelake", "kEaglelake"},
++               {"ironlake", "kIronlake"},     {"sandybridge", "kSandybridge"},
++               {"baytrail", "kBaytrail"},     {"ivybridge", "kIvybridge"},
++               {"haswell", "kHaswell"},       {"cherrytrail", "kCherrytrail"},
++               {"broadwell", "kBroadwell"},   {"apollolake", "kApollolake"},
++               {"skylake", "kSkylake"},       {"geminilake", "kGeminilake"},
++               {"amberlake", "kAmberlake"},   {"kabylake", "kKabylake"},
++               {"coffeelake", "kCoffeelake"}, {"whiskeylake", "kWhiskeylake"},
++               {"cometlake", "kCometlake"},   {"cannonlake", "kCannonlake"},
++               {"icelake", "kIcelake"},       {"elkhartlake", "kElkhartlake"},
++               {"jasperlake", "kJasperlake"}, {"tigerlake", "kTigerlake"},
++               {"rocketlake", "kRocketlake"}, {"dg1", "kDG1"},
++               {"alderlake", "kAlderlake"},   {"alchemist", "kAlchemist"},
++               {"raptorlake", "kRaptorlake"}, {"meteorlake", "kMeteorlake"},
++               {"arrowlake", "kArrowlake"},   {"lunarlake", "kLunarlake"},
++               {"battlemage", "kBattlemage"}, {"pantherlake", "kPantherlake"}},
++              "IntelGpuSeriesType::");
++}
++
++bool DriverVersionFormat(std::string_view text, bool intel) {
++  std::vector<size_t> widths;
++  for (const auto part : std::views::split(text, '.')) {
++    const std::string_view digits(part.begin(), part.end());
++    if (digits.empty() ||
++        digits.find_first_not_of("0123456789") != digits.npos) {
++      return false;
++    }
++    widths.push_back(digits.size());
++  }
++  return intel ? widths.size() == 4
++               : !widths.empty() && widths[0] == 3 &&
++                     (widths.size() == 1 ||
++                      (widths.size() == 2 && widths[1] == 2));
++}
++
++void ValidateDriverSchema(const Json* version,
++                          std::string_view os,
++                          uint32_t vendor,
++                          bool intel_conditions,
++                          std::string_view vendor_pattern) {
++  if (!version) {
++    return;
++  }
++  const auto schema = TextField(*version, "schema");
++  if (schema != "intel_driver" && schema != "nvidia_driver") {
++    return;
++  }
++  const bool intel = schema == "intel_driver";
++  const bool matching_vendor = intel ? vendor == 0x8086 || intel_conditions ||
++                                           vendor_pattern.contains("Intel")
++                                     : vendor == 0x10de;
++  Require(os == "win" && matching_vendor,
++          "Driver version schema requires the matching Windows GPU vendor");
++  const auto first = Text(Required(*version, "value"), "value");
++  const auto* second = Find(*version, "value2");
++  Require(DriverVersionFormat(first, intel) &&
++              (!second || DriverVersionFormat(Text(*second, "value2"), intel)),
++          "Invalid vendor-specific driver version");
++}
++
++Names Features(const Json& features,
++               const Names& known,
++               std::string_view prefix) {
++  Require(features.IsArray() && !features.Empty(),
++          "Expected nonempty features");
++  Names selected;
++  for (const auto& item : features.GetArray()) {
++    if (item.IsObject()) {
++      const auto& excluded = Required(item, "exceptions");
++      Require(item.MemberCount() == 1 && excluded.IsArray(),
++              "Only an exceptions array is allowed in a feature object");
++      for (const auto& exception : excluded.GetArray()) {
++        Require(std::erase(selected, Text(exception, "feature exception")) == 1,
++                "Unknown feature exception");
++      }
++    } else if (const auto name = Text(item, "feature"); name == "all") {
++      selected = known;
++    } else {
++      Require(std::ranges::find(known, name) != known.end(),
++              "Unknown GPU feature " + std::string(name));
++      if (std::ranges::find(selected, name) == selected.end()) {
++        selected.emplace_back(name);
++      }
++    }
++  }
++  for (auto& feature : selected) {
++    feature = std::string(prefix) + Upper(feature);
++  }
++  return selected;
++}
++
++constexpr std::string_view kBanner =
++    "// Copyright 2019 The Chromium Authors\n"
++    "// Use of this source code is governed by a BSD-style license that "
++    "can be\n"
++    "// found in the LICENSE file.\n\n"
++    "// Generated by the Qt Fil-C GPU control-list generator.\n"
++    "// DO NOT EDIT!\n\n";
++
++constexpr std::string_view kIncludeRoot = "gpu/config/";
++
++std::string Guard(std::string_view filename) {
++  std::string guard = "GPU_CONFIG_" + Upper(filename) + "_";
++  std::ranges::replace(guard, '.', '_');
++  return guard;
++}
++
++void BeginHeader(std::ostream& stream, std::string_view filename) {
++  const auto guard = Guard(filename);
++  stream << kBanner << "#ifndef " << guard << "\n#define " << guard << "\n\n";
++}
++
++void EndHeader(std::ostream& stream, std::string_view filename) {
++  stream << "\n#endif  // " << Guard(filename) << '\n';
++}
++
++uint32_t Crc32(std::string_view name) {
++  // The upstream generator puts this checksum in helper names for jumbo builds.
++  uint32_t crc = ~uint32_t{0};
++  for (const unsigned char c : name) {
++    crc ^= c;
++    for (int bit = 0; bit < 8; ++bit) {
++      crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
++    }
++  }
++  return ~crc;
++}
++
++void Item(std::ostream& stream,
++          std::string_view value,
++          std::string_view label = {}) {
++  stream << value << ',';
++  if (!label.empty()) {
++    stream << "  // " << label;
++  }
++  stream << '\n';
++}
++
++std::string ArraySpan(std::ostream& helpers,
++                      const std::string& symbol,
++                      std::string_view type,
++                      const Names& values,
++                      bool nested = false) {
++  if (values.empty()) {
++    return "base::span<" +
++           std::string(type.starts_with("const ") ? "" : "const ") +
++           std::string(type) + ">()";
++  }
++  helpers << "static const std::array<" << type << ", " << values.size() << "> "
++          << symbol << " = " << (nested ? "{{" : "{") << '\n';
++  for (const auto& value : values) {
++    Item(helpers, value);
++  }
++  helpers << (nested ? "}};\n\n" : "};\n\n");
++  return "base::span(" + symbol + ")";
++}
++
++struct ListSpec {
++  std::string_view stem;
++  std::string_view tag;
++  std::string_view feature_header;
++  std::string_view feature_prefix;
++  std::string_view symbol;
++  std::string_view export_tag;
++};
++
++constexpr ListSpec kSoftware{"software_rendering_list",
++                             "SoftwareRenderingList",
++                             "gpu_feature_type.h",
++                             "GPU_FEATURE_TYPE_",
++                             "Software",
++                             "GPU_CONFIG_EXPORT "};
++constexpr ListSpec kDriver{"gpu_driver_bug_list",
++                           "GpuDriverBugList",
++                           "gpu_driver_bug_workaround_type.h",
++                           "",
++                           "Workarounds",
++                           "GPU_CONFIG_EXPORT "};
++constexpr ListSpec kTesting{"gpu_control_list_testing",
++                            "GpuControlListTesting",
++                            "gpu_control_list_testing_data.h",
++                            "",
++                            "GpuControlTesting",
++                            ""};
++
++void ValidateFields(const Json& rule, bool exception) {
++  constexpr std::string_view conditions[] = {"comment",
++                                             "os",
++                                             "vendor_id",
++                                             "device_id",
++                                             "device_revision",
++                                             "multi_gpu_category",
++                                             "multi_gpu_style",
++                                             "intel_gpu_series",
++                                             "intel_gpu_generation",
++                                             "driver_vendor",
++                                             "driver_version",
++                                             "gl_vendor",
++                                             "gl_renderer",
++                                             "gl_version_string",
++                                             "gl_type",
++                                             "gl_version",
++                                             "gl_extensions",
++                                             "pixel_shader_version",
++                                             "in_process_gpu",
++                                             "gl_reset_notification_strategy",
++                                             "direct_rendering_version",
++                                             "gpu_count",
++                                             "hardware_overlay",
++                                             "test_group",
++                                             "machine_model_name",
++                                             "machine_model_version",
++                                             "subpixel_font_rendering"};
++  constexpr std::string_view entry_fields[] = {"id",
++                                               "description",
++                                               "driver_update_url",
++                                               "features",
++                                               "disabled_extensions",
++                                               "disabled_webgl_extensions",
++                                               "webkit_bugs",
++                                               "cr_bugs",
++                                               "exceptions"};
++  Require(rule.IsObject(), "GPU rule must be an object");
++  for (const auto& member : rule.GetObject()) {
++    const auto name = Text(member.name, "field name");
++    Require(std::ranges::find(conditions, name) != std::end(conditions) ||
++                (!exception && std::ranges::find(entry_fields, name) !=
++                                   std::end(entry_fields)),
++            "Unknown GPU rule field " + std::string(name));
++  }
++}
++
++Names Devices(const Json& rule) {
++  const auto devices = List(rule, "device_id", [](const Json& value) {
++    return IntegerLiteral(value, "device_id");
++  });
++  const auto revisions = List(rule, "device_revision", [](const Json& value) {
++    return IntegerLiteral(value, "device_revision");
++  });
++  const auto count = devices.size() == 1
++                         ? std::max(devices.size(), revisions.size())
++                         : devices.size();
++  const bool has_revisions = Find(rule, "device_revision") != nullptr;
++  Require(!has_revisions || revisions.size() == count,
++          "Device IDs and revisions do not match");
++  Names entries;
++  for (size_t i = 0; i < count; ++i) {
++    entries.push_back("{" + devices[devices.size() == 1 ? 0 : i] + ", " +
++                      (has_revisions ? revisions[i] : "0x0") + "}");
++  }
++  return entries;
++}
++
++std::string Supported(const Json& rule, const char* field) {
++  return Enum(field, TextField(rule, field),
++              {{"", "kDontCare"},
++               {"dont_care", "kDontCare"},
++               {"supported", "kSupported"},
++               {"unsupported", "kUnsupported"}});
++}
++
++std::string MoreConditions(std::ostream& helpers,
++                           const Json& rule,
++                           const std::string& name,
++                           std::string_view os) {
++  constexpr const char* fields[] = {"gl_type",
++                                    "gl_version",
++                                    "pixel_shader_version",
++                                    "in_process_gpu",
++                                    "gl_reset_notification_strategy",
++                                    "direct_rendering_version",
++                                    "gpu_count",
++                                    "hardware_overlay",
++                                    "test_group",
++                                    "subpixel_font_rendering"};
++  if (std::ranges::none_of(
++          fields, [&](const char* field) { return Find(rule, field); })) {
++    return "nullptr";
++  }
++  const auto gl_type = TextField(rule, "gl_type");
++  if (gl_type == "gles") {
++    Require(os == "android", "GLES rules require Android");
++  } else if (gl_type == "angle_gl") {
++    Require(os == "linux", "ANGLE GL rules require Linux");
++  } else if (gl_type == "angle_gles" || gl_type == "angle_vulkan") {
++    Require(os == "android" || os == "linux" || os == "chromeos",
++            "ANGLE GLES and Vulkan rules require Android, Linux, or ChromeOS");
++  }
++
++  helpers << "static const GpuControlList::More " << name << " = {\n";
++  Item(helpers,
++       Enum("GL type", gl_type,
++            {{"gles", "kGLTypeGLES"},
++             {"angle_gl", "kGLTypeANGLE_GL"},
++             {"angle_gles", "kGLTypeANGLE_GLES"},
++             {"angle_vulkan", "kGLTypeANGLE_VULKAN"},
++             {"", "kGLTypeNone"}}),
++       "gl_type");
++  Item(helpers, Version(Find(rule, "gl_version")), "gl_version");
++  Item(helpers, Version(Find(rule, "pixel_shader_version")),
++       "pixel_shader_version");
++  const auto* in_process = Find(rule, "in_process_gpu");
++  Require(!in_process || (in_process->IsBool() && in_process->GetBool()),
++          "in_process_gpu must be true when specified");
++  Item(helpers, in_process ? "true" : "false", "in_process_gpu");
++  const auto* reset = Find(rule, "gl_reset_notification_strategy");
++  Item(helpers,
++       reset ? IntegerLiteral(*reset, "gl_reset_notification_strategy") : "0",
++       "gl_reset_notification_strategy");
++  Item(helpers, Version(Find(rule, "direct_rendering_version")),
++       "direct_rendering_version");
++  Item(helpers, Version(Find(rule, "gpu_count")), "gpu_count");
++  Item(helpers, Supported(rule, "hardware_overlay"), "hardware_overlay");
++  const auto* test_group = Find(rule, "test_group");
++  const auto group = test_group ? Uint(*test_group, "test_group") : 0;
++  Require(!test_group || group != 0, "test_group must be positive");
++  Item(helpers, std::to_string(group), "test_group");
++  Item(helpers, Supported(rule, "subpixel_font_rendering"),
++       "subpixel_font_rendering");
++  helpers << "};\n\n";
++  return "&" + name;
++}
++
++class ListWriter {
++ public:
++  ListWriter(const ListSpec& spec, const Names& known)
++      : spec_(spec),
++        known_(known),
++        header_name_(std::string(spec.stem) + "_autogen.h"),
++        data_name_(std::string(spec.stem) + "_autogen.cc"),
++        helpers_name_(std::string(spec.stem) + "_arrays_and_structs_autogen.h"),
++        exceptions_name_(std::string(spec.stem) + "_exceptions_autogen.h"),
++        checksum_(std::to_string(Crc32(helpers_name_))) {}
++
++  using Files = std::vector<std::pair<std::string, std::string>>;
++
++  Files Render(const Json& document, std::string_view os_filter) {
++    const auto& entries = Required(document, "entries");
++    Require(entries.IsArray(), "GPU control-list entries must be an array");
++    std::vector<const Json*> selected;
++    std::set<uint32_t> ids;
++    for (const auto& entry : entries.GetArray()) {
++      const auto id = EntryId(entry);
++      Require(ids.insert(id).second,
++              "Repeated GPU control-list entry " + std::to_string(id));
++      if (const auto* os = Find(entry, "os")) {
++        const auto name = Text(Required(*os, "type"), "OS type");
++        Os(name);
++        if (!os_filter.empty() && name != os_filter) {
++          continue;
++        }
++      }
++      selected.push_back(&entry);
++    }
++
++    BeginHeader(helpers_, helpers_name_);
++    BeginHeader(exceptions_, exceptions_name_);
++    std::ostringstream header;
++    BeginHeader(header, header_name_);
++    header << "#include <array>\n\n"
++              "#include \"gpu/config/gpu_control_list.h\"\n\n"
++              "namespace gpu {\n"
++           << spec_.export_tag << "extern ";
++    const std::string type = "std::array<GpuControlList::Entry, " +
++                             std::to_string(selected.size()) + ">";
++    header << "const " << type << "& Get" << spec_.tag << "Entries();\n"
++           << "}  // namespace gpu\n";
++    EndHeader(header, header_name_);
++
++    data_ << kBanner << "#include \"" << kIncludeRoot << header_name_
++          << "\"\n\n"
++          << "#include <array>\n#include <iterator>\n\n"
++          << "#include \"" << kIncludeRoot << spec_.feature_header << "\"\n\n"
++          << "namespace gpu {\n\n"
++          << "const " << type << "& Get" << spec_.tag << "Entries() {\n\n"
++          << "#include \"" << kIncludeRoot << helpers_name_ << "\"\n"
++          << "#include \"" << kIncludeRoot << exceptions_name_ << "\"\n\n"
++          << "static const " << type << " k" << spec_.tag << "Entries = {{\n";
++    for (const auto* entry : selected) {
++      try {
++        Entry(*entry);
++      } catch (const std::runtime_error& error) {
++        throw std::runtime_error("GPU rule " + std::to_string(EntryId(*entry)) +
++                                 ": " + error.what());
++      }
++    }
++    data_ << "}};\nreturn k" << spec_.tag
++          << "Entries;\n}\n}  // namespace gpu\n";
++    EndHeader(helpers_, helpers_name_);
++    EndHeader(exceptions_, exceptions_name_);
++    return {{header_name_, std::move(header).str()},
++            {data_name_, std::move(data_).str()},
++            {helpers_name_, std::move(helpers_).str()},
++            {exceptions_name_, std::move(exceptions_).str()}};
++  }
++
++ private:
++  static uint32_t EntryId(const Json& entry) {
++    return Uint(Required(entry, "id"), "id");
++  }
++
++  void Entry(const Json& entry) {
++    const auto id = std::to_string(EntryId(entry));
++    const auto suffix = "Entry" + id;
++    const auto tagged = std::string(spec_.symbol) + suffix;
++    data_ << "{\n";
++    Item(data_, id, "id");
++    std::string description(
++        Text(Required(entry, "description"), "description"));
++    if (const auto* url = Find(entry, "driver_update_url")) {
++      description += " Please update your graphics driver via this link: ";
++      description += Text(*url, "driver_update_url");
++    }
++    Item(data_, Quoted(description));
++    const auto* features = Find(entry, "features");
++    Item(data_,
++         features ? ArraySpan(helpers_, "kFeatureListFor" + tagged, "int",
++                              Features(*features, known_, spec_.feature_prefix))
++                  : "base::span<const int>()",
++         "features");
++    const auto extension_list = [&](const char* field, const char* label) {
++      const auto values = List(entry, field, [&](const Json& value) {
++        return NullableString(Text(value, field));
++      });
++      Item(data_,
++           ArraySpan(helpers_, "k" + std::string(label) + "For" + suffix,
++                     "const char* const", values),
++           label);
++    };
++    extension_list("disabled_extensions", "DisabledExtensions");
++    extension_list("disabled_webgl_extensions", "DisabledWebGLExtensions");
++    const auto bugs = List(entry, "cr_bugs", [](const Json& value) {
++      return std::to_string(Uint(value, "cr_bugs"));
++    });
++    Item(data_, ArraySpan(helpers_, "kCrBugsFor" + tagged, "uint32_t", bugs),
++         "CrBugs");
++    data_ << "{\n";
++    Conditions(data_, entry, suffix, "", nullptr);
++    data_ << "},\n";
++    if (const auto* exceptions = Find(entry, "exceptions")) {
++      Require(exceptions->IsArray(), "exceptions must be an array");
++      const std::string symbol = "kExceptionsFor" + suffix;
++      exceptions_ << "static const std::array<GpuControlList::Conditions, "
++                  << exceptions->Size() << "> " << symbol << " = {{\n";
++      for (rapidjson::SizeType i = 0; i < exceptions->Size(); ++i) {
++        exceptions_ << "{\n";
++        Conditions(exceptions_, (*exceptions)[i], suffix,
++                   "Exception" + std::to_string(i), &entry);
++        exceptions_ << "},\n";
++      }
++      exceptions_ << "}};\n\n";
++      Item(data_, "base::span(" + symbol + ")", "exceptions");
++    } else {
++      Item(data_, "base::span<const GpuControlList::Conditions>()",
++           "exceptions");
++    }
++    data_ << "},\n";
++  }
++
++  void Conditions(std::ostream& stream,
++                  const Json& rule,
++                  const std::string& entry,
++                  const std::string& exception,
++                  const Json* parent) {
++    ValidateFields(rule, parent != nullptr);
++    const auto tag = std::string(spec_.symbol) + entry + exception;
++    const auto suffix = entry + exception;
++    const auto hashed = entry + "_" + checksum_ + exception;
++    const auto* os_info = Find(rule, "os");
++    const auto os = os_info ? Text(Required(*os_info, "type"), "OS type")
++                            : std::string_view{};
++    Item(stream, Os(os), "os_type");
++    Item(stream, Version(os_info ? Find(*os_info, "version") : nullptr),
++         "os_version");
++
++    const auto* vendor = Find(rule, "vendor_id");
++    if (!vendor && parent && Find(rule, "device_id")) {
++      vendor = &Required(*parent, "vendor_id");
++    }
++    const auto vendor_id =
++        vendor ? ParseInteger(Text(*vendor, "vendor_id"), "vendor_id") : 0;
++    Item(stream, Hex(vendor_id), "vendor_id");
++    Item(stream,
++         ArraySpan(helpers_, "kDevicesFor" + tag, "GpuControlList::Device",
++                   Devices(rule), true),
++         "Devices");
++    const auto category = TextField(rule, "multi_gpu_category");
++    Item(stream,
++         Enum("multi-GPU category", category,
++              {{"primary", "kMultiGpuCategoryPrimary"},
++               {"secondary", "kMultiGpuCategorySecondary"},
++               {"npu", "kMultiGpuCategoryNpu"},
++               {"active", "kMultiGpuCategoryActive"},
++               {"any", "kMultiGpuCategoryAny"},
++               {"", "kMultiGpuCategoryNone"}}),
++         "multi_gpu_category");
++    Item(stream,
++         Enum("multi-GPU style", TextField(rule, "multi_gpu_style"),
++              {{"optimus", "kMultiGpuStyleOptimus"},
++               {"amd_switchable", "kMultiGpuStyleAMDSwitchable"},
++               {"amd_switchable_discrete",
++                "kMultiGpuStyleAMDSwitchableDiscrete"},
++               {"amd_switchable_integrated",
++                "kMultiGpuStyleAMDSwitchableIntegrated"},
++               {"", "kMultiGpuStyleNone"}}),
++         "multi_gpu_style");
++
++    const auto series = List(rule, "intel_gpu_series", IntelSeries);
++    const auto* generation = Find(rule, "intel_gpu_generation");
++    const auto driver_vendor = TextField(rule, "driver_vendor");
++    const auto* driver_version = Find(rule, "driver_version");
++    if (!driver_vendor.empty() || driver_version) {
++      Require(category.empty() || vendor_id != 0,
++              "A driver condition with a GPU category requires a vendor ID");
++      ValidateDriverSchema(driver_version, os, vendor_id,
++                           !series.empty() || generation, driver_vendor);
++      const auto name = "kDriverInfoFor" + tag;
++      helpers_ << "static const GpuControlList::DriverInfo " << name
++               << " = {\n";
++      Item(helpers_, NullableString(driver_vendor), "driver_vendor");
++      Item(helpers_, Version(driver_version), "driver_version");
++      helpers_ << "};\n\n";
++      Item(stream, "&" + name, "driver info");
++    } else {
++      Item(stream, "nullptr", "driver info");
++    }
++
++    const std::string_view gl_strings[] = {
++        TextField(rule, "gl_vendor"), TextField(rule, "gl_renderer"),
++        TextField(rule, "gl_extensions"), TextField(rule, "gl_version_string")};
++    if (std::ranges::any_of(gl_strings,
++                            [](auto text) { return !text.empty(); })) {
++      const auto name = "kGLStringsFor" + tag;
++      helpers_ << "static const GpuControlList::GLStrings " << name << " = {\n";
++      for (auto text : gl_strings) {
++        Item(helpers_, NullableString(text));
++      }
++      helpers_ << "};\n\n";
++      Item(stream, "&" + name, "GL strings");
++    } else {
++      Item(stream, "nullptr", "GL strings");
++    }
++
++    const auto models = List(rule, "machine_model_name", [](const Json& value) {
++      return NullableString(Text(value, "machine_model_name"));
++    });
++    const auto* model_version = Find(rule, "machine_model_version");
++    if (!models.empty() || model_version) {
++      const auto names = ArraySpan(helpers_, "kMachineModelNameFor" + suffix,
++                                   "const char* const", models, true);
++      const auto name = "kMachineModelInfoFor" + suffix;
++      helpers_ << "static const GpuControlList::MachineModelInfo " << name
++               << " = {\n";
++      Item(helpers_, names, "machine model names");
++      Item(helpers_, Version(model_version), "machine model version");
++      helpers_ << "};\n\n";
++      Item(stream, "&" + name, "machine model info");
++    } else {
++      Item(stream, "nullptr", "machine model info");
++    }
++
++    if (!series.empty() || generation) {
++      const auto series_span =
++          ArraySpan(helpers_, "kIntelGpuSeriesFor" + suffix,
++                    "IntelGpuSeriesType", series, true);
++      const auto name = "kIntelConditionsFor" + hashed;
++      helpers_ << "static const GpuControlList::IntelConditions " << name
++               << " = {\n";
++      Item(helpers_, series_span, "intel_gpu_series_list");
++      Item(helpers_, Version(generation), "intel_gpu_generation");
++      helpers_ << "};\n\n";
++      Item(stream, "&" + name, "Intel conditions");
++    } else {
++      Item(stream, "nullptr", "Intel conditions");
++    }
++
++    const auto more = MoreConditions(helpers_, rule, "kMoreFor" + hashed, os);
++    Item(stream, more, more == "nullptr" ? "more conditions" : "more data");
++  }
++
++  const ListSpec& spec_;
++  const Names& known_;
++  const std::string header_name_;
++  const std::string data_name_;
++  const std::string helpers_name_;
++  const std::string exceptions_name_;
++  const std::string checksum_;
++  std::ostringstream data_;
++  std::ostringstream helpers_;
++  std::ostringstream exceptions_;
++};
++
++ListWriter::Files RenderList(const fs::path& source,
++                             const ListSpec& spec,
++                             const Names& known,
++                             std::string_view os_filter) {
++  const auto file = source / (std::string(spec.stem) + ".json");
++  const auto document = ReadJson(file);
++  try {
++    return ListWriter(spec, known).Render(document, os_filter);
++  } catch (const std::runtime_error& error) {
++    throw std::runtime_error(file.string() + ": " + error.what());
++  }
++}
++
++void Publish(const fs::path& output, const ListWriter::Files& files) {
++  for (const auto& [name, content] : files) {
++    WriteGeneratedFile(output / name, content);
++  }
++}
++
++}  // namespace
++
++void GenerateGpuControlLists(const fs::path& source,
++                             const fs::path& output,
++                             std::string_view os_filter) {
++  Os(os_filter);
++  const auto software = RenderList(
++      source, kSoftware, SoftwareFeatures(source / kSoftware.feature_header),
++      os_filter);
++  const auto driver =
++      RenderList(source, kDriver,
++                 DriverFeatures(output / "gpu_driver_bug_workaround_autogen.h"),
++                 os_filter);
++  Publish(output, software);
++  Publish(output, driver);
++}
++
++void GenerateGpuControlListTesting(const fs::path& source,
++                                   const fs::path& output) {
++  constexpr std::string_view filename =
++      "gpu_control_list_testing_entry_enums_autogen.h";
++  const auto document = ReadJson(source / "gpu_control_list_testing.json");
++  auto files = ListWriter(kTesting, {"test_feature_0", "test_feature_1",
++                                     "test_feature_2"})
++                   .Render(document, "");
++  const auto& entries = Required(document, "entries");
++  std::ostringstream enums;
++  BeginHeader(enums, filename);
++  enums << "namespace gpu {\nenum GpuControlListTestingEntryEnum {\n";
++  for (rapidjson::SizeType i = 0; i < entries.Size(); ++i) {
++    const auto& entry = entries[i];
++    Require(Uint(Required(entry, "id"), "id") == i + 1,
++            "Testing entry IDs must be sequential");
++    auto name =
++        "k" + std::string(Text(Required(entry, "description"), "description"));
++    std::ranges::replace(name, '.', '_');
++    Require(Identifier(name), "Invalid testing entry enum name");
++    enums << "  " << name << " = " << i << ",\n";
++  }
++  enums << "};\n}  // namespace gpu\n";
++  EndHeader(enums, filename);
++  files.emplace_back(filename, std::move(enums).str());
++  Publish(output, files);
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.h b/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e49ffc67ad32855df9c804c0c02f6fd0e96c0ba9
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.h
+@@ -0,0 +1,21 @@
++// Copyright 2017 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_GPU_CONTROL_LISTS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_GPU_CONTROL_LISTS_H_
++
++#include <filesystem>
++#include <string_view>
++
++namespace qt_filc {
++
++void GenerateGpuControlLists(const std::filesystem::path& source,
++                             const std::filesystem::path& output,
++                             std::string_view os_filter);
++void GenerateGpuControlListTesting(const std::filesystem::path& source,
++                                   const std::filesystem::path& output);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_GPU_CONTROL_LISTS_H_
+diff --git a/src/3rdparty/chromium/gpu/config/BUILD.gn b/src/3rdparty/chromium/gpu/config/BUILD.gn
+index 60dd3a8d54ad165fa6a05578f4ecd4a4c501491f..f4ad3d6477e91df90678d966fc30eb088ff55848 100644
+--- a/src/3rdparty/chromium/gpu/config/BUILD.gn
++++ b/src/3rdparty/chromium/gpu/config/BUILD.gn
+@@ -29,4 +29,2 @@ process_json_outputs = [
+ action("process_json") {
+-  script = "process_json.py"
+-
+   inputs = [
+@@ -36,2 +34,3 @@ action("process_json") {
+     "software_rendering_list.json",
++    "$target_gen_dir/gpu_driver_bug_workaround_autogen.h",
+   ]
+@@ -40,20 +39,34 @@ action("process_json") {
+
+-  args = [
+-    "--output-dir",
+-    rebase_path("$target_gen_dir", root_build_dir),
+-    "--skip-testing-data",
+-    "--os-filter",
+-  ]
+   if (is_win) {
+-    args += [ "win" ]
++    os_filter = "win"
+   } else if (is_mac) {
+-    args += [ "macosx" ]
++    os_filter = "macosx"
+   } else if (is_android) {
+-    args += [ "android" ]
++    os_filter = "android"
+   } else if (is_chromeos) {
+-    args += [ "chromeos" ]
++    os_filter = "chromeos"
+   } else if (is_fuchsia) {
+-    args += [ "fuchsia" ]
++    os_filter = "fuchsia"
++  } else {
++    os_filter = "linux"
++  }
++
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [
++      "gpu-control-lists",
++      rebase_path(".", root_build_dir),
++      rebase_path(target_gen_dir, root_build_dir),
++      os_filter,
++    ]
+   } else {
+-    args += [ "linux" ]
++    script = "process_json.py"
++    args = [
++      "--output-dir",
++      rebase_path(target_gen_dir, root_build_dir),
++      "--skip-testing-data",
++      "--os-filter",
++      os_filter,
++    ]
+   }
