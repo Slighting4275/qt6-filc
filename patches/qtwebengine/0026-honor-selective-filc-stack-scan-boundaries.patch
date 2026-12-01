@@ -1,0 +1,253 @@
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.cc b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.cc
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+@@ -50,10 +50,16 @@
+ namespace {
+
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+-void IterateFilCRoots(StackVisitor* visitor, const Stack::Segment& segment) {
++void IterateFilCRoots(StackVisitor* visitor, const Stack::Segment& segment,
++                      const void* upper_bound = nullptr) {
+   CHECK_NOT_NULL(segment.top);
+-  for (const void* root : segment.filc_roots) {
+-    visitor->VisitPointer(root);
++  const auto lower = reinterpret_cast<uintptr_t>(segment.top);
++  const auto upper = reinterpret_cast<uintptr_t>(upper_bound);
++  for (const Stack::FilCRoot& root : segment.filc_roots) {
++    if (!upper_bound ||
++        (root.stack_position >= lower && root.stack_position < upper)) {
++      visitor->VisitPointer(root.pointer);
++    }
+   }
+ }
+ #else
+@@ -173,8 +179,11 @@
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+ thread_local Stack::FilCRootScope* Stack::FilCRootScope::top_ = nullptr;
+
+-Stack::FilCRootScope::FilCRootScope(Stack& stack, uintptr_t address)
+-    : stack_(&stack), previous_(top_) {
++Stack::FilCRootScope::FilCRootScope(Stack& stack, uintptr_t address,
++                                   const void* stack_position)
++    : stack_(&stack),
++      stack_position_(reinterpret_cast<uintptr_t>(stack_position)),
++      previous_(top_) {
+   CHECK_NOT_NULL(stack.filc_root_base_);
+   const auto base = reinterpret_cast<uintptr_t>(stack.filc_root_base_);
+   if (address >= base && address - base < stack.filc_root_size_) {
+@@ -197,24 +206,26 @@
+   filc_root_size_ = size;
+ }
+
+-std::vector<const void*> Stack::CaptureFilCRoots() const {
++std::vector<Stack::FilCRoot> Stack::CaptureFilCRoots() const {
+   CHECK_NOT_NULL(filc_root_base_);
+-  std::vector<size_t> offsets(32);
++  std::vector<zstack_root_record> records(32);
+   size_t count;
+   for (;;) {
+-    count = zstack_root_offsets(filc_root_base_, filc_root_size_, offsets.data(),
+-                                offsets.size());
+-    if (count <= offsets.size()) break;
+-    offsets.resize(count);
++    count = zstack_root_records(filc_root_base_, filc_root_size_, records.data(),
++                                records.size());
++    if (count <= records.size()) break;
++    records.resize(count);
+   }
+-  std::vector<const void*> roots;
++  std::vector<FilCRoot> roots;
+   roots.reserve(count);
+   for (size_t i = 0; i < count; ++i) {
+-    roots.push_back(filc_root_base_ + offsets[i]);
++    roots.push_back({filc_root_base_ + records[i].offset,
++                     records[i].frame_address});
+   }
+   for (auto* scope = FilCRootScope::top_; scope; scope = scope->previous_) {
+     if (scope->stack_ == this) {
+-      roots.push_back(filc_root_base_ + *scope->offset_);
++      roots.push_back(
++          {filc_root_base_ + *scope->offset_, scope->stack_position_});
+     }
+   }
+   return roots;
+@@ -232,8 +243,14 @@
+ void Stack::IteratePointersFromAddressUntilMarker(StackVisitor* visitor,
+                                                   const void* address) const {
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+-  // Arena offsets currently carry no physical stack position.
+-  UNREACHABLE();
++  CHECK_NOT_NULL(address);
++  const auto upper = reinterpret_cast<uintptr_t>(address);
++  CHECK_LE(reinterpret_cast<uintptr_t>(current_segment_.top), upper);
++  CHECK_LE(upper, reinterpret_cast<uintptr_t>(current_segment_.start));
++  IterateFilCRoots(visitor, current_segment_, address);
++  if (scan_simulator_callback_) {
++    scan_simulator_callback_(visitor);
++  }
+ #else
+   DCHECK_NOT_NULL(address);
+   DCHECK(current_segment_.Contains(address));
+diff --git a/src/3rdparty/chromium/v8/src/heap/base/stack.h b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.h
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.h
+@@ -15,6 +15,10 @@
+ #include "src/base/platform/mutex.h"
+ #include "src/base/platform/platform.h"
+
++#ifdef V8_FILC_STACK_ROOT_PROBE
++#include <stdfil.h>
++#endif
++
+ namespace heap::base {
+
+ class StackVisitor {
+@@ -128,7 +132,8 @@
+   // Holds an explicitly registered root on the calling thread.
+   class FilCRootScope final {
+    public:
+-    FilCRootScope(Stack& stack, uintptr_t address);
++    FilCRootScope(Stack& stack, uintptr_t address,
++                  const void* stack_position = zstack_pointer());
+     ~FilCRootScope();
+
+     FilCRootScope(const FilCRootScope&) = delete;
+@@ -143,6 +148,7 @@
+     const Stack* stack_;
+     // A pointer here would also be visible to the raw stack-root scan.
+     std::optional<size_t> offset_;
++    uintptr_t stack_position_;
+     FilCRootScope* previous_;
+   };
+ #endif
+@@ -151,6 +157,13 @@
+     scan_simulator_callback_ = callback;
+   }
+
++#ifdef V8_FILC_STACK_ROOT_PROBE
++  struct FilCRoot {
++    const void* pointer;
++    uintptr_t stack_position;
++  };
++#endif
++
+   // Stack segments that may contain pointers and should be scanned.
+   struct Segment {
+     // The start and top of the stack. It must be sp <= top <= start.
+@@ -175,7 +188,7 @@
+ #endif  // V8_USE_SAFE_STACK
+
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+-    std::vector<const void*> filc_roots;
++    std::vector<FilCRoot> filc_roots;
+ #endif
+
+     Segment() = default;
+@@ -263,7 +276,7 @@
+                                 const Segment& segment) const;
+
+ #ifdef V8_FILC_STACK_ROOT_PROBE
+-  std::vector<const void*> CaptureFilCRoots() const;
++  std::vector<FilCRoot> CaptureFilCRoots() const;
+
+   const unsigned char* filc_root_base_ = nullptr;
+   size_t filc_root_size_ = 0;
+diff --git a/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h b/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h
+--- a/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h
++++ b/src/3rdparty/chromium/v8/src/heap/filc-tagged-stack-root.h
+@@ -15,14 +15,18 @@
+ // Explicitly registers a strong tagged root for an experimental Fil-C marker.
+ class ScopedFilCTaggedRoot final {
+  public:
+-  ScopedFilCTaggedRoot(heap::base::Stack& stack, Tagged<Object> tagged)
+-      : root_(stack, StrongRootAddress(tagged.ptr())) {}
++  ScopedFilCTaggedRoot(heap::base::Stack& stack, Tagged<Object> tagged,
++                      const void* stack_position = zstack_pointer())
++      : root_(stack, StrongRootAddress(tagged.ptr()), stack_position) {}
+
+ #ifdef V8_COMPRESS_POINTERS
+   ScopedFilCTaggedRoot(heap::base::Stack& stack, Address cage_hint,
+-                       Tagged_t compressed)
+-      : root_(stack, StrongRootAddress(
+-                         Internals::DecompressTaggedField(cage_hint, compressed))) {}
++                      Tagged_t compressed,
++                      const void* stack_position = zstack_pointer())
++      : root_(stack,
++              StrongRootAddress(Internals::DecompressTaggedField(cage_hint,
++                                                                 compressed)),
++              stack_position) {}
+ #endif
+
+   bool registered() const { return root_.registered(); }
+diff --git a/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc b/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
+--- a/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
++++ b/src/3rdparty/chromium/v8/test/filc-stack-root-smoke.cc
+@@ -20,6 +20,7 @@
+ constexpr size_t kCurrent = 17;
+ constexpr size_t kBackground = 37;
+ constexpr size_t kInsideCallback = 53;
++constexpr size_t kSelectiveTagged = 71;
+
+ using heap::base::Stack;
+ using heap::base::StackVisitor;
+@@ -46,6 +47,7 @@
+     if (offset == kCurrent) mask |= 1;
+     if (offset == kBackground) mask |= 2;
+     if (offset == kInsideCallback) mask |= 4;
++    if (offset == kSelectiveTagged) mask |= 8;
+   }
+
+   unsigned mask = 0;
+@@ -144,6 +146,44 @@
+   return exact_roots;
+ }
+
++[[gnu::noinline]] bool ReadSelectiveInner(Stack& stack, unsigned char* arena,
++                                          const void* boundary) {
++  const auto* interior = arena + kInsideCallback;
++  Stack::FilCRootScope tagged(
++      stack, reinterpret_cast<uintptr_t>(arena) + kSelectiveTagged);
++  bool exact_roots = false;
++  stack.SetMarkerAndCallback([&] {
++    Visitor full(arena);
++    stack.IteratePointersUntilMarker(&full);
++    Visitor partial(arena);
++    stack.IteratePointersFromAddressUntilMarker(&partial, boundary);
++    exact_roots = full.mask == 15 && partial.mask == 12;
++    if (!exact_roots) {
++      std::fprintf(stderr,
++                   "full and selective root masks %u and %u, expected 15 and 12\n",
++                   full.mask, partial.mask);
++    }
++  });
++  KeepRoot(interior);
++  return exact_roots;
++}
++
++[[gnu::noinline]] bool ReadSelectiveBetween(Stack& stack, unsigned char* arena) {
++  const auto* boundary = zstack_pointer();
++  const bool exact_roots = ReadSelectiveInner(stack, arena, boundary);
++  ZASSERT(boundary == zstack_pointer());
++  return exact_roots;
++}
++
++[[gnu::noinline]] bool ReadSelectiveRoots(Stack& stack, unsigned char* arena) {
++  const auto* interior = arena + kCurrent;
++  Stack::FilCRootScope tagged(
++      stack, reinterpret_cast<uintptr_t>(arena) + kBackground);
++  const bool exact_roots = ReadSelectiveBetween(stack, arena);
++  KeepRoot(interior);
++  return exact_roots;
++}
++
+ [[gnu::noinline]] void HoldBackgroundRoot(Stack& stack, unsigned char* arena,
+                                           std::latch& ready,
+                                           std::latch& release) {
+@@ -168,6 +208,7 @@
+   auto** source = static_cast<const unsigned char**>(zgc_alloc(sizeof(const unsigned char*)));
+   StoreRoot(source, arena);
+   if (!ReadTemporaryRoot(stack, arena, source)) return 1;
++  if (!ReadSelectiveRoots(stack, arena)) return 1;
+
+   std::latch ready(1);
+   std::latch release(1);

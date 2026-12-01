@@ -56,6 +56,8 @@ for optimization in O0 O2; do
 
     expect_failure "$out/fixture" 'cannot read 128 bytes when upper - ptr = 111' invalid-range
     expect_failure "$out/fixture" 'cannot write 16 bytes when upper - ptr = 8' invalid-output
+    expect_failure "$out/fixture" 'cannot write 32 bytes when upper - ptr = 16' invalid-record-output
+    expect_failure "$out/fixture" 'stack root output capacity overflows' overflow-record-output
     expect_failure "$out/fixture" 'cannot read arena pointer with null object' invalid-capability
-    printf '%s\n' "$optimization: invalid arena range, output range, and capability rejected"
+    printf '%s\n' "$optimization: invalid arena range, output range, capacity, and capability rejected"
 done

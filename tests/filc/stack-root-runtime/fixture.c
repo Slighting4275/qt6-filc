@@ -16,6 +16,40 @@ unsigned char read_legacy_root(const unsigned char* pointer)
     return *pointer;
 }
 
+static void check_root_records(unsigned char* arena)
+{
+    zstack_root_record records[128];
+    const uintptr_t stack_bottom = (uintptr_t)zstack_pointer();
+    const uintptr_t stack_top = (uintptr_t)zstack_top();
+    size_t count = zstack_root_records(arena, 128, records, 128);
+    ZASSERT(count <= 128);
+    unsigned found = 0;
+    for (size_t i = 0; i < count; ++i) {
+        ZASSERT(records[i].offset < 128);
+        ZASSERT(records[i].frame_address >= stack_bottom);
+        ZASSERT(records[i].frame_address < stack_top);
+        ZASSERT(!zhasvalidcap((void*)records[i].frame_address));
+        if (records[i].offset == 17) found |= 1;
+        if (records[i].offset == 37) found |= 2;
+    }
+    ZASSERT(found == 3);
+    ZASSERT(zstack_root_records(arena, 128, NULL, 0) >= 2);
+
+    union record_slot {
+        zstack_root_record record;
+        void* pointers[2];
+    };
+    union record_slot* slots = zgc_alloc(2 * sizeof(*slots));
+    slots[0].pointers[0] = slots[0].pointers[1] = arena;
+    slots[1].pointers[0] = slots[1].pointers[1] = arena;
+    ZASSERT(zstack_root_records(arena, 128, &slots[0].record, 1) >= 2);
+    ZASSERT(!zhasvalidcap(slots[0].pointers[0]) && slots[0].record.offset < 128);
+    ZASSERT(!zhasvalidcap(slots[0].pointers[1]) &&
+            slots[0].record.frame_address >= stack_bottom);
+    ZASSERT(zhasvalidcap(slots[1].pointers[0]) && slots[1].pointers[0] == arena);
+    ZASSERT(zhasvalidcap(slots[1].pointers[1]) && slots[1].pointers[1] == arena);
+}
+
 static void check_roots(unsigned char* arena)
 {
     size_t offsets[128];
@@ -33,6 +67,7 @@ static void check_roots(unsigned char* arena)
         fprintf(stderr, "mixed stack root mask %u, expected 3\n", mask);
         zerror("root layout regression");
     }
+    check_root_records(arena);
 
     /* The second root lies exactly at the end of this range. */
     total = zstack_root_offsets(arena + 17, 20, offsets, 128);
@@ -136,6 +171,15 @@ int main(int argc, char** argv)
     if (argc > 1 && strcmp(argv[1], "invalid-output") == 0) {
         size_t* output = zgc_alloc(128);
         zstack_root_offsets(arena, 128, output + 15, 2);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "invalid-record-output") == 0) {
+        zstack_root_record* output = zgc_alloc(sizeof(*output));
+        zstack_root_records(arena, 128, output, 2);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "overflow-record-output") == 0) {
+        zstack_root_records(arena, 128, NULL, SIZE_MAX / sizeof(zstack_root_record) + 1);
         return 0;
     }
     if (argc > 1 && strcmp(argv[1], "invalid-capability") == 0) {

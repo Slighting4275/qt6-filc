@@ -1,0 +1,136 @@
+diff --git a/filc/include/stdfil.h b/filc/include/stdfil.h
+--- a/filc/include/stdfil.h
++++ b/filc/include/stdfil.h
+@@ -878,2 +878,14 @@
+
++typedef struct zstack_root_record {
++    __SIZE_TYPE__ offset;
++    __UINTPTR_TYPE__ frame_address;
++} zstack_root_record;
++
++/* Experimental. Like zstack_root_offsets, with the numeric address of the
++   Fil-C frame that reported each root. For a promoted local this is the
++   referring frame, not the heap location of the local's pointer slot.
++   Frame addresses describe this snapshot and do not carry capabilities. */
++__SIZE_TYPE__ zstack_root_records(const void* arena, __SIZE_TYPE__ size,
++                                 zstack_root_record* records, __SIZE_TYPE__ capacity);
++
+ /* This is the only low-level threading API that we will guarantee working.
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7359,6 +7359,12 @@
+     }
+ }
+
++/* Keep this two-word layout in sync with zstack_root_record in stdfil.h. */
++typedef struct stack_root_record {
++    size_t offset;
++    uintptr_t frame_address;
++} stack_root_record;
++
+ typedef struct stack_root_offsets {
+     const void* lower;
+     uintptr_t base;
+@@ -7366,6 +7372,8 @@
+     filc_ptr output;
+     size_t capacity;
+     size_t count;
++    bool include_frame_addresses;
++    uintptr_t frame_address;
+ } stack_root_offsets;
+
+ static void record_stack_root_offset(filc_thread* my_thread, stack_root_offsets* roots,
+@@ -7377,9 +7385,17 @@
+     if (offset >= roots->size)
+         return;
+     if (roots->count < roots->capacity) {
+-        size_t* slot = (size_t*)filc_ptr_ptr(roots->output) + roots->count;
+-        /* Store a numeric word and clear any capability left in the output slot. */
+-        filc_store_ptr_at(my_thread, roots->output, slot, filc_ptr_forge_invalid((void*)offset));
++        size_t* offset_slot;
++        if (roots->include_frame_addresses) {
++            stack_root_record* slot = (stack_root_record*)filc_ptr_ptr(roots->output) + roots->count;
++            filc_store_ptr_at(my_thread, roots->output, &slot->frame_address,
++                              filc_ptr_forge_invalid((void*)roots->frame_address));
++            offset_slot = &slot->offset;
++        } else
++            offset_slot = (size_t*)filc_ptr_ptr(roots->output) + roots->count;
++        /* Store numeric words and clear any capabilities left in the output slots. */
++        filc_store_ptr_at(my_thread, roots->output, offset_slot,
++                          filc_ptr_forge_invalid((void*)offset));
+     }
+     ++roots->count;
+ }
+@@ -7423,25 +7439,28 @@
+     filc_origin base;
+ } stack_root_origin;
+
+-size_t filc_native_zstack_root_offsets(filc_thread* my_thread, filc_ptr arena,
+-                                       size_t size, filc_ptr offsets, size_t capacity)
++static size_t collect_stack_roots(filc_thread* my_thread, filc_ptr arena, size_t size,
++                                  filc_ptr output, size_t capacity, bool include_frame_addresses)
+ {
+     if (!size)
+         return 0;
+     filc_check_access_with_name(arena, size, filc_read_access, "arena");
+     if (!filc_native_zhasvalidcap(my_thread, arena))
+         filc_safety_panic(NULL, "invalid capability for stack root arena.");
+-    if (capacity > SIZE_MAX / sizeof(size_t))
++    size_t element_size = include_frame_addresses ? sizeof(stack_root_record) : sizeof(size_t);
++    size_t alignment = include_frame_addresses ? _Alignof(stack_root_record) : _Alignof(size_t);
++    if (capacity > SIZE_MAX / element_size)
+         filc_safety_panic(NULL, "stack root output capacity overflows.");
+     filc_check_aligned_access_with_name(
+-        offsets, capacity * sizeof(size_t), _Alignof(size_t), filc_write_access, "offsets");
++        output, capacity * element_size, alignment, filc_write_access, "stack root output");
+
+     stack_root_offsets roots = {
+         .lower = filc_ptr_lower(arena),
+         .base = (uintptr_t)filc_ptr_ptr(arena),
+         .size = size,
+-        .output = offsets,
++        .output = output,
+         .capacity = capacity,
++        .include_frame_addresses = include_frame_addresses,
+     };
+     for (const filc_frame* frame = my_thread->top_frame; frame; frame = frame->parent) {
+         const filc_function_origin* origin = filc_origin_get_function_origin(frame->origin);
+@@ -7459,6 +7478,7 @@
+         default:
+             continue;
+         }
++        roots.frame_address = (uintptr_t)frame;
+         const void* const* addresses =
+             (const void* const*)(frame->lowers + origin->base.num_lowers_ish);
+         unsigned aux_begin = filc_function_origin_stack_aux_begin_index(origin);
+@@ -7481,6 +7501,18 @@
+     return roots.count;
+ }
+
++size_t filc_native_zstack_root_offsets(filc_thread* my_thread, filc_ptr arena,
++                                       size_t size, filc_ptr offsets, size_t capacity)
++{
++    return collect_stack_roots(my_thread, arena, size, offsets, capacity, false);
++}
++
++size_t filc_native_zstack_root_records(filc_thread* my_thread, filc_ptr arena,
++                                       size_t size, filc_ptr records, size_t capacity)
++{
++    return collect_stack_roots(my_thread, arena, size, records, capacity, true);
++}
++
+ enum unwind_reason_code {
+     unwind_reason_none = 0,
+     unwind_reason_ok = 0,
+diff --git a/libpas/src/libpas/generate_pizlonated_forwarders.rb b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+--- a/libpas/src/libpas/generate_pizlonated_forwarders.rb
++++ b/libpas/src/libpas/generate_pizlonated_forwarders.rb
+@@ -192,6 +192,7 @@
+ addSig nil, "void", "zdump_stack"
+ addSig nil, "void", "zstack_scan", "filc_ptr", "filc_ptr"
+ addSig nil, "size_t", "zstack_root_offsets", "filc_ptr", "size_t", "filc_ptr", "size_t"
++addSig nil, "size_t", "zstack_root_records", "filc_ptr", "size_t", "filc_ptr", "size_t"
+ addSig nil, "void", "zlongjmp", "filc_ptr", "int"
+ addSig nil, "void", "zmake_setjmp_save_sigmask", "bool"
+ addSig nil, "filc_ptr", "zfiber_context_new"
