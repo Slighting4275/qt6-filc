@@ -886,6 +886,51 @@ int main()
     std::cout << "Geolanguage rank order, byte packing, and output preservation passed\n";
 }
 
+void autofillPatterns(const TestRun &test, const fs::path &gn)
+{
+    const auto target = "gen/components/autofill/core/browser/form_parsing/regex_patterns_inl.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "autofill-patterns", "The Autofill pattern action must invoke Fil-C directly");
+    const auto input = test.out / "patterns one.json";
+    const auto second = test.out / "patterns two.json";
+    const auto header = test.out / "generated patterns" / "patterns.h";
+    const Args generate{command[0], command[1], header, input, second};
+    const std::string_view fixture = R"json({"FIELD": {
+      "fr": {"": [{"positive_pattern":"default", "positive_score":2,"negative_pattern":null,
+                    "match_field_attributes":["LABEL"],"form_control_types":["INPUT_TEXT"]}],
+             "AutofillGreekRegexes": [{"positive_pattern":"é😀\\s+", "positive_score":4,"negative_pattern":"x",
+                    "match_field_attributes":["LABEL"],"form_control_types":["INPUT_TEXT"]}]},
+      "en": [{"positive_pattern":"english", "positive_score":2,"negative_pattern":null,
+               "match_field_attributes":["NAME"],"form_control_types":["INPUT_TEXT"]},
+             {"positive_pattern":"label", "positive_score":1,"negative_pattern":null,
+               "match_field_attributes":["LABEL"],"form_control_types":["INPUT_TEXT"]}],
+      "de": []
+    }})json";
+    writeFile(input, fixture);
+    writeFile(second, fixture);
+    execute(generate, gn);
+    const auto before = readFile(header);
+    require(before.contains(".positive_pattern = u\"é😀\\\\s+\"") &&
+            before.contains("OptionalRegexFeatureWithState{RegexFeature::kAutofillGreekRegexes, true}") &&
+            before.contains("OptionalRegexFeatureWithState{RegexFeature::kAutofillGreekRegexes, false}") &&
+            before.contains("MakeMatchPatternRef(false, 0), MakeMatchPatternRef(false, 1), "
+                            "MakeMatchPatternRef(false, 2), MakeMatchPatternRef(false, 3)") &&
+            before.contains("MakeMatchPatternRef(false, 0), MakeMatchPatternRef(true, 1), MakeMatchPatternRef(false, 2)") &&
+            before.contains("{{\"FIELD\", \"\"}, {kPatternRefs0, kPatternRefs0}}"),
+            "Autofill ranking, English supplementation, Unicode text, feature gating, or source deduplication failed");
+    fs::last_write_time(header, fs::last_write_time(header) - std::chrono::seconds(10));
+    const auto timestamp = fs::last_write_time(header);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == timestamp, "An unchanged Autofill header was rewritten");
+    for (const auto *invalid : {"{", "{\"FIELD\":{\"\":[]}}", "{\"FIELD\":{\"en\":[{}]}}"}) {
+        writeFile(second, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(header) == before,
+                "Invalid Autofill patterns replaced the existing header");
+    }
+    std::cout << "Autofill ranking, language fallback, feature annotations, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1450,6 +1495,7 @@ constexpr auto usage =
     "       build/qt-filc-test lookup-tables GN_DIR\n"
     "       build/qt-filc-test breadcrumb-actions GN_DIR\n"
     "       build/qt-filc-test geolanguage-data GN_DIR\n"
+    "       build/qt-filc-test autofill-patterns GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1501,6 +1547,8 @@ int main(int argc, char *argv[])
             breadcrumbActions(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "geolanguage-data") {
             geolanguageData(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "autofill-patterns") {
+            autofillPatterns(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
