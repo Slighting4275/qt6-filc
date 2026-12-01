@@ -1,0 +1,463 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 012751f..ca9567b 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -564,6 +564,23 @@ function(add_gn_command)
+     get_config_filenames(cConfigFileName cxxConfigFileName staticConfigFileName targetConfigFileName)
+     set(gnArgArgFile ${arg_BUILDDIR}/args.gn)
+ 
++    if(QT_FILC_WEBENGINE OR QT_FILC_PDF)
++        set(filc_generator_target qt_filc_header_generators)
++        set(filc_generator_dir "${WEBENGINE_ROOT_BUILD_DIR}/.qt-filc-tools")
++        set(filc_gn_arguments "-DGn_EXECUTABLE=${Gn_EXECUTABLE}")
++        if(NOT TARGET ${filc_generator_target})
++            add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc")
++            target_compile_features(${filc_generator_target} PRIVATE cxx_std_20)
++            set_target_properties(${filc_generator_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_header_generators=\"${filc_generator_dir}/${filc_generator_target}\"")
++    endif()
++
+     list(JOIN arg_GN_ARGS "\n" arg_GN_ARGS)
+     file(WRITE ${gnArgArgFile} ${arg_GN_ARGS})
+ 
+@@ -581,6 +598,7 @@ function(add_gn_command)
+              -DQT_HOST_PATH=${QT_HOST_PATH}
+              -DQT6_HOST_INFO_LIBEXECDIR=${QT6_HOST_INFO_LIBEXECDIR}
+              -DQT6_HOST_INFO_BINDIR=${QT6_HOST_INFO_BINDIR}
++             ${filc_gn_arguments}
+              -DPython3_EXECUTABLE=${Python3_EXECUTABLE}
+              -DGN_THREADS=$ENV{QTWEBENGINE_GN_THREADS}
+              -DQT_ALLOW_SYMLINK_IN_PATHS=${QT_ALLOW_SYMLINK_IN_PATHS}
+@@ -589,6 +607,7 @@ function(add_gn_command)
+         COMMENT "Run gn for target ${arg_CMAKE_TARGET} in ${arg_BUILDDIR}"
+         DEPENDS
+             ${gnArgArgFile}
++            ${filc_generator_target}
+             run_${arg_MODULE}_GnReady
+             "${WEBENGINE_ROOT_SOURCE_DIR}/src/${arg_MODULE}/configure/BUILD.root.gn.in"
+             "${WEBENGINE_ROOT_SOURCE_DIR}/cmake/QtGnGen.cmake"
+diff --git a/src/3rdparty/chromium/base/BUILD.gn b/src/3rdparty/chromium/base/BUILD.gn
+index 08634aa..6f07128 100644
+--- a/src/3rdparty/chromium/base/BUILD.gn
++++ b/src/3rdparty/chromium/base/BUILD.gn
+@@ -4392,7 +4392,7 @@ if (is_win && toolchain_has_rust) {
+ }
+ 
+ if (current_toolchain == default_toolchain) {
+-  # Without guarding this, we would run write_build_date_header.py once per
++  # Without guarding this, we would generate the build date header once per
+   # toolchain, while getting the same output. This is expensive, so expose
+   # the per-toolchain one via :build_date, which is a cheap copy.
+   import("//build/timestamp.gni")
+@@ -4400,9 +4400,16 @@ if (current_toolchain == default_toolchain) {
+       "$target_gen_dir/generated_build_date_internal.h"
+ 
+   action("build_date_internal") {
+-    script = "write_build_date_header.py"
++    if (qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [ "build-date" ]
++    } else {
++      script = "write_build_date_header.py"
++      args = []
++    }
+     outputs = [ _build_date_header_internal ]
+-    args = [
++    args += [
+       rebase_path(_build_date_header_internal, root_build_dir),
+       build_timestamp,
+     ]
+diff --git a/src/3rdparty/chromium/build/buildflag_header.gni b/src/3rdparty/chromium/build/buildflag_header.gni
+index f7b42f7..be86999 100644
+--- a/src/3rdparty/chromium/build/buildflag_header.gni
++++ b/src/3rdparty/chromium/build/buildflag_header.gni
+@@ -93,9 +93,18 @@
+ #       "SPAM_SERVER_URL=\"http://www.example.com/\"",
+ #     ]
+ #   }
++import("//build/config/filc.gni")
++
+ template("buildflag_header") {
+   action(target_name) {
+-    script = "//build/write_buildflag_header.py"
++    if (qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [ "buildflags" ]
++    } else {
++      script = "//build/write_buildflag_header.py"
++      args = []
++    }
+ 
+     if (defined(invoker.header_dir)) {
+       header_file = "${invoker.header_dir}/${invoker.header}"
+@@ -113,9 +122,9 @@ template("buildflag_header") {
+       response_file_contents += invoker.flags
+     }
+ 
+-    args = [
++    args += [
+       "--output",
+-      header_file,  # Not rebased, Python script puts it inside gen-dir.
++      header_file,  # Relative to gen-dir.
+       "--rulename",
+       get_label_info(":$target_name", "label_no_toolchain"),
+       "--gen-dir",
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 3e50869..9cf9a51 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -3,4 +3,5 @@
+ 
+ declare_args() {
+   use_filc = false
++  qt_filc_header_generators = ""
+ }
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+new file mode 100644
+index 0000000..78928d4
+--- /dev/null
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -0,0 +1,224 @@
++// Copyright 2015, 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <algorithm>
++#include <charconv>
++#include <cctype>
++#include <ctime>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++std::string Read(std::istream& input) {
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++void WriteIfChanged(const fs::path& file, const std::string& contents) {
++  if (std::ifstream existing(file, std::ios::binary); existing) {
++    if (Read(existing) == contents) {
++      return;
++    }
++  }
++  if (file.has_parent_path()) {
++    fs::create_directories(file.parent_path());
++  }
++  std::ofstream output(file, std::ios::binary);
++  output.exceptions(std::ios::badbit | std::ios::failbit);
++  output << contents;
++  output.close();
++}
++
++std::vector<std::string> SplitDefinitions(std::string_view input) {
++  std::vector<std::string> words;
++  std::string word;
++  char quote = 0;
++  bool started = false;
++  while (!input.empty()) {
++    const char character = input.front();
++    input.remove_prefix(1);
++    if (character == '\\' && quote != '\'') {
++      if (input.empty()) {
++        throw std::invalid_argument("Unterminated escape in definitions");
++      }
++      if (!quote || input.front() == '"' || input.front() == '\\') {
++        word += input.front();
++        input.remove_prefix(1);
++      } else {
++        word += character;
++      }
++      started = true;
++    } else if (quote) {
++      if (character == quote) {
++        quote = 0;
++      } else {
++        word += character;
++      }
++    } else if (character == '\'' || character == '"') {
++      quote = character;
++      started = true;
++    } else if (std::string_view(" \t\r\n").find(character) != std::string_view::npos) {
++      if (started) {
++        words.push_back(std::move(word));
++        word.clear();
++        started = false;
++      }
++    } else {
++      word += character;
++      started = true;
++    }
++  }
++  if (quote) {
++    throw std::invalid_argument("Unterminated quote in definitions");
++  }
++  if (started) {
++    words.push_back(std::move(word));
++  }
++  return words;
++}
++
++struct BuildflagArguments {
++  std::string_view output;
++  std::string_view directory;
++  std::string_view rule;
++  std::string_view definitions;
++};
++
++BuildflagArguments ParseBuildflagArguments(int argc, char* argv[]) {
++  BuildflagArguments arguments;
++  for (int i = 0; i < argc; ++i) {
++    const std::string_view argument(argv[i]);
++    const auto equals = argument.find('=');
++    const auto name = argument.substr(0, equals);
++    if (equals == std::string_view::npos && i + 1 == argc) {
++      throw std::invalid_argument("Missing value for " + std::string(name));
++    }
++    const auto value = equals == std::string_view::npos
++                           ? std::string_view(argv[++i])
++                           : argument.substr(equals + 1);
++    if (name == "--output") {
++      arguments.output = value;
++    } else if (name == "--gen-dir") {
++      arguments.directory = value;
++    } else if (name == "--rulename") {
++      arguments.rule = value;
++    } else if (name == "--definitions") {
++      arguments.definitions = value;
++    } else {
++      throw std::invalid_argument("Unknown option " + std::string(name));
++    }
++  }
++  if (arguments.output.empty() || arguments.directory.empty() ||
++      arguments.definitions.empty()) {
++    throw std::invalid_argument("Expected --output, --gen-dir, and --definitions");
++  }
++  return arguments;
++}
++
++void GenerateBuildflags(const BuildflagArguments& arguments) {
++  std::ifstream definitions(fs::path(arguments.definitions), std::ios::binary);
++  if (!definitions) {
++    throw std::runtime_error("Cannot open definition file " +
++                             std::string(arguments.definitions));
++  }
++  const auto words = SplitDefinitions(Read(definitions));
++  const auto flags = std::ranges::find(words, "--flags");
++  if (flags == words.end()) {
++    throw std::invalid_argument("Definitions are missing --flags");
++  }
++
++  std::string guard;
++  if (std::isdigit(static_cast<unsigned char>(arguments.output.front()))) {
++    guard += '_';
++  }
++  for (const unsigned char character : arguments.output) {
++    guard += std::isalnum(character) ? static_cast<char>(std::toupper(character))
++                                     : '_';
++  }
++  guard += '_';
++
++  std::ostringstream output;
++  output << "// Generated by build/qt_filc_header_generators.cc\n";
++  if (!arguments.rule.empty()) {
++    output << "// From \"" << arguments.rule << "\"\n";
++  }
++  output << "\n#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include \"build/buildflag.h\" // IWYU pragma: export\n\n"
++         << "// IWYU pragma: always_keep\n\n";
++  for (auto flag = std::next(flags); flag != words.end(); ++flag) {
++    const auto equals = flag->find('=');
++    if (equals == std::string::npos) {
++      throw std::invalid_argument("Expected NAME=VALUE in " + *flag);
++    }
++    std::string_view value(*flag);
++    value.remove_prefix(equals + 1);
++    if (value == "true") {
++      value = "1";
++    } else if (value == "false") {
++      value = "0";
++    }
++    output << "#define BUILDFLAG_INTERNAL_" << flag->substr(0, equals)
++           << "() (" << value << ")\n";
++  }
++  output << "\n#endif  // " << guard << '\n';
++  WriteIfChanged(fs::path(arguments.directory) / arguments.output, output.str());
++}
++
++void GenerateBuildDate(const fs::path& file, std::string_view text) {
++  if (text.starts_with('+')) {
++    text.remove_prefix(1);
++  }
++  std::time_t timestamp = 0;
++  const auto result = std::from_chars(text.data(), text.data() + text.size(),
++                                      timestamp);
++  if (result.ec != std::errc() || result.ptr != text.data() + text.size()) {
++    throw std::invalid_argument("Expected a Unix timestamp");
++  }
++  std::tm date;
++  char formatted[64];
++  if (!gmtime_r(&timestamp, &date) ||
++      !std::strftime(formatted, sizeof(formatted), "%b %d %Y %H:%M:%S", &date)) {
++    throw std::invalid_argument("Timestamp is outside the supported range");
++  }
++
++  std::ostringstream output;
++  output << "// Generated by build/qt_filc_header_generators.cc\n"
++         << "#ifndef BASE_GENERATED_BUILD_DATE_TIMESTAMP \n"
++         << "#define BASE_GENERATED_BUILD_DATE_TIMESTAMP " << timestamp << "  // "
++         << formatted << '\n'
++         << "#endif  // BASE_GENERATED_BUILD_DATE_TIMESTAMP \n";
++  WriteIfChanged(file, output.str());
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const std::string_view command = argc >= 2 ? argv[1] : "";
++    if (command == "buildflags") {
++      GenerateBuildflags(ParseBuildflagArguments(argc - 2, argv + 2));
++    } else if (command == "build-date" && argc == 4) {
++      GenerateBuildDate(argv[2], argv[3]);
++    } else {
++      throw std::invalid_argument("Expected buildflags options or build-date OUTPUT TIMESTAMP");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/gn/src/gn/action_target_generator.cc b/src/3rdparty/gn/src/gn/action_target_generator.cc
+index 9cc9c83..b11f101 100644
+--- a/src/3rdparty/gn/src/gn/action_target_generator.cc
++++ b/src/3rdparty/gn/src/gn/action_target_generator.cc
+@@ -125,6 +125,11 @@ bool ActionTargetGenerator::FillScript() {
+   if (err_->has_error())
+     return false;
+   target_->action_values().set_script(script_file);
++  if (const Value* direct = scope_->GetValue(variables::kRunScriptDirectly, true)) {
++    if (!direct->VerifyTypeIs(Value::BOOLEAN, err_))
++      return false;
++    target_->action_values().set_run_script_directly(direct->boolean_value());
++  }
+   return true;
+ }
+ 
+diff --git a/src/3rdparty/gn/src/gn/action_values.h b/src/3rdparty/gn/src/gn/action_values.h
+index 5ac1a7a..2808f67 100644
+--- a/src/3rdparty/gn/src/gn/action_values.h
++++ b/src/3rdparty/gn/src/gn/action_values.h
+@@ -25,6 +25,8 @@ class ActionValues {
+   // Filename of the script to execute.
+   const SourceFile& script() const { return script_; }
+   void set_script(const SourceFile& s) { script_ = s; }
++  bool run_script_directly() const { return run_script_directly_; }
++  void set_run_script_directly(bool run) { run_script_directly_ = run; }
+ 
+   // Arguments to the script.
+   SubstitutionList& args() { return args_; }
+@@ -57,6 +59,7 @@ class ActionValues {
+ 
+  private:
+   SourceFile script_;
++  bool run_script_directly_ = false;
+   SubstitutionList args_;
+   SubstitutionList outputs_;
+   SubstitutionPattern depfile_;
+diff --git a/src/3rdparty/gn/src/gn/ninja_action_target_writer.cc b/src/3rdparty/gn/src/gn/ninja_action_target_writer.cc
+index 0fe0c1b..0edbe96 100644
+--- a/src/3rdparty/gn/src/gn/ninja_action_target_writer.cc
++++ b/src/3rdparty/gn/src/gn/ninja_action_target_writer.cc
+@@ -178,9 +178,15 @@ std::string NinjaActionTargetWriter::WriteRuleDefinition() {
+                             ESCAPE_NINJA_COMMAND);
+ 
+   out_ << "  command = ";
+-  command_output.WriteFile(out_, settings_->build_settings()->python_path());
+-  out_ << " ";
+-  command_output.WriteFile(out_, target_->action_values().script());
++  const auto& action = target_->action_values();
++  if (action.run_script_directly()) {
++    command_output.WriteFile(
++        out_, settings_->build_settings()->GetFullPath(action.script()));
++  } else {
++    command_output.WriteFile(out_, settings_->build_settings()->python_path());
++    out_ << " ";
++    command_output.WriteFile(out_, action.script());
++  }
+   for (const auto& arg : args.list()) {
+     out_ << " ";
+     SubstitutionWriter::WriteWithNinjaVariables(arg, args_escape_options, out_);
+diff --git a/src/3rdparty/gn/src/gn/variables.cc b/src/3rdparty/gn/src/gn/variables.cc
+index b848d79..34f4701 100644
+--- a/src/3rdparty/gn/src/gn/variables.cc
++++ b/src/3rdparty/gn/src/gn/variables.cc
+@@ -2073,9 +2073,20 @@ const char kScript_HelpShort[] = "script: [file name] Script file for actions.";
+ const char kScript_Help[] =
+     R"(script: Script file for actions.
+ 
+-  An absolute or buildfile-relative file name of a Python script to run for a
+-  action and action_foreach targets (see "gn help action" and "gn help
+-  action_foreach").
++  An absolute or buildfile-relative file name of the program for an action
++  or action_foreach target. GN uses its configured script interpreter unless
++  run_script_directly is true.
++)";
++
++const char kRunScriptDirectly[] = "run_script_directly";
++const char kRunScriptDirectly_HelpShort[] =
++    "run_script_directly: [boolean] Run an action program directly.";
++const char kRunScriptDirectly_Help[] =
++    R"(run_script_directly: Run an action program directly.
++
++  If true, execute the file named by script without the configured script
++  interpreter. The file is still a dependency of the action. The default
++  is false.
+ )";
+ 
+ const char kSources[] = "sources";
+@@ -2479,6 +2490,7 @@ const VariableInfoMap& GetTargetVariables() {
+     INSERT_VARIABLE(PublicDeps)
+     INSERT_VARIABLE(Rebase)
+     INSERT_VARIABLE(ResponseFileContents)
++    INSERT_VARIABLE(RunScriptDirectly)
+     INSERT_VARIABLE(Script)
+     INSERT_VARIABLE(Sources)
+     INSERT_VARIABLE(Swiftflags)
+diff --git a/src/3rdparty/gn/src/gn/variables.h b/src/3rdparty/gn/src/gn/variables.h
+index 6ed1129..ad02b4a 100644
+--- a/src/3rdparty/gn/src/gn/variables.h
++++ b/src/3rdparty/gn/src/gn/variables.h
+@@ -318,6 +318,10 @@ extern const char kScript[];
+ extern const char kScript_HelpShort[];
+ extern const char kScript_Help[];
+ 
++extern const char kRunScriptDirectly[];
++extern const char kRunScriptDirectly_HelpShort[];
++extern const char kRunScriptDirectly_Help[];
++
+ extern const char kSources[];
+ extern const char kSources_HelpShort[];
+ extern const char kSources_Help[];

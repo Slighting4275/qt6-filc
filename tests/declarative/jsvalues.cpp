@@ -50,5 +50,18 @@ int main(int argc, char **argv)
     if (overflow.errorType() != QJSValue::RangeError)
         return 8;
 
+    const QJSValue characterClasses = engine.evaluate(QStringLiteral(R"(
+        /^\w+$/.test('az_09') && /\W/u.test('\u{1f642}') &&
+        /\w/iu.test('\u017f') && /\w/iu.test('\u212a') && !/\W/iu.test('\u212a') &&
+        /^\s+$/.test('\t\u2003\u202f\ufeff') && /\S/.test('x') &&
+        /^\d+$/.test('0123456789') && /\D/.test('z') &&
+        !/./.test('\u2028') && !/./.test('\u2029') && /./.test('x')
+    )"));
+    if (!characterClasses.isBool() || !characterClasses.toBool()) {
+        std::fprintf(stderr, "Unexpected regular expression result: %s\n",
+                     qPrintable(characterClasses.toString()));
+        return 9;
+    }
+
     return 0;
 }

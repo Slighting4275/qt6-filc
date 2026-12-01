@@ -186,10 +186,11 @@ void externalReferences(const TestRun &test, const fs::path &gn, const fs::path 
                             source / "src/codegen/external-reference-table.cc",
                             source / "src/ic/stub-cache.cc",
                             source / "src/interpreter/bytecodes.cc",
+                            source / "src/logging/counters.cc",
                             source / "src/runtime/runtime.cc",
                             fixture / "fixture.cc", fixture / "accessors.cc",
                             fixture / "bytecode-sizes.cc", fixture / "table-loads.cc",
-                            fixture / "stub-cache-entries.cc"}) {
+                            fixture / "stub-cache-entries.cc", fixture / "stats-counters.cc"}) {
         auto args = flags;
         const auto object = test.out / unit.filename().replace_extension(".o");
         *std::next(option(args, "-c")) = unit;

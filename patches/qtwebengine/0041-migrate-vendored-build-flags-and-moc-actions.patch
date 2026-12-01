@@ -1,0 +1,295 @@
+diff --git a/cmake/QtGnConfigHelpers.cmake b/cmake/QtGnConfigHelpers.cmake
+index 62469c0..c03c9f2 100644
+--- a/cmake/QtGnConfigHelpers.cmake
++++ b/cmake/QtGnConfigHelpers.cmake
+@@ -22,7 +22,14 @@ function(create_cxx_configs cmake_target arch)
+ endfunction()
+ 
+ function(create_cxx_config cmake_target arch config_file_name)
+-    if(NOT QT_SUPERBUILD AND QT_WILL_INSTALL)
++    if((QT_FILC_WEBENGINE OR QT_FILC_PDF) AND QT_FILC_MOC_EXECUTABLE)
++        if(NOT IS_ABSOLUTE "${QT_FILC_MOC_EXECUTABLE}" OR
++           NOT EXISTS "${QT_FILC_MOC_EXECUTABLE}" OR
++           IS_DIRECTORY "${QT_FILC_MOC_EXECUTABLE}")
++            message(FATAL_ERROR "QT_FILC_MOC_EXECUTABLE must be an existing absolute file path")
++        endif()
++        set(moc_file_path "${QT_FILC_MOC_EXECUTABLE}")
++    elseif(NOT QT_SUPERBUILD AND QT_WILL_INSTALL)
+         get_target_property(moc_file_path Qt6::moc IMPORTED_LOCATION)
+     else()
+         if(CMAKE_CROSSCOMPILING)
+diff --git a/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/buildflag_header.gni b/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/buildflag_header.gni
+index 9790427..8815134 100644
+--- a/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/buildflag_header.gni
++++ b/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/buildflag_header.gni
+@@ -77,9 +77,20 @@ _current_dir = get_path_info(".", "abspath")
+ #       "SPAM_SERVER_URL=\"http://www.example.com/\"",
+ #     ]
+ #   }
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++}
++
+ template("pa_buildflag_header") {
+   action(target_name) {
+-    script = "./write_buildflag_header.py"
++    if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [ "partition-buildflags" ]
++    } else {
++      script = "./write_buildflag_header.py"
++      args = []
++    }
+ 
+     if (defined(invoker.header_dir)) {
+       header_file = "${invoker.header_dir}/${invoker.header}"
+@@ -97,7 +108,7 @@ template("pa_buildflag_header") {
+       response_file_contents += invoker.flags
+     }
+ 
+-    args = [
++    args += [
+       "--output",
+       header_file,  # Not rebased.
+       "--rulename",
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 78928d4..11d1410 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -130,18 +130,37 @@ BuildflagArguments ParseBuildflagArguments(int argc, char* argv[]) {
+   return arguments;
+ }
+ 
+-void GenerateBuildflags(const BuildflagArguments& arguments) {
+-  std::ifstream definitions(fs::path(arguments.definitions), std::ios::binary);
++void WriteFlags(std::ostream& output, const fs::path& definitions_file,
++                std::string_view prefix) {
++  std::ifstream definitions(definitions_file, std::ios::binary);
+   if (!definitions) {
+     throw std::runtime_error("Cannot open definition file " +
+-                             std::string(arguments.definitions));
++                             definitions_file.string());
+   }
+   const auto words = SplitDefinitions(Read(definitions));
+   const auto flags = std::ranges::find(words, "--flags");
+   if (flags == words.end()) {
+     throw std::invalid_argument("Definitions are missing --flags");
+   }
++  for (auto flag = std::next(flags); flag != words.end(); ++flag) {
++    const auto equals = flag->find('=');
++    if (equals == std::string::npos) {
++      throw std::invalid_argument("Expected NAME=VALUE in " + *flag);
++    }
++    std::string_view value(*flag);
++    value.remove_prefix(equals + 1);
++    if (value == "true") {
++      value = "1";
++    } else if (value == "false") {
++      value = "0";
++    }
++    output << "#define " << prefix << flag->substr(0, equals) << "() (" << value
++           << ")\n";
++  }
++}
+ 
++void GenerateBuildflags(const BuildflagArguments& arguments,
++                        bool partition_alloc) {
+   std::string guard;
+   if (std::isdigit(static_cast<unsigned char>(arguments.output.front()))) {
+     guard += '_';
+@@ -157,28 +176,57 @@ void GenerateBuildflags(const BuildflagArguments& arguments) {
+   if (!arguments.rule.empty()) {
+     output << "// From \"" << arguments.rule << "\"\n";
+   }
+-  output << "\n#ifndef " << guard << "\n#define " << guard << "\n\n"
+-         << "#include \"build/buildflag.h\" // IWYU pragma: export\n\n"
+-         << "// IWYU pragma: always_keep\n\n";
+-  for (auto flag = std::next(flags); flag != words.end(); ++flag) {
+-    const auto equals = flag->find('=');
+-    if (equals == std::string::npos) {
+-      throw std::invalid_argument("Expected NAME=VALUE in " + *flag);
+-    }
+-    std::string_view value(*flag);
+-    value.remove_prefix(equals + 1);
+-    if (value == "true") {
+-      value = "1";
+-    } else if (value == "false") {
+-      value = "0";
+-    }
+-    output << "#define BUILDFLAG_INTERNAL_" << flag->substr(0, equals)
+-           << "() (" << value << ")\n";
++  output << "\n#ifndef " << guard << "\n#define " << guard << "\n\n";
++  if (partition_alloc) {
++    output << "#include \"partition_alloc/buildflag.h\" // IWYU pragma: export\n\n";
++  } else {
++    output << "#include \"build/buildflag.h\" // IWYU pragma: export\n\n"
++           << "// IWYU pragma: always_keep\n\n";
+   }
++  WriteFlags(output, arguments.definitions,
++             partition_alloc ? "PA_BUILDFLAG_INTERNAL_" : "BUILDFLAG_INTERNAL_");
+   output << "\n#endif  // " << guard << '\n';
+   WriteIfChanged(fs::path(arguments.directory) / arguments.output, output.str());
+ }
+ 
++void GeneratePerfettoBuildflags(std::string_view file,
++                                const fs::path& definitions_file) {
++  std::string guard;
++  for (const unsigned char character : file) {
++    guard += std::string_view("/\\.-").find(character) != std::string_view::npos
++                 ? '_'
++                 : static_cast<char>(std::toupper(character));
++  }
++  guard += '_';
++
++  std::ostringstream output;
++  output << R"(/*
++ * Copyright (C) 2019 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++// Generated by build/qt_filc_header_generators.cc
++
++// fix_include_guards: off
++)"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "// clang-format off\n";
++  WriteFlags(output, definitions_file, "PERFETTO_BUILDFLAG_DEFINE_");
++  output << "\n// clang-format on\n#endif  // " << guard << '\n';
++  WriteIfChanged(file, output.str());
++}
++
+ void GenerateBuildDate(const fs::path& file, std::string_view text) {
+   if (text.starts_with('+')) {
+     text.remove_prefix(1);
+@@ -210,12 +258,16 @@ void GenerateBuildDate(const fs::path& file, std::string_view text) {
+ int main(int argc, char* argv[]) {
+   try {
+     const std::string_view command = argc >= 2 ? argv[1] : "";
+-    if (command == "buildflags") {
+-      GenerateBuildflags(ParseBuildflagArguments(argc - 2, argv + 2));
++    if (command == "buildflags" || command == "partition-buildflags") {
++      GenerateBuildflags(ParseBuildflagArguments(argc - 2, argv + 2),
++                         command == "partition-buildflags");
++    } else if (command == "perfetto-buildflags" && argc == 4) {
++      GeneratePerfettoBuildflags(argv[2], argv[3]);
+     } else if (command == "build-date" && argc == 4) {
+       GenerateBuildDate(argv[2], argv[3]);
+     } else {
+-      throw std::invalid_argument("Expected buildflags options or build-date OUTPUT TIMESTAMP");
++      throw std::invalid_argument("Expected buildflags, partition-buildflags, "
++                                  "perfetto-buildflags, or build-date");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/third_party/perfetto/gn/BUILD.gn b/src/3rdparty/chromium/third_party/perfetto/gn/BUILD.gn
+index b0a14b8..9c9ae7e 100644
+--- a/src/3rdparty/chromium/third_party/perfetto/gn/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/BUILD.gn
+@@ -21,6 +21,7 @@ import("proto_library.gni")
+ if (perfetto_root_path == "//") {
+   import("//gn/standalone/sanitizers/vars.gni")
+ } else {
++  import("//build/config/filc.gni")
+   import("//build/config/sanitizers/sanitizers.gni")
+ }
+ 
+@@ -36,7 +37,6 @@ if (perfetto_root_path == "//") {
+ #   pattern #if PERFETTO_BUILDFLAG(PERFETTO_ANDROID_BUILD)
+ buildflag_gen_dir_ = "$root_gen_dir/$perfetto_root_path/build_config"
+ action("gen_buildflags") {
+-  script = "write_buildflag_header.py"
+   gen_header_path = "$buildflag_gen_dir_/perfetto_build_flags.h"
+ 
+   perfetto_component_build = false
+@@ -109,12 +109,19 @@ action("gen_buildflags") {
+   ]
+ 
+   rel_out_path = rebase_path(gen_header_path, "$root_build_dir")
+-  args = [
+-    "--out",
+-    rel_out_path,
+-    "--rsp",
+-    "{{response_file_name}}",
+-  ]
++  if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "perfetto-buildflags", rel_out_path, "{{response_file_name}}" ]
++  } else {
++    script = "write_buildflag_header.py"
++    args = [
++      "--out",
++      rel_out_path,
++      "--rsp",
++      "{{response_file_name}}",
++    ]
++  }
+ 
+   outputs = [ gen_header_path ]
+ }
+diff --git a/src/core/configure/BUILD.root.gn.in b/src/core/configure/BUILD.root.gn.in
+index ecfea35..d32a4da 100644
+--- a/src/core/configure/BUILD.root.gn.in
++++ b/src/core/configure/BUILD.root.gn.in
+@@ -1,4 +1,5 @@
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//build/config/linux/pkg_config.gni")
+ import("//build/config/ui.gni")
+ import("//chrome/common/features.gni")
+@@ -31,12 +32,18 @@ moc_source_cpp_files = exec_script("@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn
+ )
+ if (moc_source_h_files != []) {
+   action_foreach("generate_h_mocs") {
+-    script = "@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_run_binary.py"
++    if (qt_filc_header_generators != "") {
++      script = @GN_ARGS_MOC_BIN@
++      run_script_directly = true
++      args = []
++    } else {
++      script = "@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_run_binary.py"
++      args = [ @GN_ARGS_MOC_BIN@ ]
++    }
+     sources =  moc_source_h_files
+     outputs = [ "${target_gen_dir}/.moc/moc_{{source_name_part}}.cpp" ]
+     inputs = [ "@WEBENGINE_ROOT_SOURCE_DIR@/src/core/CMakeLists.txt" ]
+-    args = [
+-      @GN_ARGS_MOC_BIN@,
++    args += [
+       @GN_ARGS_DEFINES@,
+       @GN_ARGS_INCLUDES@,
+       "{{source}}",
+@@ -48,12 +55,18 @@ if (moc_source_h_files != []) {
+ 
+ if (moc_source_cpp_files != []) {
+   action_foreach("generate_cpp_mocs") {
+-    script = "@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_run_binary.py"
++    if (qt_filc_header_generators != "") {
++      script = @GN_ARGS_MOC_BIN@
++      run_script_directly = true
++      args = []
++    } else {
++      script = "@WEBENGINE_ROOT_SOURCE_DIR@/tools/scripts/gn_run_binary.py"
++      args = [ @GN_ARGS_MOC_BIN@ ]
++    }
+     sources =  moc_source_cpp_files
+     outputs = [ "${target_gen_dir}/.moc/{{source_name_part}}.moc" ]
+     inputs = [ "@WEBENGINE_ROOT_SOURCE_DIR@/src/core/CMakeLists.txt" ]
+-    args = [
+-      @GN_ARGS_MOC_BIN@,
++    args += [
+       @GN_ARGS_DEFINES@,
+       @GN_ARGS_INCLUDES@,
+       "{{source}}",

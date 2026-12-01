@@ -1,0 +1,400 @@
+diff --git a/cmake/QtDeclarativeSetup.cmake b/cmake/QtDeclarativeSetup.cmake
+index d815884..f463c0d 100644
+--- a/cmake/QtDeclarativeSetup.cmake
++++ b/cmake/QtDeclarativeSetup.cmake
+@@ -11,12 +11,16 @@ function(qt_declarative_generate_reg_exp_jit_tables consuming_target)
+     endif()
+ 
+     set(output_file "${generate_dir}/RegExpJitTables.h")
+-    set(retgen_script_file "${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/masm/yarr/create_regex_tables")
++    set(generator_source
++        "${CMAKE_CURRENT_SOURCE_DIR}/../3rdparty/masm/yarr/create_regex_tables.cpp")
++    add_executable(qt_yarr_table_generator EXCLUDE_FROM_ALL "${generator_source}")
++    target_compile_features(qt_yarr_table_generator PRIVATE cxx_std_20)
++    set_target_properties(qt_yarr_table_generator PROPERTIES AUTOMOC OFF)
+ 
+     add_custom_command(
+         OUTPUT "${output_file}"
+-        COMMAND "${QT_INTERNAL_DECLARATIVE_PYTHON}" ${retgen_script_file} ${output_file}
+-        MAIN_DEPENDENCY ${retgen_script_file}
++        COMMAND "$<TARGET_FILE:qt_yarr_table_generator>" "${output_file}"
++        DEPENDS qt_yarr_table_generator
+         VERBATIM
+     )
+     target_sources(${consuming_target} PRIVATE ${output_file})
+diff --git a/src/3rdparty/masm/yarr/create_regex_tables b/src/3rdparty/masm/yarr/create_regex_tables
+deleted file mode 100644
+index 992566d..0000000
+--- a/src/3rdparty/masm/yarr/create_regex_tables
++++ /dev/null
+@@ -1,134 +0,0 @@
+-#!/usr/bin/env python
+-
+-# Copyright (C) 2010, 2013-2017 Apple Inc. All rights reserved.
+-# 
+-# Redistribution and use in source and binary forms, with or without
+-# modification, are permitted provided that the following conditions
+-# are met:
+-# 1. Redistributions of source code must retain the above copyright
+-#    notice, this list of conditions and the following disclaimer.
+-# 2. Redistributions in binary form must reproduce the above copyright
+-#    notice, this list of conditions and the following disclaimer in the
+-#    documentation and/or other materials provided with the distribution.
+-# 
+-# THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
+-# EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+-# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+-# PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
+-# CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+-# EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+-# PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+-# PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
+-# OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+-# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+-# OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
+-
+-import os
+-import sys
+-
+-types = {
+-    "wordchar": { "UseTable" : True, "data": ['_', ('0','9'), ('A', 'Z'), ('a','z')]},
+-    "wordUnicodeIgnoreCaseChar": { "UseTable" : False, "data": ['_', ('0', '9'), ('A', 'Z'), ('a', 'z'), 0x017f, 0x212a]},
+-    "nonwordchar": { "UseTable" : True, "Inverse": "wordchar", "data": ['`', (0, ord('0') - 1), (ord('9') + 1, ord('A') - 1), (ord('Z') + 1, ord('_') - 1), (ord('z') + 1, 0x10ffff)]},
+-    "nonwordUnicodeIgnoreCaseChar": { "UseTable" : False, "Inverse": "wordUnicodeIgnoreCaseChar", "data": ['`', (0, ord('0') - 1), (ord('9') + 1, ord('A') - 1), (ord('Z') + 1, ord('_') - 1), (ord('z') + 1, 0x017e), (0x0180, 0x2129), (0x212b, 0x10ffff)]},
+-    "newline": { "UseTable" : False, "data": ['\n', '\r', 0x2028, 0x2029]},
+-    "spaces": { "UseTable" : True, "data": [' ', ('\t', '\r'), 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000, (0x2000, 0x200a), 0xfeff]},
+-    "nonspaces": { "UseTable" : True, "Inverse": "spaces", "data": [(0, ord('\t') - 1), (ord('\r') + 1, ord(' ') - 1), (ord(' ') + 1, 0x009f), (0x00a1, 0x167f), (0x1681, 0x180d), (0x180f, 0x1fff), (0x200b, 0x2027), (0x202a, 0x202e), (0x2030, 0x205e), (0x2060, 0x2fff), (0x3001, 0xfefe), (0xff00, 0x10ffff)]},
+-    "digits": { "UseTable" : False, "data": [('0', '9')]},
+-    "nondigits": { "UseTable" : False, "Inverse": "digits", "data": [(0, ord('0') - 1), (ord('9') + 1, 0x10ffff)] }
+-}
+-entriesPerLine = 50
+-arrays = "";
+-functions = "";
+-emitTables = (len(sys.argv) < 2 or sys.argv[1] != "--no-tables")
+-
+-for name, classes in types.items():
+-    ranges = [];
+-    size = 0;
+-    for _class in classes["data"]:
+-        if type(_class) == str:
+-            ranges.append((ord(_class), ord(_class)))
+-        elif type(_class) == int:
+-            ranges.append((_class, _class))
+-        else:
+-            (min, max) = _class;
+-            if type(min) == str:
+-                min = ord(min)
+-            if type(max) == str:
+-                max = ord(max)
+-            if max > 0x7f and min <= 0x7f:
+-                ranges.append((min, 0x7f))
+-                min = 0x80
+-            ranges.append((min,max))
+-    ranges.sort();
+-    
+-    if emitTables and classes["UseTable"] and (not "Inverse" in classes):
+-        array = ("static const char _%sData[65536] = {\n" % name);
+-        i = 0
+-        for (min,max) in ranges:
+-            while i < min:
+-                i = i + 1
+-                array += ('0,')
+-                if (i % entriesPerLine == 0) and (i != 0):
+-                    array += ('\n')
+-            while i <= max:
+-                i = i + 1
+-                if (i == 65536):
+-                    array += ("1")
+-                else:
+-                    array += ('1,')
+-                if (i % entriesPerLine == 0) and (i != 0):
+-                    array += ('\n')
+-        while i < 0xffff:
+-            array += ("0,")
+-            i = i + 1;
+-            if (i % entriesPerLine == 0) and (i != 0):
+-                array += ('\n')
+-        if i == 0xffff:
+-            array += ("0")
+-        array += ("\n};\n\n");
+-        arrays += array
+-    
+-    # Generate createFunction:
+-    function = "";
+-    function += ("std::unique_ptr<CharacterClass> %sCreate()\n" % name)
+-    function += ("{\n")
+-    if emitTables and classes["UseTable"]:
+-        if "Inverse" in classes:
+-            function += ("    auto characterClass = std::make_unique<CharacterClass>(_%sData, true);\n" % (classes["Inverse"]))
+-        else:
+-            function += ("    auto characterClass = std::make_unique<CharacterClass>(_%sData, false);\n" % (name))
+-    else:
+-        function += ("    auto characterClass = std::make_unique<CharacterClass>();\n")
+-    hasNonBMPCharacters = False
+-    for (min, max) in ranges:
+-        if (min == max):
+-            if (min > 127):
+-                function += ("    characterClass->m_matchesUnicode.append(0x%04x);\n" % min)
+-            else:
+-                function += ("    characterClass->m_matches.append(0x%02x);\n" % min)
+-            continue
+-        if (min > 127) or (max > 127):
+-            function += ("    characterClass->m_rangesUnicode.append(CharacterRange(0x%04x, 0x%04x));\n" % (min, max))
+-        else:
+-            function += ("    characterClass->m_ranges.append(CharacterRange(0x%02x, 0x%02x));\n" % (min, max))
+-        if max >= 0x10000:
+-            hasNonBMPCharacters = True
+-    function += ("    characterClass->m_hasNonBMPCharacters = %s;\n" % ("true" if hasNonBMPCharacters else "false"))
+-    function += ("    return characterClass;\n")
+-    function += ("}\n\n")
+-    functions += function
+-
+-if (len(sys.argv) > 1):
+-    path = sys.argv[-1]
+-    dirname = os.path.dirname(path)
+-    if not os.path.isdir(dirname):
+-        os.makedirs(dirname)
+-    f = open(path, "w")
+-    f.write(arrays)
+-    f.write(functions)
+-    f.close()
+-else:
+-    print(arrays)
+-    print(functions)
+-
+diff --git a/src/3rdparty/masm/yarr/create_regex_tables.cpp b/src/3rdparty/masm/yarr/create_regex_tables.cpp
+new file mode 100644
+index 0000000..26d1392
+--- /dev/null
++++ b/src/3rdparty/masm/yarr/create_regex_tables.cpp
+@@ -0,0 +1,193 @@
++// Copyright (C) 2010, 2013-2017 Apple Inc. All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions
++// are met:
++// 1. Redistributions of source code must retain the above copyright
++//    notice, this list of conditions and the following disclaimer.
++// 2. Redistributions in binary form must reproduce the above copyright
++//    notice, this list of conditions and the following disclaimer in the
++//    documentation and/or other materials provided with the distribution.
++//
++// THIS SOFTWARE IS PROVIDED BY APPLE INC. ``AS IS'' AND ANY
++// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
++// PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL APPLE INC. OR
++// CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
++// EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
++// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
++// PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY
++// OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include <algorithm>
++#include <array>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <span>
++#include <string_view>
++#include <vector>
++
++namespace {
++
++struct Range {
++    int first;
++    int last;
++
++    constexpr Range(int code) : Range(code, code) {}
++    constexpr Range(int first, int last) : first(first), last(last) {}
++};
++
++constexpr Range word[] = {'_', {'0', '9'}, {'A', 'Z'}, {'a', 'z'}};
++constexpr Range unicodeWord[] = {'_', {'0', '9'}, {'A', 'Z'}, {'a', 'z'}, 0x017f, 0x212a};
++constexpr Range nonWord[] = {
++    '`', {0, '0' - 1}, {'9' + 1, 'A' - 1}, {'Z' + 1, '_' - 1}, {'z' + 1, 0x10ffff},
++};
++constexpr Range nonUnicodeWord[] = {
++    '`', {0, '0' - 1}, {'9' + 1, 'A' - 1}, {'Z' + 1, '_' - 1}, {'z' + 1, 0x017e},
++    {0x0180, 0x2129}, {0x212b, 0x10ffff},
++};
++constexpr Range newline[] = {'\n', '\r', 0x2028, 0x2029};
++constexpr Range spaces[] = {
++    ' ', {'\t', '\r'}, 0xa0, 0x1680, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000,
++    {0x2000, 0x200a}, 0xfeff,
++};
++constexpr Range nonSpaces[] = {
++    {0, '\t' - 1}, {'\r' + 1, ' ' - 1}, {' ' + 1, 0x009f}, {0x00a1, 0x167f},
++    {0x1681, 0x180d}, {0x180f, 0x1fff}, {0x200b, 0x2027}, {0x202a, 0x202e},
++    {0x2030, 0x205e}, {0x2060, 0x2fff}, {0x3001, 0xfefe}, {0xff00, 0x10ffff},
++};
++constexpr Range digits[] = {{'0', '9'}};
++constexpr Range nonDigits[] = {{0, '0' - 1}, {'9' + 1, 0x10ffff}};
++
++struct CharacterClass {
++    std::string_view name;
++    std::span<const Range> ranges;
++    bool useTable = false;
++    std::string_view inverse = {};
++};
++
++constexpr CharacterClass classes[] = {
++    {"wordchar", word, true},
++    {"wordUnicodeIgnoreCaseChar", unicodeWord},
++    {"nonwordchar", nonWord, true, "wordchar"},
++    {"nonwordUnicodeIgnoreCaseChar", nonUnicodeWord},
++    {"newline", newline},
++    {"spaces", spaces, true},
++    {"nonspaces", nonSpaces, true, "spaces"},
++    {"digits", digits},
++    {"nondigits", nonDigits},
++};
++
++void writeTable(std::ostream& output, const CharacterClass& cls)
++{
++    constexpr int tableSize = 0x10000;
++    constexpr int entriesPerLine = 50;
++    std::array<char, tableSize> values;
++    values.fill('0');
++    for (const auto range : cls.ranges) {
++        const int end = std::min(range.last + 1, tableSize);
++        if (range.first < end)
++            std::fill(values.begin() + range.first, values.begin() + end, '1');
++    }
++
++    output << "static const char _" << cls.name << "Data[65536] = {\n";
++    for (int i = 0; i < tableSize; ++i) {
++        output << values[i];
++        if (i + 1 < tableSize)
++            output << ((i + 1) % entriesPerLine ? "," : ",\n");
++    }
++    output << "\n};\n\n";
++}
++
++void writeFunctions(std::ostream& output, bool tables)
++{
++    output << std::hex << std::setfill('0');
++    for (const auto& cls : classes) {
++        output << "std::unique_ptr<CharacterClass> " << cls.name << "Create()\n{\n"
++               << "    auto characterClass = std::make_unique<CharacterClass>(";
++        if (tables && cls.useTable) {
++            const bool inverse = !cls.inverse.empty();
++            output << "_" << (inverse ? cls.inverse : cls.name) << "Data, "
++                   << (inverse ? "true" : "false");
++        }
++        output << ");\n";
++
++        std::vector<Range> ranges;
++        ranges.reserve(cls.ranges.size() + 1);
++        for (auto range : cls.ranges) {
++            if (range.first <= 0x7f && range.last > 0x7f) {
++                ranges.emplace_back(range.first, 0x7f);
++                range.first = 0x80;
++            }
++            ranges.push_back(range);
++        }
++        std::ranges::sort(ranges, {}, &Range::first);
++        bool hasNonBmp = false;
++        for (const auto range : ranges) {
++            const bool unicode = range.last > 0x7f;
++            const int width = unicode ? 4 : 2;
++            if (range.first == range.last) {
++                output << "    characterClass->m_matches" << (unicode ? "Unicode" : "")
++                       << ".append(0x" << std::setw(width) << range.first << ");\n";
++            } else {
++                output << "    characterClass->m_ranges" << (unicode ? "Unicode" : "")
++                       << ".append(CharacterRange(0x" << std::setw(width) << range.first
++                       << ", 0x" << std::setw(width) << range.last << "));\n";
++                hasNonBmp |= range.last >= 0x10000;
++            }
++        }
++        output << "    characterClass->m_hasNonBMPCharacters = "
++               << (hasNonBmp ? "true" : "false") << ";\n"
++               << "    return characterClass;\n}\n\n";
++    }
++}
++
++void generate(std::ostream& output, bool tables, bool stdoutMode)
++{
++    if (tables) {
++        for (const auto& cls : classes) {
++            if (cls.useTable && cls.inverse.empty())
++                writeTable(output, cls);
++        }
++    }
++    if (stdoutMode)
++        output << '\n';
++    writeFunctions(output, tables);
++    if (stdoutMode)
++        output << '\n';
++}
++
++} // namespace
++
++int main(int argc, char* argv[])
++{
++    int next = 1;
++    const bool tables = next == argc || std::string_view(argv[next]) != "--no-tables";
++    if (!tables)
++        ++next;
++    if (argc - next > 1) {
++        std::cerr << "Usage: create_regex_tables [--no-tables] [output header]\n";
++        return 1;
++    }
++
++    try {
++        if (next == argc) {
++            generate(std::cout, tables, true);
++            return std::cout ? 0 : 1;
++        }
++        const std::filesystem::path outputFile(argv[next]);
++        if (outputFile.has_parent_path())
++            std::filesystem::create_directories(outputFile.parent_path());
++        std::ofstream output(outputFile, std::ios::binary);
++        output.exceptions(std::ios::failbit | std::ios::badbit);
++        generate(output, tables, false);
++        output.close();
++    } catch (const std::exception& error) {
++        std::cerr << "Cannot generate regular expression tables: " << error.what() << '\n';
++        return 1;
++    }
++}
+diff --git a/src/qml/configure.cmake b/src/qml/configure.cmake
+index 1e19641..15fc165 100644
+--- a/src/qml/configure.cmake
++++ b/src/qml/configure.cmake
+@@ -11,11 +11,6 @@
+ 
+ 
+ qt_find_package(LTTngUST PROVIDED_TARGETS LTTng::UST MODULE_NAME qml QMAKE_LIB lttng-ust)
+-qt_find_package(Python MODULE REQUIRED)
+-if(Python_Interpreter_FOUND)
+-    # Need to make it globally available to the project
+-    set(QT_INTERNAL_DECLARATIVE_PYTHON "${Python_EXECUTABLE}" CACHE STRING "" FORCE)
+-endif()
+ 
+ #### Tests
+ 
+@@ -187,11 +182,6 @@ qt_feature("qml-type-loader-thread" PRIVATE
+     CONDITION QT_FEATURE_thread AND NOT WASM
+ )
+ 
+-qt_feature("qml-python" PRIVATE
+-    LABEL "python"
+-    CONDITION Python_Interpreter_FOUND
+-)
+-
+ qt_feature("qmlcontextpropertydump" PRIVATE
+     LABEL "qmlcontextpropertydump"
+     PURPOSE "Enables qmlcontextpropertydump tooling"
+@@ -214,8 +204,3 @@ qt_configure_add_summary_entry(ARGS "qml-locale")
+ qt_configure_add_summary_entry(ARGS "qml-ssl")
+ qt_configure_add_summary_entry(ARGS "qml-designsupport")
+ qt_configure_end_summary_section() # end of "Qt Qml" section
+-qt_configure_add_report_entry(
+-    TYPE ERROR
+-    MESSAGE "Python is required to build QtQml."
+-    CONDITION NOT QT_FEATURE_qml_python
+-)
