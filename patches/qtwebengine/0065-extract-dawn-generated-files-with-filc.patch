@@ -1,0 +1,261 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 3c7fe18a5a04577ff2c83a07d079eb7a6326ed2f..87e63b331d4efb110747e7da3145f65604810117 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -750,6 +750,20 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_vector_icons=\"${filc_generator_dir}/${filc_vector_icons_target}\"")
++        set(filc_dawn_extract_target qt_filc_dawn_extract)
++        if(NOT TARGET ${filc_dawn_extract_target})
++            add_executable(${filc_dawn_extract_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc")
++            target_compile_features(${filc_dawn_extract_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_dawn_extract_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            set_target_properties(${filc_dawn_extract_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_dawn_extract=\"${filc_generator_dir}/${filc_dawn_extract_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -825,6 +839,7 @@ function(add_gn_command)
+             ${filc_shim_headers_target}
+             ${filc_perfetto_sql_target}
+             ${filc_vector_icons_target}
++            ${filc_dawn_extract_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index bf5f34b1917c941b3f93030a057d02c72a95c8b2..b6a007fbd70401cf99fc64b07c9d3a7076c852cd 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -17,6 +17,7 @@ declare_args() {
+   qt_filc_shim_headers = ""
+   qt_filc_perfetto_sql = ""
+   qt_filc_vector_icons = ""
++  qt_filc_dawn_extract = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..05872684e0d6e01868a152e6ad5aee00e867c154
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -0,0 +1,162 @@
++// Copyright 2018 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice,
++//    this list of conditions and the following disclaimer.
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++// ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
++// LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++// CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++// SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++// CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++// ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
++// POSSIBILITY OF SUCH DAMAGE.
++
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unordered_set>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++std::ifstream Open(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return input;
++}
++
++std::unordered_set<std::string> ReadExpectedOutputs(const fs::path& path) {
++  std::unordered_set<std::string> names;
++  auto input = Open(path);
++  for (std::string line; std::getline(input, line);) {
++    constexpr std::string_view whitespace = " \t\r\n\f\v";
++    const auto first = line.find_first_not_of(whitespace);
++    if (first == line.npos) {
++      throw std::runtime_error("Empty output name in " + path.string());
++    }
++    const auto name =
++        line.substr(first, line.find_last_not_of(whitespace) - first + 1);
++    const fs::path file(name);
++    if (!file.has_filename() || file.is_absolute() ||
++        name.find('\\') != name.npos || name.find('\0') != name.npos ||
++        file.generic_string() != name || file.lexically_normal() != file ||
++        file == "." || std::ranges::find(file, fs::path("..")) != file.end()) {
++      throw std::runtime_error("Invalid output path " + name);
++    }
++    if (!names.insert(name).second) {
++      throw std::runtime_error("Duplicate declared output " + name);
++    }
++  }
++  for (const auto& name : names) {
++    for (auto parent = fs::path(name).parent_path(); !parent.empty();
++         parent = parent.parent_path()) {
++      if (names.contains(parent.generic_string())) {
++        throw std::runtime_error("Output is also a directory: " + parent.string());
++      }
++    }
++  }
++  return names;
++}
++
++rapidjson::Document ReadArchive(const fs::path& path) {
++  auto input = Open(path);
++  const std::string text(std::istreambuf_iterator<char>(input), {});
++  if (text.find('\0') != text.npos) {
++    throw std::runtime_error("Unexpected NUL in " + path.string());
++  }
++  rapidjson::Document archive;
++  archive.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(), text.size());
++  if (archive.HasParseError()) {
++    throw std::runtime_error(
++        path.string() + ": " + rapidjson::GetParseError_En(archive.GetParseError()));
++  }
++  if (!archive.IsObject()) {
++    throw std::runtime_error(path.string() + ": expected a JSON object");
++  }
++  return archive;
++}
++
++std::string Name(const rapidjson::Value& name) {
++  return {name.GetString(), name.GetStringLength()};
++}
++
++void Extract(const fs::path& archive_path,
++             const fs::path& destination,
++             const fs::path& expected_outputs) {
++  auto remaining = ReadExpectedOutputs(expected_outputs);
++  const auto archive = ReadArchive(archive_path);
++  const auto root = fs::weakly_canonical(fs::absolute(destination));
++  for (const auto& entry : archive.GetObject()) {
++    const auto name = Name(entry.name);
++    if (!remaining.erase(name)) {
++      throw std::runtime_error("Unexpected or duplicate archive output " + name);
++    }
++    if (!entry.value.IsString()) {
++      throw std::runtime_error("Expected string contents for " + name);
++    }
++    const auto output = root / name;
++    const auto parent = fs::weakly_canonical(output.parent_path());
++    const auto relative = parent.lexically_relative(root);
++    const auto status = fs::symlink_status(output);
++    if (relative.empty() || *relative.begin() == ".." ||
++        (fs::exists(status) && !fs::is_regular_file(status))) {
++      throw std::runtime_error("Invalid output destination " + output.string());
++    }
++  }
++  if (!remaining.empty()) {
++    throw std::runtime_error("Archive is missing " + *remaining.begin());
++  }
++  for (const auto& entry : archive.GetObject()) {
++    qt_filc::WriteGeneratedFile(
++        root / Name(entry.name),
++        std::string(entry.value.GetString(), entry.value.GetStringLength()));
++  }
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    if (argc != 4 || std::string_view(argv[2]).empty()) {
++      throw std::invalid_argument("Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS");
++    }
++    Extract(argv[1], argv[2], argv[3]);
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_dawn_extract: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/dawn/generator/generator_lib.gni b/src/3rdparty/chromium/third_party/dawn/generator/generator_lib.gni
+index 4c5064c64f5d468e2cc96599221c43733400413f..fa8b95d0e7be71d5490b59b55d3615ba7a8f341f 100644
+--- a/src/3rdparty/chromium/third_party/dawn/generator/generator_lib.gni
++++ b/src/3rdparty/chromium/third_party/dawn/generator/generator_lib.gni
+@@ -25,6 +25,12 @@
+ # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ 
++import("//build_overrides/build.gni")
++
++if (build_with_chromium) {
++  import("//build/config/filc.gni")
++}
++
+ # Template to help invoking code generators based on generator_lib.py
+ # Internal use only, this should only be called from templates implementing
+ # generator-specific actions.
+@@ -130,6 +136,7 @@ template("generator_lib_action") {
+   # outputs are what's expected and write a depfile for Ninja.
+   action(_json_tarball_target) {
+     script = invoker.script
++    inputs = [ _expected_outputs_file ]
+     outputs = [ _json_tarball ]
+     depfile = _json_tarball_depfile
+     args = _generator_args
+@@ -140,7 +147,6 @@ template("generator_lib_action") {
+ 
+   # Extract the JSON tarball into the gen_dir
+   action(target_name) {
+-    script = "${invoker.generator_lib_dir}/extract_json.py"
+     args = [
+       rebase_path(_json_tarball, root_build_dir),
+       rebase_path(_gen_dir, root_build_dir),
+@@ -148,6 +154,14 @@ template("generator_lib_action") {
+ 
+     deps = [ ":${_json_tarball_target}" ]
+     inputs = [ _json_tarball ]
++    if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++      script = qt_filc_dawn_extract
++      run_script_directly = true
++      inputs += [ _expected_outputs_file ]
++      args += [ rebase_path(_expected_outputs_file, root_build_dir) ]
++    } else {
++      script = "${invoker.generator_lib_dir}/extract_json.py"
++    }
+ 
+     # The expected output list is relative to the gen_dir but action
+     # target outputs are from the root dir so we need to rebase them.
