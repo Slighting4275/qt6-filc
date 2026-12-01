@@ -1,0 +1,380 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 58901bb89f28ee83828df0a53980b44efbe411e9..f4490bf1f4ecc88107bcc8ad3e32cc989b1cc52c 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -785,6 +785,18 @@ function(add_gn_command)
+             list(APPEND arg_GN_ARGS
+                 "qt_filc_metrics_allowlist=\"${filc_generator_dir}/${filc_metrics_allowlist_target}\"")
+         endif()
++        set(filc_ozone_lists_target qt_filc_ozone_lists)
++        if(NOT TARGET ${filc_ozone_lists_target})
++            add_executable(${filc_ozone_lists_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ozone_lists.cc")
++            target_compile_features(${filc_ozone_lists_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_ozone_lists_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_ozone_lists=\"${filc_generator_dir}/${filc_ozone_lists_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -861,6 +873,7 @@ function(add_gn_command)
+             ${filc_vector_icons_target}
+             ${filc_dawn_extract_target}
+             ${filc_metrics_allowlist_target}
++            ${filc_ozone_lists_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 4c9233a15f9e610e30447e062588466d0338ad53..f6a4defa0e03b39f916f175bffee7bf18006b7e0 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -19,6 +19,7 @@ declare_args() {
+   qt_filc_vector_icons = ""
+   qt_filc_dawn_extract = ""
+   qt_filc_metrics_allowlist = ""
++  qt_filc_ozone_lists = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_ozone_lists.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_ozone_lists.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..18c7ec0bd655258ba51c1bf929bf4361ed0f1151
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_ozone_lists.cc
+@@ -0,0 +1,250 @@
++// Copyright 2013, 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <algorithm>
++#include <cctype>
++#include <filesystem>
++#include <fstream>
++#include <initializer_list>
++#include <iostream>
++#include <map>
++#include <set>
++#include <span>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++using Words = std::vector<std::string_view>;
++
++class Arguments {
++ public:
++  Arguments(std::span<char*> arguments,
++            std::initializer_list<std::string_view> options,
++            bool allow_positionals) {
++    bool parse_options = true;
++    for (size_t i = 0; i < arguments.size(); ++i) {
++      const std::string_view arg(arguments[i]);
++      if (parse_options && arg == "--") {
++        parse_options = false;
++        continue;
++      }
++      if (parse_options && arg.starts_with("--")) {
++        const auto equals = arg.find('=');
++        const auto name = arg.substr(0, equals);
++        if (std::ranges::find(options, name) == options.end()) {
++          throw std::invalid_argument("Unknown option " + std::string(name));
++        }
++        if (equals != arg.npos) {
++          values_[name].push_back(arg.substr(equals + 1));
++        } else if (i + 1 < arguments.size()) {
++          values_[name].push_back(arguments[++i]);
++        } else {
++          throw std::invalid_argument("Missing value for " + std::string(name));
++        }
++      } else if (allow_positionals) {
++        platforms.push_back(arg);
++      } else {
++        throw std::invalid_argument("Unexpected argument " + std::string(arg));
++      }
++    }
++  }
++
++  const Words& All(std::string_view key) const {
++    const auto match = values_.find(key);
++    static const Words empty;
++    return match == values_.end() ? empty : match->second;
++  }
++
++  std::string_view Get(std::string_view key,
++                       std::string_view fallback = {}) const {
++    const auto& values = All(key);
++    return values.empty() ? fallback : values.back();
++  }
++
++  Words platforms;
++
++ private:
++  std::map<std::string_view, Words> values_;
++};
++
++std::string Capitalized(std::string_view name) {
++  std::string result(name);
++  std::ranges::transform(result, result.begin(), [](unsigned char c) {
++    return static_cast<char>(std::tolower(c));
++  });
++  result.front() = static_cast<char>(
++      std::toupper(static_cast<unsigned char>(result.front())));
++  return result;
++}
++
++void ValidatePlatforms(const Words& platforms) {
++  std::set<std::string> identifiers;
++  for (const auto name : platforms) {
++    constexpr std::string_view identifier_chars =
++        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
++    if (name.empty() || name.find_first_not_of(identifier_chars) != name.npos) {
++      throw std::invalid_argument("Invalid Ozone platform " +
++                                  std::string(name));
++    }
++    if (!identifiers.insert(Capitalized(name)).second) {
++      throw std::invalid_argument("Duplicate Ozone platform " +
++                                  std::string(name));
++    }
++  }
++}
++
++void Write(std::string_view path, const std::string& content) {
++  if (path.empty()) {
++    std::cout << content;
++  } else {
++    qt_filc::WriteGeneratedFile(path, content);
++  }
++}
++
++void GeneratePlatforms(std::span<char*> args) {
++  Arguments options(
++      args, {"--default", "--output_cc", "--output_h", "--output_txt"}, true);
++  auto& platforms = options.platforms;
++  ValidatePlatforms(platforms);
++  const auto first = std::ranges::find(platforms, options.Get("--default"));
++  if (first != platforms.end()) {
++    std::rotate(platforms.begin(), first, first + 1);
++  }
++
++  constexpr std::string_view banner =
++      "// DO NOT MODIFY. GENERATED BY generate_ozone_platform_list.py\n\n";
++  std::ostringstream list;
++  std::ostringstream header;
++  std::ostringstream source;
++  header << banner << "#ifndef UI_OZONE_PLATFORM_LIST_H_\n"
++         << "#define UI_OZONE_PLATFORM_LIST_H_\n\nnamespace ui {\n\n";
++  source << banner << "#include \"ui/ozone/platform_list.h\"\n\n"
++         << "namespace ui {\n\nconst char* kPlatformNames[] = {\n";
++  for (size_t i = 0; i < platforms.size(); ++i) {
++    const auto name = platforms[i];
++    const auto constant = "kPlatform" + Capitalized(name);
++    list << name << '\n';
++    header << "const int " << constant << " = " << i << ";\n";
++    source << "    \"" << name << "\",  // " << constant << '\n';
++  }
++  list << '\n';
++  header << "\nconst int kPlatformCount = " << platforms.size() << ";\n\n"
++         << "extern const char* kPlatformNames[kPlatformCount];\n\n"
++         << "}  // namespace ui\n\n#endif  // UI_OZONE_PLATFORM_LIST_H_\n\n";
++  source << "};\n\n}  // namespace ui\n\n";
++
++  Write(options.Get("--output_txt"), std::move(list).str());
++  Write(options.Get("--output_h"), std::move(header).str());
++  Write(options.Get("--output_cc"), std::move(source).str());
++}
++
++std::vector<std::string> ReadPlatformList(std::string_view path) {
++  std::ifstream input{std::filesystem::path(path)};
++  if (!input) {
++    throw std::runtime_error("Cannot open Ozone platform list " +
++                             std::string(path));
++  }
++  input.exceptions(std::ios::badbit);
++  std::vector<std::string> platforms;
++  for (std::string line; std::getline(input, line);) {
++    constexpr std::string_view whitespace = " \t\r\f\v";
++    const auto begin = line.find_first_not_of(whitespace);
++    if (begin != line.npos) {
++      platforms.push_back(
++          line.substr(begin, line.find_last_not_of(whitespace) - begin + 1));
++    }
++  }
++  return platforms;
++}
++
++void GenerateConstructors(std::span<char*> args) {
++  const Arguments options(
++      args,
++      {"--namespace", "--export", "--platform_list", "--output_cc", "--include",
++       "--platform", "--typename", "--using"},
++      false);
++  const auto name_space = options.Get("--namespace", "ozone");
++  const auto export_name = options.Get("--export", "OZONE");
++  const auto path = options.Get("--platform_list");
++  const auto& types = options.All("--typename");
++  // Qt PDF can generate a platform list with zero entries.
++  const auto names =
++      path.empty() ? std::vector<std::string>() : ReadPlatformList(path);
++  const Words platforms = path.empty() ? options.All("--platform")
++                                       : Words(names.begin(), names.end());
++  if (path.empty() && platforms.empty()) {
++    throw std::invalid_argument("No Ozone platforms are selected");
++  }
++  ValidatePlatforms(platforms);
++
++  std::ostringstream out;
++  out << "// DO NOT MODIFY. GENERATED BY generate_constructor_list.py\n\n"
++      << "#include \"ui/ozone/platform_object_internal.h\"\n\n";
++  for (const auto include : options.All("--include")) {
++    out << "#include " << include << '\n';
++  }
++  out << '\n';
++  for (const auto item : options.All("--using")) {
++    out << "using " << item << ";\n";
++  }
++  out << "\nnamespace " << name_space << " {\n\n";
++  for (const auto type : types) {
++    for (const auto platform : platforms) {
++      out << type << "* Create" << type << Capitalized(platform) << "();\n";
++    }
++    out << '\n';
++  }
++  out << "}  // namespace " << name_space << "\n\nnamespace ui {\n\n";
++  for (const auto type : types) {
++    out << "typedef " << type << "* (*" << type << "Constructor)();\n";
++  }
++  out << '\n';
++  for (const auto type : types) {
++    out << "template <> const " << type << "Constructor\n"
++        << "PlatformConstructorList<" << type << ">::kConstructors[] = {\n";
++    for (const auto platform : platforms) {
++      out << "  &" << name_space << "::Create" << type << Capitalized(platform)
++          << ",\n";
++    }
++    out << "};\n\n";
++  }
++  for (const auto type : types) {
++    out << "template class COMPONENT_EXPORT(" << export_name
++        << ") PlatformObject<" << type << ">;\n";
++  }
++  out << "\n}  // namespace ui\n\n";
++  Write(options.Get("--output_cc"), std::move(out).str());
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    std::cout.exceptions(std::ios::badbit | std::ios::failbit);
++    const auto args = std::span(argv, static_cast<size_t>(argc)).subspan(1);
++    if (!args.empty() && std::string_view(args.front()) == "platforms") {
++      GeneratePlatforms(args.subspan(1));
++    } else if (!args.empty() &&
++               std::string_view(args.front()) == "constructors") {
++      GenerateConstructors(args.subspan(1));
++    } else {
++      throw std::invalid_argument("Expected platforms or constructors");
++    }
++    std::cout.flush();
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_ozone_lists: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/ui/ozone/BUILD.gn b/src/3rdparty/chromium/ui/ozone/BUILD.gn
+index 5e622328de17b3e5449c87e316e8a26b8543db95..14205b18c4c3a85c0c2d53a1680d8e031fd538a7 100644
+--- a/src/3rdparty/chromium/ui/ozone/BUILD.gn
++++ b/src/3rdparty/chromium/ui/ozone/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/buildflag_header.gni")
++import("//build/config/filc.gni")
+ import("//build/config/jumbo.gni")
+ import("//build/config/ozone.gni")
+ import("//build/config/python.gni")
+@@ -345,14 +346,22 @@ jumbo_static_library("test_support") {
+ }
+ 
+ action("generate_ozone_platform_list") {
+-  script = "generate_ozone_platform_list.py"
++  if (qt_filc_ozone_lists != "") {
++    script = qt_filc_ozone_lists
++    run_script_directly = true
++    args = [ "platforms" ]
++  } else {
++    script = "generate_ozone_platform_list.py"
++    args = []
++  }
++
+   outputs = [
+     platform_list_cc_file,
+     platform_list_h_file,
+     platform_list_txt_file,
+   ]
+ 
+-  args =
++  args +=
+       [
+         "--output_cc=" + rebase_path(platform_list_cc_file, root_build_dir),
+         "--output_h=" + rebase_path(platform_list_h_file, root_build_dir),
+@@ -378,12 +387,19 @@ source_set("ozone_gpu_test_support") {
+ }
+ 
+ action("generate_constructor_list") {
+-  script = "generate_constructor_list.py"
++  if (qt_filc_ozone_lists != "") {
++    script = qt_filc_ozone_lists
++    run_script_directly = true
++    args = [ "constructors" ]
++  } else {
++    script = "generate_constructor_list.py"
++    args = []
++  }
+ 
+   inputs = [ platform_list_txt_file ]
+   outputs = [ constructor_list_cc_file ]
+ 
+-  args = [
++  args += [
+     "--platform_list=" + rebase_path(platform_list_txt_file, root_build_dir),
+     "--output_cc=" + rebase_path(constructor_list_cc_file, root_build_dir),
+     "--namespace=ui",
+@@ -398,12 +414,19 @@ action("generate_constructor_list") {
+ }
+ 
+ action("generate_test_support_constructor_list") {
+-  script = "generate_constructor_list.py"
++  if (qt_filc_ozone_lists != "") {
++    script = qt_filc_ozone_lists
++    run_script_directly = true
++    args = [ "constructors" ]
++  } else {
++    script = "generate_constructor_list.py"
++    args = []
++  }
+ 
+   inputs = [ platform_list_txt_file ]
+   outputs = [ test_constructor_list_cc_file ]
+ 
+-  args = [
++  args += [
+     "--platform_list=" + rebase_path(platform_list_txt_file, root_build_dir),
+     "--output_cc=" + rebase_path(test_constructor_list_cc_file, root_build_dir),
+     "--namespace=ui",
