@@ -1,0 +1,479 @@
+diff --git a/src/3rdparty/chromium/base/BUILD.gn b/src/3rdparty/chromium/base/BUILD.gn
+index 6f071286a2596c34ad756f73fe899093157bdad9..36374c3f858fe0958a6e0e850d3e71e72a0e4dbe 100644
+--- a/src/3rdparty/chromium/base/BUILD.gn
++++ b/src/3rdparty/chromium/base/BUILD.gn
+@@ -6018,6 +6018,7 @@ group("gn_all") {
+ process_version("check_version_internal") {
+   template_file = "//base/check_version_internal.h.in"
+   output = "$target_gen_dir/check_version_internal.h"
++  filc_extra_args = [ "--check-major" ]
+ 
+   # TODO(pbos): Consider moving chrome/VERSION into base/VERSION now that base
+   # depends on it. This dependency currently breaks webrtc which pulls in //base
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index b1eb3b0148116056084b23cc48c363685b7bbcf8..79d47cfc5ba97d3041be6517f5916cc1a9bbf9f9 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -3,14 +3,18 @@
+ // found in the LICENSE file.
+ 
+ #include <algorithm>
+-#include <charconv>
+ #include <cctype>
++#include <charconv>
+ #include <chrono>
++#include <cstdint>
++#include <cstdlib>
+ #include <ctime>
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
++#include <limits>
++#include <optional>
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
+@@ -304,6 +308,194 @@ void GenerateBuildDate(const fs::path& file, std::string_view text) {
+   WriteIfChanged(file, output.str());
+ }
+ 
++struct VersionArguments {
++  std::vector<fs::path> variables;
++  fs::path lastchange_dir;
++  fs::path input;
++  fs::path output;
++  std::optional<std::string_view> text;
++  bool official = false;
++  bool executable = false;
++  bool revision_hash = false;
++  bool check_major = false;
++};
++
++VersionArguments ParseVersionArguments(int argc, char* argv[]) {
++  VersionArguments options;
++  for (int i = 0; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    if (arg == "--official") {
++      options.official = true;
++    } else if (arg == "-x") {
++      options.executable = true;
++    } else if (arg == "--revision-hash") {
++      options.revision_hash = true;
++    } else if (arg == "--check-major") {
++      options.check_major = true;
++    } else {
++      if (++i == argc) {
++        throw std::invalid_argument("Missing value for " + std::string(arg));
++      }
++      const std::string_view value(argv[i]);
++      if (arg == "-f") {
++        options.variables.emplace_back(value);
++      } else if (arg == "-i") {
++        options.input = value;
++      } else if (arg == "-o") {
++        options.output = value;
++      } else if (arg == "-t") {
++        options.text = value;
++      } else if (arg == "--lastchange-dir") {
++        options.lastchange_dir = value;
++      } else if (arg != "--os" || value != "linux") {
++        throw std::invalid_argument("Unsupported version option " +
++                                    std::string(arg));
++      }
++    }
++  }
++  if (options.lastchange_dir.empty()) {
++    throw std::invalid_argument("Expected --lastchange-dir");
++  }
++  return options;
++}
++
++using VersionEntry = std::pair<std::string, std::string>;
++using VersionValues = std::vector<VersionEntry>;
++
++void SetVersionValue(VersionValues& values,
++                     std::string key,
++                     std::string value) {
++  const auto entry = std::ranges::find(values, key, &VersionEntry::first);
++  if (entry != values.end()) {
++    entry->second = std::move(value);
++  } else {
++    values.emplace_back(std::move(key), std::move(value));
++  }
++}
++
++void ReadVersionValues(const fs::path& file, VersionValues& values) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  std::string line;
++  while (std::getline(input, line)) {
++    if (line.ends_with('\r')) {
++      line.pop_back();
++    }
++    const auto equals = line.find('=');
++    if (equals == std::string::npos) {
++      throw std::invalid_argument("Expected KEY=VALUE in " + file.string());
++    }
++    SetVersionValue(values, line.substr(0, equals), line.substr(equals + 1));
++  }
++}
++
++std::string SubstituteVersion(std::string text, const VersionValues& values) {
++  for (const auto& [key, value] : values) {
++    const auto placeholder = "@" + key + "@";
++    for (size_t pos = text.find(placeholder); pos != std::string::npos;
++         pos = text.find(placeholder, pos + value.size())) {
++      text.replace(pos, placeholder.size(), value);
++    }
++  }
++  return text;
++}
++
++void SetCheckVersions(VersionValues& values) {
++  const auto entry = std::ranges::find(values, "MAJOR", &VersionEntry::first);
++  const std::string major = entry == values.end() ? "9998" : entry->second;
++  const char* end = major.data() + major.size();
++  uint64_t number = 0;
++  const auto parsed = std::from_chars(major.data(), end, number);
++  if (parsed.ec != std::errc() || parsed.ptr != end ||
++      number == std::numeric_limits<uint64_t>::max()) {
++    throw std::invalid_argument("Invalid Chromium major version " + major);
++  }
++  SetVersionValue(values, "VERSION_MAJOR", major);
++  SetVersionValue(values, "NEXT_VERSION_MAJOR", std::to_string(number + 1));
++}
++
++std::string ReadVersionTemplate(const VersionArguments& options) {
++  if (options.text) {
++    return std::string(*options.text);
++  }
++  if (options.input.empty()) {
++    return "MAJOR=@MAJOR@\nMINOR=@MINOR@\nBUILD=@BUILD@\nPATCH=@PATCH@\n"
++           "LASTCHANGE=@LASTCHANGE@\nOFFICIAL_BUILD=@OFFICIAL_BUILD@\n";
++  }
++  std::ifstream input(options.input, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + options.input.string());
++  }
++  input.exceptions(std::ios::badbit);
++  auto text = Read(input);
++  for (size_t pos = text.find('\r'); pos != std::string::npos;
++       pos = text.find('\r', pos + 1)) {
++    if (pos + 1 < text.size() && text[pos + 1] == '\n') {
++      text.erase(pos, 1);
++    } else {
++      text[pos] = '\n';
++    }
++  }
++  return text;
++}
++
++void GenerateVersion(const VersionArguments& options) {
++  const char* build_type = std::getenv("CHROME_BUILD_TYPE");
++  const bool official =
++      options.official ||
++      (build_type && std::string_view(build_type) == "_official");
++  VersionValues values{{"OFFICIAL_BUILD", official ? "1" : "0"}};
++  for (const auto& file : options.variables) {
++    ReadVersionValues(file, values);
++  }
++  VersionValues lastchange;
++  ReadVersionValues(
++      options.lastchange_dir / (official ? "LASTCHANGE" : "LASTCHANGE.dummy"),
++      lastchange);
++  for (auto& entry : values) {
++    entry.second = SubstituteVersion(std::move(entry.second), lastchange);
++  }
++  if (options.revision_hash) {
++    const auto revision =
++        std::ranges::find(values, "LASTCHANGE", &VersionEntry::first);
++    if (revision == values.end()) {
++      throw std::invalid_argument("Expected a LASTCHANGE value");
++    }
++    if (const auto separator = revision->second.find('-');
++        separator != std::string::npos) {
++      revision->second.erase(separator);
++    }
++  }
++  if (options.check_major) {
++    SetCheckVersions(values);
++  }
++  if (!options.text && options.input.empty()) {
++    for (const char* key :
++         {"MAJOR", "MINOR", "BUILD", "PATCH", "LASTCHANGE", "OFFICIAL_BUILD"}) {
++      if (std::ranges::find(values, key, &VersionEntry::first) ==
++          values.end()) {
++        throw std::invalid_argument("Missing version variable " +
++                                    std::string(key));
++      }
++    }
++  }
++
++  const auto result = SubstituteVersion(ReadVersionTemplate(options), values);
++  if (options.output.empty()) {
++    std::cout << result << '\n';
++  } else {
++    WriteIfChanged(options.output, result);
++    const auto mode = options.executable ? static_cast<fs::perms>(0755)
++                                         : static_cast<fs::perms>(0644);
++    if (fs::status(options.output).permissions() != mode) {
++      fs::permissions(options.output, mode);
++    }
++  }
++}
++
+ }  // namespace
+ 
+ int main(int argc, char* argv[]) {
+@@ -318,9 +510,12 @@ int main(int argc, char* argv[]) {
+       GenerateBuildDate(argv[2], argv[3]);
+     } else if (command == "timestamp" && argc == 4) {
+       PrintBuildTimestamp(argv[2], argv[3]);
++    } else if (command == "version") {
++      GenerateVersion(ParseVersionArguments(argc - 2, argv + 2));
+     } else {
+-      throw std::invalid_argument("Expected buildflags, partition-buildflags, "
+-                                  "perfetto-buildflags, build-date, or timestamp");
++      throw std::invalid_argument(
++          "Expected buildflags, partition-buildflags, "
++          "perfetto-buildflags, build-date, timestamp, or version");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/build/util/BUILD.gn b/src/3rdparty/chromium/build/util/BUILD.gn
+index b5fd3bbf3d7c821058311a518c293a489bb5e7f7..2516a35ad853ff95eb457f850d05fd1d8c9b408e 100644
+--- a/src/3rdparty/chromium/build/util/BUILD.gn
++++ b/src/3rdparty/chromium/build/util/BUILD.gn
+@@ -2,13 +2,11 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/util/filc_version.gni")
+ import("//build/util/lastchange.gni")
+ 
+ action("chromium_git_revision") {
+-  script = "version.py"
+-
+   template_file = "chromium_git_revision.h.in"
+-  inputs = [ "android_chrome_version.py" ]
+ 
+   sources = [
+     lastchange_file,
+@@ -18,14 +16,23 @@ action("chromium_git_revision") {
+   output_file = "$target_gen_dir/chromium_git_revision.h"
+   outputs = [ output_file ]
+ 
+-  args = [
+-    # LASTCHANGE contains "<build hash>-<ref>".  The user agent only wants the
+-    # "<build hash>" bit, so chop off everything after it.
+-    "-e",
+-    "LASTCHANGE=LASTCHANGE[:LASTCHANGE.find('-')]",
++  if (use_filc_version) {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = filc_version_inputs - [ lastchange_file ]
++    args = filc_version_args + [ "--revision-hash" ]
++  } else {
++    script = "version.py"
++    inputs = [ "android_chrome_version.py" ]
++    # The user agent only wants the build hash from "<build hash>-<ref>".
++    args = [ "-e", "LASTCHANGE=LASTCHANGE[:LASTCHANGE.find('-')]" ]
++  }
++  args += [
+     "-f",
+     rebase_path(lastchange_file, root_build_dir),
++    "-i",
+     rebase_path(template_file, root_build_dir),
++    "-o",
+     rebase_path(output_file, root_build_dir),
+   ]
+ }
+diff --git a/src/3rdparty/chromium/build/util/branding.gni b/src/3rdparty/chromium/build/util/branding.gni
+index 1d4ffd68a75daf6d4d812e36b5aa6eee81f6064b..0c4acac21189345ddd0418984dbbc96eaaacbe98 100644
+--- a/src/3rdparty/chromium/build/util/branding.gni
++++ b/src/3rdparty/chromium/build/util/branding.gni
+@@ -13,6 +13,7 @@
+ # build-time, for example, in the computation of output file names.
+ 
+ import("//build/config/chrome_build.gni")
++import("//build/util/filc_version.gni")
+ 
+ _branding_dictionary_template =
+     "full_name = \"@PRODUCT_FULLNAME@\" " +
+@@ -23,15 +24,22 @@ _branding_dictionary_template =
+     "installer_short_name = \"@PRODUCT_INSTALLER_SHORTNAME@\" " +
+     "team_id = \"@MAC_TEAM_ID@\" "
+ 
+-_result = exec_script("version.py",
+-                      [
+-                        "-f",
+-                        rebase_path(branding_file_path, root_build_dir),
+-                        "-t",
+-                        _branding_dictionary_template,
+-                      ],
+-                      "scope",
+-                      [ branding_file_path ])
++_branding_args = [
++  "-f",
++  rebase_path(branding_file_path, root_build_dir),
++  "-t",
++  _branding_dictionary_template,
++]
++if (use_filc_version) {
++  _result = exec_script(qt_filc_header_generators,
++                        filc_version_args + _branding_args,
++                        "scope",
++                        filc_version_inputs + [ branding_file_path ],
++                        true)
++} else {
++  _result = exec_script("version.py", _branding_args, "scope",
++                        [ branding_file_path ])
++}
+ 
+ chrome_product_full_name = _result.full_name
+ chrome_product_short_name = _result.short_name
+diff --git a/src/3rdparty/chromium/build/util/filc_version.gni b/src/3rdparty/chromium/build/util/filc_version.gni
+new file mode 100644
+index 0000000000000000000000000000000000000000..28d1a3619786c6f0fcb492fc274aa2cfc2c3b052
+--- /dev/null
++++ b/src/3rdparty/chromium/build/util/filc_version.gni
+@@ -0,0 +1,15 @@
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//build/config/filc.gni")
++
++use_filc_version = qt_filc_header_generators != "" && target_os == "linux"
++filc_version_args = [
++  "version",
++  "--lastchange-dir",
++  rebase_path("//build/util", root_build_dir),
++]
++filc_version_inputs = [
++  "//build/util/LASTCHANGE",
++  "//build/util/LASTCHANGE.dummy",
++]
+diff --git a/src/3rdparty/chromium/build/util/process_version.gni b/src/3rdparty/chromium/build/util/process_version.gni
+index 3489bbaf4b94456e39efcae97cd575dff9535e71..ea2988b866c36a76e00ac9c26be540195b3a7e4c 100644
+--- a/src/3rdparty/chromium/build/util/process_version.gni
++++ b/src/3rdparty/chromium/build/util/process_version.gni
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/util/filc_version.gni")
+ import("//build/util/lastchange.gni")
+ 
+ # Runs the version processing script over the given template file to produce
+@@ -34,6 +35,8 @@ import("//build/util/lastchange.gni")
+ #   extra_args (optional):
+ #     Extra arguments to pass to version.py. Any "-f <filename>" args should
+ #     use sources instead.
++#   filc_extra_args (optional):
++#     Equivalent arguments to use when the Fil-C version generator is active.
+ #
+ #   process_only (optional, defaults to false)
+ #     Set to generate only one action that processes the version file and
+@@ -67,11 +70,19 @@ template("process_version") {
+   }
+ 
+   action(action_name) {
+-    script = "//build/util/version.py"
+-
+-    sources = [ "//build/util/android_chrome_version.py" ]
+-
+     inputs = [ lastchange_file ]
++    _use_filc = use_filc_version &&
++                (!defined(invoker.extra_args) || defined(invoker.filc_extra_args))
++    if (_use_filc) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs += filc_version_inputs - [ lastchange_file ]
++      args = filc_version_args
++    } else {
++      script = "//build/util/version.py"
++      sources = [ "//build/util/android_chrome_version.py" ]
++      args = []
++    }
+     if (defined(invoker.inputs)) {
+       inputs += invoker.inputs
+     }
+@@ -81,8 +92,6 @@ template("process_version") {
+ 
+     outputs = [ invoker.output ]
+ 
+-    args = []
+-
+     if (is_official_build) {
+       args += [ "--official" ]
+     }
+@@ -101,14 +110,20 @@ template("process_version") {
+       args += [ "-x" ]
+     }
+ 
+-    if (defined(invoker.extra_args)) {
++    if (_use_filc && defined(invoker.filc_extra_args)) {
++      args += invoker.filc_extra_args
++    } else if (defined(invoker.extra_args)) {
+       args += invoker.extra_args
+     }
++    not_needed(invoker, [ "extra_args", "filc_extra_args" ])
+     args += [
+       "-o",
+       rebase_path(invoker.output, root_build_dir),
+     ]
+     if (defined(invoker.template_file)) {
++      if (_use_filc) {
++        args += [ "-i" ]
++      }
+       args += [ rebase_path(invoker.template_file, root_build_dir) ]
+     }
+ 
+diff --git a/src/3rdparty/chromium/chrome/version.gni b/src/3rdparty/chromium/chrome/version.gni
+index 2219e5460eb28e86de452b8612ba3701d6583f45..ba5937d3d57869f2b60f829540db35aa274f2f51 100644
+--- a/src/3rdparty/chromium/chrome/version.gni
++++ b/src/3rdparty/chromium/chrome/version.gni
+@@ -15,7 +15,9 @@
+ # These values should only be used if you REALLY need to depend on them at
+ # build-time, for example, in the computation of output file names.
+ 
+-# Give version.py a pattern that will expand to a GN scope consisting of
++import("//build/util/filc_version.gni")
++
++# Give the version generator a pattern that will expand to a GN scope consisting of
+ # all values we need at once.
+ _version_dictionary_template = "full = \"@MAJOR@.@MINOR@.@BUILD@.@PATCH@\" " +
+                                "major = \"@MAJOR@\" minor = \"@MINOR@\" " +
+@@ -127,13 +129,21 @@ _script_arguments += [
+   target_os,
+ ]
+ 
+-_result = exec_script("//build/util/version.py",
+-                      _script_arguments,
+-                      "scope",
+-                      [
+-                        chrome_version_file,
+-                        "//build/util/android_chrome_version.py",
+-                      ])
++if (use_filc_version) {
++  _result = exec_script(qt_filc_header_generators,
++                        filc_version_args + _script_arguments,
++                        "scope",
++                        filc_version_inputs + [ chrome_version_file ],
++                        true)
++} else {
++  _result = exec_script("//build/util/version.py",
++                        _script_arguments,
++                        "scope",
++                        [
++                          chrome_version_file,
++                          "//build/util/android_chrome_version.py",
++                        ])
++}
+ 
+ # Full version. For example "45.0.12321.0"
+ chrome_version_full = _result.full
