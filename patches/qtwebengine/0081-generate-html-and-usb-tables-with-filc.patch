@@ -1,0 +1,572 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 14dfd4a39b32deda44a09d48edf5f66697ee50a7..b58574ea1f1919d02e359c0996763700d00447f0 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -578,2 +578,3 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 75ff0d3ae2cb6700f9935393ea6e4eec99d36502..7d5e0d49ad70c9a845e943d1e2364094f29cfbd3 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -37,2 +37,3 @@
+ #include "toolchain/qt_filc_gpu_control_lists.h"
++#include "toolchain/qt_filc_lookup_tables.h"
+ #include "toolchain/qt_filc_shell_words.h"
+@@ -931,2 +932,6 @@ int main(int argc, char* argv[]) {
+       qt_filc::WriteGeneratedFile(argv[3], qt_filc::RenderDrmFourccTables(header));
++    } else if (command == "html-entity-table" && argc == 4) {
++      qt_filc::GenerateHtmlEntityTable(argv[2], argv[3]);
++    } else if (command == "usb-id-table" && argc == 4) {
++      qt_filc::GenerateUsbIdTable(argv[2], argv[3]);
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+@@ -960,2 +965,3 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
++          "html-entity-table, usb-id-table, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..be428e7cfa339cd2c65551639e8c72658d85ab8b
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.cc
+@@ -0,0 +1,446 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++//
++// Copyright (c) 2010 Google Inc. All rights reserved.
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are
++// met:
++//
++//     * Redistributions of source code must retain the above copyright
++// notice, this list of conditions and the following disclaimer.
++//     * Redistributions in binary form must reproduce the above
++// copyright notice, this list of conditions and the following disclaimer
++// in the documentation and/or other materials provided with the
++// distribution.
++//     * Neither the name of Google Inc. nor the names of its
++// contributors may be used to endorse or promote products derived from
++// this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#include "toolchain/qt_filc_lookup_tables.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cstdint>
++#include <fstream>
++#include <iomanip>
++#include <limits>
++#include <map>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr std::string_view kHtmlPreamble = R"cpp(/*
++                                                  * Copyright (C) 2010 Google,
++                                                  * Inc. All Rights Reserved.
++                                                  *
++                                                  * Redistribution and use in
++                                                  * source and binary forms,
++                                                  * with or without
++                                                  * modification, are permitted
++                                                  * provided that the following
++                                                  * conditions are met:
++                                                  * 1. Redistributions of source
++                                                  * code must retain the above
++                                                  * copyright notice, this list
++                                                  * of conditions and the
++                                                  * following disclaimer.
++                                                  * 2. Redistributions in binary
++                                                  * form must reproduce the
++                                                  * above copyright notice, this
++                                                  * list of conditions and the
++                                                  * following disclaimer in the
++                                                  *    documentation and/or
++                                                  * other materials provided
++                                                  * with the distribution.
++                                                  *
++                                                  * THIS SOFTWARE IS PROVIDED BY
++                                                  * APPLE INC. ''AS IS'' AND ANY
++                                                  * EXPRESS OR IMPLIED
++                                                  * WARRANTIES, INCLUDING, BUT
++                                                  * NOT LIMITED TO, THE IMPLIED
++                                                  * WARRANTIES OF
++                                                  * MERCHANTABILITY AND FITNESS
++                                                  * FOR A PARTICULAR PURPOSE ARE
++                                                  * DISCLAIMED.  IN NO EVENT
++                                                  * SHALL APPLE INC. OR
++                                                  * CONTRIBUTORS BE LIABLE FOR
++                                                  * ANY DIRECT, INDIRECT,
++                                                  * INCIDENTAL, SPECIAL,
++                                                  * EXEMPLARY, OR CONSEQUENTIAL
++                                                  * DAMAGES (INCLUDING, BUT NOT
++                                                  * LIMITED TO, PROCUREMENT OF
++                                                  * SUBSTITUTE GOODS OR
++                                                  * SERVICES; LOSS OF USE, DATA,
++                                                  * OR PROFITS; OR BUSINESS
++                                                  * INTERRUPTION) HOWEVER CAUSED
++                                                  * AND ON ANY THEORY OF
++                                                  * LIABILITY, WHETHER IN
++                                                  * CONTRACT, STRICT LIABILITY,
++                                                  * OR TORT (INCLUDING
++                                                  * NEGLIGENCE OR OTHERWISE)
++                                                  * ARISING IN ANY WAY OUT OF
++                                                  * THE USE OF THIS SOFTWARE,
++                                                  * EVEN IF ADVISED OF THE
++                                                  * POSSIBILITY OF SUCH DAMAGE.
++                                                  */
++
++                                                 // Generated by
++                                                 // qt_filc_header_generators.
++
++#include "third_party/blink/renderer/core/html/parser/html_entity_table.h"
++
++                                                 namespace blink {
++                                                 namespace {
++)cpp";
++
++constexpr std::string_view kHtmlFunctions =
++    R"cpp(}  // namespace
++
++          base::span<const LChar> HTMLEntityTable::EntityString(
++              const HTMLEntityTableEntry& entry) {
++            return base::span(kStaticEntityStringStorage)
++                .subspan(entry.entity_offset, entry.length);
++          }
++
++          LChar HTMLEntityTableEntry::LastCharacter() const {
++            return HTMLEntityTable::EntityString(*this).back();
++          }
++
++          base::span<const HTMLEntityTableEntry>
++          HTMLEntityTable::EntriesStartingWith(UChar c) {
++            if (c >= 'A' && c <= 'Z') {
++              const size_t first = kUppercaseOffset[c - 'A'];
++              const size_t last = kUppercaseOffset[c - 'A' + 1];
++              return AllEntries().subspan(first, last - first);
++            }
++            if (c >= 'a' && c <= 'z') {
++              const size_t first = kLowercaseOffset[c - 'a'];
++              const size_t last = kLowercaseOffset[c - 'a' + 1];
++              return AllEntries().subspan(first, last - first);
++            }
++            return {};
++          }
++
++          base::span<const HTMLEntityTableEntry> HTMLEntityTable::AllEntries() {
++            return base::span(kStaticEntityTable);
++          }
++
++          }  // namespace blink
++    )cpp";
++
++template <class ReadRow>
++void ReadLines(const fs::path& file, ReadRow read_row) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  size_t line_number = 0;
++  for (std::string line; std::getline(input, line);) {
++    ++line_number;
++    if (line.ends_with('\r')) {
++      line.pop_back();
++    }
++    try {
++      if (line.contains('\0')) {
++        throw std::runtime_error("Unexpected NUL");
++      }
++      if (!read_row(line)) {
++        return;
++      }
++    } catch (const std::runtime_error& error) {
++      throw std::runtime_error(file.string() + ":" +
++                               std::to_string(line_number) + ": " +
++                               error.what());
++    }
++  }
++}
++
++std::optional<uint32_t> Hex(std::string_view text) {
++  uint32_t value = 0;
++  const auto* end = text.data() + text.size();
++  const auto [next, error] = std::from_chars(text.data(), end, value, 16);
++  return error == std::errc{} && next == end ? std::optional(value)
++                                             : std::nullopt;
++}
++
++bool IsLetter(char c) {
++  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++}
++
++std::string_view CsvField(std::string_view field) {
++  if (field.size() >= 2 && field.starts_with('"') && field.ends_with('"')) {
++    return field.substr(1, field.size() - 2);
++  }
++  return field;
++}
++
++uint32_t CodePoint(std::string_view value, uint32_t max) {
++  const auto parsed =
++      value.starts_with("U+") ? Hex(value.substr(2)) : std::nullopt;
++  if (!parsed || *parsed > max || (*parsed >= 0xd800 && *parsed <= 0xdfff)) {
++    throw std::runtime_error("Invalid HTML entity code point " +
++                             std::string(value));
++  }
++  return *parsed;
++}
++
++struct HtmlEntity {
++  std::string name;
++  uint32_t first;
++  uint32_t second;
++  size_t offset = 0;
++};
++
++HtmlEntity ParseEntity(std::string_view row) {
++  const auto comma = row.find(',');
++  if (comma == row.npos || row.find(',', comma + 1) != row.npos) {
++    throw std::runtime_error("Expected an HTML entity name and code points");
++  }
++  const auto name = CsvField(row.substr(0, comma));
++  auto spelling = name;
++  if (spelling.ends_with(';')) {
++    spelling.remove_suffix(1);
++  }
++  if (spelling.empty() || !IsLetter(spelling.front()) ||
++      !std::ranges::all_of(spelling, [](char c) {
++        return IsLetter(c) || (c >= '0' && c <= '9');
++      })) {
++    throw std::runtime_error("Invalid HTML entity name " + std::string(name));
++  }
++  const auto values = CsvField(row.substr(comma + 1));
++  const auto space = values.find(' ');
++  return {
++      std::string(name), CodePoint(values.substr(0, space), 0x10ffff),
++      space == values.npos ? 0 : CodePoint(values.substr(space + 1), 0xffff)};
++}
++
++size_t StoreEntityName(std::string& storage, std::string_view name) {
++  if (const auto found = storage.find(name); found != storage.npos) {
++    return found;
++  }
++  // Use the longest suffix of the storage that begins the new name.
++  size_t overlap = std::min(storage.size(), name.size() - 1);
++  while (overlap && !storage.ends_with(name.substr(0, overlap))) {
++    --overlap;
++  }
++  const auto offset = storage.size() - overlap;
++  storage += name.substr(overlap);
++  return offset;
++}
++
++void WriteInitialOffsets(std::ostream& output,
++                         std::string_view table,
++                         const std::vector<HtmlEntity>& entities,
++                         char first,
++                         char end) {
++  output << "const uint16_t " << table << "[] = {\n";
++  for (char c = first; c <= end; ++c) {
++    const auto found = std::ranges::lower_bound(
++        entities, c, {},
++        [](const auto& entity) { return entity.name.front(); });
++    output << "  " << (found - entities.begin()) << ",\n";
++  }
++  output << "};\n\n";
++}
++
++std::string RenderHtmlTable(const fs::path& file) {
++  std::vector<HtmlEntity> entities;
++  ReadLines(file, [&](const std::string& line) {
++    entities.push_back(ParseEntity(line));
++    return true;
++  });
++  constexpr size_t max_offset = std::numeric_limits<uint16_t>::max();
++  if (entities.empty() || entities.size() > max_offset) {
++    throw std::runtime_error(
++        "HTML entity table has an unsupported entry count");
++  }
++  std::ranges::sort(entities, {}, &HtmlEntity::name);
++  if (std::ranges::adjacent_find(entities, {}, &HtmlEntity::name) !=
++      entities.end()) {
++    throw std::runtime_error("Duplicate HTML entity name");
++  }
++  std::string storage;
++  for (auto& entity : entities) {
++    entity.offset = StoreEntityName(storage, entity.name);
++    if (entity.offset > max_offset || entity.name.size() > max_offset) {
++      throw std::runtime_error(
++          "HTML entity string exceeds the table's 16-bit fields");
++    }
++  }
++  std::ostringstream output;
++  output << kHtmlPreamble << "const LChar kStaticEntityStringStorage[] = {";
++  for (size_t i = 0; i < storage.size(); ++i) {
++    if (i % 16 == 0) {
++      output << "\n  ";
++    }
++    output << "'" << storage[i] << "',";
++    if (i % 16 != 15 && i + 1 != storage.size()) {
++      output << ' ';
++    }
++  }
++  output << "\n};\n\nconst HTMLEntityTableEntry kStaticEntityTable[] = {\n";
++  for (const auto& entity : entities) {
++    output << "  {0x" << std::hex << entity.first << ", 0x" << entity.second
++           << ", " << std::dec << entity.offset << ", " << entity.name.size()
++           << "},\n";
++  }
++  output << "};\n\n";
++  WriteInitialOffsets(output, "kUppercaseOffset", entities, 'A', 'Z' + 1);
++  WriteInitialOffsets(output, "kLowercaseOffset", entities, 'a', 'z' + 1);
++  output << kHtmlFunctions;
++  return std::move(output).str();
++}
++
++struct UsbRecord {
++  uint16_t id;
++  std::string name;
++};
++
++std::optional<UsbRecord> ParseUsbRecord(std::string_view line) {
++  constexpr std::string_view whitespace = " \t\r\f\v";
++  if (line.size() < 6 || !whitespace.contains(line[4])) {
++    return std::nullopt;
++  }
++  const auto id = Hex(line.substr(0, 4));
++  if (!id) {
++    return std::nullopt;
++  }
++  const auto start = line.find_first_not_of(whitespace, 5);
++  if (start == line.npos) {
++    throw std::runtime_error("Missing USB record name");
++  }
++  return UsbRecord{static_cast<uint16_t>(*id), std::string(line.substr(start))};
++}
++
++struct UsbVendor {
++  std::string name;
++  std::vector<UsbRecord> products;
++};
++
++std::map<uint16_t, UsbVendor> ReadUsbTable(const fs::path& file) {
++  std::map<uint16_t, UsbVendor> vendors;
++  UsbVendor* current = nullptr;
++  ReadLines(file, [&](std::string& line) {
++    // The Chromium table has always used ASCII names from the registry.
++    std::erase_if(line, [](unsigned char c) { return c >= 128; });
++    if (line.starts_with("C ")) {
++      return false;  // The rest of the registry describes classes and
++                     // interfaces.
++    }
++    const bool product = line.starts_with('\t');
++    auto record =
++        ParseUsbRecord(std::string_view(line).substr(product ? 1 : 0));
++    if (!record) {
++      return true;
++    }
++    if (product) {
++      if (!current) {
++        throw std::runtime_error("USB product appears before a vendor");
++      }
++      current->products.push_back(std::move(*record));
++    } else {
++      current = &vendors
++                     .insert_or_assign(record->id,
++                                       UsbVendor{std::move(record->name), {}})
++                     .first->second;
++    }
++    return true;
++  });
++  if (vendors.empty()) {
++    throw std::runtime_error("No USB vendors in " + file.string());
++  }
++  for (auto& [id, vendor] : vendors) {
++    // UsbIds uses binary search for both vendors and products.
++    std::ranges::stable_sort(vendor.products, {}, &UsbRecord::id);
++  }
++  return vendors;
++}
++
++std::string HexId(uint16_t id) {
++  std::ostringstream output;
++  output << std::hex << std::setfill('0') << std::setw(4) << id;
++  return std::move(output).str();
++}
++
++std::string RenderUsbTable(const fs::path& file) {
++  const auto vendors = ReadUsbTable(file);
++  std::ostringstream output;
++  output << R"cpp(// Generated by qt_filc_header_generators.
++
++#include "services/device/public/cpp/usb/usb_ids.h"
++
++                  namespace device {
++                  namespace {
++  )cpp";
++  for (const auto& [id, vendor] : vendors) {
++    if (vendor.products.empty()) {
++      continue;
++    }
++    output << "const UsbProduct vendor_" << HexId(id) << "_products[] = {\n";
++    for (const auto& product : vendor.products) {
++      output << "  {0x" << HexId(product.id) << ", "
++             << std::quoted(product.name) << "},\n";
++    }
++    output << "};\n";
++  }
++  output << "\nconst UsbVendor vendors[] = {\n";
++  for (const auto& [id, vendor] : vendors) {
++    const auto hex = HexId(id);
++    const auto products =
++        vendor.products.empty() ? "{}" : "vendor_" + hex + "_products";
++    output << "  {" << std::quoted(vendor.name) << ", " << products << ", 0x"
++           << hex << "},\n";
++  }
++  output << R"cpp(}
++                  ;
++
++                  }  // namespace
++
++                  const base::span<const UsbVendor> UsbIds::vendors_ = vendors;
++
++                  }  // namespace device
++  )cpp";
++  return std::move(output).str();
++}
++
++}  // namespace
++
++void GenerateHtmlEntityTable(const fs::path& input, const fs::path& output) {
++  WriteGeneratedFile(output, RenderHtmlTable(input));
++}
++
++void GenerateUsbIdTable(const fs::path& input, const fs::path& output) {
++  WriteGeneratedFile(output, RenderUsbTable(input));
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.h b/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..df27448d70c1d0c47fd96754cafb6c9dae94ecb4
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.h
+@@ -0,0 +1,19 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_LOOKUP_TABLES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_LOOKUP_TABLES_H_
++
++#include <filesystem>
++
++namespace qt_filc {
++
++void GenerateHtmlEntityTable(const std::filesystem::path& input,
++                             const std::filesystem::path& output);
++void GenerateUsbIdTable(const std::filesystem::path& input,
++                        const std::filesystem::path& output);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_LOOKUP_TABLES_H_
+diff --git a/src/3rdparty/chromium/services/device/public/cpp/usb/BUILD.gn b/src/3rdparty/chromium/services/device/public/cpp/usb/BUILD.gn
+index 04d08955d7005e85782c04b3d60bee3ae2e01de0..936f46bd90c9e99e7947da041e8491093d5d80d8 100644
+--- a/src/3rdparty/chromium/services/device/public/cpp/usb/BUILD.gn
++++ b/src/3rdparty/chromium/services/device/public/cpp/usb/BUILD.gn
+@@ -4,2 +4,4 @@
+
++import("//build/config/filc.gni")
++
+ source_ids = "//third_party/usb_ids/usb.ids"
+@@ -8,11 +10,21 @@ generated_ids = "$target_gen_dir/usb_ids_gen.cc"
+ action("usb_device_ids") {
+-  script = "//services/device/public/cpp/usb/tools/usb_ids.py"
+   inputs = [ source_ids ]
+   outputs = [ generated_ids ]
+-  args = [
+-    "-i",
+-    rebase_path(source_ids, root_build_dir),
+-    "-o",
+-    rebase_path(generated_ids, root_build_dir),
+-  ]
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [
++      "usb-id-table",
++      rebase_path(source_ids, root_build_dir),
++      rebase_path(generated_ids, root_build_dir),
++    ]
++  } else {
++    script = "//services/device/public/cpp/usb/tools/usb_ids.py"
++    args = [
++      "-i",
++      rebase_path(source_ids, root_build_dir),
++      "-o",
++      rebase_path(generated_ids, root_build_dir),
++    ]
++  }
+
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 24bcf6d0fd66fca07c313837c87dcd8b4a1f65cf..0db8e7f3851a7edaee27a0d2a47c3b78b5f5455e 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -8,2 +8,3 @@ import("//build/config/compiler/compiler.gni")
+ import("//build/config/dcheck_always_on.gni")
++import("//build/config/filc.gni")
+ import("//build/config/python.gni")
+@@ -1149,3 +1150,2 @@ action("make_core_generated_html_entity_table") {
+   visibility = [ ":*" ]
+-  script = "../build/scripts/make_html_entity_table.py"
+
+@@ -1154,6 +1154,13 @@ action("make_core_generated_html_entity_table") {
+
+-  args = [ "-o" ] + rebase_path(outputs, root_build_dir)
+-  args += rebase_path(inputs, root_build_dir)
+-
+-  deps = make_core_generated_deps
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "html-entity-table" ] + rebase_path(inputs, root_build_dir) +
++           rebase_path(outputs, root_build_dir)
++  } else {
++    script = "../build/scripts/make_html_entity_table.py"
++    args = [ "-o" ] + rebase_path(outputs, root_build_dir)
++    args += rebase_path(inputs, root_build_dir)
++    deps = make_core_generated_deps
++  }
+ }

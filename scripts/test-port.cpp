@@ -698,6 +698,61 @@ int main()
     std::cout << "SPIRV-Tools opcode, alias, operand, and extended instruction lookups passed\n";
 }
 
+void lookupTables(const TestRun &test, const fs::path &gn)
+{
+    const auto generator = [&](std::string_view target, std::string_view subcommand) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                       std::string(target)}, gn));
+        require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == subcommand, "The " + std::string(subcommand) + " action must invoke Fil-C directly");
+        return command[0];
+    };
+    const auto htmlTool = generator("gen/third_party/blink/renderer/core/html_entity_table.cc", "html-entity-table");
+    const auto usbTool = generator("gen/services/device/public/cpp/usb/usb_ids_gen.cc", "usb-id-table");
+
+    const auto csv = test.out / "entity names.csv";
+    const auto html = test.out / "generated tables/html_entity_table.cc";
+    const Args entities{htmlTool, "html-entity-table", csv, html};
+    writeFile(csv, "\"mp;\",\"U+00040\"\r\na;,U+00026\r\n\"Zz;\",\"U+1D504 U+0338\"\r\n"
+                   "\"amp;\",\"U+00027\"\r\na,U+00025");
+    execute(entities, gn);
+    const auto entityText = readFile(html);
+    require(entityText.contains("  {0x1d504, 0x338, 0, 3},\n"
+                                "  {0x25, 0x0, 3, 1},\n"
+                                "  {0x26, 0x0, 3, 2},\n"
+                                "  {0x27, 0x0, 5, 4},\n"
+                                "  {0x40, 0x0, 6, 3},\n"),
+            "HTML entity order, code points, or shared string offsets are wrong");
+    fs::last_write_time(html, fs::last_write_time(html) - std::chrono::seconds(10));
+    const auto savedTime = fs::last_write_time(html);
+    execute(entities, gn);
+    require(fs::last_write_time(html) == savedTime, "An unchanged HTML entity table was rewritten");
+    for (const auto *invalid : {"a,U+D800\n", "a,U+0040 U+1D504\n", "a,U+0040\na,U+0041\n", "a,U+0040,extra\n"}) {
+        writeFile(csv, invalid);
+        require(test.capture(entities, gn, true).status != 0 && readFile(html) == entityText,
+                "Invalid HTML entity input replaced the existing table");
+    }
+
+    const auto ids = test.out / "usb source.ids";
+    const auto usb = test.out / "generated tables/usb_ids_gen.cc";
+    const Args devices{usbTool, "usb-id-table", ids, usb};
+    writeFile(ids, "# Comment\r\nBEEF  First vendor\r\n\t2000  Quoted \"drive\" \\ path\r\n"
+                   "\t0010  Earlier ID\r\n\t\t0011  Ignored interface\r\n"
+                   "005a  Final vendor\r\n\t0100  Final product\r\nC 00  Class record\r\n\tABCD  Ignored class");
+    execute(devices, gn);
+    const auto usbText = readFile(usb);
+    require(usbText.contains("  {0x0010, \"Earlier ID\"},\n"
+                             "  {0x2000, \"Quoted \\\"drive\\\" \\\\ path\"},\n") &&
+            usbText.contains("  {\"Final vendor\", vendor_005a_products, 0x005a},\n"
+                             "  {\"First vendor\", vendor_beef_products, 0xbeef},\n") &&
+            usbText.contains("  {0x0100, \"Final product\"},\n") && !usbText.contains("Ignored"),
+            "USB product order, escaping, class filtering, or final vendor output is wrong");
+    writeFile(ids, "\t0010  Product without vendor\nBEEF  Vendor\n");
+    require(test.capture(devices, gn, true).status != 0 && readFile(usb) == usbText,
+            "A USB product without a vendor replaced the existing table");
+    std::cout << "Blink entity and USB identifier table fixtures passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1259,6 +1314,7 @@ constexpr auto usage =
     "       build/qt-filc-test glslang-headers GN_DIR\n"
     "       build/qt-filc-test spirv-metadata GN_DIR\n"
     "       build/qt-filc-test spirv-core-tables GN_DIR CHROMIUM_SOURCE\n"
+    "       build/qt-filc-test lookup-tables GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1304,6 +1360,8 @@ int main(int argc, char *argv[])
             spirvMetadata(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "spirv-core-tables") {
             spirvCoreTables(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 3 && command == "lookup-tables") {
+            lookupTables(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
