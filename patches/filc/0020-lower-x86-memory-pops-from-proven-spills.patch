@@ -1,0 +1,54 @@
+diff --git a/projects/sarcasm/sarcasm/x86_64_frame.luau b/projects/sarcasm/sarcasm/x86_64_frame.luau
+--- a/projects/sarcasm/sarcasm/x86_64_frame.luau
++++ b/projects/sarcasm/sarcasm/x86_64_frame.luau
+@@ -3683,13 +3683,25 @@
+ 			-- register a dropped push saved — the slot it reads is never emitted.
+ 			if x86.baseMnemonic(string.lower(st.mnemonic)) == "pop" and depthIn[i] ~= nil then
+ 				local sv, d = savesIn[i], depthIn[i]
+-				local n = (st.operands[1] and st.operands[1].kind == "reg")
+-					and st.operands[1].name or "?"
++				local dst = st.operands[1]
++				local n = (dst and dst.kind == "reg") and dst.name or "?"
++				local register = dst and dst.kind == "reg" and dst.rc == "gpr"
++					and dst.name ~= "rsp" and (dst.width == 64 or dst.width == nil)
++				local memory = false
++				if dst and dst.kind == "mem" and string.lower(st.mnemonic) == "popq"
++					and dst.base and dst.base.rc == "gpr" and dst.base.width == 64
++					and not dst.index and not dst.dispSym and not st.localClone and not st.b2clone
++					and not (usesRbp and dst.base.name == "rbp") and not st.annotation
++					and (dst.size == nil or dst.size == 8) then
++					local alias = smapIn[i] and smapIn[i][dst.base.name]
++					-- Stack-relative destinations have special addressing after
++					-- the pop advances rsp. Use the ordinary checked-store
++					-- path only for a destination outside the modeled frame.
++					memory = not alias or (alias.redefined and not alias.conflict)
++				end
+ 				if not isDynDepth(d) then
+ 					if sv ~= "dyn" and #sv > 0 and sv[#sv].spill and sv[#sv].depth == d
+-						and st.operands[1] and st.operands[1].kind == "reg"
+-						and st.operands[1].rc == "gpr" and st.operands[1].name ~= "rsp"
+-						and (st.operands[1].width == 64 or st.operands[1].width == nil) then
++						and (register or memory) then
+ 						-- A pop of an outstanding SPILL slot (a caller-saved register
+ 						-- parked on the stack — the rsaz-avxifma `pushq %r9` /
+ 						-- `popq %r9` shape): hardware loads the slot at (%rsp) into
+@@ -7726,6 +7738,8 @@
+ 						.. (st.raw or m))
+ 				end
+ 				local slot = ctx.slotReg(off, 64)
++				-- A memory destination is a normal checked movq store from
++				-- the spill's virtual register. No hardware pop is emitted.
+ 				emit({ kind = "insn", mnemonic = "movq", operands = { ops[1], slot },
+ 					raw = st.raw, line = st.line })
+ 				return
+@@ -7757,6 +7771,10 @@
+ 				end
+ 				return
+ 			end
++			if ops[1] and ops[1].kind == "mem" then
++				err.at(st, "memory pop requires a proven spill and a non-stack destination: "
++					.. (st.raw or m))
++			end
+ 			err.at(st, "mid-function pop into a non-callee-saved register cannot be"
+ 				.. " proven safe: " .. (st.raw or m))
+ 		end
