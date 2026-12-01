@@ -1,0 +1,344 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 87e63b331d4efb110747e7da3145f65604810117..58901bb89f28ee83828df0a53980b44efbe411e9 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -764,6 +764,27 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_dawn_extract=\"${filc_generator_dir}/${filc_dawn_extract_target}\"")
++        get_filename_component(filc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
++        get_filename_component(filc_toolchain_dir "${filc_bin_dir}" DIRECTORY)
++        set(filc_xml_include "${filc_toolchain_dir}/include/libxml2")
++        set(filc_xml_library "${filc_toolchain_dir}/lib/libxml2.so")
++        if(EXISTS "${filc_xml_include}/libxml/parser.h" AND EXISTS "${filc_xml_library}")
++            set(filc_metrics_allowlist_target qt_filc_metrics_allowlist)
++            if(NOT TARGET ${filc_metrics_allowlist_target})
++                add_executable(${filc_metrics_allowlist_target} EXCLUDE_FROM_ALL
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_allowlist.cc")
++                target_compile_features(${filc_metrics_allowlist_target} PRIVATE cxx_std_23)
++                target_include_directories(${filc_metrics_allowlist_target} SYSTEM PRIVATE
++                    "${filc_xml_include}")
++                target_link_libraries(${filc_metrics_allowlist_target} PRIVATE "${filc_xml_library}")
++                set_target_properties(${filc_metrics_allowlist_target} PROPERTIES
++                    AUTOMOC OFF
++                    RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++                )
++            endif()
++            list(APPEND arg_GN_ARGS
++                "qt_filc_metrics_allowlist=\"${filc_generator_dir}/${filc_metrics_allowlist_target}\"")
++        endif()
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -776,7 +797,6 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_link_wrapper=\"${filc_generator_dir}/${filc_link_wrapper_target}\"")
+-        get_filename_component(filc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+         if(EXISTS "${filc_bin_dir}/readelf")
+             list(APPEND arg_GN_ARGS "qt_filc_readelf=\"${filc_bin_dir}/readelf\"")
+         endif()
+@@ -840,6 +860,7 @@ function(add_gn_command)
+             ${filc_perfetto_sql_target}
+             ${filc_vector_icons_target}
+             ${filc_dawn_extract_target}
++            ${filc_metrics_allowlist_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index b6a007fbd70401cf99fc64b07c9d3a7076c852cd..4c9233a15f9e610e30447e062588466d0338ad53 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -18,6 +18,7 @@ declare_args() {
+   qt_filc_perfetto_sql = ""
+   qt_filc_vector_icons = ""
+   qt_filc_dawn_extract = ""
++  qt_filc_metrics_allowlist = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_allowlist.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_allowlist.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..725d0dc03765562853518b78b4afc59728b6dd39
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_allowlist.cc
+@@ -0,0 +1,249 @@
++// Copyright 2023 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <libxml/parser.h>
++#include <libxml/tree.h>
++
++#include <algorithm>
++#include <charconv>
++#include <cctype>
++#include <cstdint>
++#include <filesystem>
++#include <iostream>
++#include <iterator>
++#include <memory>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++struct Options {
++  std::string name;
++  std::string name_space;
++  std::string tag;
++  std::string output_dir;
++  std::string output_file;
++  std::string input;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  Options options;
++  using Field = std::pair<std::string_view, std::string*>;
++  const Field fields[] = {
++      {"--allow_list_name", &options.name},
++      {"--namespace", &options.name_space},
++      {"--tag", &options.tag},
++      {"--output_dir", &options.output_dir},
++      {"--file", &options.output_file},
++      {"--input", &options.input},
++  };
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    const auto equals = arg.find('=');
++    const auto name = arg.substr(0, equals);
++    const auto field = std::ranges::find(fields, name, &Field::first);
++    if (field == std::end(fields)) {
++      throw std::invalid_argument("Unknown option " + std::string(name));
++    }
++    if (equals == arg.npos && i + 1 == argc) {
++      throw std::invalid_argument("Missing value for " + std::string(name));
++    }
++    *field->second = equals == arg.npos ? std::string_view(argv[++i])
++                                       : arg.substr(equals + 1);
++  }
++  for (const auto& [name, value] : fields) {
++    if (value->empty()) {
++      throw std::invalid_argument("Missing " + std::string(name));
++    }
++  }
++  if (options.tag != "variant" && options.tag != "enum") {
++    throw std::invalid_argument("Expected --tag=variant or --tag=enum");
++  }
++  const auto output = fs::path(options.output_file).lexically_normal();
++  if (output.is_absolute() || !output.has_filename() ||
++      output == "." || *output.begin() == "..") {
++    throw std::invalid_argument("Expected a relative output file");
++  }
++  return options;
++}
++
++bool HasTag(const xmlNode* node, const char* tag) {
++  return node->type == XML_ELEMENT_NODE &&
++         xmlStrEqual(node->name, reinterpret_cast<const xmlChar*>(tag));
++}
++
++std::string Attribute(const xmlNode* node, const char* name) {
++  const std::unique_ptr<xmlChar, decltype(xmlFree)> value(
++      xmlGetProp(node, reinterpret_cast<const xmlChar*>(name)), xmlFree);
++  return value ? reinterpret_cast<const char*>(value.get()) : "";
++}
++
++void FindElements(const xmlNode* siblings,
++                  const char* tag,
++                  bool recursive,
++                  std::vector<const xmlNode*>& matches) {
++  const auto initial = matches.size();
++  for (auto* node = siblings; node; node = node->next) {
++    if (HasTag(node, tag)) {
++      matches.push_back(node);
++    }
++  }
++  // Chromium's histogram reader stops at the first matching level per branch.
++  if (recursive && matches.size() == initial) {
++    for (auto* node = siblings; node; node = node->next) {
++      FindElements(node->children, tag, true, matches);
++    }
++  }
++}
++
++int64_t EnumValue(const xmlNode* node, const std::string& name) {
++  const auto text = Attribute(node, "value");
++  constexpr std::string_view whitespace = " \t\r\n\f\v";
++  const auto start = text.find_first_not_of(whitespace);
++  if (start != text.npos) {
++    auto digits = std::string_view(text).substr(
++        start, text.find_last_not_of(whitespace) - start + 1);
++    if (digits.starts_with('+') && !digits.starts_with("+-")) {
++      digits.remove_prefix(1);
++    }
++    int64_t value = 0;
++    const auto result = std::from_chars(digits.data(), digits.data() + digits.size(),
++                                        value);
++    if (result.ec == std::errc{} && result.ptr == digits.data() + digits.size()) {
++      return value;
++    }
++  }
++  throw std::runtime_error("Invalid integer value in enum " + name);
++}
++
++std::vector<std::string> ReadEnum(const xmlNode* list, const std::string& name) {
++  std::vector<const xmlNode*> entries;
++  FindElements(list->children, "int", true, entries);
++  std::vector<const xmlNode*> obsolete;
++  FindElements(list->children, "obsolete", false, obsolete);
++  if (entries.empty() && obsolete.empty()) {
++    throw std::runtime_error("Expected at least one integer in enum " + name);
++  }
++  std::unordered_set<std::string> labels;
++  std::vector<std::string> values;
++  int64_t last = 0;
++  for (const auto* entry : entries) {
++    const auto value = EnumValue(entry, name);
++    if ((!values.empty() && value <= last) ||
++        !labels.insert(Attribute(entry, "label")).second) {
++      throw std::runtime_error("Duplicate label or unordered integer in enum " + name);
++    }
++    values.push_back(std::to_string(value));
++    last = value;
++  }
++  return values;
++}
++
++std::vector<std::string> ReadValues(const Options& options) {
++  const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> document(
++      xmlReadFile(options.input.c_str(), nullptr, XML_PARSE_NONET |
++                  XML_PARSE_NOERROR | XML_PARSE_NOWARNING),
++      xmlFreeDoc);
++  if (!document || document->intSubset || document->extSubset) {
++    throw std::runtime_error("Expected histogram XML without a DTD: " + options.input);
++  }
++  const auto* root = xmlDocGetRootElement(document.get());
++  if (!root) {
++    throw std::runtime_error("Missing XML document element");
++  }
++  const bool is_enum = options.tag == "enum";
++  std::vector<const xmlNode*> lists;
++  FindElements(root->children, is_enum ? "enum" : "variants", true, lists);
++  std::unordered_set<std::string> seen;
++  std::vector<std::string> selected;
++  for (const auto* list : lists) {
++    const auto name = Attribute(list, "name");
++    if (!seen.insert(name).second) {
++      throw std::runtime_error("Duplicate histogram list " + name);
++    }
++    if (is_enum) {
++      auto values = ReadEnum(list, name);
++      if (name == options.name) {
++        selected = std::move(values);
++      }
++    } else if (name == options.name) {
++      std::vector<const xmlNode*> entries;
++      FindElements(list->children, "variant", false, entries);
++      for (const auto* entry : entries) {
++        selected.push_back(Attribute(entry, "name"));
++      }
++    }
++  }
++  if (selected.empty()) {
++    throw std::runtime_error("Missing or empty histogram list " + options.name);
++  }
++  std::ranges::sort(selected);
++  return selected;
++}
++
++std::string Quote(std::string_view text) {
++  std::string out = "\"";
++  for (const char ch : text) {
++    switch (ch) {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      default: out += ch;
++    }
++  }
++  return out + '"';
++}
++
++std::string Generate(const Options& options) {
++  const auto values = ReadValues(options);
++  std::string guard;
++  for (unsigned char ch : options.output_file) {
++    guard += std::isalnum(ch) ? static_cast<char>(std::toupper(ch)) : '_';
++  }
++  guard += '_';
++  const auto table = "k" + options.name + "AllowList";
++  std::ostringstream out;
++  out << "// Generated from generate_allowlist_from_histograms_file.py. Do not edit!\n\n"
++      << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++      << "#include <algorithm>\n#include <string_view>\n\n"
++      << "namespace " << options.name_space << " {\n\n"
++      << "inline constexpr std::string_view " << table << "[] = {\n";
++  for (const auto& value : values) {
++    out << "  " << Quote(value) << ",\n";
++  }
++  out << "};\n\nconstexpr bool IsValid" << options.name
++      << "(std::string_view s) {\n  return std::binary_search(\n"
++      << "    std::cbegin(" << table << "),\n    std::cend(" << table
++      << "),\n    s);\n}\n\n}  // namespace " << options.name_space
++      << "\n\n#endif  // " << guard << '\n';
++  return out.str();
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const auto options = ParseOptions(argc, argv);
++    qt_filc::WriteGeneratedFile(fs::path(options.output_dir) / options.output_file,
++                                Generate(options));
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_metrics_allowlist: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/tools/metrics/generate_allowlist_from_histograms_file.gni b/src/3rdparty/chromium/tools/metrics/generate_allowlist_from_histograms_file.gni
+index b07cdca9efde6e4c3fd9348d4c6dfe7f5d01968c..f9a686f3af12accfe1f77ab5ed223ffd220191e7 100644
+--- a/src/3rdparty/chromium/tools/metrics/generate_allowlist_from_histograms_file.gni
++++ b/src/3rdparty/chromium/tools/metrics/generate_allowlist_from_histograms_file.gni
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ # Generates a C++ header file that contains a list of values under a specific variant
+ # or enum. The list can be used for ensuring that values in C++ are in sync with the
+ # histogram file. The header file provides a function to check if a value in is the list.
+@@ -26,8 +28,13 @@ template("generate_allowlist_from_histograms_file") {
+   action(target_name) {
+     output_file = "$target_gen_dir/" + invoker.output_file
+ 
+-    script =
+-        "//tools/metrics/histograms/generate_allowlist_from_histograms_file.py"
++    if (qt_filc_metrics_allowlist != "") {
++      script = qt_filc_metrics_allowlist
++      run_script_directly = true
++    } else {
++      script =
++          "//tools/metrics/histograms/generate_allowlist_from_histograms_file.py"
++    }
+     outputs = [ output_file ]
+     sources = [ invoker.input_xml_file ]
+ 
