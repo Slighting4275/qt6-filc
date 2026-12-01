@@ -206,6 +206,57 @@ void libdrmFourcc(const TestRun &test, const fs::path &gn)
     std::cout << "libdrm format and vendor tables passed\n";
 }
 
+void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
+                       const fs::path &chromium, const fs::path &profile)
+{
+    const auto source = test.out / "chromium";
+    const auto googleApis = source / "google_apis";
+    const auto internal = googleApis / "internal";
+    fs::create_directories(internal);
+    for (const auto &entry : fs::directory_iterator(chromium)) {
+        const auto name = entry.path().filename();
+        if (name != "google_apis")
+            fs::create_symlink(entry.path(), source / name);
+    }
+    for (const auto &entry : fs::directory_iterator(chromium / "google_apis")) {
+        const auto name = entry.path().filename();
+        if (name != "internal")
+            fs::create_symlink(entry.path(), googleApis / name);
+    }
+
+    const auto out = test.out / "gn output";
+    fs::create_directory(out);
+    const auto args = readFile(profile / "args.gn") +
+            "\nis_chrome_branded = false\ngoogle_api_key = \"\"\n"
+            "google_default_client_id = \"\"\ngoogle_default_client_secret = \"\"\n";
+    const Args switches{"--root=" + source.string(), "--root-target=//google_apis",
+                        "--root-pattern=//google_apis:buildflags",
+                        "--ignore-asserts=enable_extensions_core,enable_extensions",
+                        "--script-executable=/usr/bin/false"};
+    Args generate{gn, "gen", out};
+    Args describe{gn, "desc", out, "//google_apis:key_defines", "defines", "--format=json"};
+    generate.insert(generate.end(), switches.begin(), switches.end());
+    describe.insert(describe.end(), switches.begin(), switches.end());
+    const auto checkKeys = [&](std::string_view setting, bool expected) {
+        writeFile(out / "args.gn",
+                  args + "use_official_google_api_keys = " + std::string(setting) + '\n');
+        const auto result = test.capture(generate, {}, true);
+        require(result.status == 0,
+                "GN failed to configure the Google API key check with its interpreter disabled");
+        const auto config = test.capture(describe, {}, true);
+        require(config.status == 0 && config.text.contains("\"//google_apis:key_defines\"") &&
+                config.text.contains("\"USE_OFFICIAL_GOOGLE_API_KEYS=1\"") == expected,
+                "Unexpected Google API key selection for setting " + std::string(setting));
+    };
+
+    checkKeys("\"\"", false);
+    checkKeys("true", true);
+    writeFile(internal / "google_chrome_api_keys.h", "");
+    checkKeys("\"\"", true);
+    checkKeys("false", false);
+    std::cout << "Google API key autodetection and explicit overrides passed\n";
+}
+
 void externalReferences(const TestRun &test, const fs::path &gn, const fs::path &source,
                         bool unoptimized, bool native)
 {
@@ -708,6 +759,7 @@ void rootTests(const TestRun &test, std::string_view regression)
 constexpr auto usage =
     "Usage: build/qt-filc-test external-reference [--unoptimized | --native] GN_DIR V8_SOURCE\n"
     "       build/qt-filc-test libdrm-fourcc GN_DIR\n"
+    "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
     "       build/qt-filc-test stack-root CASE\n";
@@ -736,6 +788,9 @@ int main(int argc, char *argv[])
                                fs::absolute(arguments[argc - 1]), unoptimized, native);
         } else if (argc == 3 && command == "libdrm-fourcc") {
             libdrmFourcc(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 5 && command == "google-api-key-check") {
+            googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                              fs::absolute(arguments[4]));
         } else if (argc == 3 && command == "profiler-marker") {
             profilerMarker(TestRun{}, arguments[2]);
         } else if (argc == 3 && command == "sarcasm") {

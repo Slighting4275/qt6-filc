@@ -172,7 +172,9 @@ The Linux WebEngine Core and Qt PDF profiles use a Fil-C wrapper for executable 
 
 The Fil-C wrapper also handles optional linker maps and DWP debug packaging. GN selects the Fil-C wrapper for compressed maps when `gzip` is present beside the Fil-C compiler. The wrapper invokes the configured DWP tool for split DWARF. Executable and stripped shared-library fixtures produced the same map contents and byte-identical DWP packages as the upstream wrapper, using the system `llvm-dwp` for both runs. Generated Qt PDF Ninja rules with both options enabled built the executable and shared-library fixtures. Simulated linker, compressor, and DWP failures returned the child exit status and preserved the previous map and debug package. The verification files are in `build/port-tests/webengine-filc-link-artifacts`. [Linker maps and debug packaging patch](../patches/qtwebengine/0046-generate-linker-maps-and-debug-packages-with-filc.patch)
 
-The WebEngine configuration still uses other native Qt host tools and upstream Python for other Chromium generation steps. The optional Mesa build still uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
+Fil-C GN uses its built-in filesystem check to detect Chromium's optional Google API key header. With the script interpreter disabled and automatic key selection enabled, GN generated the complete Ninja graphs for Linux WebEngine Core and Qt PDF. Run `build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR` with a Fil-C GN executable and a configured profile. The regression uses an empty fixture header to check autodetection and explicit overrides. The logs are in `build/port-tests/webengine-filc-gn-queries`. [Google API key detection patch](../patches/qtwebengine/0072-check-google-api-key-header-with-filc-gn.patch)
+
+The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
 
