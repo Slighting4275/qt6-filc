@@ -1,0 +1,394 @@
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+@@ -90,7 +90,7 @@ BUILTIN_LIST_C(FORWARD_DECLARE)
+ #undef FORWARD_DECLARE
+ 
+ void ExternalReferenceTable::InitIsolateIndependent(
+-    MemorySpan<Address> shared_external_references) {
++    MemorySpan<Entry> shared_external_references) {
+   DCHECK_EQ(is_initialized_, kUninitialized);
+ 
+   int index = 0;
+@@ -128,11 +128,11 @@ const char* ExternalReferenceTable::ResolveSymbol(void* address) {
+ 
+ // static
+ void ExternalReferenceTable::InitializeOncePerIsolateGroup(
+-    MemorySpan<Address> shared_external_references) {
++    MemorySpan<Entry> shared_external_references) {
+   int index = 0;
+ 
+   // kNullAddress is preserved through serialization/deserialization.
+-  AddIsolateIndependent(kNullAddress, &index, shared_external_references);
++  AddIsolateIndependent(Entry{}, &index, shared_external_references);
+   AddIsolateIndependentReferences(&index, shared_external_references);
+   AddBuiltins(&index, shared_external_references);
+   AddRuntimeFunctions(&index, shared_external_references);
+@@ -143,9 +143,10 @@ void ExternalReferenceTable::InitializeOncePerIsolateGroup(
+ 
+ // static
+ const char* ExternalReferenceTable::NameOfIsolateIndependentAddress(
+-    Address address, MemorySpan<Address> shared_external_references) {
++    Address address, MemorySpan<Entry> shared_external_references) {
+   for (int i = 0; i < kSizeIsolateIndependent; i++) {
+-    if (shared_external_references[i] == address) {
++    Entry entry = shared_external_references[i];
++    if (ExternalReference::AddressFromTableEntry(entry) == address) {
+       return ref_name_[i];
+     }
+   }
+@@ -153,23 +154,22 @@ const char* ExternalReferenceTable::NameOfIsolateIndependentAddress(
+ }
+ 
+ void ExternalReferenceTable::Add(Address address, int* index) {
+-  ref_addr_[(*index)++] = address;
++  ref_addr_[(*index)++] = ExternalReference::TableEntryFromAddress(address);
+ }
+ 
+ // static
+ void ExternalReferenceTable::AddIsolateIndependent(
+-    Address address, int* index,
+-    MemorySpan<Address> shared_external_references) {
+-  shared_external_references[(*index)++] = address;
++    Entry entry, int* index, MemorySpan<Entry> shared_external_references) {
++  shared_external_references[(*index)++] = entry;
+ }
+ 
+ // static
+ void ExternalReferenceTable::AddIsolateIndependentReferences(
+-    int* index, MemorySpan<Address> shared_external_references) {
++    int* index, MemorySpan<Entry> shared_external_references) {
+   CHECK_EQ(kSpecialReferenceCount, *index);
+ 
+-#define ADD_EXTERNAL_REFERENCE(name, desc)                          \
+-  AddIsolateIndependent(ExternalReference::name().address(), index, \
++#define ADD_EXTERNAL_REFERENCE(name, desc)                              \
++  AddIsolateIndependent(ExternalReference::name().table_entry(), index, \
+                         shared_external_references);
+   EXTERNAL_REFERENCE_LIST(ADD_EXTERNAL_REFERENCE)
+ #undef ADD_EXTERNAL_REFERENCE
+@@ -183,7 +183,7 @@ void ExternalReferenceTable::AddIsolateDependentReferences(Isolate* isolate,
+   CHECK_EQ(kSizeIsolateIndependent, *index);
+ 
+ #define ADD_EXTERNAL_REFERENCE(name, desc) \
+-  Add(ExternalReference::name(isolate).address(), index);
++  ref_addr_[(*index)++] = ExternalReference::name(isolate).table_entry();
+   EXTERNAL_REFERENCE_LIST_WITH_ISOLATE(ADD_EXTERNAL_REFERENCE)
+ #undef ADD_EXTERNAL_REFERENCE
+ 
+@@ -193,7 +193,7 @@ void ExternalReferenceTable::AddIsolateDependentReferences(Isolate* isolate,
+ 
+ // static
+ void ExternalReferenceTable::AddBuiltins(
+-    int* index, MemorySpan<Address> shared_external_references) {
++    int* index, MemorySpan<Entry> shared_external_references) {
+   CHECK_EQ(kSpecialReferenceCount + kExternalReferenceCountIsolateIndependent,
+            *index);
+ 
+@@ -203,7 +203,7 @@ void ExternalReferenceTable::AddBuiltins(
+ #undef DEF_ENTRY
+   };
+   for (Address addr : c_builtins) {
+-    AddIsolateIndependent(ExternalReference::Create(addr).address(), index,
++    AddIsolateIndependent(ExternalReference::Create(addr).table_entry(), index,
+                           shared_external_references);
+   }
+ 
+@@ -214,7 +214,7 @@ void ExternalReferenceTable::AddBuiltins(
+ 
+ // static
+ void ExternalReferenceTable::AddRuntimeFunctions(
+-    int* index, MemorySpan<Address> shared_external_references) {
++    int* index, MemorySpan<Entry> shared_external_references) {
+   CHECK_EQ(kSpecialReferenceCount + kExternalReferenceCountIsolateIndependent +
+                kBuiltinsReferenceCount,
+            *index);
+@@ -226,7 +226,7 @@ void ExternalReferenceTable::AddRuntimeFunctions(
+   };
+ 
+   for (Runtime::FunctionId fId : runtime_functions) {
+-    AddIsolateIndependent(ExternalReference::Create(fId).address(), index,
++    AddIsolateIndependent(ExternalReference::Create(fId).table_entry(), index,
+                           shared_external_references);
+   }
+ 
+@@ -236,7 +236,7 @@ void ExternalReferenceTable::AddRuntimeFunctions(
+ }
+ 
+ void ExternalReferenceTable::CopyIsolateIndependentReferences(
+-    int* index, MemorySpan<Address> shared_external_references) {
++    int* index, MemorySpan<Entry> shared_external_references) {
+   CHECK_EQ(0, *index);
+ 
+   DCHECK_GE(shared_external_references.size(), kSizeIsolateIndependent);
+@@ -261,7 +261,7 @@ void ExternalReferenceTable::AddIsolateAddresses(Isolate* isolate, int* index) {
+ 
+ // static
+ void ExternalReferenceTable::AddAccessors(
+-    int* index, MemorySpan<Address> shared_external_references) {
++    int* index, MemorySpan<Entry> shared_external_references) {
+   CHECK_EQ(kSpecialReferenceCount + kExternalReferenceCountIsolateIndependent +
+                kBuiltinsReferenceCount + kRuntimeReferenceCount,
+            *index);
+@@ -289,7 +289,8 @@ void ExternalReferenceTable::AddAccessors(
+ #undef ACCESSOR_CALLBACK_DECLARATION
+ 
+   for (Address addr : accessors) {
+-    AddIsolateIndependent(addr, index, shared_external_references);
++    AddIsolateIndependent(ExternalReference::TableEntryFromAddress(addr), index,
++                          shared_external_references);
+   }
+ 
+   CHECK_EQ(kSpecialReferenceCount + kExternalReferenceCountIsolateIndependent +
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.h
+@@ -21,6 +21,8 @@ class Isolate;
+ // hashmaps in ExternalReferenceEncoder and ExternalReferenceDecoder.
+ class ExternalReferenceTable {
+  public:
++  using Entry = ExternalReference::TableEntry;
++
+   // For the nullptr ref, see the constructor.
+   static constexpr int kSpecialReferenceCount = 1;
+   static constexpr int kExternalReferenceCountIsolateIndependent =
+@@ -56,7 +58,9 @@ class ExternalReferenceTable {
+       static_cast<uint32_t>(kSystemPointerSize);
+   static constexpr uint32_t kSizeInBytes = kSize * kEntrySize + 2 * kUInt32Size;
+ 
+-  Address address(uint32_t i) const { return ref_addr_[i]; }
++  Address address(uint32_t i) const {
++    return ExternalReference::AddressFromTableEntry(ref_addr_[i]);
++  }
+   const char* name(uint32_t i) const { return ref_name_[i]; }
+ 
+   bool is_initialized() const { return is_initialized_ == kInitialized; }
+@@ -69,9 +73,9 @@ class ExternalReferenceTable {
+   }
+ 
+   static void InitializeOncePerIsolateGroup(
+-      MemorySpan<Address> shared_external_references);
++      MemorySpan<Entry> shared_external_references);
+   static const char* NameOfIsolateIndependentAddress(
+-      Address address, MemorySpan<Address> shared_external_references);
++      Address address, MemorySpan<Entry> shared_external_references);
+ 
+   const char* NameFromOffset(uint32_t offset) {
+     DCHECK_EQ(offset % kEntrySize, 0);
+@@ -85,28 +89,28 @@ class ExternalReferenceTable {
+   ExternalReferenceTable& operator=(const ExternalReferenceTable&) = delete;
+ 
+   void InitIsolateIndependent(
+-      MemorySpan<Address> shared_external_references);  // Step 1.
++      MemorySpan<Entry> shared_external_references);  // Step 1.
+ 
+   void Init(Isolate* isolate);    // Step 2.
+ 
+  private:
+   static void AddIsolateIndependent(
+-      Address address, int* index,
+-      MemorySpan<Address> shared_external_references);
++      Entry entry, int* index,
++      MemorySpan<Entry> shared_external_references);
+ 
+   static void AddIsolateIndependentReferences(
+-      int* index, MemorySpan<Address> shared_external_references);
++      int* index, MemorySpan<Entry> shared_external_references);
+   static void AddBuiltins(int* index,
+-                          MemorySpan<Address> shared_external_references);
++                          MemorySpan<Entry> shared_external_references);
+   static void AddRuntimeFunctions(
+-      int* index, MemorySpan<Address> shared_external_references);
++      int* index, MemorySpan<Entry> shared_external_references);
+   static void AddAccessors(int* index,
+-                           MemorySpan<Address> shared_external_references);
++                           MemorySpan<Entry> shared_external_references);
+ 
+   void Add(Address address, int* index);
+ 
+   void CopyIsolateIndependentReferences(
+-      int* index, MemorySpan<Address> shared_external_references);
++      int* index, MemorySpan<Entry> shared_external_references);
+   void AddIsolateDependentReferences(Isolate* isolate, int* index);
+   void AddIsolateAddresses(Isolate* isolate, int* index);
+   void AddStubCache(Isolate* isolate, int* index);
+@@ -114,11 +118,11 @@ class ExternalReferenceTable {
+   Address GetStatsCounterAddress(StatsCounter* counter);
+   void AddNativeCodeStatsCounters(Isolate* isolate, int* index);
+ 
+-  static_assert(sizeof(Address) == kEntrySize);
++  static_assert(sizeof(Entry) == kEntrySize);
+ #ifdef DEBUG
+-  Address ref_addr_[kSize] = {kNullAddress};
++  Entry ref_addr_[kSize] = {};
+ #else
+-  Address ref_addr_[kSize];
++  Entry ref_addr_[kSize];
+ #endif  // DEBUG
+   static const char* const ref_name_[kSize];
+ 
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+@@ -214,10 +214,15 @@ constexpr struct alignas(16) {
+ // Implementation of ExternalReference
+ 
+ bool ExternalReference::IsIsolateFieldId() const {
+-  return (raw_ > 0 && raw_ <= static_cast<Address>(kNumIsolateFieldIds));
++  Address address = raw();
++  return address > 0 && address <= static_cast<Address>(kNumIsolateFieldIds);
+ }
+ 
+ Address ExternalReference::address() const {
++  return AddressFromTableEntry(table_entry());
++}
++
++ExternalReference::TableEntry ExternalReference::table_entry() const {
+   // If this CHECK triggers, then an ExternalReference gets created with an
+   // IsolateFieldId where the root register is not available, and therefore
+   // IsolateFieldIds cannot be used, or ExternalReferences with IsolateFieldIds
+@@ -229,7 +234,7 @@ Address ExternalReference::address() const {
+ int32_t ExternalReference::offset_from_root_register() const {
+   CHECK(IsIsolateFieldId());
+   return static_cast<int32_t>(
+-      IsolateData::GetOffset(static_cast<IsolateFieldId>(raw_)));
++      IsolateData::GetOffset(static_cast<IsolateFieldId>(raw())));
+ }
+ 
+ static ExternalReference::Type BuiltinCallTypeForResultSize(int result_size) {
+@@ -464,17 +469,27 @@ struct IsValidExternalReferenceType<Result (Class::*)(Args...)> {
+     return ExternalReference(FUNCTION_ADDR(Target)); \
+   }
+ 
++template <typename Function>
++ExternalReference ExternalReference::FromFunction(Function* function,
++                                                  Type type) {
++#if defined(__FILC__) && !defined(USE_SIMULATOR)
++  return ExternalReference(reinterpret_cast<void*>(function));
++#else
++  return ExternalReference(Redirect(FUNCTION_ADDR(function), type));
++#endif
++}
++
+ // .. for functions that will be called through CallCFunction.
+ #define FUNCTION_REFERENCE(Name, Target)                                   \
+   ExternalReference ExternalReference::Name() {                            \
+     static_assert(IsValidExternalReferenceType<decltype(&Target)>::value); \
+-    return ExternalReference(Redirect(FUNCTION_ADDR(Target)));             \
++    return FromFunction(&Target, BUILTIN_CALL);                            \
+   }
+ 
+ #define FUNCTION_REFERENCE_WITH_TYPE(Name, Target, Type)                   \
+   ExternalReference ExternalReference::Name() {                            \
+     static_assert(IsValidExternalReferenceType<decltype(&Target)>::value); \
+-    return ExternalReference(Redirect(FUNCTION_ADDR(Target), Type));       \
++    return FromFunction(&Target, Type);                                    \
+   }
+ 
+ uint32_t fp64_to_fp16_raw_bits(double input) { return DoubleToFloat16(input); }
+diff --git a/src/3rdparty/chromium/v8/src/codegen/external-reference.h b/src/3rdparty/chromium/v8/src/codegen/external-reference.h
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.h
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.h
+@@ -536,6 +536,22 @@ enum class IsolateFieldId : uint8_t;
+ // to the correct addresses when deserializing a heap.
+ class ExternalReference {
+  public:
++  // Generated code uses pointer-sized table slots. Fil-C needs pointer-typed
++  // storage to keep the capability alongside the address in such a slot.
++#ifdef __FILC__
++  using TableEntry = void*;
++  static TableEntry TableEntryFromAddress(Address address) {
++    return reinterpret_cast<TableEntry>(address);
++  }
++  static Address AddressFromTableEntry(TableEntry entry) {
++    return reinterpret_cast<Address>(entry);
++  }
++#else
++  using TableEntry = Address;
++  static TableEntry TableEntryFromAddress(Address address) { return address; }
++  static Address AddressFromTableEntry(TableEntry entry) { return entry; }
++#endif
++
+   // Used in the simulator to support different native api calls.
+   enum Type {
+     // Builtin call.
+@@ -597,7 +613,7 @@ class ExternalReference {
+   static V8_EXPORT_PRIVATE ExternalReference
+   address_of_pending_message(LocalIsolate* local_isolate);
+ 
+-  ExternalReference() : raw_(kNullAddress) {}
++  ExternalReference() = default;
+   static ExternalReference Create(const SCTableReference& table_ref);
+   static ExternalReference Create(StatsCounter* counter);
+   static V8_EXPORT_PRIVATE ExternalReference Create(ApiFunction* ptr,
+@@ -650,12 +666,13 @@ class ExternalReference {
+ 
+   bool IsIsolateFieldId() const;
+ 
+-  Address raw() const { return raw_; }
++  Address raw() const { return AddressFromTableEntry(raw_); }
+ 
+   // Returns the raw value of the ExternalReference as an address. Can only be
+   // used when the ExternalReference stores an absolute address and not an
+   // IsolateFieldId.
+   V8_EXPORT_PRIVATE Address address() const;
++  TableEntry table_entry() const;
+ 
+   int32_t offset_from_root_register() const;
+ 
+@@ -671,19 +688,27 @@ class ExternalReference {
+   static Address UnwrapRedirection(Address redirection_trampoline);
+ 
+  private:
+-  explicit ExternalReference(Address address) : raw_(address) {
++  template <typename Function>
++  static ExternalReference FromFunction(Function* function, Type type);
++
++  explicit ExternalReference(Address address)
++      : raw_(TableEntryFromAddress(address)) {
+     CHECK(!IsIsolateFieldId());
+   }
+ 
+   explicit ExternalReference(void* address)
++#ifdef __FILC__
++      : raw_(address) {
++#else
+       : raw_(reinterpret_cast<Address>(address)) {
++#endif
+     CHECK(!IsIsolateFieldId());
+   }
+ 
+   explicit ExternalReference(IsolateFieldId id)
+-      : raw_(static_cast<Address>(id)) {}
++      : raw_(TableEntryFromAddress(static_cast<Address>(id))) {}
+ 
+-  Address raw_;
++  TableEntry raw_{};
+ };
+ ASSERT_TRIVIALLY_COPYABLE(ExternalReference);
+ 
+diff --git a/src/3rdparty/chromium/v8/src/init/isolate-group.h b/src/3rdparty/chromium/v8/src/init/isolate-group.h
+--- a/src/3rdparty/chromium/v8/src/init/isolate-group.h
++++ b/src/3rdparty/chromium/v8/src/init/isolate-group.h
+@@ -245,7 +245,9 @@ class V8_EXPORT_PRIVATE IsolateGroup final {
+   static IsolateGroup* current() { return GetDefault(); }
+ #endif  // V8_COMPRESS_POINTERS_IN_MULTIPLE_CAGES
+ 
+-  MemorySpan<Address> external_ref_table() { return external_ref_table_; }
++  MemorySpan<ExternalReferenceTable::Entry> external_ref_table() {
++    return external_ref_table_;
++  }
+ 
+   bool has_shared_space_isolate() const {
+     return shared_space_isolate_ != nullptr;
+@@ -380,8 +382,8 @@ class V8_EXPORT_PRIVATE IsolateGroup final {
+ 
+   base::OnceType init_code_range_ = V8_ONCE_INIT;
+   std::unique_ptr<CodeRange> code_range_;
+-  Address external_ref_table_[ExternalReferenceTable::kSizeIsolateIndependent] =
+-      {0};
++  ExternalReferenceTable::Entry
++      external_ref_table_[ExternalReferenceTable::kSizeIsolateIndependent] = {};
+ 
+   bool process_wide_;
+ 
