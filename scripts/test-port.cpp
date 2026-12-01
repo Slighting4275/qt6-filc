@@ -834,6 +834,58 @@ int main()
     std::cout << "Breadcrumb filtering, sorting, XML decoding, and empty lookup passed\n";
 }
 
+void geolanguageData(const TestRun &test, const fs::path &gn)
+{
+    const auto target = "gen/components/language/content/browser/ulp_language_code_locator/"
+                        "ulp_language_code_locator_helper.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "geolanguage-data", "The geolanguage action must invoke Fil-C directly");
+
+    const auto first = test.out / "model rank 0.bin";
+    const auto second = test.out / "model rank 1.bin";
+    const auto third = test.out / "model rank 2.bin";
+    const auto header = test.out / "generated files" / "models.h";
+    const Args generate{command[0], command[1], header, first, second, third};
+    writeFile(first, " \tpt-BR,zh-Hant \t\r\n" + std::string("\x00\x01\x80\xff\x0d", 5));
+    writeFile(second, "en,fr\n" + std::string("\xb6\x0e", 2));
+    writeFile(third, "ja\n");
+    execute(generate, gn);
+    const auto before = readFile(header);
+
+    const auto probe = header.parent_path() / "check.cpp";
+    const auto binary = test.out / "check-geolanguage";
+    writeFile(probe, R"cpp(
+#include "models.h"
+
+int main()
+{
+    static_assert(kNumBits0 == 64 && kNumBits1 == 32 && kNumBits2 == 0);
+    return !(GetLanguagesRank0() == std::vector<std::string>{"pt-BR", "zh-Hant"} &&
+             GetLanguagesRank1() == std::vector<std::string>{"en", "fr"} &&
+             GetLanguagesRank2() == std::vector<std::string>{"ja"} &&
+             GetTreeSerializedRank0().to_ullong() == 0x0000000dff800100ULL &&
+             GetTreeSerializedRank1().to_ulong() == 0x00000eb6UL &&
+             GetTreeSerializedRank2().none());
+}
+)cpp");
+    execute({test.fil / "bin/fil++", "-std=c++23", "-Wall", "-Wextra", "-Werror", probe, "-o", binary});
+    execute({binary});
+    fs::last_write_time(header, fs::last_write_time(header) - std::chrono::seconds(10));
+    const auto timestamp = fs::last_write_time(header);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == timestamp, "An unchanged geolanguage header was rewritten");
+    for (const auto *invalid : {"no line delimiter", "\xff\n"}) {
+        writeFile(third, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(header) == before,
+                "An invalid geolanguage model replaced the previous header");
+    }
+    fs::remove(third);
+    require(test.capture(generate, gn, true).status != 0 && readFile(header) == before,
+            "A missing geolanguage rank replaced the previous header");
+    std::cout << "Geolanguage rank order, byte packing, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1397,6 +1449,7 @@ constexpr auto usage =
     "       build/qt-filc-test spirv-core-tables GN_DIR CHROMIUM_SOURCE\n"
     "       build/qt-filc-test lookup-tables GN_DIR\n"
     "       build/qt-filc-test breadcrumb-actions GN_DIR\n"
+    "       build/qt-filc-test geolanguage-data GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1446,6 +1499,8 @@ int main(int argc, char *argv[])
             lookupTables(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "breadcrumb-actions") {
             breadcrumbActions(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "geolanguage-data") {
+            geolanguageData(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
