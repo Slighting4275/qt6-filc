@@ -1,0 +1,379 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 357b618131758adac1b9f4ea08463c3a79229549..a712f0f3310a0aa45307678007569be24f3babf2 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -607,6 +607,9 @@ function(add_gn_command)
+         if(EXISTS "${filc_bin_dir}/readelf")
+             list(APPEND arg_GN_ARGS "qt_filc_readelf=\"${filc_bin_dir}/readelf\"")
+         endif()
++        if(EXISTS "${filc_bin_dir}/gzip")
++            list(APPEND arg_GN_ARGS "qt_filc_gzip=\"${filc_bin_dir}/gzip\"")
++        endif()
+         if(arg_MODULE STREQUAL "core")
+             set(filc_source_tools_target qt_filc_source_tools)
+             if(NOT TARGET ${filc_source_tools_target})
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index afcdfc5ac2b5d460c5f7b9e51378af59609d6b18..c09ed6fbff2e64d5968dd31566d2fd0c9c974cea 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -7,5 +7,6 @@ declare_args() {
+   qt_filc_resource_tool = ""
+   qt_filc_link_wrapper = ""
+   qt_filc_readelf = ""
++  qt_filc_gzip = ""
+   qt_filc_source_tools = ""
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni b/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni
+index 8db639fc4be8cadd3ba214c3ce438786eba97bd4..00643f30dc6a38057add3bcad45f0bd464102a10 100644
+--- a/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni
++++ b/src/3rdparty/chromium/build/toolchain/gcc_toolchain.gni
+@@ -266,7 +266,14 @@ template("single_gcc_toolchain") {
+ 
+     use_qt_filc_link_wrapper =
+         qt_filc_link_wrapper != "" && host_os == "linux" &&
+-        current_os == "linux" && !enable_linker_map && !defined(invoker.dwp)
++        current_os == "linux" && (!enable_linker_map || qt_filc_gzip != "")
++    if (enable_linker_map) {
++      if (use_qt_filc_link_wrapper) {
++        gzip_switch = " --gzip=\"$qt_filc_gzip\""
++      } else {
++        gzip_switch = ""
++      }
++    }
+     if (defined(invoker.readelf)) {
+       readelf = invoker.readelf
+     } else if (use_qt_filc_link_wrapper && qt_filc_readelf != "") {
+@@ -454,7 +461,7 @@ template("single_gcc_toolchain") {
+       map_switch = ""
+       if (enable_linker_map) {
+         map_file = "$unstripped_sofile.map.gz"
+-        map_switch = " --map-file \"$map_file\""
++        map_switch = " --map-file=\"$map_file\"$gzip_switch"
+       }
+ 
+       assert(defined(readelf), "to solink you must have a readelf")
+@@ -636,7 +643,7 @@ template("single_gcc_toolchain") {
+       map_switch = ""
+       if (enable_linker_map) {
+         map_file = "$unstripped_outfile.map.gz"
+-        map_switch = " --map-file \"$map_file\""
++        map_switch = " --map-file=\"$map_file\"$gzip_switch"
+       }
+ 
+       strip_switch = ""
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc
+index 171c1aca78b8c54cfc4c17fdeefd444e011f877c..90faa34239c28af780790658ce69f2ec09e2c739 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_link_wrapper.cc
+@@ -11,12 +11,15 @@
+ #include <cerrno>
+ #include <filesystem>
+ #include <fstream>
++#include <future>
+ #include <iostream>
+ #include <iterator>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+ #include <system_error>
++#include <utility>
+ #include <vector>
+ 
+ #ifndef __FILC__
+@@ -36,6 +39,35 @@ void Check(int error, const std::string& operation) {
+   }
+ }
+ 
++class SpawnFileActions {
++ public:
++  SpawnFileActions() {
++    Check(posix_spawn_file_actions_init(&native),
++          "posix_spawn_file_actions_init");
++  }
++  ~SpawnFileActions() { posix_spawn_file_actions_destroy(&native); }
++  SpawnFileActions(const SpawnFileActions&) = delete;
++  SpawnFileActions& operator=(const SpawnFileActions&) = delete;
++
++  posix_spawn_file_actions_t native;
++};
++
++pid_t Spawn(Command command,
++            char* const* environment,
++            const posix_spawn_file_actions_t* actions = nullptr) {
++  std::vector<char*> argv;
++  for (auto& argument : command) {
++    argv.push_back(argument.data());
++  }
++  argv.push_back(nullptr);
++
++  pid_t child;
++  Check(
++      posix_spawnp(&child, argv[0], actions, nullptr, argv.data(), environment),
++      command.front());
++  return child;
++}
++
+ int WaitForChild(pid_t child) {
+   int status = 0;
+   while (waitpid(child, &status, 0) == -1) {
+@@ -49,42 +81,27 @@ int WaitForChild(pid_t child) {
+ int Run(Command command,
+         char* const* environment,
+         std::string* capture = nullptr) {
+-  std::vector<char*> argv;
+-  for (auto& argument : command) {
+-    argv.push_back(argument.data());
+-  }
+-  argv.push_back(nullptr);
+-
+-  pid_t child;
+   if (!capture) {
+-    Check(posix_spawnp(&child, argv[0], nullptr, nullptr, argv.data(),
+-                       environment),
+-          command.front());
+-    return WaitForChild(child);
++    return WaitForChild(Spawn(std::move(command), environment));
+   }
+ 
+-  posix_spawn_file_actions_t actions;
+-  Check(posix_spawn_file_actions_init(&actions),
+-        "posix_spawn_file_actions_init");
++  SpawnFileActions actions;
+   int pipe_fds[2];
+   if (pipe2(pipe_fds, O_CLOEXEC) == -1) {
+-    const int error = errno;
+-    posix_spawn_file_actions_destroy(&actions);
+-    Check(error, "pipe2");
++    Check(errno, "pipe2");
+   }
+-  int error =
+-      posix_spawn_file_actions_adddup2(&actions, pipe_fds[1], STDOUT_FILENO);
+-  if (!error) {
+-    error = posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(),
+-                         environment);
+-  }
+-  posix_spawn_file_actions_destroy(&actions);
+-  close(pipe_fds[1]);
+-
+-  if (error) {
++  pid_t child;
++  try {
++    Check(posix_spawn_file_actions_adddup2(&actions.native, pipe_fds[1],
++                                           STDOUT_FILENO),
++          "posix_spawn_file_actions_adddup2");
++    child = Spawn(command, environment, &actions.native);
++  } catch (...) {
++    close(pipe_fds[1]);
+     close(pipe_fds[0]);
+-    Check(error, command.front());
++    throw;
+   }
++  close(pipe_fds[1]);
+ 
+   char buffer[8192];
+   try {
+@@ -107,6 +124,36 @@ int Run(Command command,
+   return WaitForChild(child);
+ }
+ 
++int RunRedirected(Command command,
++                  int descriptor,
++                  const fs::path& file,
++                  int flags) {
++  SpawnFileActions actions;
++  Check(posix_spawn_file_actions_addopen(&actions.native, descriptor,
++                                         file.c_str(), flags, 0666),
++        file.string());
++  return WaitForChild(Spawn(std::move(command), environ, &actions.native));
++}
++
++class TemporaryFile {
++ public:
++  TemporaryFile(const fs::path& output, std::string_view purpose)
++      : path_(output) {
++    path_ += "." + std::string(purpose) + "." + std::to_string(getpid());
++  }
++  ~TemporaryFile() {
++    std::error_code ignored;
++    fs::remove(path_, ignored);
++  }
++  TemporaryFile(const TemporaryFile&) = delete;
++  TemporaryFile& operator=(const TemporaryFile&) = delete;
++
++  const fs::path& path() const { return path_; }
++
++ private:
++  fs::path path_;
++};
++
+ struct Options {
+   std::string output;
+   std::string unstripped;
+@@ -114,6 +161,9 @@ struct Options {
+   std::string nm;
+   std::string toc;
+   std::string strip;
++  std::string map;
++  std::string gzip;
++  std::string dwp;
+   Command command;
+ };
+ 
+@@ -144,6 +194,12 @@ Options ParseOptions(int argc, char* argv[]) {
+       options.toc = value;
+     } else if (name == "--strip") {
+       options.strip = value;
++    } else if (name == "--map-file") {
++      options.map = value;
++    } else if (name == "--gzip") {
++      options.gzip = value;
++    } else if (name == "--dwp") {
++      options.dwp = value;
+     } else {
+       throw std::invalid_argument("Unknown option " + std::string(name));
+     }
+@@ -160,6 +216,9 @@ Options ParseOptions(int argc, char* argv[]) {
+   if (!options.toc.empty() && (options.readelf.empty() || options.nm.empty())) {
+     throw std::invalid_argument("Expected --readelf and --nm with --tocfile");
+   }
++  if (options.map.ends_with(".gz") && options.gzip.empty()) {
++    throw std::invalid_argument("Expected --gzip for a compressed linker map");
++  }
+   return options;
+ }
+ 
+@@ -195,7 +254,7 @@ Command AddWholeArchiveFlags(const Command& command) {
+   return result;
+ }
+ 
+-int Link(const Command& command) {
++int Link(const Command& command, const TemporaryFile* raw_map) {
+   // Keep the linker's locale fixed without changing the environment of readelf.
+   char locale[] = "LC_ALL=C";
+   std::vector<char*> environment{locale};
+@@ -205,7 +264,43 @@ int Link(const Command& command) {
+     }
+   }
+   environment.push_back(nullptr);
+-  return Run(AddWholeArchiveFlags(command), environment.data());
++  auto arguments = AddWholeArchiveFlags(command);
++  if (raw_map) {
++    // Pass the path separately so commas in it are preserved.
++    arguments.insert(arguments.end(), {"-Xlinker", "-Map", "-Xlinker",
++                                       raw_map->path().string()});
++  }
++  return Run(std::move(arguments), environment.data());
++}
++
++int PublishMap(const Options& options, const TemporaryFile& raw_map) {
++  if (!options.map.ends_with(".gz")) {
++    fs::rename(raw_map.path(), options.map);
++    return 0;
++  }
++
++  const TemporaryFile compressed(options.map, "gzip");
++  const int status = RunRedirected(
++      {options.gzip, "-1", "-n", "-c", "--", raw_map.path().string()},
++      STDOUT_FILENO, compressed.path(), O_WRONLY | O_CREAT | O_TRUNC);
++  if (status == 0) {
++    fs::rename(compressed.path(), options.map);
++  }
++  return status;
++}
++
++int PackageDebugInfo(const Options& options) {
++  const auto& input =
++      options.unstripped.empty() ? options.output : options.unstripped;
++  const auto output = input + ".dwp";
++  const TemporaryFile package(output, "dwp");
++  const int status =
++      RunRedirected({options.dwp, "-e", input, "-o", package.path().string()},
++                    STDERR_FILENO, "/dev/null", O_WRONLY);
++  if (status == 0) {
++    fs::rename(package.path(), output);
++  }
++  return status;
+ }
+ 
+ std::string_view TakeLine(std::string_view& text) {
+@@ -222,19 +317,12 @@ void WriteIfChanged(const fs::path& path, const std::string& text) {
+       return;
+     }
+   }
+-  auto temporary = path;
+-  temporary += ".tmp." + std::to_string(getpid());
+-  try {
+-    std::ofstream output(temporary, std::ios::binary);
+-    output.exceptions(std::ios::badbit | std::ios::failbit);
+-    output << text;
+-    output.close();
+-    fs::rename(temporary, path);
+-  } catch (...) {
+-    std::error_code ignored;
+-    fs::remove(temporary, ignored);
+-    throw;
+-  }
++  const TemporaryFile temporary(path, "toc");
++  std::ofstream output(temporary.path(), std::ios::binary);
++  output.exceptions(std::ios::badbit | std::ios::failbit);
++  output << text;
++  output.close();
++  fs::rename(temporary.path(), path);
+ }
+ 
+ int UpdateToc(const Options& options) {
+@@ -279,7 +367,26 @@ int UpdateToc(const Options& options) {
+ int main(int argc, char* argv[]) {
+   try {
+     const auto options = ParseOptions(argc, argv);
+-    int status = Link(options.command);
++    std::optional<TemporaryFile> raw_map;
++    if (!options.map.empty()) {
++      raw_map.emplace(options.map, "map");
++    }
++    int status = Link(options.command, raw_map ? &*raw_map : nullptr);
++    if (status != 0) {
++      return status;
++    }
++
++    // Compression and debug packaging can overlap symbol inspection and strip.
++    std::future<int> map_status;
++    std::future<int> dwp_status;
++    if (raw_map) {
++      map_status = std::async(std::launch::async,
++                              [&] { return PublishMap(options, *raw_map); });
++    }
++    if (!options.dwp.empty()) {
++      dwp_status = std::async(std::launch::async,
++                              [&] { return PackageDebugInfo(options); });
++    }
+     if (status == 0 && !options.toc.empty()) {
+       status = UpdateToc(options);
+     }
+@@ -287,6 +394,25 @@ int main(int argc, char* argv[]) {
+       status = Run({options.strip, "-o", options.output, options.unstripped},
+                    environ);
+     }
++    if (dwp_status.valid()) {
++      const int result = dwp_status.get();
++      if (result != 0) {
++        std::cerr << "dwp failed with error code " << result << '\n';
++        if (status == 0) {
++          status = result;
++        }
++      }
++    }
++    if (map_status.valid()) {
++      const int result = map_status.get();
++      if (result != 0) {
++        std::cerr << "linker map compression failed with error code " << result
++                  << '\n';
++        if (status == 0) {
++          status = result;
++        }
++      }
++    }
+     return status;
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C linker wrapper: " << error.what() << '\n';
