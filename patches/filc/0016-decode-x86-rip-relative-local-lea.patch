@@ -1,0 +1,103 @@
+diff --git a/projects/sarcasm/sarcasm/x86_64_parse.luau b/projects/sarcasm/sarcasm/x86_64_parse.luau
+--- a/projects/sarcasm/sarcasm/x86_64_parse.luau
++++ b/projects/sarcasm/sarcasm/x86_64_parse.luau
+@@ -1139,9 +1139,9 @@
+ 
+ -- Decode one LEGACY-map (one-byte opcode) instruction. b[p] is the opcode byte
+ -- (prefixes already scanned into pf). Returns the AT&T text and the total length
+--- from `pos`, or (text, len, rel) for a decodable branch (rel = the displacement;
+--- the caller synthesizes the target label), or nil when the bytes are not a
+--- modeled instruction.
++-- from `pos`. A branch or RIP-relative LEA also returns the displacement for
++-- target-label resolution. A RIP-relative LEA additionally returns its
++-- destination register. An unmodeled instruction returns nil.
+ local function decodeLegacy(b, pos, pf, p)
+ 	local rex, osz, f2, f3 = pf.rex, pf.osz, pf.f2, pf.f3
+ 	local w = (pf.rexW and 8) or (osz and 2) or 4
+@@ -1312,9 +1312,17 @@
+ 		-- lea: the rm operand MUST be memory
+ 		local modrm = b[p + 1]
+ 		if not modrm or math.floor(modrm / 64) % 4 == 3 then return nil end
++		local dst = R(regNumAt(b, p + 1, pf.rexR))
++		if modrm < 0x40 and modrm % 8 == 5 then
++			-- Translate only a 64-bit RIP-relative LEA to a local code label.
++			if not pf.rexW or osz or f2 or f3 or b[p - 1] ~= rex then return nil end
++			local disp, np = imm32s(p + 2)
++			if not disp then return nil end
++			return "leaq", np - pos, disp, dst
++		end
+ 		local rmT, np = RM(w)
+ 		if not rmT then return nil end
+-		return "lea" .. suf .. " " .. rmT .. ",%" .. gprName(regNumAt(b, p + 1, pf.rexR), w * 8), np - pos
++		return "lea" .. suf .. " " .. rmT .. "," .. dst, np - pos
+ 	elseif c == 0x8F then
+ 		-- pop r/m (only the /0 form; /1-7 are the XOP prefixes). The default
+ 		-- operand size is 64 bits (0x66 selects 16).
+@@ -2259,8 +2267,9 @@
+ local function vexExt(byte, mask) return (byte % (mask * 2)) < mask and 8 or 0 end
+ 
+ -- Try to decode one instruction at b[pos]; returns (text, length) or nil for a
+--- branch that the caller must complete, a third value `rel` carries the branch
+--- displacement. Anything undecodable returns nil.
++-- branch or local RIP-relative LEA, a third value `rel` carries the target
++-- displacement. RIP-relative LEA also returns the destination register.
++-- Anything undecodable returns nil.
+ local function matchInsn(b, pos)
+ 	local c0 = b[pos]
+ 	if not c0 then return nil end
+@@ -2509,7 +2518,7 @@
+ -- not an instruction boundary inside the run (the whole run then stays data —
+ -- a decoded text must be exactly as parseable as a spelled one).
+ local function buildRunStatements(insns, bytes, lines, file)
+-	-- every branch target must be an instruction boundary INSIDE the run
++	-- Every relative target must be an instruction boundary inside the run.
+ 	local starts = {}
+ 	for _, in_ in insns do starts[in_.start] = true end
+ 	local labels = {}
+@@ -2530,7 +2539,11 @@
+ 		end
+ 		local text = in_.text
+ 		if in_.rel then
+-			text = text .. " " .. labels[in_.start + in_.len + in_.rel]
++			local target = labels[in_.start + in_.len + in_.rel]
++			text = text .. " " .. target
++			if in_.ripDestination then
++				text = text .. "(%rip)," .. in_.ripDestination
++			end
+ 		end
+ 		local ok, insn = pcall(parseInsnText, text, "att")
+ 		if not ok then return nil end
+@@ -2560,10 +2573,10 @@
+ 		-- spellings keep their established semantics — e.g. `.byte 0xf3,0xc3`
+ 		-- decodes to plain `ret`, not `rep ret`)
+ 		local e, elen = matchBytes(bytes, pos)
+-		local text, len, rel = nil, 0, nil
+-		local ptext, plen, prel = matchInsn(bytes, pos)
++		local text, len, rel, ripDestination = nil, 0, nil, nil
++		local ptext, plen, prel, pdst = matchInsn(bytes, pos)
+ 		if ptext and (not e or plen > elen) then
+-			text, len, rel = ptext, plen, prel
++			text, len, rel, ripDestination = ptext, plen, prel, pdst
+ 		elseif e then
+ 			if e.lock then
+ 				-- a lock byte is a marker: it joins the NEXT decoded instruction
+@@ -2578,8 +2591,8 @@
+ 		if not text and bytes[pos] == 0xF0 then
+ 			-- a lock byte joining the instruction that follows it in the same
+ 			-- run (no table entry matched here)
+-			local t2, l2, r2 = matchInsn(bytes, pos + 1)
+-			if t2 then text, len, rel = "lock " .. t2, l2 + 1, r2 end
++			local t2, l2, r2, dst2 = matchInsn(bytes, pos + 1)
++			if t2 then text, len, rel, ripDestination = "lock " .. t2, l2 + 1, r2, dst2 end
+ 		end
+ 		if not text or not len or len <= 0 then return nil end
+ 		if lockPos then
+@@ -2587,7 +2600,7 @@
+ 			lockPos = nil
+ 		end
+ 		table.insert(insns, { start = pos, text = text, len = len,
+-			line = lines[pos], rel = rel })
++			line = lines[pos], rel = rel, ripDestination = ripDestination })
+ 		pos += len
+ 	end
+ 	-- a lock byte pending at the run's end never joined anything: report it so
