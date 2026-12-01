@@ -1,0 +1,514 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 0506af37cbec3952259851d9536516f695f436d2..3c7fe18a5a04577ff2c83a07d079eb7a6326ed2f 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -738,6 +738,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_perfetto_sql=\"${filc_generator_dir}/${filc_perfetto_sql_target}\"")
++        set(filc_vector_icons_target qt_filc_vector_icons)
++        if(NOT TARGET ${filc_vector_icons_target})
++            add_executable(${filc_vector_icons_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_vector_icons.cc")
++            target_compile_features(${filc_vector_icons_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_vector_icons_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_vector_icons=\"${filc_generator_dir}/${filc_vector_icons_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -812,6 +824,7 @@ function(add_gn_command)
+             ${filc_webui_grd_target}
+             ${filc_shim_headers_target}
+             ${filc_perfetto_sql_target}
++            ${filc_vector_icons_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 0ab788d15b13de0ebda2b74b1bcbdb5f60d12c6d..bf5f34b1917c941b3f93030a057d02c72a95c8b2 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -16,6 +16,7 @@ declare_args() {
+   qt_filc_webui_grd = ""
+   qt_filc_shim_headers = ""
+   qt_filc_perfetto_sql = ""
++  qt_filc_vector_icons = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 215bb857b2e4248193d83f3c19bf8c7085061266..80997a173cd2235295f283385e57799144dfbaed 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -27,6 +27,7 @@
+ #include <vector>
+ 
+ #include "base/md5.h"
++#include "toolchain/qt_filc_shell_words.h"
+ 
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -55,54 +56,6 @@ void WriteIfChanged(const fs::path& file, const std::string& contents) {
+   output.close();
+ }
+ 
+-std::vector<std::string> SplitDefinitions(std::string_view input) {
+-  std::vector<std::string> words;
+-  std::string word;
+-  char quote = 0;
+-  bool started = false;
+-  while (!input.empty()) {
+-    const char character = input.front();
+-    input.remove_prefix(1);
+-    if (character == '\\' && quote != '\'') {
+-      if (input.empty()) {
+-        throw std::invalid_argument("Unterminated escape in definitions");
+-      }
+-      if (!quote || input.front() == '"' || input.front() == '\\') {
+-        word += input.front();
+-        input.remove_prefix(1);
+-      } else {
+-        word += character;
+-      }
+-      started = true;
+-    } else if (quote) {
+-      if (character == quote) {
+-        quote = 0;
+-      } else {
+-        word += character;
+-      }
+-    } else if (character == '\'' || character == '"') {
+-      quote = character;
+-      started = true;
+-    } else if (std::string_view(" \t\r\n").find(character) != std::string_view::npos) {
+-      if (started) {
+-        words.push_back(std::move(word));
+-        word.clear();
+-        started = false;
+-      }
+-    } else {
+-      word += character;
+-      started = true;
+-    }
+-  }
+-  if (quote) {
+-    throw std::invalid_argument("Unterminated quote in definitions");
+-  }
+-  if (started) {
+-    words.push_back(std::move(word));
+-  }
+-  return words;
+-}
+-
+ struct BuildflagArguments {
+   std::string_view output;
+   std::string_view directory;
+@@ -148,7 +101,7 @@ void WriteFlags(std::ostream& output, const fs::path& definitions_file,
+     throw std::runtime_error("Cannot open definition file " +
+                              definitions_file.string());
+   }
+-  const auto words = SplitDefinitions(Read(definitions));
++  const auto words = qt_filc::SplitShellWords(Read(definitions));
+   const auto flags = std::ranges::find(words, "--flags");
+   if (flags == words.end()) {
+     throw std::invalid_argument("Definitions are missing --flags");
+@@ -751,7 +704,7 @@ void GenerateJumbo(int argc, char* argv[]) {
+     throw std::runtime_error("Cannot open jumbo parameters " + params.string());
+   }
+   input.exceptions(std::ios::badbit);
+-  const auto entries = SplitDefinitions(Read(input));
++  const auto entries = qt_filc::SplitShellWords(Read(input));
+ 
+   std::array<JumboFiles, kJumboLanguageCount> groups;
+   bool reading_outputs = false;
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_shell_words.h b/src/3rdparty/chromium/build/toolchain/qt_filc_shell_words.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..99b2ecfe5457a4da5362b790054bf84385f728ec
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_shell_words.h
+@@ -0,0 +1,67 @@
++// Copyright 2015, 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_SHELL_WORDS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_SHELL_WORDS_H_
++
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace qt_filc {
++
++inline std::vector<std::string> SplitShellWords(std::string_view input) {
++  std::vector<std::string> words;
++  std::string word;
++  char quote = 0;
++  bool started = false;
++  while (!input.empty()) {
++    const char character = input.front();
++    input.remove_prefix(1);
++    if (character == '\\' && quote != '\'') {
++      if (input.empty()) {
++        throw std::invalid_argument("Unterminated escape in response file");
++      }
++      if (!quote || input.front() == '"' || input.front() == '\\') {
++        word += input.front();
++        input.remove_prefix(1);
++      } else {
++        word += character;
++      }
++      started = true;
++    } else if (quote) {
++      if (character == quote) {
++        quote = 0;
++      } else {
++        word += character;
++      }
++    } else if (character == '\'' || character == '"') {
++      quote = character;
++      started = true;
++    } else if (std::string_view(" \t\r\n").find(character) !=
++               std::string_view::npos) {
++      if (started) {
++        words.push_back(std::move(word));
++        word.clear();
++        started = false;
++      }
++    } else {
++      word += character;
++      started = true;
++    }
++  }
++  if (quote) {
++    throw std::invalid_argument("Unterminated quote in response file");
++  }
++  if (started) {
++    words.push_back(std::move(word));
++  }
++  return words;
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_SHELL_WORDS_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_vector_icons.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_vector_icons.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..81e284c40452b7b1b53c51663933974028f3bacd
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_vector_icons.cc
+@@ -0,0 +1,263 @@
++// Copyright 2015 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <algorithm>
++#include <cctype>
++#include <charconv>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unordered_set>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_shell_words.h"
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++constexpr std::string_view kWhitespace = " \t\n\r\v\f";
++
++std::string ReadText(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  std::string text(std::istreambuf_iterator<char>(input), {});
++  size_t out = 0;
++  for (size_t i = 0; i < text.size(); ++i) {
++    const char ch = text[i];
++    text[out++] = ch == '\r' ? '\n' : ch;
++    if (ch == '\r' && i + 1 < text.size() && text[i + 1] == '\n') {
++      ++i;
++    }
++  }
++  text.resize(out);
++  return text;
++}
++
++void ForEachLine(std::string_view text, auto visit) {
++  while (!text.empty()) {
++    size_t end = text.find('\n');
++    end = end == text.npos ? text.size() : end + 1;
++    visit(text.substr(0, end));
++    text.remove_prefix(end);
++  }
++}
++
++struct Options {
++  fs::path directory;
++  fs::path list;
++  fs::path cc;
++  fs::path header;
++  fs::path test_header;
++};
++
++Options ParseOptions(int argc, char* argv[]) {
++  Options options;
++  using Field = std::pair<std::string_view, fs::path*>;
++  const Field fields[] = {
++      {"--working_directory", &options.directory},
++      {"--file_list", &options.list},
++      {"--output_cc", &options.cc},
++      {"--output_h", &options.header},
++      {"--output_test_h", &options.test_header},
++  };
++  for (int i = 1; i < argc; ++i) {
++    const std::string_view arg(argv[i]);
++    const auto equals = arg.find('=');
++    const auto name = arg.substr(0, equals);
++    const auto field = std::ranges::find(fields, name, &Field::first);
++    if (field == std::end(fields)) {
++      throw std::invalid_argument("Unknown option " + std::string(name));
++    }
++    if (equals == arg.npos && i + 1 == argc) {
++      throw std::invalid_argument("Missing value for " + std::string(name));
++    }
++    *field->second = equals == arg.npos ? std::string_view(argv[++i])
++                                       : arg.substr(equals + 1);
++  }
++  if (options.directory.empty() || options.list.empty() || options.cc.empty() ||
++      options.header.empty()) {
++    throw std::invalid_argument("Expected a template directory, response file, "
++                                "and C++ source and header outputs");
++  }
++  return options;
++}
++
++std::string IconStem(const fs::path& path) {
++  if (path.extension() != ".icon") {
++    throw std::invalid_argument("Expected a .icon file: " + path.string());
++  }
++  std::string stem = "k";
++  bool first = true;
++  for (unsigned char ch : path.stem().string()) {
++    if (ch == '_') {
++      first = true;
++    } else if (std::isalnum(ch)) {
++      stem += static_cast<char>(first ? std::toupper(ch) : std::tolower(ch));
++      first = false;
++    } else {
++      throw std::invalid_argument("Invalid icon name: " + path.string());
++    }
++  }
++  return stem;
++}
++
++int CanvasSize(std::string_view line, const fs::path& path) {
++  constexpr std::string_view kDigits = "0123456789";
++  const auto start = line.find_first_of(kDigits);
++  if (start != line.npos) {
++    int size = 0;
++    const auto result = std::from_chars(line.data() + start,
++                                        line.data() + line.size(), size);
++    if (result.ec == std::errc{} &&
++        line.find_first_of(kDigits, result.ptr - line.data()) == line.npos) {
++      return size;
++    }
++  }
++  throw std::runtime_error("Expected one CANVAS_DIMENSIONS size in " +
++                           path.string());
++}
++
++struct Representation {
++  int size = 48;
++  std::string commands;
++};
++
++std::vector<Representation> ReadRepresentations(std::string_view text,
++                                                const fs::path& path) {
++  std::vector<Representation> reps;
++  Representation current;
++  auto finish = [&] {
++    if (current.commands.empty()) {
++      return;
++    }
++    if (!reps.empty() && reps.back().size <= current.size) {
++      throw std::runtime_error("Expected distinct descending icon sizes in " +
++                               path.string());
++    }
++    reps.push_back(std::move(current));
++    current.commands.clear();
++  };
++  ForEachLine(text, [&](std::string_view line) {
++    line = line.substr(0, line.find("//"));
++    const auto start = line.find_first_not_of(kWhitespace);
++    if (start == line.npos) {
++      return;
++    }
++    line = line.substr(start, line.find_last_not_of(kWhitespace) - start + 1);
++    if (line.starts_with("CANVAS_DIMENSIONS")) {
++      finish();
++      current.size = CanvasSize(line, path);
++    }
++    if (!current.commands.empty()) {
++      current.commands += '\n';
++    }
++    current.commands += line;
++  });
++  finish();
++  if (reps.empty()) {
++    throw std::runtime_error("No icon representations in " + path.string());
++  }
++  return reps;
++}
++
++void AppendDefinitions(std::string& output,
++                       const std::string& stem,
++                       const std::vector<Representation>& reps) {
++  std::string paths;
++  for (const auto& rep : reps) {
++    auto name = stem;
++    if (!paths.empty()) {
++      name += std::to_string(rep.size);
++      paths += ", ";
++    }
++    name += "Path";
++    output += "VECTOR_ICON_REP_TEMPLATE(" + name + ", " + rep.commands + ")\n";
++    paths += "{" + name + "}";
++  }
++  output += "VECTOR_ICON_TEMPLATE_CC(" + stem + "RepList, " + stem +
++            "Icon, " + paths + ")\n";
++}
++
++void AppendUnitTest(std::string& output,
++                    const std::string& stem,
++                    std::string_view text) {
++  output += "TEST_F(VectorIconsTest, Parse" + stem.substr(1) +
++            "Icon) { \\\n              std::string s = \\\n";
++  ForEachLine(text, [&](std::string_view line) {
++    line = line.substr(0, line.find_last_not_of(kWhitespace) + 1);
++    output += '"';
++    for (char ch : line) {
++      if (ch == '"' || ch == '\\') {
++        output += '\\';
++      }
++      output += ch;
++    }
++    output += "\\n\" \\\n";
++  });
++  output += "; \\\n              CheckThatParsedElementsMatch(s, " + stem +
++            "Icon); \\\n              } \\\n \\\n";
++}
++
++std::string Render(const fs::path& path, std::string_view content) {
++  std::string output;
++  ForEachLine(ReadText(path), [&](std::string_view line) {
++    output += line.find("TEMPLATE_PLACEHOLDER") == line.npos ? line : content;
++  });
++  return output;
++}
++
++void Generate(const Options& options) {
++  std::string definitions;
++  std::string declarations;
++  std::string tests;
++  std::unordered_set<std::string> names;
++  for (const auto& file : qt_filc::SplitShellWords(ReadText(options.list))) {
++    const auto stem = IconStem(file);
++    if (!names.insert(stem).second) {
++      throw std::runtime_error("Duplicate vector icon name: " + file);
++    }
++    const auto text = ReadText(file);
++    declarations += "VECTOR_ICON_TEMPLATE_H(" + stem + "Icon)\n";
++    AppendDefinitions(definitions, stem, ReadRepresentations(text, file));
++    if (!options.test_header.empty()) {
++      AppendUnitTest(tests, stem, text);
++    }
++  }
++
++  const auto cc = Render(options.directory / "vector_icons.cc.template",
++                         definitions);
++  const auto header = Render(options.directory / "vector_icons.h.template",
++                             declarations);
++  if (!options.test_header.empty()) {
++    const auto test_header =
++        Render(options.directory / "vector_icons_unittest.h.template", tests);
++    qt_filc::WriteGeneratedFile(options.test_header, test_header);
++  }
++  qt_filc::WriteGeneratedFile(options.cc, cc);
++  qt_filc::WriteGeneratedFile(options.header, header);
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    Generate(ParseOptions(argc, argv));
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_vector_icons: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/components/vector_icons/vector_icons.gni b/src/3rdparty/chromium/components/vector_icons/vector_icons.gni
+index 05d308e5abfcb18eb5810b8bdb2aced240954554..82479305eed07e6d21142b18713ca1194da0512a 100644
+--- a/src/3rdparty/chromium/components/vector_icons/vector_icons.gni
++++ b/src/3rdparty/chromium/components/vector_icons/vector_icons.gni
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ # Creates an action that aggregates vector icon files (.icon) into a C++ file.
+ # In addition to running the action, the outputs should be added to another
+ # target's sources for compilation.
+@@ -31,7 +33,12 @@ template("aggregate_vector_icons") {
+   action(target_name) {
+     visibility = [ ":*" ]
+ 
+-    script = "//components/vector_icons/aggregate_vector_icons.py"
++    if (qt_filc_vector_icons != "") {
++      script = qt_filc_vector_icons
++      run_script_directly = true
++    } else {
++      script = "//components/vector_icons/aggregate_vector_icons.py"
++    }
+ 
+     output_cc = "$target_gen_dir/vector_icons.cc"
+     output_h = "$target_gen_dir/vector_icons.h"
+@@ -40,9 +47,6 @@ template("aggregate_vector_icons") {
+       "vector_icons.cc.template",
+       "vector_icons.h.template",
+     ]
+-    inputs =
+-        rebase_path(templates + invoker.sources, ".", invoker.icon_directory) +
+-        [ "//components/vector_icons/aggregate_vector_icons.py" ]
+ 
+     outputs = [
+       output_cc,
+@@ -67,5 +71,6 @@ template("aggregate_vector_icons") {
+       args +=
+           [ "--output_test_h=" + rebase_path(output_test_h, root_build_dir) ]
+     }
++    inputs = rebase_path(templates + invoker.sources, ".", invoker.icon_directory)
+   }
+ }
