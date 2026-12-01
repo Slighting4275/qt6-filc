@@ -1,0 +1,896 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 19452f620a0f5ccbb37fcab56a64f06cd7e41335..14dfd4a39b32deda44a09d48edf5f66697ee50a7 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -578,2 +578,3 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 5b38d228dc29db7ea3ce036a43f4f494062e57d1..75ff0d3ae2cb6700f9935393ea6e4eec99d36502 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -38,2 +38,3 @@
+ #include "toolchain/qt_filc_shell_words.h"
++#include "toolchain/qt_filc_spirv_core_tables.h"
+ #include "toolchain/qt_filc_spirv_language.h"
+@@ -943,2 +944,4 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateSpirvLanguageHeader(argv[2], argv[3]);
++    } else if (command == "spirv-core-tables") {
++      qt_filc::GenerateSpirvCoreTables(std::span(argv + 2, argc - 2));
+     } else if (command == "spirv-build-version" && argc == 4) {
+@@ -958,3 +961,3 @@ int main(int argc, char* argv[]) {
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+-          "dafsa, spirv-language-header, spirv-build-version, "
++          "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..14f947a052716a275a9045670b97b3c10bcc6d8d
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc
+@@ -0,0 +1,793 @@
++// Copyright 2025 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "toolchain/qt_filc_spirv_core_tables.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <charconv>
++#include <compare>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <set>
++#include <span>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <tuple>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++using Json = rapidjson::Value;
++namespace fs = std::filesystem;
++
++rapidjson::Document LoadGrammar(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  const std::string text{std::istreambuf_iterator<char>(input), {}};
++  if (text.contains('\0')) {
++    throw std::runtime_error("Unexpected NUL in " + file.string());
++  }
++  rapidjson::Document result;
++  result.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(), text.size());
++  if (result.HasParseError()) {
++    throw std::runtime_error(
++        file.string() + ": invalid JSON at byte " +
++        std::to_string(result.GetErrorOffset()) + ": " +
++        rapidjson::GetParseError_En(result.GetParseError()));
++  }
++  return result;
++}
++
++const Json* Find(const Json& object, const char* field) {
++  if (!object.IsObject()) {
++    throw std::runtime_error("Expected a SPIR-V grammar object");
++  }
++  const auto member = object.FindMember(field);
++  return member == object.MemberEnd() ? nullptr : &member->value;
++}
++
++const Json& Require(const Json& object, const char* field) {
++  if (const auto* value = Find(object, field)) {
++    return *value;
++  }
++  throw std::runtime_error("Missing SPIR-V grammar field " +
++                           std::string(field));
++}
++
++std::span<const Json> Array(const Json& object,
++                            const char* field,
++                            bool required = false) {
++  const auto* value = required ? &Require(object, field) : Find(object, field);
++  if (!value) {
++    return {};
++  }
++  if (!value->IsArray()) {
++    throw std::runtime_error("Expected an array in " + std::string(field));
++  }
++  return {value->Begin(), value->Size()};
++}
++
++std::string_view Text(const Json& value) {
++  if (!value.IsString()) {
++    throw std::runtime_error("Expected a SPIR-V grammar string");
++  }
++  const std::string_view text(value.GetString(), value.GetStringLength());
++  if (text.contains('\0')) {
++    throw std::runtime_error("Unexpected NUL in SPIR-V grammar string");
++  }
++  return text;
++}
++
++std::string_view OptionalText(const Json& object,
++                              const char* field,
++                              std::string_view fallback = {}) {
++  const auto* value = Find(object, field);
++  return value && !value->IsNull() ? Text(*value) : fallback;
++}
++
++std::vector<std::string> Strings(const Json& object, const char* field) {
++  std::vector<std::string> values;
++  for (const auto& value : Array(object, field)) {
++    values.emplace_back(Text(value));
++  }
++  return values;
++}
++
++uint32_t Integer(const Json& value) {
++  if (value.IsUint()) {
++    return value.GetUint();
++  }
++  if (value.IsString()) {
++    auto text = Text(value);
++    const bool hex = text.starts_with("0x") || text.starts_with("0X");
++    if (hex) {
++      text.remove_prefix(2);
++    }
++    uint32_t number = 0;
++    const auto* end = text.data() + text.size();
++    const auto [position, error] =
++        std::from_chars(text.data(), end, number, hex ? 16 : 10);
++    if (error == std::errc{} && position == end) {
++      return number;
++    }
++  }
++  throw std::runtime_error("Expected a SPIR-V grammar unsigned integer");
++}
++
++constexpr bool Lower(char c) {
++  return c >= 'a' && c <= 'z';
++}
++constexpr bool Upper(char c) {
++  return c >= 'A' && c <= 'Z';
++}
++constexpr bool Digit(char c) {
++  return c >= '0' && c <= '9';
++}
++constexpr bool Letter(char c) {
++  return Lower(c) || Upper(c);
++}
++constexpr char ToUpper(char c) {
++  return Lower(c) ? static_cast<char>(c - 'a' + 'A') : c;
++}
++
++std::string SafeIdentifier(std::string_view text) {
++  std::string result("k");
++  for (const char c : text) {
++    result += Letter(c) || Digit(c) ? c : '_';
++  }
++  return result;
++}
++
++std::string Identifier(std::string_view text) {
++  if (text.empty() || Digit(text.front()) ||
++      std::ranges::any_of(
++          text, [](char c) { return !(Letter(c) || Digit(c) || c == '_'); })) {
++    throw std::runtime_error("Invalid SPIR-V identifier " + std::string(text));
++  }
++  return std::string(text);
++}
++
++std::string OperandType(std::string_view kind,
++                        std::string_view quantifier = {}) {
++  // SPIRV-Tools retains legacy names for these kinds from the JSON grammar.
++  static constexpr std::pair<std::string_view, std::string_view> names[] = {
++      {"IdResultType", "TypeId"},
++      {"IdResult", "ResultId"},
++      {"IdMemorySemantics", "MemorySemanticsId"},
++      {"MemorySemantics", "MemorySemanticsId"},
++      {"IdScope", "ScopeId"},
++      {"Scope", "ScopeId"},
++      {"IdRef", "Id"},
++      {"ImageOperands", "Image"},
++      {"Dim", "Dimensionality"},
++      {"ImageFormat", "SamplerImageFormat"},
++      {"KernelEnqueueFlags", "KernelEnqFlags"},
++      {"LiteralExtInstInteger", "ExtensionInstructionNumber"},
++      {"LiteralSpecConstantOpInteger", "SpecConstantOpNumber"},
++      {"LiteralContextDependentNumber", "TypedLiteralNumber"},
++      {"PairLiteralIntegerIdRef", "LiteralIntegerId"},
++      {"PairIdRefLiteralInteger", "IdLiteralInteger"},
++      {"PairIdRefIdRef", "Id"},
++      {"FPRoundingMode", "FpRoundingMode"},
++      {"FPFastMathMode", "FpFastMathMode"},
++  };
++  for (const auto& [grammar, legacy] : names) {
++    if (kind == grammar) {
++      kind = legacy;
++      break;
++    }
++  }
++  std::string name = Identifier(kind);
++  if (quantifier == "?") {
++    name.insert(0, "Optional");
++  } else if (quantifier == "*") {
++    name.insert(0, "Variable");
++  } else if (!quantifier.empty()) {
++    throw std::runtime_error("Unknown SPIR-V operand quantifier " +
++                             std::string(quantifier));
++  }
++  std::string result = "SPV_OPERAND_TYPE_";
++  char previous = '\0';
++  for (const char c : name) {
++    if (Lower(previous) && Upper(c)) {
++      result += '_';
++    }
++    result += ToUpper(c);
++    previous = c;
++  }
++  return result;
++}
++
++struct ExtGrammar {
++  std::string type;
++  std::string prefix;
++  rapidjson::Document document;
++  std::set<std::string_view> local_kinds;
++};
++
++ExtGrammar LoadExtGrammar(std::string_view spec) {
++  const auto comma = spec.find(',');
++  if (comma == spec.npos) {
++    throw std::runtime_error("Expected a prefix,path for --extinst");
++  }
++  const fs::path file(spec.substr(comma + 1));
++  const auto filename = file.filename().string();
++  constexpr std::string_view start = "extinst.";
++  constexpr std::string_view end = ".grammar.json";
++  if (!filename.starts_with(start) || !filename.ends_with(end) ||
++      filename.size() <= start.size() + end.size()) {
++    throw std::runtime_error("Invalid SPIR-V extended grammar filename " +
++                             filename);
++  }
++  auto name = filename.substr(start.size(),
++                              filename.size() - start.size() - end.size());
++  std::ranges::replace(name, '-', '_');
++  std::ranges::replace(name, '.', '_');
++  std::string type = "SPV_EXT_INST_TYPE_" + Identifier(name);
++  std::ranges::transform(type, type.begin(), ToUpper);
++  if (type == "SPV_EXT_INST_TYPE_OPENCL_STD_100") {
++    type = "SPV_EXT_INST_TYPE_OPENCL_STD";
++  }
++  const auto prefix = spec.substr(0, comma);
++  ExtGrammar result{std::move(type),
++                    prefix.empty() ? std::string() : Identifier(prefix),
++                    LoadGrammar(file),
++                    {}};
++  for (const auto& kind : Array(result.document, "operand_kinds")) {
++    result.local_kinds.insert(Text(Require(kind, "kind")));
++  }
++  return result;
++}
++
++std::vector<std::string> OperandTypes(const Json& record,
++                                      const char* field,
++                                      const ExtGrammar* grammar = nullptr) {
++  std::vector<std::string> types;
++  for (const auto& operand : Array(record, field)) {
++    const auto kind = Text(Require(operand, "kind"));
++    const auto quantifier = OptionalText(operand, "quantifier");
++    if (grammar && grammar->local_kinds.contains(kind)) {
++      types.push_back(
++          OperandType(grammar->prefix + std::string(kind), quantifier));
++    } else {
++      types.push_back(OperandType(kind, quantifier));
++    }
++  }
++  return types;
++}
++
++std::string Version(const Json& item, const char* field, bool minimum) {
++  const auto value = OptionalText(item, field, minimum ? "1.0" : "None");
++  if (value == "None") {
++    return "0xffffffffu";
++  }
++  const auto dot = value.find('.');
++  if (dot == 0 || dot == value.npos || dot + 1 == value.size() ||
++      !std::ranges::all_of(value.substr(0, dot), Digit) ||
++      !std::ranges::all_of(value.substr(dot + 1), Digit)) {
++    throw std::runtime_error("Invalid SPIR-V version " + std::string(value));
++  }
++  return "SPV_SPIRV_VERSION_WORD(" + std::string(value.substr(0, dot)) + ", " +
++         std::string(value.substr(dot + 1)) + ")";
++}
++
++std::string_view OpcodeName(std::string_view name) {
++  if (!name.starts_with("Op") || name.size() == 2) {
++    throw std::runtime_error("Expected SPIR-V opcode name beginning with Op");
++  }
++  return name.substr(2);
++}
++
++struct Range {
++  size_t first;
++  size_t count;
++  auto operator<=>(const Range&) const = default;
++};
++
++std::ostream& operator<<(std::ostream& output, Range range) {
++  return output << "IR(" << range.first << ", " << range.count << ")";
++}
++
++class StringTable {
++ public:
++  Range Add(std::string_view text) {
++    const auto [entry, inserted] =
++        ranges_.try_emplace(std::string(text), Range{size_, text.size() + 1});
++    if (inserted) {
++      ordered_.push_back(entry->first);
++      size_ += entry->second.count;
++    }
++    return entry->second;
++  }
++
++  void Write(std::ostream& output) const {
++    output << "static const char kStrings[] =\n";
++    for (const auto text : ordered_) {
++      output << "  \"";
++      for (const unsigned char byte : text) {
++        if (byte == '"' || byte == '\\') {
++          output << '\\' << static_cast<char>(byte);
++        } else if (byte < 32 || byte >= 127) {
++          output << '\\' << static_cast<char>('0' + (byte >> 6))
++                 << static_cast<char>('0' + ((byte >> 3) & 7))
++                 << static_cast<char>('0' + (byte & 7));
++        } else {
++          output << static_cast<char>(byte);
++        }
++      }
++      output << "\\0\"\n";
++    }
++    output << ";\n\n";
++  }
++
++ private:
++  size_t size_ = 0;
++  std::map<std::string, Range> ranges_;
++  std::vector<std::string_view> ordered_;
++};
++
++template <class T>
++class ListTable {
++ public:
++  Range Add(const std::vector<T>& items) {
++    const auto [entry, inserted] =
++        ranges_.try_emplace(items, Range{values_.size(), items.size()});
++    if (inserted) {
++      values_.insert(values_.end(), items.begin(), items.end());
++    }
++    return entry->second;
++  }
++
++  void Write(std::ostream& output,
++             std::string_view type,
++             std::string_view name,
++             std::string_view prefix = "") const {
++    output << "static const " << type << " " << name << "[] = {\n";
++    for (const auto& value : values_) {
++      output << "  " << prefix << value << ",\n";
++    }
++    if (values_.empty()) {
++      // The consumer takes pointers to these arrays even for empty ranges.
++      output << "  {},\n";
++    }
++    output << "};\n\n";
++  }
++
++ private:
++  std::map<std::vector<T>, Range> ranges_;
++  std::vector<T> values_;
++};
++
++struct NameIndex {
++  std::string name;
++  uint32_t value;
++  size_t index;
++};
++
++using RangeByKind = std::vector<std::pair<std::string, Range>>;
++
++void WriteSwitch(std::ostream& output,
++                 std::string_view type,
++                 std::string_view name,
++                 const RangeByKind& ranges) {
++  output << "IndexRange " << name << "(" << type
++         << " type) {\n  switch (type) {\n";
++  for (const auto& [key, range] : ranges) {
++    output << "    case " << key << ": return " << range << ";\n";
++  }
++  output << "    default: return IR(0, 0);\n  }\n}\n\n";
++}
++
++void StartTable(std::ostream& output,
++                std::string_view type,
++                std::string_view name,
++                size_t count) {
++  output << "static const std::array<" << type << ", " << count << "> " << name
++         << "{{\n";
++}
++
++void WriteRows(std::ostream& output,
++               std::string_view type,
++               std::string_view name,
++               const std::vector<std::string>& rows) {
++  StartTable(output, type, name, rows.size());
++  for (const auto& row : rows) {
++    output << "  " << row << ",\n";
++  }
++  output << "}};\n\n";
++}
++
++using ValueRecord = std::pair<uint32_t, const Json*>;
++
++std::vector<ValueRecord> ByValue(std::span<const Json> items,
++                                 const char* field) {
++  std::vector<ValueRecord> result;
++  for (const auto& item : items) {
++    result.emplace_back(Integer(Require(item, field)), &item);
++  }
++  std::ranges::stable_sort(result, {}, &ValueRecord::first);
++  return result;
++}
++
++void SortNames(std::vector<NameIndex>& names, size_t first) {
++  std::stable_sort(
++      names.begin() + first, names.end(), [](const auto& a, const auto& b) {
++        return std::tie(a.name, a.value) < std::tie(b.name, b.value);
++      });
++}
++
++class CoreTables {
++ public:
++  void Generate(const Json& core, const std::vector<ExtGrammar>& extended) {
++    std::set<std::string> classes;
++    for (const auto& entry : Array(core, "instruction_printing_class", true)) {
++      classes.insert(SafeIdentifier(Text(Require(entry, "tag"))));
++    }
++    WriteEnum("enum class PrintingClass : uint32_t", classes);
++
++    AddGrammar(core, "");
++    for (const auto& grammar : extended) {
++      AddGrammar(grammar.document, grammar.prefix);
++    }
++    WriteEnum("enum Extension : uint32_t", extensions_, "k");
++    WriteExtensions();
++    WriteOperands();
++    WriteInstructions(core);
++    WriteExtendedInstructions(extended);
++    strings_.Write(body);
++    aliases_.Write(body, "IndexRange", "kAliasSpans");
++    capabilities_.Write(body, "spv::Capability", "kCapabilitySpans",
++                        "spv::Capability::");
++    extension_spans_.Write(body, "spvtools::Extension", "kExtensionSpans",
++                           "spvtools::Extension::");
++    operands_.Write(body, "spv_operand_type_t", "kOperandSpans");
++  }
++
++  std::ostringstream header;
++  std::ostringstream body;
++
++ private:
++  void AddExtensions(const Json& item) {
++    for (const auto& extension : Strings(item, "extensions")) {
++      extensions_.insert(Identifier(extension));
++    }
++  }
++
++  void AddGrammar(const Json& grammar, std::string_view prefix) {
++    for (const auto& instruction : Array(grammar, "instructions", true)) {
++      AddExtensions(instruction);
++    }
++    for (const auto& kind : Array(grammar, "operand_kinds")) {
++      for (const auto& enumerant : Array(kind, "enumerants")) {
++        AddExtensions(enumerant);
++      }
++      const auto category = OptionalText(kind, "category");
++      if (category == "ValueEnum" || category == "BitEnum") {
++        const auto name =
++            std::string(prefix) + std::string(Text(Require(kind, "kind")));
++        const auto [_, inserted] =
++            operand_kinds_.try_emplace(OperandType(name), &kind);
++        if (!inserted) {
++          throw std::runtime_error("Duplicate SPIR-V operand kind " + name);
++        }
++      }
++    }
++  }
++
++  void WriteEnum(std::string_view declaration,
++                 const std::set<std::string>& names,
++                 std::string_view prefix = "") {
++    header << declaration << " {\n";
++    for (const auto& name : names) {
++      header << "  " << prefix << name << ",\n";
++    }
++    header << "};\n\n";
++  }
++
++  void WriteExtensions() {
++    RangeByKind ranges;
++    for (const auto& name : extensions_) {
++      ranges.emplace_back(name, strings_.Add(name));
++    }
++    body << "IndexRange ExtensionToIndexRange(Extension extension) {\n"
++            "  switch (extension) {\n";
++    for (const auto& [name, range] : ranges) {
++      body << "    case Extension::k" << name << ": return " << range << ";\n";
++    }
++    body << "    default: return {};\n  }\n}\n\n";
++    StartTable(body, "NameValue", "kExtensionNames", ranges.size());
++    for (const auto& [name, range] : ranges) {
++      body << "  {" << range << ", static_cast<uint32_t>(Extension::k" << name
++           << ")},\n";
++    }
++    body << "}};\n\n";
++  }
++
++  // The source grammar lists these extensions outside the grammar files,
++  // including the validator's legacy opt-out.
++  std::set<std::string> extensions_{
++      "SPV_AMD_gpu_shader_half_float",
++      "SPV_AMD_gpu_shader_int16",
++      "SPV_KHR_non_semantic_info",
++      "SPV_EXT_relaxed_printf_string_address_space",
++      "SPV_VALIDATOR_ignore_type_decl_unique",
++  };
++
++  void WriteNames(std::string_view table, const std::vector<NameIndex>& names) {
++    StartTable(body, "NameIndex", table, names.size());
++    for (const auto& entry : names) {
++      body << "  {" << strings_.Add(entry.name) << ", " << entry.index
++           << "},\n";
++    }
++    body << "}};\n\n";
++  }
++
++  void WriteAvailability(std::ostream& row, const Json& item, bool opcode) {
++    auto alias_names = Strings(item, "aliases");
++    std::vector<Range> alias_ranges;
++    for (const auto& name : alias_names) {
++      alias_ranges.push_back(strings_.Add(opcode ? OpcodeName(name) : name));
++    }
++    row << aliases_.Add(alias_ranges) << ", " << Capabilities(item) << ", ";
++    auto extensions = Strings(item, "extensions");
++    for (auto& name : extensions) {
++      name.insert(0, "k");
++    }
++    row << extension_spans_.Add(extensions) << ", "
++        << Version(item, "version", true) << ", "
++        << Version(item, "lastVersion", false);
++  }
++
++  Range Capabilities(const Json& item) {
++    auto names = Strings(item, "capabilities");
++    for (auto& name : names) {
++      name = Identifier(name);
++    }
++    return capabilities_.Add(names);
++  }
++
++  void WriteOperands() {
++    // These optional operand kinds share the concrete kind's descriptions.
++    static constexpr std::string_view optional_kinds[] = {
++        "ImageOperands",
++        "AccessQualifier",
++        "MemoryAccess",
++        "PackedVectorFormat",
++        "CooperativeMatrixOperands",
++        "MatrixMultiplyAccumulateOperands",
++        "RawAccessChainOperands",
++        "FPEncoding",
++        "TensorOperands",
++        "Capability",
++    };
++    std::vector<std::string> rows;
++    std::vector<NameIndex> names;
++    RangeByKind value_ranges;
++    RangeByKind name_ranges;
++    for (const auto& [type, kind] : operand_kinds_) {
++      const auto first_value = rows.size();
++      const auto first_name = names.size();
++      const auto enumerants = Array(*kind, "enumerants", true);
++      std::map<uint32_t, size_t> indices;
++      for (const auto& [value, entry] : ByValue(enumerants, "value")) {
++        const auto name = Text(Require(*entry, "enumerant"));
++        std::ostringstream row;
++        row << "{" << value << ", "
++            << operands_.Add(OperandTypes(*entry, "parameters")) << ", "
++            << strings_.Add(name) << ", ";
++        WriteAvailability(row, *entry, false);
++        row << "}";
++        indices[value] = rows.size();
++        rows.push_back(std::move(row).str());
++      }
++      for (const auto& entry : enumerants) {
++        const auto value = Integer(Require(entry, "value"));
++        const auto index = indices.at(value);
++        names.push_back(
++            {std::string(Text(Require(entry, "enumerant"))), value, index});
++        for (auto& alias : Strings(entry, "aliases")) {
++          names.emplace_back(std::move(alias), value, index);
++        }
++      }
++      SortNames(names, first_name);
++      value_ranges.emplace_back(type,
++                                Range{first_value, rows.size() - first_value});
++      name_ranges.emplace_back(type,
++                               Range{first_name, names.size() - first_name});
++    }
++    const auto add_optional = [](RangeByKind& ranges, std::string_view kind) {
++      const auto position = std::ranges::find(ranges, OperandType(kind),
++                                              &RangeByKind::value_type::first);
++      if (position != ranges.end()) {
++        const auto range = position->second;
++        ranges.emplace_back(OperandType(kind, "?"), range);
++      }
++    };
++    for (const auto kind : optional_kinds) {
++      add_optional(value_ranges, kind);
++      add_optional(name_ranges, kind);
++    }
++    WriteRows(body, "OperandDesc", "kOperandsByValue", rows);
++    WriteSwitch(body, "spv_operand_type_t", "OperandByValueRangeForKind",
++                value_ranges);
++    WriteNames("kOperandNames", names);
++    WriteSwitch(body, "spv_operand_type_t", "OperandNameRangeForKind",
++                name_ranges);
++  }
++
++  void WriteInstructions(const Json& core) {
++    const auto instructions = Array(core, "instructions", true);
++    std::vector<NameIndex> names;
++    std::map<uint32_t, size_t> indices;
++    size_t next_index = 0;
++    StartTable(body, "InstructionDesc", "kInstructionDesc",
++               instructions.size());
++    for (const auto& [opcode, item] : ByValue(instructions, "opcode")) {
++      const auto name = Text(Require(*item, "opname"));
++      auto types = OperandTypes(*item, "operands");
++      // The consumer expands OpExtInst's trailing IDs using the selected set.
++      if (name == "OpExtInst" && !types.empty() &&
++          types.back() == "SPV_OPERAND_TYPE_VARIABLE_ID") {
++        types.pop_back();
++      }
++      const auto has_type =
++          std::ranges::contains(types, "SPV_OPERAND_TYPE_TYPE_ID");
++      const auto has_result =
++          std::ranges::contains(types, "SPV_OPERAND_TYPE_RESULT_ID");
++      indices[opcode] = next_index++;
++      body << "  {spv::Op::" << Identifier(name) << ", " << std::boolalpha
++           << has_result << ", " << has_type << ", " << operands_.Add(types)
++           << ", " << strings_.Add(OpcodeName(name)) << ", ";
++      WriteAvailability(body, *item, true);
++      body << ", PrintingClass::"
++           << SafeIdentifier(OptionalText(*item, "class", "@exclude"))
++           << "},\n";
++    }
++    body << "}};\n\n";
++    for (const auto& item : instructions) {
++      const auto opcode = Integer(Require(item, "opcode"));
++      const auto index = indices.at(opcode);
++      names.push_back({std::string(OpcodeName(Text(Require(item, "opname")))),
++                       opcode, index});
++      for (const auto& alias : Strings(item, "aliases")) {
++        names.push_back({std::string(OpcodeName(alias)), opcode, index});
++      }
++    }
++    SortNames(names, 0);
++    WriteNames("kInstructionNames", names);
++  }
++
++  void WriteExtendedInstructions(const std::vector<ExtGrammar>& extended) {
++    std::vector<std::string> rows;
++    std::vector<NameIndex> names;
++    RangeByKind value_ranges;
++    RangeByKind name_ranges;
++    for (const auto& grammar : extended) {
++      const auto first_value = rows.size();
++      const auto first_name = names.size();
++      const auto instructions = Array(grammar.document, "instructions", true);
++      std::map<uint32_t, size_t> indices;
++      for (const auto& [opcode, item] : ByValue(instructions, "opcode")) {
++        std::ostringstream row;
++        row << "{" << opcode << ", "
++            << operands_.Add(OperandTypes(*item, "operands", &grammar)) << ", "
++            << strings_.Add(Text(Require(*item, "opname"))) << ", "
++            << Capabilities(*item) << "}";
++        indices[opcode] = rows.size();
++        rows.push_back(std::move(row).str());
++      }
++      for (const auto& item : instructions) {
++        const auto opcode = Integer(Require(item, "opcode"));
++        names.push_back({std::string(Text(Require(item, "opname"))), opcode,
++                         indices.at(opcode)});
++      }
++      SortNames(names, first_name);
++      value_ranges.emplace_back(grammar.type,
++                                Range{first_value, rows.size() - first_value});
++      name_ranges.emplace_back(grammar.type,
++                               Range{first_name, names.size() - first_name});
++    }
++    WriteRows(body, "ExtInstDesc", "kExtInstByValue", rows);
++    WriteSwitch(body, "spv_ext_inst_type_t", "ExtInstByValueRangeForKind",
++                value_ranges);
++    WriteNames("kExtInstNames", names);
++    WriteSwitch(body, "spv_ext_inst_type_t", "ExtInstNameRangeForKind",
++                name_ranges);
++  }
++
++  std::map<std::string, const Json*> operand_kinds_;
++  StringTable strings_;
++  ListTable<Range> aliases_;
++  ListTable<std::string> capabilities_;
++  ListTable<std::string> extension_spans_;
++  ListTable<std::string> operands_;
++};
++
++}  // namespace
++
++void GenerateSpirvCoreTables(std::span<char* const> args) {
++  fs::path core;
++  fs::path body;
++  fs::path header;
++  std::vector<ExtGrammar> extended;
++  for (size_t i = 0; i < args.size(); ++i) {
++    const std::string_view option = args[i];
++    if (option.starts_with("--extinst=")) {
++      extended.push_back(
++          LoadExtGrammar(option.substr(std::string_view("--extinst=").size())));
++      continue;
++    }
++    if (option == "--extinst" && i + 1 < args.size()) {
++      extended.push_back(LoadExtGrammar(args[++i]));
++      continue;
++    }
++    fs::path* destination = nullptr;
++    if (option == "--spirv-core-grammar") {
++      destination = &core;
++    } else if (option == "--core-tables-body-output") {
++      destination = &body;
++    } else if (option == "--core-tables-header-output") {
++      destination = &header;
++    }
++    if (!destination || i + 1 >= args.size() || !destination->empty()) {
++      throw std::runtime_error("Invalid SPIR-V core generator argument " +
++                               std::string(option));
++    }
++    *destination = args[++i];
++  }
++  if (core.empty() || (header.empty() && body.empty()) || extended.empty()) {
++    throw std::runtime_error(
++        "Expected a core grammar, extended grammars, and a table output");
++  }
++  if (!header.empty() && !body.empty() &&
++      fs::weakly_canonical(header) == fs::weakly_canonical(body)) {
++    throw std::runtime_error("SPIR-V core tables need distinct output paths");
++  }
++  std::ranges::sort(extended, {}, &ExtGrammar::type);
++  if (std::ranges::adjacent_find(extended, {}, &ExtGrammar::type) !=
++      extended.end()) {
++    throw std::runtime_error("Duplicate SPIR-V extended instruction set");
++  }
++
++  // Finish validation and rendering for both files before updating either.
++  CoreTables tables;
++  tables.Generate(LoadGrammar(core), extended);
++  if (!body.empty()) {
++    WriteGeneratedFile(body, std::move(tables.body).str());
++  }
++  if (!header.empty()) {
++    WriteGeneratedFile(header, std::move(tables.header).str());
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.h b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1f8e8656c6508712c2ebad03184b1636b454a26
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.h
+@@ -0,0 +1,25 @@
++// Copyright 2025 Google LLC
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_SPIRV_CORE_TABLES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_SPIRV_CORE_TABLES_H_
++
++#include <span>
++
++namespace qt_filc {
++
++void GenerateSpirvCoreTables(std::span<char* const> args);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_SPIRV_CORE_TABLES_H_
+diff --git a/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn b/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
+index 525010deb8644adc13d14ac0f2fe918339d1e9be..1df6caadbfa28cf6167e2d124a580168c82864b5 100644
+--- a/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/spirv-tools/src/BUILD.gn
+@@ -37,4 +37,2 @@ spirv_is_winuwp = is_win && target_os == "winuwp"
+ action("spvtools_core_tables") {
+-  script = "utils/ggt.py"
+-
+   core_tables_body_file = "${target_gen_dir}/core_tables_body.inc"
+@@ -57,7 +55,2 @@ action("spvtools_core_tables") {
+   sources = [
+-    "utils/Table/__init__.py",
+-    "utils/Table/Context.py",
+-    "utils/Table/IndexRange.py",
+-    "utils/Table/Operand.py",
+-    "utils/Table/StringList.py",
+     "${grammar_dir}/extinst.debuginfo.grammar.json",
+@@ -79,3 +72,3 @@ action("spvtools_core_tables") {
+   ]
+-  args = [
++  core_args = [
+     "--spirv-core-grammar",
+@@ -98,2 +91,17 @@ action("spvtools_core_tables") {
+   ]
++  if (defined(qt_filc_header_generators) && qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "spirv-core-tables" ] + core_args
++  } else {
++    script = "utils/ggt.py"
++    args = core_args
++    sources += [
++      "utils/Table/__init__.py",
++      "utils/Table/Context.py",
++      "utils/Table/IndexRange.py",
++      "utils/Table/Operand.py",
++      "utils/Table/StringList.py",
++    ]
++  }
+ }

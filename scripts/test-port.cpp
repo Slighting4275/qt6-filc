@@ -614,6 +614,90 @@ int main(void)
     std::cout << "SPIRV-Tools version, XML registry, and output preservation passed\n";
 }
 
+void spirvCoreTables(const TestRun &test, const fs::path &gn, const fs::path &chromium)
+{
+    const auto target = "gen/third_party/spirv-tools/src/core_tables_header.inc";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 2 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "spirv-core-tables",
+            "SPIRV-Tools must generate the core tables directly with Fil-C");
+
+    const auto core = test.out / "core grammar.json";
+    const auto shader = test.out / "extinst.nonsemantic.shader.debuginfo.100.grammar.json";
+    const auto opencl = test.out / "extinst.opencl.debuginfo.100.grammar.json";
+    const auto body = test.out / "core_tables_body.inc";
+    const auto header = test.out / "core_tables_header.inc";
+    writeFile(core, R"json({
+      "instruction_printing_class":[{"tag":"Reserved"},{"tag":"Arithmetic"}],
+      "instructions":[
+        {"opname":"OpIAdd","opcode":128,"class":"Arithmetic","aliases":["OpAddAlias"],
+         "operands":[{"kind":"IdResultType"},{"kind":"IdResult"},{"kind":"IdRef"}],
+         "capabilities":["Shader"],"extensions":["SPV_TEST_example"],"version":"1.2"},
+        {"opname":"OpNop","opcode":0,"class":"Reserved"}],
+      "operand_kinds":[{"category":"BitEnum","kind":"ImageOperands","enumerants":[
+        {"enumerant":"Bias","value":"0x1","aliases":["HasBias"],"parameters":[{"kind":"IdRef"}]},
+        {"enumerant":"None","value":0}]}]
+    })json");
+    const std::string_view debugGrammar = R"json({
+      "instructions":[{"opname":"DebugFirst","opcode":2,"operands":[{"kind":"DebugInfoFlags"}]}],
+      "operand_kinds":[{"category":"BitEnum","kind":"DebugInfoFlags",
+                       "enumerants":[{"enumerant":"Flag","value":"0x4"}]}]
+    })json";
+    writeFile(shader, debugGrammar);
+    writeFile(opencl, debugGrammar);
+    const Args generate{command[0], command[1], "--spirv-core-grammar", core,
+                        "--extinst=CLDEBUG100_," + opencl.string(), "--extinst=SHDEBUG100_," + shader.string(),
+                        "--core-tables-body-output", body, "--core-tables-header-output", header};
+    execute(generate, gn);
+
+    const auto fixture = test.out / "check-core-tables.cpp";
+    const auto binary = test.out / "check-core-tables";
+    const auto tools = chromium / "third_party/spirv-tools/src";
+    writeFile(fixture, R"cpp(
+#include "source/table2.cpp"
+int main()
+{
+    using namespace spvtools;
+    const InstructionDesc* add;
+    const InstructionDesc* byValue;
+    if (LookupOpcode("AddAlias", &add) != SPV_SUCCESS ||
+        LookupOpcode(spv::Op::OpIAdd, &byValue) != SPV_SUCCESS || add != byValue ||
+        !add->hasResult || !add->hasType || add->operands().size() != 3 ||
+        add->minVersion != SPV_SPIRV_VERSION_WORD(1, 2) ||
+        add->capabilities()[0] != spv::Capability::Shader ||
+        add->extensions()[0] != Extension::kSPV_TEST_example ||
+        add->printingClass != PrintingClass::kArithmetic) return 1;
+    const OperandDesc* operand;
+    const OperandDesc* operandByValue;
+    if (LookupOperand(SPV_OPERAND_TYPE_OPTIONAL_IMAGE, "HasBias", sizeof("HasBias") - 1, &operand) != SPV_SUCCESS ||
+        LookupOperand(SPV_OPERAND_TYPE_IMAGE, 1u, &operandByValue) != SPV_SUCCESS ||
+        operand != operandByValue || operand->operands().size() != 1 ||
+        operand->operands()[0] != SPV_OPERAND_TYPE_ID) return 2;
+    const ExtInstDesc* shader;
+    const ExtInstDesc* opencl;
+    if (LookupExtInst(SPV_EXT_INST_TYPE_NONSEMANTIC_SHADER_DEBUGINFO_100, "DebugFirst", &shader) != SPV_SUCCESS ||
+        LookupExtInst(SPV_EXT_INST_TYPE_OPENCL_DEBUGINFO_100, 2u, &opencl) != SPV_SUCCESS ||
+        shader->operands()[0] != SPV_OPERAND_TYPE_SHDEBUG100_DEBUG_INFO_FLAGS ||
+        opencl->operands()[0] != SPV_OPERAND_TYPE_CLDEBUG100_DEBUG_INFO_FLAGS) return 3;
+}
+)cpp");
+    execute({test.fil / "bin/fil++", "-std=c++23", "-ffunction-sections", "-fdata-sections",
+             "-Wl,--gc-sections", "-I", test.out, "-I", tools, "-I", tools / "include",
+             "-I", chromium / "third_party/spirv-headers/src/include", fixture, "-o", binary});
+    execute({binary});
+
+    const auto bodyText = readFile(body);
+    const auto headerText = readFile(header);
+    fs::last_write_time(body, fs::last_write_time(body) - std::chrono::seconds(10));
+    const auto bodyTime = fs::last_write_time(body);
+    execute(generate, gn);
+    require(fs::last_write_time(body) == bodyTime, "Unchanged SPIR-V core tables were rewritten");
+    writeFile(shader, "{\"instructions\":[{\"opname\":\"Invalid\"}]}");
+    require(test.capture(generate, gn, true).status != 0 && readFile(body) == bodyText &&
+            readFile(header) == headerText, "Invalid extended grammar replaced the SPIR-V core tables");
+    std::cout << "SPIRV-Tools opcode, alias, operand, and extended instruction lookups passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1174,6 +1258,7 @@ constexpr auto usage =
     "       build/qt-filc-test spirv-language-header GN_DIR\n"
     "       build/qt-filc-test glslang-headers GN_DIR\n"
     "       build/qt-filc-test spirv-metadata GN_DIR\n"
+    "       build/qt-filc-test spirv-core-tables GN_DIR CHROMIUM_SOURCE\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1217,6 +1302,8 @@ int main(int argc, char *argv[])
             glslangHeaders(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "spirv-metadata") {
             spirvMetadata(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "spirv-core-tables") {
+            spirvCoreTables(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
