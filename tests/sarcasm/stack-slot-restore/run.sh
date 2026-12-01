@@ -10,7 +10,8 @@ out=$(mktemp -d "$project_dir/build/port-tests/sarcasm-stack-slot-restore.XXXXXX
 trap 'rm -r -- "$out"' EXIT
 
 "$assembler" --x86_64 "$test_dir/fixture.s" -o "$out/fixture.o"
-"$filc_root/bin/filcc" "$test_dir/fixture.c" "$out/fixture.o" -o "$out/fixture"
+"$assembler" --x86_64 "$test_dir/reuse.s" -o "$out/reuse.o"
+"$filc_root/bin/filcc" "$test_dir/fixture.c" "$out/fixture.o" "$out/reuse.o" -o "$out/fixture"
 "$out/fixture"
 
 expect_rejection() {
@@ -34,3 +35,7 @@ expect_rejection aliased
 sed '/    movq (%rsp), %rsp/i\    testl %eax, %eax\n    je .Lrestore\n    movl $0, 4(%rsp)\n.Lrestore:' \
     "$test_dir/fixture.s" > "$out/overwritten-on-one-path.s"
 expect_rejection overwritten-on-one-path
+
+sed -e 's/movq %r10, (%rsp)/movq %r10, 8(%rsp)/' -e 's/movq (%rsp), %rsp/movq 8(%rsp), %rsp/' \
+    "$test_dir/reuse.s" > "$out/outside-reservation.s"
+expect_rejection outside-reservation
