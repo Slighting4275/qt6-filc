@@ -1,0 +1,529 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 7dbf42f8c33da4a24125c9e6014e0ec201eb17c4..141aa3cef4170f34ce610a2b30ac4edeadaba33d 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -648,6 +648,20 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_ts_proto_plugin=\"${filc_generator_dir}/${filc_ts_proto_plugin_target}\"")
++        set(filc_mojo_typemaps_target qt_filc_mojo_typemaps)
++        if(NOT TARGET ${filc_mojo_typemaps_target})
++            add_executable(${filc_mojo_typemaps_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_typemaps.cc")
++            target_compile_features(${filc_mojo_typemaps_target} PRIVATE cxx_std_20)
++            target_include_directories(${filc_mojo_typemaps_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            set_target_properties(${filc_mojo_typemaps_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_mojo_typemaps=\"${filc_generator_dir}/${filc_mojo_typemaps_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -715,6 +729,7 @@ function(add_gn_command)
+             ${filc_node_runner_target}
+             ${filc_protoc_wrapper_target}
+             ${filc_ts_proto_plugin_target}
++            ${filc_mojo_typemaps_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 9cdd18b2e8a339b9709912fe623b27715d2b81e6..36b355c6d5e376bb79e9688adc4a63c863708628 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -9,6 +9,7 @@ declare_args() {
+   qt_filc_node_runner = ""
+   qt_filc_protoc_wrapper = ""
+   qt_filc_ts_proto_plugin = ""
++  qt_filc_mojo_typemaps = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_typemaps.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_typemaps.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d03f73012f134bab7e9155c00b8a2467f531258b
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_typemaps.cc
+@@ -0,0 +1,386 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Masking a pointer to its address bits loses its Fil-C capability.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <initializer_list>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <system_error>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++using Allocator = rapidjson::Document::AllocatorType;
++using Json = rapidjson::Value;
++
++enum class Language { Cpp, TypeScript };
++
++std::string Read(std::istream& input) {
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++rapidjson::Document ReadJson(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open " + path.string());
++  }
++  const auto text = Read(input);
++  if (text.find('\0') != std::string::npos) {
++    throw std::runtime_error(path.string() + ": unexpected NUL in JSON");
++  }
++  rapidjson::Document doc;
++  doc.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(), text.size());
++  if (doc.HasParseError()) {
++    throw std::runtime_error(path.string() + ": invalid JSON at byte " +
++                             std::to_string(doc.GetErrorOffset()) + ": " +
++                             rapidjson::GetParseError_En(doc.GetParseError()));
++  }
++  return doc;
++}
++
++const Json* Find(const Json& object, const char* key) {
++  const auto iter = object.FindMember(key);
++  return iter == object.MemberEnd() ? nullptr : &iter->value;
++}
++
++std::string_view Text(const Json& value) {
++  return {value.GetString(), value.GetStringLength()};
++}
++
++void CheckKeys(const Json& object,
++               std::initializer_list<std::string_view> keys,
++               const std::string& where) {
++  if (!object.IsObject()) {
++    throw std::runtime_error(where + " must be an object");
++  }
++  for (const auto& member : object.GetObject()) {
++    const auto key = Text(member.name);
++    if (std::ranges::find(keys, key) == keys.end()) {
++      throw std::runtime_error("Invalid property \"" + std::string(key) +
++                               "\" in " + where);
++    }
++  }
++}
++
++void RequireString(const Json& object,
++                   const char* key,
++                   const std::string& where) {
++  const auto* value = Find(object, key);
++  if (!value || !value->IsString() || Text(*value).empty()) {
++    throw std::runtime_error(where + " must specify a nonempty \"" + key +
++                             "\" string");
++  }
++}
++
++void Validate(const Json& configs,
++              Language language,
++              const std::string& target) {
++  const std::string where = "Typemap for " + target;
++  if (!configs.IsArray()) {
++    throw std::runtime_error(where + " must contain a JSON array");
++  }
++  for (const auto& config : configs.GetArray()) {
++    if (language == Language::Cpp) {
++      CheckKeys(config,
++                {"types", "traits_headers", "traits_private_headers",
++                 "traits_sources", "traits_deps", "traits_public_deps"},
++                where);
++    } else {
++      CheckKeys(config, {"source", "types"}, where);
++      RequireString(config, "source", where);
++    }
++
++    const auto* types = Find(config, "types");
++    if (!types || !types->IsArray() || types->Empty()) {
++      throw std::runtime_error(where +
++                               " must specify at least one type to map");
++    }
++    for (const auto& type : types->GetArray()) {
++      if (language == Language::Cpp) {
++        CheckKeys(
++            type,
++            {"mojom", "cpp", "copyable_pass_by_value", "force_serialize",
++             "hashable", "move_only", "non_const_ref", "nullable_is_same_type",
++             "forward_declaration", "default_constructible"},
++            where + " type entry");
++        RequireString(type, "cpp", where);
++      } else {
++        CheckKeys(type, {"mojom", "ts", "ts_import", "converter"},
++                  where + " type entry");
++        RequireString(type, "ts", where);
++        RequireString(type, "converter", where);
++      }
++      RequireString(type, "mojom", where);
++    }
++  }
++}
++
++Json Copy(const Json& value, Allocator& alloc) {
++  return Json(value, alloc);
++}
++
++Json CopyOr(const Json& object,
++            const char* key,
++            Json fallback,
++            Allocator& alloc) {
++  if (const auto* value = Find(object, key)) {
++    return Copy(*value, alloc);
++  }
++  return fallback;
++}
++
++void Set(Json& object, const Json& name, Json value, Allocator& alloc) {
++  auto iter = object.FindMember(name);
++  if (iter == object.MemberEnd()) {
++    auto key = Copy(name, alloc);
++    object.AddMember(key, value, alloc);
++  } else {
++    iter->value = std::move(value);
++  }
++}
++
++Json CppMapping(const Json& config, const Json& type, Allocator& alloc) {
++  Json mapping(rapidjson::kObjectType);
++  mapping.AddMember("typename", Copy(type["cpp"], alloc), alloc);
++  mapping.AddMember("forward_declaration",
++                    CopyOr(type, "forward_declaration", Json(), alloc), alloc);
++  mapping.AddMember(
++      "public_headers",
++      CopyOr(config, "traits_headers", Json(rapidjson::kArrayType), alloc),
++      alloc);
++  mapping.AddMember("traits_headers",
++                    CopyOr(config, "traits_private_headers",
++                           Json(rapidjson::kArrayType), alloc),
++                    alloc);
++
++  constexpr struct {
++    const char* key;
++    bool default_value;
++  } flags[] = {{"copyable_pass_by_value", false},
++               {"default_constructible", true},
++               {"force_serialize", false},
++               {"hashable", false},
++               {"move_only", false},
++               {"non_const_ref", false},
++               {"nullable_is_same_type", false}};
++  for (const auto& flag : flags) {
++    mapping.AddMember(rapidjson::StringRef(flag.key),
++                      CopyOr(type, flag.key, Json(flag.default_value), alloc),
++                      alloc);
++  }
++  mapping.AddMember("non_copyable_non_movable", false, alloc);
++  return mapping;
++}
++
++Json TsMapping(const Json& config, const Json& type, Allocator& alloc) {
++  Json mapping(rapidjson::kObjectType);
++  mapping.AddMember("converter", Copy(type["converter"], alloc), alloc);
++  mapping.AddMember("converter_import", Copy(config["source"], alloc), alloc);
++  mapping.AddMember("typename", Copy(type["ts"], alloc), alloc);
++  mapping.AddMember("type_import", CopyOr(type, "ts_import", Json(), alloc),
++                    alloc);
++  return mapping;
++}
++
++Json LoadMappings(const std::string& path,
++                  Language language,
++                  Allocator& alloc) {
++  Json mappings(rapidjson::kObjectType);
++  if (!path.empty()) {
++    const auto configs = ReadJson(path);
++    Validate(configs, language, path);
++    for (const auto& config : configs.GetArray()) {
++      for (const auto& type : config["types"].GetArray()) {
++        auto mapping = language == Language::Cpp
++                           ? CppMapping(config, type, alloc)
++                           : TsMapping(config, type, alloc);
++        Set(mappings, type["mojom"], std::move(mapping), alloc);
++      }
++    }
++  }
++  return mappings;
++}
++
++Json Keys(const Json& object, Allocator& alloc) {
++  Json keys(rapidjson::kArrayType);
++  for (const auto& member : object.GetObject()) {
++    keys.PushBack(Copy(member.name, alloc), alloc);
++  }
++  return keys;
++}
++
++std::string Serialize(const Json& output) {
++  rapidjson::StringBuffer buffer;
++  rapidjson::PrettyWriter<rapidjson::StringBuffer, rapidjson::UTF8<>,
++                          rapidjson::ASCII<>>
++      writer(buffer);
++  writer.SetIndent(' ', 2);
++  if (!output.Accept(writer)) {
++    throw std::runtime_error("Could not serialize the typemap");
++  }
++
++  // Match json.dumps(ensure_ascii=True) for non-ASCII and control characters,
++  // while keeping literal backslash sequences and ordinary letters intact.
++  const std::string_view encoded(buffer.GetString(), buffer.GetSize());
++  std::string text;
++  text.reserve(encoded.size());
++  for (size_t i = 0; i < encoded.size(); ++i) {
++    if (encoded[i] == '\x7f') {
++      text += "\\u007f";
++    } else {
++      text += encoded[i];
++      if (encoded[i] == '\\') {
++        text += encoded[++i];
++        if (encoded[i] == 'u') {
++          for (size_t digit = 0; digit < 4; ++digit) {
++            const char hex = encoded[++i];
++            text += (hex >= 'A' && hex <= 'F') ? hex + ('a' - 'A') : hex;
++          }
++        }
++      }
++    }
++  }
++  return text;
++}
++
++void WriteOutput(const fs::path& file,
++                 const std::string& text,
++                 bool preserve_unchanged) {
++  if (preserve_unchanged) {
++    if (std::ifstream existing(file, std::ios::binary);
++        existing && Read(existing) == text) {
++      return;
++    }
++    if (file.has_parent_path()) {
++      fs::create_directories(file.parent_path());
++    }
++  }
++
++  auto temporary = file;
++  temporary += ".filc.tmp." + std::to_string(getpid());
++  try {
++    std::ofstream output(temporary, std::ios::binary);
++    output.exceptions(std::ios::badbit | std::ios::failbit);
++    output << text;
++    output.close();
++    fs::rename(temporary, file);
++  } catch (...) {
++    std::error_code ignored;
++    fs::remove(temporary, ignored);
++    throw;
++  }
++}
++
++struct MergeOptions {
++  std::string output;
++  std::string cpp;
++  std::string ts;
++  std::vector<std::string> dependencies;
++};
++
++MergeOptions ParseMergeOptions(int argc, char* argv[]) {
++  MergeOptions options;
++  for (int i = 2; i < argc; ++i) {
++    const std::string_view argument(argv[i]);
++    const auto equals = argument.find('=');
++    const auto name = argument.substr(0, equals);
++    if (equals == std::string_view::npos && i + 1 == argc) {
++      throw std::runtime_error("Missing value for " + std::string(name));
++    }
++    const std::string value(equals == std::string_view::npos
++                                ? std::string_view(argv[++i])
++                                : argument.substr(equals + 1));
++    if (name == "--output") {
++      options.output = value;
++    } else if (name == "--cpp-typemap-config") {
++      options.cpp = value;
++    } else if (name == "--ts-typemap-config") {
++      options.ts = value;
++    } else if (name == "--dependency") {
++      options.dependencies.push_back(value);
++    } else {
++      throw std::runtime_error("Unknown option " + std::string(name));
++    }
++  }
++  if (options.output.empty()) {
++    throw std::runtime_error("--output is required");
++  }
++  return options;
++}
++
++void Merge(const MergeOptions& options) {
++  rapidjson::Document output(rapidjson::kObjectType);
++  auto& alloc = output.GetAllocator();
++  auto cpp = LoadMappings(options.cpp, Language::Cpp, alloc);
++  auto ts = LoadMappings(options.ts, Language::TypeScript, alloc);
++
++  // Record this module's types before importing dependencies. Chromium merges
++  // only C++ dependencies, in argument order, with the later value winning.
++  Json module_types(rapidjson::kObjectType);
++  module_types.AddMember("c++", Keys(cpp, alloc), alloc);
++  module_types.AddMember("typescript", Keys(ts, alloc), alloc);
++  for (const auto& path : options.dependencies) {
++    const auto dependency = ReadJson(path);
++    const auto* types =
++        dependency.IsObject() ? Find(dependency, "c++") : nullptr;
++    if (!types || !types->IsObject()) {
++      throw std::runtime_error(path + " must contain a \"c++\" typemap object");
++    }
++    for (const auto& member : types->GetObject()) {
++      Set(cpp, member.name, Copy(member.value, alloc), alloc);
++    }
++  }
++
++  Json metadata(rapidjson::kObjectType);
++  metadata.AddMember("module_typemaps", module_types, alloc);
++  output.AddMember("c++", cpp, alloc);
++  output.AddMember("typescript", ts, alloc);
++  output.AddMember("_metadata", metadata, alloc);
++  WriteOutput(options.output, Serialize(output), true);
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const std::string_view mode = argc > 1 ? argv[1] : "";
++    if (mode == "merge") {
++      Merge(ParseMergeOptions(argc, argv));
++    } else if (argc == 5 && (mode == "validate-cpp" || mode == "validate-ts")) {
++      Validate(ReadJson(argv[3]),
++               mode == "validate-cpp" ? Language::Cpp : Language::TypeScript,
++               argv[2]);
++      WriteOutput(argv[4], "", false);
++    } else {
++      throw std::runtime_error(
++          "Expected merge [options] or validate-cpp/validate-ts target config "
++          "stamp");
++    }
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C Mojo typemaps: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index 0150abd851ef81cbbdf9b8435aae1c7e80e16b44..c5bd95cac84cd4953b5a039f38dc0317b843bc05 100644
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/compiler/compiler.gni")
++import("//build/config/filc.gni")
+ import("//build/config/jumbo.gni")
+ import("//third_party/closure_compiler/closure_args.gni")
+ import("//third_party/closure_compiler/compile_js.gni")
+@@ -1497,9 +1498,8 @@ template("mojom") {
+       }
+     }
+ 
+-    # Write the typemapping configuration for this target out to a file to be
+-    # validated by a Python script. This helps catch mistakes that can't
+-    # be caught by logic in GN.
++    # Validate the emitted typemapping configuration for this target to catch
++    # mistakes that cannot be caught by logic in GN.
+     _mojom_target_name = target_name
+ 
+     _typemap_config_filename =
+@@ -1526,10 +1526,17 @@ template("mojom") {
+     write_file(_typemap_config_filename, _rebased_typemap_configs, "json")
+ 
+     action(_typemap_validator_target_name) {
+-      script = "$mojom_generator_root/validate_typemap_config.py"
++      args = []
++      if (qt_filc_mojo_typemaps != "") {
++        script = qt_filc_mojo_typemaps
++        run_script_directly = true
++        args += [ "validate-cpp" ]
++      } else {
++        script = "$mojom_generator_root/validate_typemap_config.py"
++      }
+       inputs = [ _typemap_config_filename ]
+       outputs = [ _typemap_stamp_filename ]
+-      args = [
++      args += [
+         get_label_info(_mojom_target_name, "label_no_toolchain"),
+         rebase_path(_typemap_config_filename, root_build_dir),
+         rebase_path(_typemap_stamp_filename, root_build_dir),
+@@ -1544,10 +1551,17 @@ template("mojom") {
+     write_file(_ts_typemap_config_filename, ts_typemap_configs, "json")
+ 
+     action(_ts_typemap_validator_target_name) {
+-      script = "$mojom_generator_root/validate_ts_typemap_config.py"
++      args = []
++      if (qt_filc_mojo_typemaps != "") {
++        script = qt_filc_mojo_typemaps
++        run_script_directly = true
++        args += [ "validate-ts" ]
++      } else {
++        script = "$mojom_generator_root/validate_ts_typemap_config.py"
++      }
+       inputs = [ _ts_typemap_config_filename ]
+       outputs = [ _ts_typemap_stamp_filename ]
+-      args = [
++      args += [
+         get_label_info(_mojom_target_name, "label_no_toolchain"),
+         rebase_path(_ts_typemap_config_filename, root_build_dir),
+         rebase_path(_ts_typemap_stamp_filename, root_build_dir),
+@@ -1555,15 +1569,23 @@ template("mojom") {
+     }
+ 
+     action(type_mappings_target_name) {
+-      inputs =
+-          mojom_generator_sources + jinja2_sources + [ _typemap_stamp_filename ]
++      inputs = [ _typemap_stamp_filename ]
++      args = []
++      if (qt_filc_mojo_typemaps != "") {
++        script = qt_filc_mojo_typemaps
++        run_script_directly = true
++        inputs += [ _ts_typemap_stamp_filename ]
++        args += [ "merge" ]
++      } else {
++        script = "$mojom_generator_root/generate_type_mappings.py"
++        inputs += mojom_generator_sources + jinja2_sources
++      }
+       outputs = [ type_mappings_path ]
+-      script = "$mojom_generator_root/generate_type_mappings.py"
+       deps = [
+         ":$_ts_typemap_validator_target_name",
+         ":$_typemap_validator_target_name",
+       ]
+-      args = [
++      args += [
+         "--output",
+         rebase_path(type_mappings_path, root_build_dir),
+       ]
