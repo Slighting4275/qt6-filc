@@ -1,0 +1,130 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 94c5f5d05bcd4fd9a50283158f86fafe5f0f959d..7dbf42f8c33da4a24125c9e6014e0ec201eb17c4 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -632,6 +632,22 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_protoc_wrapper=\"${filc_generator_dir}/${filc_protoc_wrapper_target}\"")
++        set(filc_ts_proto_plugin_target qt_filc_ts_proto_plugin)
++        if(NOT TARGET ${filc_ts_proto_plugin_target})
++            add_executable(${filc_ts_proto_plugin_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc")
++            target_compile_features(${filc_ts_proto_plugin_target} PRIVATE cxx_std_20)
++            set(ts_proto_entry_point
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/node/node_modules/ts-proto/protoc-gen-ts_proto")
++            target_compile_definitions(${filc_ts_proto_plugin_target} PRIVATE
++                "QT_FILC_TS_PROTO_ENTRY_POINT=\"${ts_proto_entry_point}\"")
++            set_target_properties(${filc_ts_proto_plugin_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_ts_proto_plugin=\"${filc_generator_dir}/${filc_ts_proto_plugin_target}\"")
+         set(filc_link_wrapper_target qt_filc_link_wrapper)
+         if(NOT TARGET ${filc_link_wrapper_target})
+             add_executable(${filc_link_wrapper_target} EXCLUDE_FROM_ALL
+@@ -698,6 +714,7 @@ function(add_gn_command)
+             ${filc_pkg_config_target}
+             ${filc_node_runner_target}
+             ${filc_protoc_wrapper_target}
++            ${filc_ts_proto_plugin_target}
+             ${filc_link_wrapper_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index ffb28a99d06fd022921f10817f2c939a4c43f511..9cdd18b2e8a339b9709912fe623b27715d2b81e6 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -8,6 +8,7 @@ declare_args() {
+   qt_filc_pkg_config = ""
+   qt_filc_node_runner = ""
+   qt_filc_protoc_wrapper = ""
++  qt_filc_ts_proto_plugin = ""
+   qt_filc_pkg_config_personality = ""
+   qt_filc_host_pkg_config_personality = ""
+   qt_filc_clean_host_pkg_config = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..1980cb4a5a47982e44299eb06c87d50d9d432457
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc
+@@ -0,0 +1,33 @@
++// Copyright 2025 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <cstdlib>
++#include <exception>
++#include <iostream>
++#include <stdexcept>
++#include <utility>
++
++#include "qt_filc_process.h"
++
++#ifndef __FILC__
++#error Build this plugin launcher with Fil-C.
++#endif
++
++int main(int argc, char* argv[]) {
++  try {
++    const char* node = std::getenv("NODEJS_EXECUTABLE");
++    if (!node || !*node) {
++      throw std::runtime_error(
++          "NODEJS_EXECUTABLE must be set to the nodejs executable");
++    }
++
++    qt_filc::Command command{node, QT_FILC_TS_PROTO_ENTRY_POINT};
++    command.insert(command.end(), argv + 1, argv + argc);
++    // The protoc plugin protocol exchanges binary messages on stdin and stdout.
++    return qt_filc::Run(std::move(command), environ);
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C ts-proto launcher: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/protobuf/proto_library.gni b/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
+index d9157536ff379d6e7408270f97822f767e8947b0..3f0def7140bcbc3f5692e0fdee17a61148b28dda 100644
+--- a/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
++++ b/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
+@@ -185,15 +185,22 @@ _protoc_gen_js_label =
+     "//third_party/protobuf-javascript:protoc-gen-js($host_toolchain)"
+ _protoc_gen_js_path = get_label_info(_protoc_gen_js_label, "root_out_dir") +
+                       "/protoc-gen-js" + _host_executable_suffix
+-if (host_os == "win") {
+-  _protoc_gen_ts_path = "//tools/protoc_wrapper/protoc-gen-ts_proto.bat"
++_protoc_gen_ts_launcher_deps = []
++if (qt_filc_ts_proto_plugin != "") {
++  _protoc_gen_ts_path = qt_filc_ts_proto_plugin
+ } else {
+   _protoc_gen_ts_path = "//tools/protoc_wrapper/protoc-gen-ts_proto.py"
++  _protoc_gen_ts_launcher_deps = [
++    "//third_party/node/node.py",
++    "//third_party/node/node_modules.py",
++  ]
++  if (host_os == "win") {
++    _protoc_gen_ts_launcher_deps += [ _protoc_gen_ts_path ]
++    _protoc_gen_ts_path = "//tools/protoc_wrapper/protoc-gen-ts_proto.bat"
++  }
+ }
+ 
+ _protoc_gen_ts_runtime_deps = [
+-  "//third_party/node/node.py",
+-  "//third_party/node/node_modules.py",
+   "//third_party/node/node_modules.tar.gz.sha1",
+   "//third_party/node/node_modules/@bufbuild/protobuf/dist/cjs/create.js",
+   "//third_party/node/node_modules/@bufbuild/protobuf/dist/cjs/descriptors.js",
+@@ -566,10 +573,8 @@ template("proto_library") {
+         "--protoc-gen-ts",
+         "./" + rebase_path(_protoc_gen_ts_path, root_build_dir),
+       ]
+-      inputs += [
+-                  _protoc_gen_ts_path,
+-                  "//tools/protoc_wrapper/protoc-gen-ts_proto.py",
+-                ] + _protoc_gen_ts_runtime_deps
++      inputs += [ _protoc_gen_ts_path ] + _protoc_gen_ts_launcher_deps +
++                _protoc_gen_ts_runtime_deps
+ #      deps += [ "//third_party/node:check_version" ]
+     }
+ 
