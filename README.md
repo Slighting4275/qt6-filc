@@ -237,7 +237,17 @@ build/qt-filc test-addon qtspeech
 
 The experimental Qt PDF build verified JPEG pixel readback, document loading through Qt Widgets, and page counts through Qt Quick. `build/qt-filc prepare-webengine` verifies the pinned Qt WebEngine and Chromium archives, then extracts and patches them under `build/qtwebengine-source`. This source identifies itself as Qt 6.12.0 alpha. The PDF configuration uses `FEATURE_qtwebengine_build=OFF`, `QT_FILC_PDF=ON`, and `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR=ON`. After installing Qt PDF in the shared Qt stage, run `build/qt-filc test-addon qtpdf` for the PDF smoke check. [Module status](docs/qt-module-status.md)
 
-The Fil-C profiles build the Chromium, PartitionAlloc, and Perfetto header generators with Fil-C. During GN configuration, Fil-C tools discover WebEngine Core's `moc` inputs, read Chromium's version, calculate its build timestamp, and size Ninja's action and link pools. Ninja uses a Fil-C wrapper for Linux executable and shared-library links, including optional linker maps and DWP debug packaging. Map compression uses the Fil-C toolchain's `gzip`. Use GN built from the patched `src/gn` tree and select it with `-DGn_EXECUTABLE=/path/to/gn`. GN launches the generators, compiled Chromium actions, and Qt's `moc` directly. Point `-DQT_FILC_MOC_EXECUTABLE=/path/to/libexec/moc` at a Fil-C build of QtBase's `moc` to use it in the WebEngine GN actions. GN bootstrap and other Chromium build steps still use upstream Python tools. The Qt WebEngine configuration also checks for Python's `html5lib` module. [Build tool verification](docs/qt-module-status.md#webengine-build-tools)
+On Linux, the patched `src/gn` build compiles GN directly with Fil-C. Run these commands after preparing the WebEngine source.
+
+```bash
+cmake -S build/qtwebengine-source/src/gn -B build/qt-webengine-gn -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="${FILC_ROOT:-/opt/fil}/bin/filcc" \
+  -DCMAKE_CXX_COMPILER="${FILC_ROOT:-/opt/fil}/bin/fil++"
+cmake --build build/qt-webengine-gn --target Gn
+```
+
+Pass the absolute path to `build/qt-webengine-gn/Release/gn` as `-DGn_EXECUTABLE` when configuring WebEngine or Qt PDF. The Fil-C profiles build the Chromium, PartitionAlloc, and Perfetto header generators with Fil-C. During GN configuration, Fil-C tools discover WebEngine Core's `moc` inputs, read Chromium's version, calculate its build timestamp, and size Ninja's action and link pools. Ninja uses a Fil-C wrapper for Linux executable and shared-library links, including optional linker maps and DWP debug packaging. Map compression uses the Fil-C toolchain's `gzip`. Point `-DQT_FILC_MOC_EXECUTABLE=/path/to/libexec/moc` at a Fil-C build of QtBase's `moc` to use it in the WebEngine GN actions. Chromium still uses upstream Python tools for other build steps, and WebEngine configuration checks for Python's `html5lib` module. [Build tool verification](docs/qt-module-status.md#webengine-build-tools)
 
 The Qt WebEngine dependency build uses NSPR 4.41 and NSS 3.134. Put GYP on `PATH` or set `GYP` to its executable before building NSS. The NSPR build runs its atomic and arena tests. The NSS build checks SHA-256, AES-GCM, and TLS 1.3 version discovery, then creates and reopens a temporary SQLite certificate database.
 
