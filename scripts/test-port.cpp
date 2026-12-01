@@ -455,6 +455,63 @@ static_assert(FixtureShow == 7 && Fixture_1st == 9 && FixtureNamed == 4);
     std::cout << "SPIR-V language header metadata, enums, and output preservation passed\n";
 }
 
+void glslangHeaders(const TestRun &test, const fs::path &gn)
+{
+    const auto getCommand = [&](std::string_view header) {
+        return splitCommand(test.output({"ninja", "-t", "commands", "-s",
+            std::string("gen/third_party/glslang/src/include/glslang/") + std::string(header)}, gn));
+    };
+    const auto version = getCommand("build_info.h");
+    const auto intrinsics = getCommand("glsl_intrinsic_header.h");
+    require(version.size() == 5 && intrinsics.size() == 4 &&
+            fs::path(version[0]).filename() == "qt_filc_header_generators" &&
+            fs::path(intrinsics[0]).filename() == "qt_filc_header_generators" &&
+            version[1] == "glslang-build-info" && intrinsics[1] == "glslang-intrinsics",
+            "The glslang header actions must invoke the Fil-C generator directly");
+
+    const auto changes = test.out / "change log.md";
+    const auto versionTemplate = test.out / "version template.h";
+    const auto versionHeader = test.out / "version.h";
+    const Args buildInfo{version[0], version[1], changes, versionTemplate, versionHeader};
+    writeFile(changes, "# History\r\n## 2.3.4-dev 2026-01-04\r\n## 1.2.3 2024-01-01\r\n");
+    writeFile(versionTemplate, "@major@.@minor@.@patch@@-flavor@ @flavor@ @date@\r\n");
+    execute(buildInfo, gn);
+    const auto expected = readFile(versionHeader);
+    require(expected == "2.3.4-dev dev 2026-01-04\n", "glslang rendered the wrong version fields");
+    writeFile(changes, "# No release\n");
+    require(test.capture(buildInfo, gn, true).status != 0 && readFile(versionHeader) == expected,
+            "An invalid glslang changelog replaced the previous header");
+
+    const auto first = test.out / "First.glsl";
+    const auto second = test.out / "Second.glsl";
+    const auto header = test.out / "generated headers" / "intrinsics.h";
+    writeFile(first, "first )\" payload\r\n");
+    writeFile(second, "second payload");
+    const Args embed{intrinsics[0], intrinsics[1], header, second, first};
+    execute(embed, gn);
+    const auto fixture = header.parent_path() / "check.cpp";
+    const auto binary = test.out / "check-intrinsics";
+    writeFile(fixture, R"cpp(
+#include <cstring>
+#include <string>
+#include "intrinsics.h"
+int main()
+{
+    const char* shaders[] = {"First Second", "Unknown", "First"};
+    return getIntrinsic(shaders, 3) ==
+        "\nsecond payload\n\nfirst )\" payload\n\n\nfirst )\" payload\n\n" ? 0 : 1;
+}
+)cpp");
+    execute({test.fil / "bin/fil++", "-std=c++23", "-Wall", "-Wextra", "-Werror",
+             fixture, "-o", binary});
+    execute({binary});
+    const auto before = readFile(header);
+    require(test.capture({intrinsics[0], intrinsics[1], header, first, first}, gn, true)
+                .status != 0 && readFile(header) == before,
+            "Duplicate glslang inputs replaced the previous intrinsic header");
+    std::cout << "glslang version fields, intrinsic payloads, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1013,6 +1070,7 @@ constexpr auto usage =
     "       build/qt-filc-test v8-tool-runner GN_DIR\n"
     "       build/qt-filc-test dafsa GN_DIR\n"
     "       build/qt-filc-test spirv-language-header GN_DIR\n"
+    "       build/qt-filc-test glslang-headers GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1052,6 +1110,8 @@ int main(int argc, char *argv[])
             dafsaTables(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "spirv-language-header") {
             spirvLanguageHeader(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "glslang-headers") {
+            glslangHeaders(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
