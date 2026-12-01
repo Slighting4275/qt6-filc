@@ -1,0 +1,334 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 0ca2f5e1ed10d850f4172408bf24ead64d44acdb..e4e5ea96c2e5b7192604dd5f59de2794fcfc3fe8 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -579,6 +579,18 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_header_generators=\"${filc_generator_dir}/${filc_generator_target}\"")
++        set(filc_resource_tool_target qt_filc_resource_tool)
++        if(NOT TARGET ${filc_resource_tool_target})
++            add_executable(${filc_resource_tool_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_resource_tool.cc")
++            target_compile_features(${filc_resource_tool_target} PRIVATE cxx_std_20)
++            set_target_properties(${filc_resource_tool_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_resource_tool=\"${filc_generator_dir}/${filc_resource_tool_target}\"")
+         if(arg_MODULE STREQUAL "core")
+             set(filc_source_tools_target qt_filc_source_tools)
+             if(NOT TARGET ${filc_source_tools_target})
+@@ -622,6 +634,7 @@ function(add_gn_command)
+         DEPENDS
+             ${gnArgArgFile}
+             ${filc_generator_target}
++            ${filc_resource_tool_target}
+             ${filc_source_tools_target}
+             run_${arg_MODULE}_GnReady
+             "${WEBENGINE_ROOT_SOURCE_DIR}/src/${arg_MODULE}/configure/BUILD.root.gn.in"
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 15332b77110ab84403022ce508160bfeddb97533..9f60a25ed35e434ec1bba06322a8bfdfec68adc4 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -4,5 +4,6 @@
+ declare_args() {
+   use_filc = false
+   qt_filc_header_generators = ""
++  qt_filc_resource_tool = ""
+   qt_filc_source_tools = ""
+ }
+diff --git a/src/3rdparty/chromium/build/gn_logs.gni b/src/3rdparty/chromium/build/gn_logs.gni
+index 7adcb8997294e515e230983695a1bc389e61379a..063257a1ca5c56412e14bf7a8937d7ddb7c64022 100644
+--- a/src/3rdparty/chromium/build/gn_logs.gni
++++ b/src/3rdparty/chromium/build/gn_logs.gni
+@@ -51,4 +51,4 @@ if (target_os == "fuchsia") {
+   build_gn_logs += [ "" ]
+ }
+ 
+-build_gn_logs += [ "#### get_concurrent_links.py ####" ] + concurrent_links_logs
++build_gn_logs += [ "#### Link pool sizing ####" ] + concurrent_links_logs
+diff --git a/src/3rdparty/chromium/build/toolchain/BUILD.gn b/src/3rdparty/chromium/build/toolchain/BUILD.gn
+index 6f3bc67d1fa38724f7c475a1160c1e9c7814a53a..46652381ba63dd87a0e8d63dcced9c1b04d59e47 100644
+--- a/src/3rdparty/chromium/build/toolchain/BUILD.gn
++++ b/src/3rdparty/chromium/build/toolchain/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//build/toolchain/concurrent_links.gni")
+ import("//build/toolchain/rbe.gni")
+ 
+@@ -12,7 +13,12 @@ declare_args() {
+ 
+ if (current_toolchain == default_toolchain) {
+   if (action_pool_depth == -1 || use_remoteexec) {
+-    action_pool_depth = exec_script("get_cpu_count.py", [], "value")
++    if (qt_filc_resource_tool != "") {
++      action_pool_depth =
++          exec_script(qt_filc_resource_tool, [ "cpu-count" ], "value", [], true)
++    } else {
++      action_pool_depth = exec_script("get_cpu_count.py", [], "value")
++    }
+   }
+ 
+   pool("link_pool") {
+diff --git a/src/3rdparty/chromium/build/toolchain/concurrent_links.gni b/src/3rdparty/chromium/build/toolchain/concurrent_links.gni
+index b34b0d2cfb8f0aea63bedf014506a4828d95bfdd..b39ae8964b6becb42564422ad836091ee9aa5002 100644
+--- a/src/3rdparty/chromium/build/toolchain/concurrent_links.gni
++++ b/src/3rdparty/chromium/build/toolchain/concurrent_links.gni
+@@ -12,6 +12,7 @@ import("//build/config/apple/symbols.gni")
+ import("//build/config/chromeos/ui_mode.gni")
+ import("//build/config/compiler/compiler.gni")
+ import("//build/config/coverage/coverage.gni")
++import("//build/config/filc.gni")
+ import("//build/config/sanitizers/sanitizers.gni")
+ import("//build/toolchain/toolchain.gni")
+ 
+@@ -115,7 +116,12 @@ if (concurrent_links == -1) {
+ 
+   # TODO(crbug.com/41257258) Pass more build configuration info to the script
+   # so that we can compute better values.
+-  _command_dict = exec_script("get_concurrent_links.py", _args, "scope")
++  if (qt_filc_resource_tool != "") {
++    _command_dict = exec_script(qt_filc_resource_tool, [ "link-pools" ] + _args,
++                                "scope", [], true)
++  } else {
++    _command_dict = exec_script("get_concurrent_links.py", _args, "scope")
++  }
+ 
+   concurrent_links = _command_dict.primary_pool_size
+   concurrent_links_logs = _command_dict.explanation
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_resource_tool.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_resource_tool.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eabe59428b1fef4bc8001001e5083c9889bc4b4
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_resource_tool.cc
+@@ -0,0 +1,224 @@
++// Copyright 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <unistd.h>
++
++#include <algorithm>
++#include <charconv>
++#include <cmath>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <iomanip>
++#include <iostream>
++#include <limits>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++constexpr double kBytesPerGiB = 1ULL << 30;
++
++long OnlineCpuCount() {
++  return std::max(1L, sysconf(_SC_NPROCESSORS_ONLN));
++}
++
++template <typename T>
++std::optional<T> ParseNumber(std::string_view text) {
++  T value{};
++  const auto end = text.data() + text.size();
++  const auto result = std::from_chars(text.data(), end, value);
++  if (result.ec != std::errc() || result.ptr != end) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++std::optional<long> CountCpuSet(std::string_view cpus) {
++  long count = 0;
++  for (;;) {
++    const auto comma = cpus.find(',');
++    const auto range = cpus.substr(0, comma);
++    const auto dash = range.find('-');
++    const auto first = ParseNumber<unsigned>(range.substr(0, dash));
++    const auto last = dash == std::string_view::npos
++                          ? first
++                          : ParseNumber<unsigned>(range.substr(dash + 1));
++    if (!first || !last || *last < *first) {
++      return std::nullopt;
++    }
++    count += static_cast<long>(*last) - *first + 1;
++    if (count > std::numeric_limits<int>::max()) {
++      return std::nullopt;
++    }
++    if (comma == std::string_view::npos) {
++      return count;
++    }
++    cpus.remove_prefix(comma + 1);
++  }
++}
++
++std::optional<fs::path> UnifiedCgroup(const fs::path& root) {
++  std::ifstream input(root / "proc/self/cgroup");
++  std::string line;
++  while (std::getline(input, line)) {
++    if (line.starts_with("0::/")) {
++      const auto path = fs::path(line.substr(3)).lexically_normal();
++      return root / "sys/fs/cgroup" / path.relative_path();
++    }
++  }
++  return std::nullopt;
++}
++
++std::string ReadLine(const fs::path& file) {
++  std::ifstream input(file);
++  std::string line;
++  std::getline(input, line);
++  return line;
++}
++
++double SystemMemoryGiB(const fs::path& root) {
++  std::ifstream input(root / "proc/meminfo");
++  std::string line;
++  while (std::getline(input, line)) {
++    if (line.starts_with("MemTotal:")) {
++      std::istringstream value(line.substr(9));
++      uint64_t kib = 0;
++      value >> kib;
++      return static_cast<double>(kib) / (kBytesPerGiB / 1024);
++    }
++  }
++  return 0;
++}
++
++struct LinkOptions {
++  int memory_per_link = 8;
++  int reserve_memory = 0;
++  int secondary_memory_per_link = 0;
++  double memory_override = 0;
++  bool thin_lto = false;
++};
++
++LinkOptions ParseLinkOptions(int argc, char* argv[]) {
++  LinkOptions options;
++  for (int i = 0; i < argc; ++i) {
++    const std::string_view argument(argv[i]);
++    const size_t equals = argument.find('=');
++    if (equals == std::string_view::npos) {
++      throw std::invalid_argument("Expected --option=value: " +
++                                  std::string(argument));
++    }
++    const auto name = argument.substr(0, equals);
++    const auto text = argument.substr(equals + 1);
++    if (name == "--thin-lto" && text == "local") {
++      options.thin_lto = true;
++    } else if (name == "--override-ram-in-gb-for-testing") {
++      const auto memory = ParseNumber<double>(text);
++      if (!memory || !std::isfinite(*memory) || *memory < 0) {
++        throw std::invalid_argument("Expected finite, nonnegative RAM in GiB");
++      }
++      options.memory_override = *memory;
++    } else {
++      const auto memory = ParseNumber<int>(text);
++      if (!memory || *memory < 0) {
++        throw std::invalid_argument("Expected nonnegative memory in " +
++                                    std::string(argument));
++      }
++      if (name == "--mem_per_link_gb" && *memory > 0) {
++        options.memory_per_link = *memory;
++      } else if (name == "--reserve_mem_gb") {
++        options.reserve_memory = *memory;
++      } else if (name == "--secondary_mem_per_link") {
++        options.secondary_memory_per_link = *memory;
++      } else {
++        throw std::invalid_argument("Invalid link pool option " +
++                                    std::string(argument));
++      }
++    }
++  }
++  return options;
++}
++
++void PrintLinkPools(const LinkOptions& options, const fs::path& root) {
++  const auto cgroup = UnifiedCgroup(root);
++  long cpu_count = OnlineCpuCount();
++  const char* cpu_source = "sysconf";
++  if (cgroup) {
++    if (const auto count = CountCpuSet(ReadLine(*cgroup / "cpuset.cpus"))) {
++      cpu_count = *count;
++      cpu_source = "cgroup cpuset.cpus";
++    }
++  }
++  double memory = options.memory_override;
++  const char* memory_source = "override";
++  if (memory == 0 && cgroup) {
++    if (const auto limit =
++            ParseNumber<uint64_t>(ReadLine(*cgroup / "memory.max"));
++        limit && *limit > 0) {
++      memory = static_cast<double>(*limit) / kBytesPerGiB;
++      memory_source = "cgroup memory.max";
++    }
++  }
++  if (memory == 0) {
++    memory = SystemMemoryGiB(root);
++    memory_source = "proc meminfo";
++  }
++
++  const double available = std::max(0.0, memory - options.reserve_memory);
++  const double memory_per_slot = static_cast<double>(options.memory_per_link) +
++                                 options.secondary_memory_per_link;
++  const double memory_cap =
++      std::max(1.0, std::floor(available / memory_per_slot));
++  const long cpu_cap = options.thin_lto ? std::min(6L, cpu_count) : cpu_count;
++  // Large pools can exhaust the file descriptor limit during static linking.
++  const long primary =
++      static_cast<long>(std::min({memory_cap, double(cpu_cap), 30.0}));
++  const double remaining =
++      std::max(0.0, available - double(primary) * options.memory_per_link);
++  const long secondary =
++      options.secondary_memory_per_link == 0
++          ? 0
++          : static_cast<long>(
++                std::min(double(cpu_count),
++                         remaining / options.secondary_memory_per_link));
++
++  std::cout << "primary_pool_size = " << primary << '\n'
++            << "secondary_pool_size = " << secondary << '\n'
++            << "explanation = [\n"
++            << "  \"cpu_count=" << cpu_count << " (" << cpu_source
++            << ") cpu_cap=" << cpu_cap << "\",\n"
++            << std::fixed << std::setprecision(1) << "  \"memory=" << memory
++            << "GiB (" << memory_source << ") available=" << available
++            << "GiB\",\n"
++            << "  \"primary_pool_size=" << primary
++            << " secondary_pool_size=" << secondary << "\",\n"
++            << "]\n";
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    const std::string_view command = argc >= 2 ? argv[1] : "";
++    if (command == "cpu-count" && argc == 2) {
++      std::cout << OnlineCpuCount() << '\n';
++    } else if (command == "link-pools") {
++      PrintLinkPools(ParseLinkOptions(argc - 2, argv + 2), "/");
++    } else {
++      throw std::invalid_argument("Expected cpu-count or link-pools");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "Qt Fil-C resource tool: " << error.what() << '\n';
++    return 1;
++  }
++  return 0;
++}

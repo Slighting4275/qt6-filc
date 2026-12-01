@@ -116,6 +116,8 @@ GN calls a Fil-C executable directly to discover the WebEngine Core headers and 
 
 The Fil-C header generator also calculates Chromium's build timestamp during GN generation. It matched the upstream script for both build modes across the 05:00 UTC cutoff, month and year boundaries, and leap day. The regenerated WebEngine graph kept the same `build-date` action and tracks changes to `LASTCHANGE.committime`. [Build timestamp patch](../patches/qtwebengine/0043-compute-chromium-build-timestamp-with-filc.patch)
 
+WebEngine Core and Qt PDF use a Fil-C tool to size Ninja's action and link pools during GN generation. Both regenerated graphs kept their pool depths, and the Fil-C link pool calculation matched the upstream script for 18 RAM and ThinLTO cases. A separate fixture verified that the tool reads `memory.max` and `cpuset.cpus` when a legacy cgroup entry precedes the cgroup v2 entry. The logs are in `build/port-tests/webengine-filc-resource-pools`. [Ninja pool sizing patch](../patches/qtwebengine/0044-compute-ninja-pools-with-filc.patch)
+
 The WebEngine configuration still uses other native Qt host tools and upstream Python for GN bootstrap and other Chromium generation steps. The optional Mesa build still uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
