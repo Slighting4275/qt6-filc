@@ -298,6 +298,8 @@ Fil-C C++ packages the DevTools release `root.js` with an indexed source map, a 
 
 Fil-C C++ packages the 43 modules reachable from the DevTools Web Vitals entrypoint. The release retains the Attribution namespace, shared bindings, and evaluation order through nested re-exports. Both Qt profiles produced identical bundles and 43-section source maps with Node and Python disabled. Brave's Chromium engine verified the 16 public exports, shared attribution data, and the restored-page callback for the isolated releases and the unbundled entrypoint. Run `build/qt-filc-test devtools-web-vitals-bundle GN_DIR` for the re-export regression. Logs are in `build/port-tests/webengine-filc-devtools-web-vitals-bundle`. [DevTools Web Vitals bundle patch](../patches/qtwebengine/0134-package-devtools-web-vitals-with-filc.patch)
 
+Chromium's Zstandard target uses the bundled C Huffman decoder and C pointer selection under Fil-C. The GN smoke test compressed a 96 KiB payload into a checksummed frame with Huffman literals, recovered every byte, and detected a changed checksum in the Core and PDF build profiles. The fallback graph retained its x86-64 assembly command. Run `ninja zstd_filc_smoke` and `./zstd_filc_smoke` from the focused Zstandard GN output directory. Logs are in `build/port-tests/webengine-filc-zstd`. [Zstandard C paths patch](../patches/qtwebengine/0135-use-checked-c-zstd-huffman-decoder.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

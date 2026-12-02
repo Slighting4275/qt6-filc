@@ -1,0 +1,145 @@
+diff --git a/src/3rdparty/chromium/third_party/zstd/BUILD.gn b/src/3rdparty/chromium/third_party/zstd/BUILD.gn
+index b2cff647a929609b41b54015800c5567a484f181..ef9b0c1c7eae5d169c231047832fe634845c843a 100644
+--- a/src/3rdparty/chromium/third_party/zstd/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/zstd/BUILD.gn
+@@ -3,4 +3,6 @@
+ # found in the LICENSE file.
+
++import("//build/config/filc.gni")
++
+ config("zstd_internal_config") {
+   if (!is_debug) {
+@@ -91,5 +93,10 @@ source_set("decompress") {
+   ]
+   if (current_cpu == "x64" && !is_win) {
+-    sources += [ "src/lib/decompress/huf_decompress_amd64.S" ]
++    if (use_filc && current_toolchain == default_toolchain) {
++      # Use Zstandard's C Huffman decoder in the Fil-C target toolchain.
++      defines = [ "ZSTD_DISABLE_ASM" ]
++    } else {
++      sources += [ "src/lib/decompress/huf_decompress_amd64.S" ]
++    }
+   }
+   configs -= [
+@@ -150,2 +157,14 @@ source_set("compress") {
+   ]
+ }
++
++if (use_filc && current_toolchain == default_toolchain) {
++  executable("zstd_filc_smoke") {
++    testonly = true
++    sources = [ "zstd_filc_smoke.c" ]
++    include_dirs = [ "src/lib" ]
++    deps = [
++      ":compress",
++      ":decompress",
++    ]
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/zstd/src/lib/compress/zstd_compress_internal.h b/src/3rdparty/chromium/third_party/zstd/src/lib/compress/zstd_compress_internal.h
+index 13a394b38161f0747c5ba347a7448c16583e19e9..360b3394fd4191908e3929529af6e51c07a76f64 100644
+--- a/src/3rdparty/chromium/third_party/zstd/src/lib/compress/zstd_compress_internal.h
++++ b/src/3rdparty/chromium/third_party/zstd/src/lib/compress/zstd_compress_internal.h
+@@ -631,5 +631,6 @@ MEM_STATIC const BYTE*
+ ZSTD_selectAddr(U32 index, U32 lowLimit, const BYTE* candidate, const BYTE* backup)
+ {
+-#if defined(__GNUC__) && defined(__x86_64__)
++    /* The C path lets Fil-C preserve the selected pointer's capability. */
++#if defined(__GNUC__) && defined(__x86_64__) && !defined(__FILC__)
+     __asm__ (
+         "cmp %1, %2\n"
+diff --git a/src/3rdparty/chromium/third_party/zstd/zstd_filc_smoke.c b/src/3rdparty/chromium/third_party/zstd/zstd_filc_smoke.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7a0ec763f583878bc3cb49742eb8738276b72da5
+--- /dev/null
++++ b/src/3rdparty/chromium/third_party/zstd/zstd_filc_smoke.c
+@@ -0,0 +1,89 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#define ZSTD_STATIC_LINKING_ONLY
++#include "zstd.h"
++#include "zstd_errors.h"
++
++enum { kPayloadSize = 96 * 1024 };
++
++static int roundtrip(unsigned char* plain,
++                     unsigned char* encoded,
++                     size_t capacity,
++                     unsigned char* decoded) {
++  uint32_t generator = 0x2e7b3f41;
++  for (size_t i = 0; i < kPayloadSize; ++i) {
++    generator ^= generator << 13;
++    generator ^= generator >> 17;
++    generator ^= generator << 5;
++    plain[i] = 32 + (generator >> 26);
++  }
++
++  ZSTD_CCtx* context = ZSTD_createCCtx();
++  if (!context) {
++    return 1;
++  }
++  const size_t setup = ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1);
++  if (ZSTD_isError(setup)) {
++    ZSTD_freeCCtx(context);
++    fprintf(stderr, "Could not enable the Zstandard frame checksum\n");
++    return 1;
++  }
++  const size_t compressed =
++      ZSTD_compress2(context, encoded, capacity, plain, kPayloadSize);
++  ZSTD_freeCCtx(context);
++  if (ZSTD_isError(compressed)) {
++    fprintf(stderr, "Zstandard encoding failed\n");
++    return 1;
++  }
++  ZSTD_frameHeader frame;
++  const size_t header_status = ZSTD_getFrameHeader(&frame, encoded, compressed);
++  // The first block and its literal section both use the compressed format.
++  if (header_status != 0 || !frame.checksumFlag ||
++      frame.frameContentSize != kPayloadSize ||
++      frame.headerSize + 3 >= compressed ||
++      ((encoded[frame.headerSize] >> 1) & 3) != 2 ||
++      (encoded[frame.headerSize + 3] & 3) != 2) {
++    fprintf(
++        stderr,
++        "Expected a compressed block containing compressed Huffman literals\n");
++    return 1;
++  }
++
++  const size_t decoded_size =
++      ZSTD_decompress(decoded, kPayloadSize, encoded, compressed);
++  if (decoded_size != kPayloadSize ||
++      memcmp(plain, decoded, kPayloadSize) != 0) {
++    fprintf(stderr, "Zstandard failed to recover the payload\n");
++    return 1;
++  }
++  encoded[compressed - 1] ^= 1;
++  const size_t corrupted =
++      ZSTD_decompress(decoded, kPayloadSize, encoded, compressed);
++  if (ZSTD_getErrorCode(corrupted) != ZSTD_error_checksum_wrong) {
++    fprintf(stderr, "Zstandard did not detect a changed frame checksum\n");
++    return 1;
++  }
++  puts("Zstandard Huffman block and checksum round trip passed");
++  return 0;
++}
++
++int main(void) {
++  const size_t capacity = ZSTD_compressBound(kPayloadSize);
++  unsigned char* plain = malloc(kPayloadSize);
++  unsigned char* encoded = malloc(capacity);
++  unsigned char* decoded = malloc(kPayloadSize);
++  int status = 1;
++  if (plain && encoded && decoded) {
++    status = roundtrip(plain, encoded, capacity, decoded);
++  }
++  free(decoded);
++  free(encoded);
++  free(plain);
++  return status;
++}
