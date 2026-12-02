@@ -2875,6 +2875,33 @@ void devToolsAcornBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools Acorn implementation entrypoint and indexed source maps passed\n";
 }
 
+void devToolsSourceMapScopes(const TestRun &test, const fs::path &gn)
+{
+    const fs::path base = "gen/third_party/devtools-frontend/src/front_end/third_party/"
+                          "source-map-scopes-codec";
+    const auto package = base / "package/src";
+    const auto output = package / "mod.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions-with-const-enums",
+            "The source-map scopes package must compile with Fil-C and preserve imported const enums");
+    const auto codec = readFile(gn / package / "codec.js");
+    const auto decode = readFile(gn / package / "decode/decode.js");
+    const auto builder = readFile(gn / package / "builder/builder.js");
+    const auto vlq = readFile(gn / package / "vlq.js");
+    require(codec.contains(R"(Tag["ORIGINAL_SCOPE_START"] = 1)") &&
+            codec.contains(R"(EncodedTag["ORIGINAL_SCOPE_START"] = "B")") &&
+            decode.contains("export const DecodeMode") && decode.contains("Tag.ORIGINAL_SCOPE_START") &&
+            builder.contains("this.#scopeStack.at(-1).children.push(scope)") &&
+            vlq.contains("for (let index = 0; index < BASE64_CHARS.length; ++index)"),
+            "The compiled scopes modules must retain enum exports and erase non-null operators");
+    require(readFile(gn / package / "decode/decode.d.ts").contains("export declare const enum DecodeMode") &&
+            readFile(gn / package / "builder/builder.js.map").contains("builder.ts") &&
+            readFile(gn / package / "scopes.d.ts").contains("interface ScopeInfo"),
+            "The compiled scopes modules must provide public declarations and nested source maps");
+    std::cout << "DevTools source-map scopes compilation, enum imports, and declarations passed\n";
+}
+
 void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
 {
     const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
@@ -4431,6 +4458,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-web-vitals-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-acorn-declarations GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-source-map-scopes GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-collect-strings GN_DIR\n"
@@ -4578,6 +4606,8 @@ int main(int argc, char *argv[])
             devToolsAcornDeclarations(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-acorn-bundle") {
             devToolsAcornBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-source-map-scopes") {
+            devToolsSourceMapScopes(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-bundle") {

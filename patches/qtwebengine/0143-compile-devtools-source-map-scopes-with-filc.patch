@@ -1,0 +1,305 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index b56987eb589575568efcaeb38ec9d994a3052855..cb2038ca9698f0283b0364db7590f2d86bf50857 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1194,10 +1194,14 @@ int main(int argc, char* argv[]) {
+                                             std::span(argv + 3, argc - 3));
+     } else if ((command == "devtools-type-declarations" ||
+                 command == "devtools-annotated-functions" ||
++                command == "devtools-annotated-functions-with-const-enums" ||
+                 command == "devtools-module-entrypoint") && argc >= 4) {
+       auto mode = qt_filc::DevToolsTypeScriptMode::kDeclarations;
+       if (command == "devtools-annotated-functions") {
+         mode = qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctions;
++      } else if (command == "devtools-annotated-functions-with-const-enums") {
++        mode =
++            qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctionsWithConstEnums;
+       } else if (command == "devtools-module-entrypoint") {
+         mode = qt_filc::DevToolsTypeScriptMode::kModuleEntrypoint;
+       }
+@@ -1324,7 +1328,8 @@ int main(int argc, char* argv[]) {
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-project-config, devtools-type-declarations, "
+-          "devtools-annotated-functions, devtools-module-entrypoint, "
++          "devtools-annotated-functions, "
++          "devtools-annotated-functions-with-const-enums, devtools-module-entrypoint, "
+           "devtools-leaf-bundle, devtools-namespace-bundle, "
+           "devtools-image-bundle, devtools-stylesheet-bundle, "
+           "devtools-standalone-bundle, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 8196477ef9a8e1f5dd0b5cd81377c1dafb791058..8a31844a44a621dd2fe442a169793c4796fcb37f 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -237,13 +237,25 @@ std::vector<EnumMember> ReadEnumMembers(const fs::path& path,
+         numeric = false;
+         next.reset();
+       } else {
+-        int64_t number = 0;
+-        const auto end = raw.data() + raw.size();
+-        const auto [stop, error] = std::from_chars(raw.data(), end, number);
+-        if (error != std::errc{} || stop != end || number < -max_safe_integer ||
+-            number > max_safe_integer) {
++        auto digits = raw;
++        const bool negative = digits.starts_with('-');
++        if (negative) {
++          digits.remove_prefix(1);
++        }
++        int radix = 10;
++        if (digits.starts_with("0x") || digits.starts_with("0X")) {
++          digits.remove_prefix(2);
++          radix = 16;
++        }
++        uint64_t magnitude = 0;
++        const auto end = digits.data() + digits.size();
++        const auto [stop, error] =
++            std::from_chars(digits.data(), end, magnitude, radix);
++        if (error != std::errc{} || stop != end || magnitude > max_safe_integer) {
+           Unsupported(path, member);
+         }
++        const auto signed_magnitude = static_cast<int64_t>(magnitude);
++        const auto number = negative ? -signed_magnitude : signed_magnitude;
+         initializer = std::to_string(number);
+         next = number;
+       }
+@@ -284,14 +296,21 @@ void ReadConstEnum(const fs::path& path,
+ std::string RenderRuntimeEnum(const fs::path& path,
+                               std::string_view source,
+                               TSNode declaration,
+-                              bool exported) {
++                              bool exported,
++                              bool const_enum) {
+   const auto name = Field(declaration, "name");
+   if (Kind(name) != "identifier") {
+     Unsupported(path, declaration);
+   }
+   const std::string binding(NodeText(source, name));
+-  std::string output = (exported ? "export var " : "var ") + binding +
+-                       "; (function(" + binding + ") { ";
++  std::string output = exported ? "export " : "";
++  if (const_enum) {
++    // Importing modules need a stable binding for preserved const enums.
++    output += "const " + binding + " = ";
++  } else {
++    output += "var " + binding + "; ";
++  }
++  output += "(function(" + binding + ") { ";
+   for (const auto& member : ReadEnumMembers(path, source, declaration)) {
+     const auto key = "\"" + std::string(member.name) + "\"";
+     if (member.numeric) {
+@@ -303,7 +322,11 @@ std::string RenderRuntimeEnum(const fs::path& path,
+     }
+     output += "; ";
+   }
+-  output += "})(" + binding + " || (" + binding + " = {}));";
++  if (const_enum) {
++    output += "return " + binding + "; })({});";
++  } else {
++    output += "})(" + binding + " || (" + binding + " = {}));";
++  }
+   return output;
+ }
+
+@@ -350,6 +373,17 @@ void CollectScriptEdits(const fs::path& path,
+     edits.push_back({ts_node_end_byte(value), ts_node_end_byte(node), {}});
+     return;
+   }
++  if (kind == "non_null_expression") {
++    for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
++      const auto child = ts_node_child(node, i);
++      if (Kind(child) == "!") {
++        edits.push_back(RemoveNode(child));
++      } else if (ts_node_is_named(child)) {
++        CollectScriptEdits(path, source, child, enums, edits);
++      }
++    }
++    return;
++  }
+   if (kind == "member_expression") {
+     if (const auto value = UnparenthesizedQualifiedAssertionValue(node);
+         !ts_node_is_null(value)) {
+@@ -406,7 +440,7 @@ void CollectScriptEdits(const fs::path& path,
+     return;
+   }
+   if (kind == "enum_declaration" || kind == "internal_module" ||
+-      kind == "function_signature" || kind == "non_null_expression" ||
++      kind == "function_signature" ||
+       kind == "satisfies_expression" || kind == "type_assertion" ||
+       kind == "abstract_class_declaration" || kind == "ambient_declaration" ||
+       kind == "accessibility_modifier") {
+@@ -2586,7 +2620,10 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+     return EmitModuleEntrypoint(path, source, root);
+   }
+   DevToolsTypeScriptOutput result;
+-  const bool annotated = mode == DevToolsTypeScriptMode::kAnnotatedFunctions;
++  const bool preserve_const_enums =
++      mode == DevToolsTypeScriptMode::kAnnotatedFunctionsWithConstEnums;
++  const bool annotated = mode == DevToolsTypeScriptMode::kAnnotatedFunctions ||
++                         preserve_const_enums;
+   ConstEnums enums;
+   std::set<std::string_view> namespaces;
+   std::set<std::string_view> type_namespaces;
+@@ -2601,11 +2638,13 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+           names.insert(name);
+         }
+       }
+-      if (Kind(declaration) == "export_statement") {
++      const bool exported = Kind(declaration) == "export_statement";
++      if (exported) {
+         declaration = Field(declaration, "declaration");
+       }
+       if (Kind(declaration) == "enum_declaration" &&
+-          HasToken(declaration, "const")) {
++          HasToken(declaration, "const") &&
++          !(preserve_const_enums && exported)) {
+         ReadConstEnum(path, source, declaration, enums);
+       }
+     }
+@@ -2660,9 +2699,10 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       result.declarations += NodeText(source, declaration);
+       result.declarations += '\n';
+       auto edit = RemoveNode(statement);
+-      if (!HasToken(declaration, "const")) {
+-        edit.replacement =
+-            RenderRuntimeEnum(path, source, declaration, exported);
++      const bool const_enum = HasToken(declaration, "const");
++      if (!const_enum || (preserve_const_enums && exported)) {
++        edit.replacement = RenderRuntimeEnum(path, source, declaration,
++                                             exported, const_enum);
+         runtime = true;
+       }
+       edits.push_back(std::move(edit));
+@@ -2689,6 +2729,7 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       runtime = true;
+     } else if (annotated && (kind == "function_declaration" ||
+                              kind == "expression_statement" ||
++                             kind == "for_statement" ||
+                              (kind == "lexical_declaration" &&
+                               (HasToken(statement, "const") ||
+                                HasToken(statement, "let"))))) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index d963553caea2d1c6ce08855d3ea4b69f4efc4a21..ea9574142d14f71ed98c9b5cea90fe7d60d1348e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -16,6 +16,7 @@ namespace qt_filc {
+ enum class DevToolsTypeScriptMode {
+   kDeclarations,
+   kAnnotatedFunctions,
++  kAnnotatedFunctionsWithConstEnums,
+   kModuleEntrypoint,
+ };
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/BUILD.gn
+index ad8a1eacde699e67fe9f3766f578e96c2ca4c2f4..da5e47025a7af9d4f1a34a3436249ab30d7d86a4 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/BUILD.gn
+@@ -3,9 +3,16 @@
+ # found in the LICENSE file.
+
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("package/src/sources.gni")
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "source-map-scopes-codec.ts"
++  native_module_entrypoint = true
++  namespace_modules = []
++  foreach(source, source_map_scopes_codec_sources) {
++    namespace_modules +=
++        [ "$target_gen_dir/package/src/" + string_replace(source, ".ts", ".js") ]
++  }
+
+   deps = [ "./package/src:source-map-scopes-codec" ]
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/BUILD.gn
+index 01cf2f6e302da452c1aee71bef428d274ee2e1bc..61843f3d181d10efd12801e11fcf88cb5e7f0b92 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/BUILD.gn
+@@ -4,6 +4,7 @@
+
+ import("../../../../../scripts/build/ninja/copy.gni")
+ import("../../../../../scripts/build/ninja/devtools_module.gni")
++import("sources.gni")
+
+ copy_to_gen("scopes") {
+   sources = [
+@@ -13,17 +14,10 @@ copy_to_gen("scopes") {
+ }
+
+ devtools_module("source-map-scopes-codec") {
+-  sources = [
+-    "builder/builder.ts",
+-    "builder/safe_builder.ts",
+-    "codec.ts",
+-    "decode/decode.ts",
+-    "encode/encode.ts",
+-    "encode/encoder.ts",
+-    "mod.ts",
+-    "util.ts",
+-    "vlq.ts",
+-  ]
++  native_annotated_functions = true
++  native_preserve_const_enums = true
++
++  sources = source_map_scopes_codec_sources
+
+   deps = [ ":scopes" ]
+ }
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/sources.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/sources.gni
+new file mode 100644
+index 0000000000000000000000000000000000000000..8084444b281fe17e02465051ace6971b28cbfe8c
+--- /dev/null
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/source-map-scopes-codec/package/src/sources.gni
+@@ -0,0 +1,15 @@
++# Copyright 2026 The Chromium Authors. All rights reserved.
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++source_map_scopes_codec_sources = [
++  "builder/builder.ts",
++  "builder/safe_builder.ts",
++  "codec.ts",
++  "decode/decode.ts",
++  "encode/encode.ts",
++  "encode/encoder.ts",
++  "mod.ts",
++  "util.ts",
++  "vlq.ts",
++]
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni
+index 42096a139d4959c867ef367bf309fa343ab9e40b..7871b7ae74de5368cd7f148ad2870e1edddec466 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni
+@@ -13,6 +13,7 @@ template("devtools_module") {
+                              "sources",
+                              "data",
+                              "native_annotated_functions",
++                             "native_preserve_const_enums",
+                            ])
+
+     # To make sure that this target can be depended upon by other TypeScript targets,
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+index 3c2847a925c515dc75efa35115c8c02ee9dff66f..5e21e4abee13a1fbf81c19eb4847a90c8b3cb979 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -78,6 +78,7 @@ template("ts_library") {
+     _native_annotated_functions = defined(invoker.native_annotated_functions) &&
+                                   invoker.native_annotated_functions &&
+                                   _native_typescript
++    not_needed(invoker, [ "native_preserve_const_enums" ])
+     _native_module_entrypoint = defined(invoker.native_module_entrypoint) &&
+                                 invoker.native_module_entrypoint &&
+                                 _native_typescript
+@@ -122,7 +123,12 @@ template("ts_library") {
+       if (_native_module_entrypoint) {
+         args += [ "devtools-module-entrypoint" ]
+       } else if (_native_annotated_functions) {
+-        args += [ "devtools-annotated-functions" ]
++        if (defined(invoker.native_preserve_const_enums) &&
++            invoker.native_preserve_const_enums) {
++          args += [ "devtools-annotated-functions-with-const-enums" ]
++        } else {
++          args += [ "devtools-annotated-functions" ]
++        }
+       } else if (_native_type_declarations) {
+         args += [ "devtools-type-declarations" ]
+       } else {
