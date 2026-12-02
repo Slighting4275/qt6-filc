@@ -1,0 +1,236 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index fe0aaee7c05b71abf020c4104e533a4aa7587067..a361175f771463ac286da9b2bbf0231848aa919a 100755
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -804,4 +804,22 @@ function(add_gn_command)
+         get_filename_component(filc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+         get_filename_component(filc_toolchain_dir "${filc_bin_dir}" DIRECTORY)
++        set(filc_devtools_compress_target qt_filc_devtools_compress)
++        if(NOT TARGET ${filc_devtools_compress_target})
++            find_package(Threads REQUIRED)
++            add_executable(${filc_devtools_compress_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_compress.cc")
++            target_compile_features(${filc_devtools_compress_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_devtools_compress_target} SYSTEM PRIVATE
++                "${filc_toolchain_dir}/include")
++            target_link_libraries(${filc_devtools_compress_target} PRIVATE Threads::Threads
++                "${filc_toolchain_dir}/lib/libbrotlienc.so"
++                "${filc_toolchain_dir}/lib/libcrypto.so")
++            set_target_properties(${filc_devtools_compress_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_devtools_compress=\"${filc_generator_dir}/${filc_devtools_compress_target}\"")
+         set(filc_xml_include "${filc_toolchain_dir}/include/libxml2")
+         set(filc_xml_library "${filc_toolchain_dir}/lib/libxml2.so")
+@@ -937,4 +955,5 @@ function(add_gn_command)
+             ${filc_vector_icons_target}
+             ${filc_dawn_extract_target}
++            ${filc_devtools_compress_target}
+             ${filc_metrics_allowlist_target}
+             ${filc_ozone_lists_target}
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 7e9140c6d481eef76bbd449e3a49da357b729ac9..6bc9bdbcdf886a0ebbc39c865bc42a715496b113 100755
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -20,4 +20,5 @@ declare_args() {
+   qt_filc_vector_icons = ""
+   qt_filc_dawn_extract = ""
++  qt_filc_devtools_compress = ""
+   qt_filc_metrics_allowlist = ""
+   qt_filc_ozone_lists = ""
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_compress.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_compress.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..e764df399b5cd45e3e3ba9ac646e795102e2950f
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_compress.cc
+@@ -0,0 +1,151 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <brotli/encode.h>
++#include <openssl/sha.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <future>
++#include <iostream>
++#include <iterator>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unordered_set>
++#include <vector>
++
++#include "qt_filc_shell_words.h"
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this tool with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++std::string ReadFile(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++std::string ContentHash(std::string_view data) {
++  std::array<unsigned char, SHA_DIGEST_LENGTH> digest;
++  if (!SHA1(reinterpret_cast<const unsigned char*>(data.data()), data.size(),
++            digest.data())) {
++    throw std::runtime_error("Cannot calculate SHA-1");
++  }
++  constexpr std::string_view kHex = "0123456789abcdef";
++  std::string text;
++  text.reserve(digest.size() * 2);
++  for (const auto byte : digest) {
++    text += kHex[byte >> 4];
++    text += kHex[byte & 0xf];
++  }
++  return text;
++}
++
++std::string Encode(std::string_view data) {
++  constexpr size_t kHeaderSize = 8;
++  uint64_t length = data.size();
++  if (length >= (uint64_t{1} << 48)) {
++    throw std::runtime_error("Input exceeds GRIT's Brotli size field");
++  }
++  size_t encoded_size = BrotliEncoderMaxCompressedSize(data.size());
++  if (encoded_size == 0) {
++    throw std::runtime_error("Cannot size Brotli output");
++  }
++  std::string result(kHeaderSize + encoded_size, '\0');
++  // GRIT uses two magic bytes followed by a six-byte little-endian length.
++  result[0] = 0x1e;
++  result[1] = static_cast<char>(0x9b);
++  for (size_t index = 2; index < kHeaderSize; ++index, length >>= 8) {
++    result[index] = static_cast<char>(length & 0xff);
++  }
++  if (!BrotliEncoderCompress(
++          BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_DEFAULT_MODE,
++          data.size(), reinterpret_cast<const uint8_t*>(data.data()),
++          &encoded_size,
++          reinterpret_cast<uint8_t*>(result.data() + kHeaderSize))) {
++    throw std::runtime_error("Cannot encode Brotli payload");
++  }
++  result.resize(kHeaderSize + encoded_size);
++  return result;
++}
++
++void CompressFile(const std::string& file) {
++  try {
++    const auto data = ReadFile(file);
++    const auto hash = ContentHash(data);
++    const fs::path compressed = file + ".compressed";
++    const fs::path cache = file + ".hash";
++    const bool has_cache = fs::is_regular_file(cache);
++    const bool same_hash = has_cache && ReadFile(cache) == hash;
++    if (same_hash && fs::is_regular_file(compressed)) {
++      return;
++    }
++
++    const auto encoded = Encode(data);
++    // An interrupted replacement must never leave an old hash paired with
++    // new compressed bytes. Publish the new hash only after the payload.
++    if (has_cache && !same_hash) {
++      fs::remove(cache);
++    }
++    qt_filc::WriteGeneratedFile(compressed, encoded);
++    qt_filc::WriteGeneratedFile(cache, hash);
++  } catch (const std::exception& error) {
++    throw std::runtime_error(file + ": " + error.what());
++  }
++}
++
++void CompressFiles(const fs::path& response_file) {
++  const auto files = qt_filc::SplitShellWords(ReadFile(response_file));
++  std::unordered_set<fs::path> paths;
++  for (const auto& file : files) {
++    if (file.empty() ||
++        !paths.insert(fs::path(file).lexically_normal()).second) {
++      throw std::invalid_argument("Empty or duplicate asset path: " + file);
++    }
++  }
++
++  // Bound simultaneous encoders to the upstream Node default worker count.
++  constexpr size_t kWorkerCount = 4;
++  std::atomic<size_t> next{0};
++  std::vector<std::future<void>> workers;
++  for (size_t worker = 0; worker < std::min(files.size(), kWorkerCount);
++       ++worker) {
++    workers.push_back(std::async(std::launch::async, [&] {
++      for (size_t index = next++; index < files.size(); index = next++) {
++        CompressFile(files[index]);
++      }
++    }));
++  }
++  for (auto& worker : workers) {
++    worker.get();
++  }
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    if (argc != 2) {
++      throw std::invalid_argument("Expected a DevTools resource response file");
++    }
++    CompressFiles(argv[1]);
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_devtools_compress: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+index 57caf2e147b97118caf2a2ee2069afe838ee7eba..6da667ab9538cb754c5b97f86c5754ba30808ba6 100755
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -126,6 +126,9 @@ _compressable_grd_files = filter_include(_expected_grd_files,
+
+ if (!is_debug) {
+-  node_action("compress") {
+-    script = "scripts/build/compress_files.js"
++  _compress_target_type = "node_action"
++  if (qt_filc_devtools_compress != "") {
++    _compress_target_type = "action"
++  }
++  target(_compress_target_type, "compress") {
+     public_deps = [ ":devtools_frontend_resources" ]
+
+@@ -145,8 +148,15 @@ if (!is_debug) {
+     }
+
+-    args = [
+-      "--file_list",
+-      "{{response_file_name}}",
+-    ]
++    if (qt_filc_devtools_compress != "") {
++      script = qt_filc_devtools_compress
++      run_script_directly = true
++      args = [ "{{response_file_name}}" ]
++    } else {
++      script = "scripts/build/compress_files.js"
++      args = [
++        "--file_list",
++        "{{response_file_name}}",
++      ]
++    }
+   }
+ } else {

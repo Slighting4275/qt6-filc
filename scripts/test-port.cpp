@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <fstream>
 #include <future>
 #include <initializer_list>
@@ -1174,6 +1175,70 @@ void devToolsGrd(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools GRD ordering, names, compression, and output preservation passed\n";
 }
 
+void devToolsCompression(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/third_party/devtools-frontend/src/front_end/Images/3d-center.svg.compressed";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 2 && fs::path(command[0]).filename() == "qt_filc_devtools_compress",
+            "The DevTools compression action must invoke Fil-C directly");
+
+    const auto input = test.out / "frontend files.rsp";
+    const auto asset = test.out / "quotes & bytes.svg";
+    const auto empty = test.out / "empty.css";
+    const fs::path packed = asset.string() + ".compressed";
+    const fs::path digest = asset.string() + ".hash";
+    const auto inventory = "\"" + asset.string() + "\"\n'" + empty.string() + "'\n";
+    const auto bytes = std::string("\x00\xff\x80\x0a", 4);
+    writeFile(asset, bytes);
+    writeFile(empty, {});
+    writeFile(input, inventory);
+    const Args compress{command[0], input};
+    execute(compress, gn);
+
+    const auto verify = [&](const fs::path &file, const std::string &original,
+                            std::string_view expectedSha1) {
+        const auto wrapped = readFile(file.string() + ".compressed");
+        auto expectedHeader = std::string("\x1e\x9b", 2);
+        for (std::uint64_t size = original.size(); expectedHeader.size() < 8; size >>= 8)
+            expectedHeader += static_cast<char>(size & 0xff);
+        require(wrapped.size() > 8 && wrapped.starts_with(expectedHeader),
+                "The DevTools Brotli stream needs GRIT's magic and six-byte input length");
+        const auto payload = test.out / "payload.br";
+        writeFile(payload, std::string_view(wrapped).substr(8));
+        const auto decoded = test.capture({test.fil / "bin/brotli", "-d", "-c", "--", payload});
+        require(decoded.status == 0 && decoded.text == original,
+                "Brotli decoding must recover the original bytes");
+        require(readFile(file.string() + ".hash") == expectedSha1,
+                "The compression cache must store the original bytes' lowercase SHA-1");
+    };
+    verify(asset, bytes, "8241f51896e05daeb30134f6ed965b2e8598c968");
+    verify(empty, "", "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+
+    const auto timestamp = fs::last_write_time(packed) - std::chrono::hours(24);
+    fs::last_write_time(packed, timestamp);
+    fs::last_write_time(digest, timestamp);
+    execute(compress, gn);
+    require(fs::last_write_time(packed) == timestamp && fs::last_write_time(digest) == timestamp,
+            "A valid compression cache entry was rewritten");
+    fs::remove(packed);
+    execute(compress, gn);
+    verify(asset, bytes, "8241f51896e05daeb30134f6ed965b2e8598c968");
+
+    fs::remove(packed);
+    fs::create_directory(packed);
+    writeFile(asset, "abc");
+    require(test.capture(compress, gn, true).status != 0 && !fs::exists(digest),
+            "A failed replacement must invalidate the stale cache entry");
+    fs::remove(packed);
+    execute(compress, gn);
+    verify(asset, "abc", "a9993e364706816aba3e25717850c26c9cd0d89d");
+    writeFile(input, inventory + "\"" + asset.string() + "\"");
+    require(test.capture(compress, gn, true).status != 0,
+            "A duplicate input must be rejected before concurrent writes");
+    std::cout << "DevTools Brotli payloads, size headers, SHA-1 cache, and retry passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1743,6 +1808,7 @@ constexpr auto usage =
     "       build/qt-filc-test ct-log-table GN_DIR\n"
     "       build/qt-filc-test hyphenation-zip GN_DIR\n"
     "       build/qt-filc-test devtools-grd GN_DIR\n"
+    "       build/qt-filc-test devtools-compress GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1804,6 +1870,8 @@ int main(int argc, char *argv[])
             hyphenationZip(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-grd") {
             devToolsGrd(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-compress") {
+            devToolsCompression(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
