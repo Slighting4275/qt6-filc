@@ -1,0 +1,308 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index aaccf5a5c230994e42e7d4337f69eda32d647cf9..25b9a08ea1f06739a793e2ed14e1e2a7c2cd6bd0 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -565,6 +565,8 @@ function(add_gn_command)
+     set(gnArgArgFile ${arg_BUILDDIR}/args.gn)
+
+     if(QT_FILC_WEBENGINE OR QT_FILC_PDF)
++        get_filename_component(filc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
++        get_filename_component(filc_toolchain_dir "${filc_bin_dir}" DIRECTORY)
+         set(filc_generator_target qt_filc_header_generators)
+         set(filc_generator_dir "${WEBENGINE_ROOT_BUILD_DIR}/.qt-filc-tools")
+         set(filc_gn_arguments "-DGn_EXECUTABLE=${Gn_EXECUTABLE}")
+@@ -576,6 +578,7 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_autofill_patterns.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_geolanguage.cc"
+@@ -594,6 +597,8 @@ function(add_gn_command)
+                 "${filc_expat_lib}/random_dev_urandom.c"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src/base/md5.cc")
+             target_compile_features(${filc_generator_target} PRIVATE c_std_11 cxx_std_23)
++            target_link_libraries(${filc_generator_target} PRIVATE
++                "${filc_toolchain_dir}/lib/libcrypto.so")
+             target_compile_definitions(${filc_generator_target} PRIVATE
+                 XML_STATIC "$<$<COMPILE_LANGUAGE:C>:HAVE_EXPAT_CONFIG_H;_LIB>")
+             target_include_directories(${filc_generator_target} PRIVATE
+@@ -802,8 +807,6 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_dawn_extract=\"${filc_generator_dir}/${filc_dawn_extract_target}\"")
+-        get_filename_component(filc_bin_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+-        get_filename_component(filc_toolchain_dir "${filc_bin_dir}" DIRECTORY)
+         set(filc_devtools_compress_target qt_filc_devtools_compress)
+         if(NOT TARGET ${filc_devtools_compress_target})
+             find_package(Threads REQUIRED)
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 624cdd78b43e45a96bbe8aae5120b8a815d6d807..8e482c4c18f7d2415b20628a06aa27fe3e8b780f 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -34,6 +34,7 @@
+ #include "toolchain/qt_filc_autofill_patterns.h"
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
+ #include "toolchain/qt_filc_ct_logs.h"
++#include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
+ #include "toolchain/qt_filc_dafsa.h"
+ #include "toolchain/qt_filc_geolanguage.h"
+@@ -980,6 +981,11 @@ int main(int argc, char* argv[]) {
+                                    argc == 5);
+     } else if (command == "devtools-copy" && argc == 3) {
+       CopyDevToolsFiles(argv[2]);
++    } else if (command == "devtools-html" && argc >= 5) {
++      qt_filc::GenerateDevToolsHtml(ReadBinaryFile(argv[2]), argv[3],
++                                   std::span(argv + 4, argc - 4));
++    } else if (command == "devtools-workspace" && argc == 4) {
++      qt_filc::GenerateDevToolsWorkspace(argv[2], argv[3]);
+     } else if (command == "devtools-check-grd" && argc == 5) {
+       qt_filc::ValidateDevToolsGrd(ReadBinaryFile(argv[2]),
+                                   ReadBinaryFile(argv[3]), argv[4]);
+@@ -1023,7 +1029,8 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+-          "devtools-grd, devtools-copy, devtools-check-grd, devtools-check-readmes, "
++          "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
++          "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..274d2a84b38b2d8670d512630cdbcc2846c069ac
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -0,0 +1,104 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_devtools_entrypoints.h"
++
++#include <openssl/sha.h>
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++
++#include <array>
++#include <stdexcept>
++#include <string>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++std::string WorkspaceUuid(std::string_view root) {
++  // The namespace used by DevTools' workspace discovery.
++  constexpr std::array<unsigned char, 16> kNamespace{
++      0x2b, 0xa6, 0x25, 0x48, 0xf4, 0xe9, 0x11, 0xef,
++      0x9c, 0xd2, 0x02, 0x42, 0xac, 0x12, 0x00, 0x02};
++  std::string name(reinterpret_cast<const char*>(kNamespace.data()),
++                   kNamespace.size());
++  name += root;
++  std::array<unsigned char, SHA_DIGEST_LENGTH> digest;
++  if (!SHA1(reinterpret_cast<const unsigned char*>(name.data()), name.size(),
++            digest.data())) {
++    throw std::runtime_error("Cannot hash the DevTools workspace path");
++  }
++  digest[6] = (digest[6] & 0x0f) | 0x50;
++  digest[8] = (digest[8] & 0x3f) | 0x80;
++  constexpr std::string_view kHex = "0123456789abcdef";
++  std::string uuid;
++  uuid.reserve(36);
++  for (size_t i = 0; i < 16; ++i) {
++    if (i == 4 || i == 6 || i == 8 || i == 10) {
++      uuid += '-';
++    }
++    uuid += kHex[digest[i] >> 4];
++    uuid += kHex[digest[i] & 0xf];
++  }
++  return uuid;
++}
++
++}  // namespace
++
++void GenerateDevToolsHtml(std::string_view html_template,
++                          const fs::path& output_dir,
++                          std::span<char* const> names) {
++  for (const auto* name : names) {
++    const fs::path basename(name);
++    if (basename.empty() || basename != basename.filename()) {
++      throw std::invalid_argument("Invalid DevTools entrypoint name: " +
++                                  std::string(name));
++    }
++  }
++  constexpr std::string_view kPlaceholder = "%ENTRYPOINT_NAME%";
++  for (const std::string_view name : names) {
++    std::string html(html_template);
++    for (size_t at = html.find(kPlaceholder); at != html.npos;
++         at = html.find(kPlaceholder, at + name.size())) {
++      html.replace(at, kPlaceholder.size(), name);
++    }
++    WriteGeneratedFile(output_dir / (std::string(name) + ".html"), html);
++  }
++}
++
++void GenerateDevToolsWorkspace(const fs::path& checkout,
++                               const fs::path& output) {
++  const auto root = (fs::canonical(checkout) / "front_end").string();
++  const auto uuid = WorkspaceUuid(root);
++  using Utf8 = rapidjson::UTF8<>;
++  rapidjson::StringBuffer buffer;
++  rapidjson::PrettyWriter<rapidjson::StringBuffer, Utf8, Utf8,
++                          rapidjson::CrtAllocator,
++                          rapidjson::kWriteValidateEncodingFlag>
++      writer(buffer);
++  writer.SetIndent(' ', 2);
++  writer.StartObject();
++  writer.Key("workspace");
++  writer.StartObject();
++  writer.Key("root");
++  if (!writer.String(root.data(), root.size())) {
++    throw std::invalid_argument("DevTools workspace path is not UTF-8");
++  }
++  writer.Key("uuid");
++  writer.String(uuid.data(), uuid.size());
++  writer.EndObject();
++  writer.EndObject();
++  WriteGeneratedFile(output, std::string(buffer.GetString(), buffer.GetSize()));
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..e3a89e7f037544fbad1f2ed993b6b7942f13d0da
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
++
++#include <filesystem>
++#include <span>
++#include <string_view>
++
++namespace qt_filc {
++
++void GenerateDevToolsHtml(std::string_view html_template,
++                          const std::filesystem::path& output_dir,
++                          std::span<char* const> names);
++void GenerateDevToolsWorkspace(const std::filesystem::path& checkout,
++                               const std::filesystem::path& output);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/BUILD.gn
+index 719703d84f5772577296a49f850d69848f75c81f..73e387200a99b645470ef6285547588a7daa5c12 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/BUILD.gn
+@@ -52,24 +52,39 @@ group("web_test_resources") {
+   data_deps = public_deps
+ }
+
+-node_action("devtools_json") {
+-  inputs = []
++_frontend_tool = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _frontend_tool = qt_filc_header_generators
++}
+
+-  script = "scripts/build/generate_devtools_json.js"
++_frontend_action = "node_action"
++if (_frontend_tool != "") {
++  _frontend_action = "action"
++}
+
+-  args = [ rebase_path(
+-          "$target_gen_dir/.well-known/appspecific/com.chrome.devtools.json",
+-          root_build_dir) ]
++target(_frontend_action, "devtools_json") {
++  inputs = []
+
+   outputs =
+       [ "$target_gen_dir/.well-known/appspecific/com.chrome.devtools.json" ]
++  if (_frontend_tool != "") {
++    script = _frontend_tool
++    run_script_directly = true
++    args = [
++      "devtools-workspace",
++      rebase_path("..", root_build_dir),
++      rebase_path(outputs[0], root_build_dir),
++    ]
++  } else {
++    script = "scripts/build/generate_devtools_json.js"
++    args = rebase_path(outputs, root_build_dir)
++  }
+ }
+
+-node_action("html_entrypoints") {
++target(_frontend_action, "html_entrypoints") {
+   inputs = [ "entrypoint_template.html" ]
+
+-  script = "scripts/build/generate_html_entrypoint.js"
+-
+   _devtools_templates = [
+     "devtools_app",
+     "inspector",
+@@ -80,20 +95,33 @@ node_action("html_entrypoints") {
+     "worker_app",
+     "device_mode_emulation_frame",
+   ]
+-  args = [
+-    "--template",
+-    rebase_path("entrypoint_template.html", root_build_dir),
+-    "--out-directory",
+-    rebase_path(target_gen_dir, root_build_dir),
+-  ]
+-
+   outputs = []
+   foreach(_devtools_template, _devtools_templates) {
+     outputs += [ "$target_gen_dir/$_devtools_template.html" ]
+-    args += [
+-      "--entrypoints",
+-      _devtools_template,
++  }
++
++  if (_frontend_tool != "") {
++    script = _frontend_tool
++    run_script_directly = true
++    args = [
++             "devtools-html",
++             rebase_path(inputs[0], root_build_dir),
++             rebase_path(target_gen_dir, root_build_dir),
++           ] + _devtools_templates
++  } else {
++    script = "scripts/build/generate_html_entrypoint.js"
++    args = [
++      "--template",
++      rebase_path(inputs[0], root_build_dir),
++      "--out-directory",
++      rebase_path(target_gen_dir, root_build_dir),
+     ]
++    foreach(_devtools_template, _devtools_templates) {
++      args += [
++        "--entrypoints",
++        _devtools_template,
++      ]
++    }
+   }
+
+   metadata = {

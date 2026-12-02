@@ -1572,6 +1572,64 @@ void browserProtocol(const TestRun &test, const fs::path &gn, std::string_view r
     std::cout << "Browser protocol merges, Blink prerequisites, and depfiles passed\n";
 }
 
+void devToolsEntrypoints(const TestRun &test, const fs::path &gn)
+{
+    const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
+    const auto html = splitCommand(test.output({"ninja", "-t", "commands", "-s", frontend + "devtools_app.html"}, gn));
+    const auto workspace = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+            frontend + ".well-known/appspecific/com.chrome.devtools.json"}, gn));
+    require(html.size() == 12 && workspace.size() == 4 &&
+            fs::path(html[0]).filename() == "qt_filc_header_generators" &&
+            html[0] == workspace[0] && html[1] == "devtools-html" &&
+            workspace[1] == "devtools-workspace", "The DevTools entrypoints must be generated directly by Fil-C");
+
+    const auto input = test.out / "template with spaces.html";
+    const auto pages = test.out / "generated pages";
+    const std::string fixture = "entry=%ENTRYPOINT_NAME%/%ENTRYPOINT_NAME%.js\r\nkeep=100%\r\n";
+    writeFile(input, fixture);
+    const auto first = pages / "first.html";
+    const Args render{html[0], html[1], input, pages, "first", "north-tools"};
+    execute(render, gn);
+    require(readFile(first) == "entry=first/first.js\r\nkeep=100%\r\n" &&
+            readFile(pages / "north-tools.html") == "entry=north-tools/north-tools.js\r\nkeep=100%\r\n",
+            "Entrypoint substitution must preserve the surrounding template bytes");
+    const auto before = fs::last_write_time(first) - std::chrono::hours(24);
+    fs::last_write_time(first, before);
+    execute(render, gn);
+    require(fs::last_write_time(first) == before, "An unchanged entrypoint was rewritten");
+    writeFile(input, "changed %ENTRYPOINT_NAME%");
+    const Args invalid{html[0], html[1], input, pages, "first", "../outside"};
+    require(test.capture(invalid, gn, true).status != 0 &&
+            fs::last_write_time(first) == before && !fs::exists(test.out / "outside.html"),
+            "Invalid entrypoint names must fail before changing any outputs");
+
+    const auto checkout = test.out / "source checkout\"";
+    const auto alias = test.out / "checkout alias";
+    fs::create_directories(checkout / "front_end");
+    fs::create_directory_symlink(checkout, alias);
+    const auto output = test.out / ".well-known/appspecific/com.chrome.devtools.json";
+    execute({workspace[0], workspace[1], checkout, output}, gn);
+    const auto root = (fs::canonical(checkout) / "front_end").string();
+    const auto hashInput = test.out / "UUID input";
+    const std::string nameSpace("\x2b\xa6\x25\x48\xf4\xe9\x11\xef\x9c\xd2\x02\x42\xac\x12\x00\x02", 16);
+    writeFile(hashInput, nameSpace + root);
+    auto sha = test.output({test.fil / "bin/sha1sum", hashInput}).substr(0, 32);
+    constexpr std::string_view digits = "0123456789abcdef";
+    sha[12] = '5';
+    sha[16] = digits[(digits.find(sha[16]) & 3) | 8];
+    const auto uuid = sha.substr(0, 8) + "-" + sha.substr(8, 4) + "-" + sha.substr(12, 4) +
+            "-" + sha.substr(16, 4) + "-" + sha.substr(20);
+    const auto expected = "{\n  \"workspace\": {\n    \"root\": \"" + replace(root, "\"", "\\\"") +
+            "\",\n    \"uuid\": \"" + uuid + "\"\n  }\n}";
+    require(readFile(output) == expected, "Workspace JSON must retain the escaped source path and UUID version 5");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute({workspace[0], workspace[1], alias, output}, gn);
+    require(readFile(output) == expected && fs::last_write_time(output) == stamp,
+            "A checkout alias must preserve the workspace identity and output timestamp");
+    std::cout << "DevTools HTML template bytes, workspace UUID, and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2148,6 +2206,7 @@ constexpr auto usage =
     "       build/qt-filc-test inspector-compat GN_DIR\n"
     "       build/qt-filc-test inspector-client-checks GN_DIR\n"
     "       build/qt-filc-test browser-protocol GN_DIR [content|chrome]\n"
+    "       build/qt-filc-test devtools-entrypoints GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2223,6 +2282,8 @@ int main(int argc, char *argv[])
             inspectorClientChecks(TestRun{}, fs::absolute(arguments[2]));
         } else if ((argc == 3 || argc == 4) && command == "browser-protocol") {
             browserProtocol(TestRun{}, fs::absolute(arguments[2]), argc == 4 ? arguments[3] : "");
+        } else if (argc == 3 && command == "devtools-entrypoints") {
+            devToolsEntrypoints(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
