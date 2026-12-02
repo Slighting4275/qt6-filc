@@ -5504,6 +5504,145 @@ void v8BuildConfig(const TestRun &test, const fs::path &gn, const fs::path &targ
     std::cout << "Verified all " << command.size() - 3 << " V8 build settings\n";
 }
 
+void blinkInternalRuntimeFlags(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/third_party/blink/renderer/core/testing/internal_runtime_flags.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators"
+            && command[1] == "blink-internal-runtime-flags" && fs::path(command[4]) == target.parent_path(),
+            "Blink internal runtime flags must invoke Fil-C directly");
+    const auto productionHeader = readFile(gn / target);
+    const auto productionIdl = readFile(gn / target.parent_path() / "internal_runtime_flags.idl");
+    require(productionIdl.contains("attribute boolean accelerated2dCanvasEnabled;")
+            && !productionIdl.contains("readonly attribute boolean accelerated2dCanvasEnabled;")
+            && productionHeader.contains("void setAccelerated2dCanvasEnabled(bool isEnabled)"),
+            "Blink's real writable runtime flag changed");
+    std::vector<std::string> featureNames;
+    std::istringstream rows(readFile(gn / command[2]));
+    for (std::string line; std::getline(rows, line);) {
+        if (line.starts_with("      name:")) {
+            const auto begin = line.find('"') + 1;
+            featureNames.push_back(line.substr(begin, line.find('"', begin) - begin));
+        }
+    }
+    std::vector<std::string> calls;
+    std::istringstream generated(productionHeader);
+    for (std::string line; std::getline(generated, line);) {
+        const std::string_view prefix = "    return RuntimeEnabledFeatures::";
+        if (line.starts_with(prefix)) {
+            const auto end = line.rfind("Enabled");
+            require(end != line.npos, "Blink runtime getter lacks its feature call");
+            calls.push_back(line.substr(prefix.size(), end - prefix.size()));
+        }
+    }
+    require(!featureNames.empty() && featureNames == calls,
+            "Every pinned Blink runtime feature must have an ordered getter");
+
+    const auto inputs = test.out / "runtime feature fixtures";
+    fs::create_directories(inputs);
+    const auto source = inputs / "runtime_enabled_features.json5";
+    const auto overrides = inputs / "runtime_enabled_features.override.json5";
+    const auto outputs = test.out / "generated flags";
+    const auto header = outputs / "internal_runtime_flags.h";
+    const auto idl = outputs / "internal_runtime_flags.idl";
+    writeFile(source, R"json({data: [
+        {name: 'RTCPeerConnection', origin_trial_feature_name: 'TestRTC'},
+        {name: 'DependentFeature', depends_on: ['RTCPeerConnection']},
+        {name: 'Ordinary'},
+    ]})json");
+    const std::string validOverride = R"json({data: [
+        {name: 'DependentFeature', depends_on: ['RTCPeerConnection'],
+            settable_from_internals: true, condition: 'ENABLE_TEST'},
+        {name: 'AddedFeature', depends_on: ['DependentFeature']},
+    ]})json";
+    writeFile(overrides, validOverride);
+    const Args generate{command[0], command[1], source, overrides, outputs};
+    execute(generate, gn);
+    const auto expectedHeader = readFile(header);
+    const auto expectedIdl = readFile(idl);
+    require(expectedIdl.contains(R"idl(interface InternalRuntimeFlags {
+    readonly attribute boolean rtcPeerConnectionEnabled;
+    [Conditional=ENABLE_TEST] attribute boolean dependentFeatureEnabled;
+    readonly attribute boolean ordinaryEnabled;
+    readonly attribute boolean addedFeatureEnabled;
+};
+)idl"), "Blink runtime attributes must preserve acronyms, order, conditions, and write access");
+
+    const auto includes = test.out / "fixture include";
+    const auto writeStub = [&](const fs::path &path, std::string_view text) {
+        const auto file = includes / path;
+        fs::create_directories(file.parent_path());
+        writeFile(file, text);
+    };
+    writeStub("third_party/blink/renderer/platform/bindings/script_wrappable.h", R"cpp(
+        #define DEFINE_WRAPPERTYPEINFO() static constexpr bool wrapper_type = true
+        namespace blink { class ScriptWrappable {}; }
+    )cpp");
+    writeStub("third_party/blink/renderer/platform/heap/garbage_collected.h", R"cpp(
+        namespace blink { template<typename T> T *MakeGarbageCollected() { return new T; } }
+    )cpp");
+    writeStub("base/memory/scoped_refptr.h", "");
+    writeStub("third_party/blink/renderer/platform/wtf/ref_counted.h", "");
+    const fs::path runtimeHeader = "third_party/blink/renderer/platform/runtime_enabled_features.h";
+    writeStub(runtimeHeader, R"cpp(
+        namespace blink {
+        struct RuntimeEnabledFeatures {
+            static inline bool value = false;
+            static bool RTCPeerConnectionEnabledByRuntimeFlag() { return true; }
+            static bool DependentFeatureEnabledByRuntimeFlag() { return value; }
+            static bool AddedFeatureEnabledByRuntimeFlag() { return value; }
+            static bool OrdinaryEnabled() { return true; }
+            static void SetDependentFeatureEnabled(bool enabled) { value = enabled; }
+        };
+        }
+    )cpp");
+    const auto consumer = test.out / "consume-runtime-flags.cpp";
+    writeFile(consumer, R"cpp(
+        #include "internal_runtime_flags.h"
+        #include <memory>
+        int main() {
+            std::unique_ptr<blink::InternalRuntimeFlags> flags(blink::InternalRuntimeFlags::create());
+            if (!flags->rtcPeerConnectionEnabled() || !flags->ordinaryEnabled() ||
+                flags->dependentFeatureEnabled() || flags->addedFeatureEnabled())
+                return 1;
+            flags->setDependentFeatureEnabled(true);
+            return flags->dependentFeatureEnabled() && flags->addedFeatureEnabled() ? 0 : 2;
+        }
+    )cpp");
+    const auto runtime = test.out / "check-internal-runtime-flags";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+             "-I" + includes.string(), "-I" + outputs.string(), consumer, "-o", runtime});
+    execute({runtime});
+
+    std::string productionStubs = "namespace blink { struct RuntimeEnabledFeatures {\n";
+    for (const auto &name : featureNames) {
+        productionStubs += "static bool " + name + "Enabled();\nstatic bool " + name +
+                           "EnabledByRuntimeFlag();\nstatic void Set" + name + "Enabled(bool);\n";
+    }
+    productionStubs += "}; }\n";
+    writeStub(runtimeHeader, productionStubs);
+    execute({test.fil / "bin/fil++", "-std=c++23", "-fsyntax-only", "-x", "c++",
+             "-I" + includes.string(), gn / target});
+
+    const auto stamp = fs::last_write_time(header) - std::chrono::hours(24);
+    fs::last_write_time(header, stamp);
+    fs::last_write_time(idl, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == stamp && fs::last_write_time(idl) == stamp,
+            "Unchanged Blink runtime outputs were rewritten");
+    for (const std::string_view invalid : {
+            "{data:[{name:'AddedFeature',depends_on:['Unknown']}]}",
+            "{data:[{name:'DependentFeature',condition:'invalid]condition'}]}",
+            "{data:[{name:'ordinary'}]}"}) {
+        writeFile(overrides, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(header) == expectedHeader
+                && readFile(idl) == expectedIdl && fs::last_write_time(header) == stamp
+                && fs::last_write_time(idl) == stamp,
+                "Invalid Blink runtime data must preserve the generated header and IDL");
+    }
+    std::cout << "Verified " << featureNames.size() << " Blink internal runtime getters\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6150,6 +6289,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-feature-mojom RUNTIME_GN_DIR ORIGIN_GN_DIR\n"
     "       build/qt-filc-test blink-feature-bindings RUNTIME_GN_DIR ORIGIN_GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test v8-build-config GN_DIR [TARGET]\n"
+    "       build/qt-filc-test blink-internal-runtime-flags GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6369,6 +6509,8 @@ int main(int argc, char *argv[])
         } else if ((argc == 3 || argc == 4) && command == "v8-build-config") {
             v8BuildConfig(TestRun{}, fs::absolute(arguments[2]),
                           argc == 4 ? fs::path(arguments[3]) : fs::path("v8_build_config.json"));
+        } else if (argc == 3 && command == "blink-internal-runtime-flags") {
+            blinkInternalRuntimeFlags(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

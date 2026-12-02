@@ -1,0 +1,425 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 9682147eec5012081e76c1a14ac930f5672464eb..239588ff6e5925e0eb5ccef1b8a131bca343c210 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1441,8 +1441,10 @@ int main(int argc, char* argv[]) {
+                 command == "blink-origin-trial-feature-mojom") &&
+                argc == 5) {
+       qt_filc::GenerateBlinkFeatureMojom(
+           argv[2], argv[3], argv[4], command == "blink-origin-trial-feature-mojom");
++    } else if (command == "blink-internal-runtime-flags" && argc == 5) {
++      qt_filc::GenerateBlinkInternalRuntimeFlags(argv[2], argv[3], argv[4]);
+     } else if (command == "webrtc-field-trials" && argc == 4) {
+       qt_filc::GenerateWebRtcFieldTrials(argv[2], argv[3]);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+@@ -1509,8 +1511,9 @@ int main(int argc, char* argv[]) {
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
++          "blink-internal-runtime-flags, "
+           "permissions-policy-features, permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 7e0ddf1dda235bcb1dce174d75bd6ef795bfdc55..133e9642238a967cd33c08c613535235fec2f179 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -372,12 +372,15 @@ NameTable ParseTable(std::string_view contents) {
+ }
+
+ struct RuntimeFeature {
+   std::string name;
++  std::string condition;
++  std::vector<std::string> prerequisites;
+   bool browser_access;
+   bool origin_trial;
++  bool in_origin_trial;
+   bool implied;
+-  std::vector<std::string> prerequisites;
++  bool settable_from_internals;
+ };
+
+ RuntimeFeature ReadRuntimeFeature(const Value& parameters,
+                                   const Value& entry,
+@@ -400,8 +403,12 @@ RuntimeFeature ReadRuntimeFeature(const Value& parameters,
+       throw std::invalid_argument(name + ": expected boolean " + key);
+     }
+     return value && value->IsBool() && value->GetBool();
+   };
++  const auto text = [&](const char* key) -> std::string_view {
++    const auto* value = property(key);
++    return value && !value->IsNull() ? AsString(*value, key) : std::string_view{};
++  };
+   const auto names = [&](const char* key) {
+     std::vector<std::string> result;
+     const auto* value = property(key);
+     if (!value || value->IsNull()) {
+@@ -416,21 +423,30 @@ RuntimeFeature ReadRuntimeFeature(const Value& parameters,
+     return result;
+   };
+   const bool read = enabled("browser_process_read_access");
+   const bool write = enabled("browser_process_read_write_access");
+-  const auto* trial = property("origin_trial_feature_name");
+-  const bool origin_trial =
+-      trial && !trial->IsNull() &&
+-      !AsString(*trial, "origin_trial_feature_name").empty();
++  const bool origin_trial = !text("origin_trial_feature_name").empty();
++  const bool settable = enabled("settable_from_internals");
++  const auto condition = text("condition");
++  if (condition.find_first_of("\r\n]") != condition.npos ||
++      condition.contains('\0')) {
++    throw std::invalid_argument(name + ": invalid Web IDL condition");
++  }
+   auto implied_by = names("implied_by");
+   auto depends_on = names("depends_on");
+   if (!implied_by.empty() && !depends_on.empty()) {
+     throw std::invalid_argument(
+         name + ": both implied_by and depends_on were specified");
+   }
+   const bool implied = !implied_by.empty();
+-  return {std::move(name), read || write, origin_trial, implied,
+-          implied ? std::move(implied_by) : std::move(depends_on)};
++  return {.name = std::move(name),
++          .condition = std::string(condition),
++          .prerequisites = implied ? std::move(implied_by) : std::move(depends_on),
++          .browser_access = read || write,
++          .origin_trial = origin_trial,
++          .in_origin_trial = origin_trial,
++          .implied = implied,
++          .settable_from_internals = settable};
+ }
+
+ std::vector<RuntimeFeature> ReadRuntimeFeatures(const Value& doc,
+                                                 const Value& parameters) {
+@@ -459,10 +475,10 @@ std::vector<RuntimeFeature> ReadRuntimeFeatures(const Value& doc,
+ }
+
+ using RuntimeFeatureIndex = std::map<std::string, size_t, std::less<>>;
+
+-void ValidateRuntimeFeatureGraph(std::span<const RuntimeFeature> features,
+-                                 const RuntimeFeatureIndex& indices) {
++void ResolveRuntimeFeatureGraph(std::span<RuntimeFeature> features,
++                                const RuntimeFeatureIndex& indices) {
+   std::vector<std::vector<size_t>> dependents(features.size());
+   std::vector<size_t> pending(features.size());
+   std::vector<size_t> ready;
+   for (size_t index = 0; index < features.size(); ++index) {
+@@ -485,9 +501,13 @@ void ValidateRuntimeFeatureGraph(std::span<const RuntimeFeature> features,
+       dependents[found->second].push_back(index);
+     }
+   }
+   for (size_t next = 0; next < ready.size(); ++next) {
+-    for (const auto index : dependents[ready[next]]) {
++    const auto prerequisite = ready[next];
++    for (const auto index : dependents[prerequisite]) {
++      if (!features[index].implied && features[prerequisite].in_origin_trial) {
++        features[index].in_origin_trial = true;
++      }
+       if (--pending[index] == 0) {
+         ready.push_back(index);
+       }
+     }
+@@ -496,8 +516,46 @@ void ValidateRuntimeFeatureGraph(std::span<const RuntimeFeature> features,
+     throw std::invalid_argument("Cycle in Blink runtime feature prerequisites");
+   }
+ }
+
++std::vector<RuntimeFeature> LoadRuntimeFeatures(const fs::path& source,
++                                                const fs::path& overrides) {
++  const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++  const auto override_doc = ParseBlinkJson5(ReadNormalizedText(overrides));
++  const Value empty;
++  const auto* schema = Member(doc, "parameters");
++  const auto& parameters = schema ? *schema : empty;
++  auto features = ReadRuntimeFeatures(doc, parameters);
++  auto replacements = ReadRuntimeFeatures(override_doc, parameters);
++
++  RuntimeFeatureIndex indices;
++  for (size_t index = 0; index < features.size(); ++index) {
++    if (!indices.emplace(features[index].name, index).second) {
++      throw std::invalid_argument("Duplicate Blink feature " +
++                                  features[index].name);
++    }
++  }
++  // Blink's override loader applies replacements only for an array of entries.
++  if (Member(override_doc, "data")->IsArray()) {
++    std::set<std::string> seen;
++    for (auto& feature : replacements) {
++      if (!seen.insert(feature.name).second) {
++        throw std::invalid_argument("Duplicate Blink feature override " +
++                                    feature.name);
++      }
++      const auto [entry, inserted] =
++          indices.emplace(feature.name, features.size());
++      if (inserted) {
++        features.push_back(std::move(feature));
++      } else {
++        features[entry->second] = std::move(feature);
++      }
++    }
++  }
++  ResolveRuntimeFeatureGraph(features, indices);
++  return features;
++}
++
+ std::string CppString(std::string_view text) {
+   std::string literal = "\"";
+   for (const unsigned char c : text) {
+     if (c == '"' || c == '\\') {
+@@ -558,8 +616,100 @@ std::string RenderRuntimeFeatureMojom(
+   output += "};\n";
+   return output;
+ }
+
++std::string RuntimeFlagAttribute(const std::string& name) {
++  auto tokens = NameTokens(name);
++  if (tokens.empty()) {
++    throw std::invalid_argument("Cannot convert Blink runtime feature name " +
++                                name);
++  }
++  auto attribute = Lower(tokens.front());
++  for (size_t index = 1; index < tokens.size(); ++index) {
++    auto& token = tokens[index];
++    token.front() = static_cast<char>(
++        std::toupper(static_cast<unsigned char>(token.front())));
++    attribute += token;
++  }
++  return attribute + "Enabled";
++}
++
++struct RuntimeFlagOutputs {
++  std::string idl;
++  std::string header;
++};
++
++RuntimeFlagOutputs RenderInternalRuntimeFlags(
++    const fs::path& source,
++    std::span<const RuntimeFeature> features) {
++  constexpr std::string_view guard =
++      "THIRD_PARTY_BLINK_RENDERER_CORE_TESTING_INTERNAL_RUNTIME_FLAGS_H_";
++  RuntimeFlagOutputs outputs{
++      Preamble("templates/internal_runtime_flags.idl.tmpl", source),
++      Preamble("templates/internal_runtime_flags.h.tmpl", source)};
++  outputs.idl += "interface InternalRuntimeFlags {\n";
++  outputs.header += "#ifndef ";
++  outputs.header += guard;
++  outputs.header += "\n#define ";
++  outputs.header += guard;
++  outputs.header += R"cpp(
++
++#include "third_party/blink/renderer/platform/bindings/script_wrappable.h"
++#include "third_party/blink/renderer/platform/heap/garbage_collected.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++#include "base/memory/scoped_refptr.h"
++#include "third_party/blink/renderer/platform/wtf/ref_counted.h"
++
++namespace blink {
++
++class InternalRuntimeFlags : public ScriptWrappable {
++  DEFINE_WRAPPERTYPEINFO();
++ public:
++  static InternalRuntimeFlags* create() {
++    return MakeGarbageCollected<InternalRuntimeFlags>();
++  }
++
++  InternalRuntimeFlags() {}
++
++  // These are reset between web tests from Internals::resetToConsistentState
++  // using RuntimeEnabledFeatures::Backup.
++)cpp";
++  for (const auto& feature : features) {
++    if (feature.settable_from_internals) {
++      outputs.header += "  void set" + feature.name +
++          "Enabled(bool isEnabled) {\n    RuntimeEnabledFeatures::Set" +
++          feature.name + "Enabled(isEnabled);\n  }\n";
++    }
++  }
++  outputs.header += '\n';
++  std::set<std::string> attributes;
++  for (const auto& feature : features) {
++    const auto attribute = RuntimeFlagAttribute(feature.name);
++    if (!IsIdentifier(attribute) || !attributes.insert(attribute).second) {
++      throw std::invalid_argument("Invalid or repeated Blink runtime attribute " +
++                                  attribute);
++    }
++    outputs.idl += "    ";
++    if (!feature.condition.empty()) {
++      outputs.idl += "[Conditional=" + feature.condition + "] ";
++    }
++    if (!feature.settable_from_internals) {
++      outputs.idl += "readonly ";
++    }
++    outputs.idl += "attribute boolean " + attribute + ";\n";
++    outputs.header += "  bool " + attribute + "() {\n"
++                      "    return RuntimeEnabledFeatures::" + feature.name;
++    outputs.header += feature.in_origin_trial ? "EnabledByRuntimeFlag();"
++                                              : "Enabled();";
++    outputs.header += "\n  }\n";
++  }
++  outputs.idl += "};\n";
++  outputs.header += "};\n\n}  // namespace blink\n\n#endif  // ";
++  outputs.header += guard;
++  outputs.header += '\n';
++  return outputs;
++}
++
+ std::string_view ExportHeader(std::string_view name) {
+   if (name == "CORE_EXPORT") {
+     return "third_party/blink/renderer/core/core_export.h";
+   }
+@@ -1598,49 +1748,31 @@ void GenerateBlinkFeatureMojom(const fs::path& source,
+                                const fs::path& overrides,
+                                const fs::path& output,
+                                bool origin_trial) {
+   try {
+-    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
+-    const auto override_doc = ParseBlinkJson5(ReadNormalizedText(overrides));
+-    const Value empty;
+-    const auto* schema = Member(doc, "parameters");
+-    const auto& parameters = schema ? *schema : empty;
+-    auto features = ReadRuntimeFeatures(doc, parameters);
+-    auto replacements = ReadRuntimeFeatures(override_doc, parameters);
+-
+-    RuntimeFeatureIndex indices;
+-    for (size_t index = 0; index < features.size(); ++index) {
+-      if (!indices.emplace(features[index].name, index).second) {
+-        throw std::invalid_argument("Duplicate Blink feature " +
+-                                    features[index].name);
+-      }
+-    }
+-    // Blink's override loader applies replacements only for an array of entries.
+-    if (Member(override_doc, "data")->IsArray()) {
+-      std::set<std::string> seen;
+-      for (auto& feature : replacements) {
+-        if (!seen.insert(feature.name).second) {
+-          throw std::invalid_argument("Duplicate Blink feature override " +
+-                                      feature.name);
+-        }
+-        const auto [entry, inserted] =
+-            indices.emplace(feature.name, features.size());
+-        if (inserted) {
+-          features.push_back(std::move(feature));
+-        } else {
+-          features[entry->second] = std::move(feature);
+-        }
+-      }
+-    }
+-    ValidateRuntimeFeatureGraph(features, indices);
++    const auto features = LoadRuntimeFeatures(source, overrides);
+     WriteGeneratedFile(output,
+                        RenderRuntimeFeatureMojom(source, features, origin_trial));
+   } catch (const std::exception& error) {
+     throw std::runtime_error(source.string() + " and " + overrides.string() +
+                              ": " + error.what());
+   }
+ }
+
++void GenerateBlinkInternalRuntimeFlags(const fs::path& source,
++                                       const fs::path& overrides,
++                                       const fs::path& output_dir) {
++  try {
++    const auto features = LoadRuntimeFeatures(source, overrides);
++    const auto files = RenderInternalRuntimeFlags(source, features);
++    WriteGeneratedFile(output_dir / "internal_runtime_flags.idl", files.idl);
++    WriteGeneratedFile(output_dir / "internal_runtime_flags.h", files.header);
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + " and " + overrides.string() +
++                             ": " + error.what());
++  }
++}
++
+ void GeneratePermissionsPolicyFeatures(const fs::path& source,
+                                        const fs::path& output) {
+   try {
+     const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index ea97782535fbfb6f161d4b8d90fb2215d854709c..655f3595e2f5e3d747c9aa793801f70b79fd1d97 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -24,8 +24,11 @@ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+ void GenerateBlinkFeatureMojom(const std::filesystem::path& source,
+                                const std::filesystem::path& overrides,
+                                const std::filesystem::path& output,
+                                bool origin_trial);
++void GenerateBlinkInternalRuntimeFlags(const std::filesystem::path& source,
++                                       const std::filesystem::path& overrides,
++                                       const std::filesystem::path& output_dir);
+ void GeneratePermissionsPolicyFeatures(const std::filesystem::path& source,
+                                        const std::filesystem::path& output);
+ void GeneratePublicPermissionsPolicyNames(const std::filesystem::path& source,
+                                           const std::filesystem::path& output);
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 2a4892ccc401007a37273c397ad74c4a066a129b..13013d58ca26f4d4ea4c5c825190bda4eab55d58 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -740,30 +740,48 @@ blink_python_runner("generated_testing_idls_settings") {
+     "$blink_core_output_dir/testing/internal_settings_generated.h",
+   ]
+ }
+
+-blink_python_runner("generated_testing_idls_internal_runtime_flags") {
+-  script = "../build/scripts/make_internal_runtime_flags.py"
++if (qt_filc_header_generators != "") {
++  action("generated_testing_idls_internal_runtime_flags") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "../platform/runtime_enabled_features.json5",
++      "../platform/runtime_enabled_features.override.json5",
++    ]
++    outputs = [
++      "$blink_core_output_dir/testing/internal_runtime_flags.idl",
++      "$blink_core_output_dir/testing/internal_runtime_flags.h",
++    ]
++    args = [ "blink-internal-runtime-flags" ] +
++           rebase_path(inputs, root_build_dir) +
++           [ "$rel_blink_core_gen_dir/testing" ]
++  }
++} else {
++  blink_python_runner("generated_testing_idls_internal_runtime_flags") {
++    script = "../build/scripts/make_internal_runtime_flags.py"
+
+-  inputs = scripts_for_json5_files + [
+-             "../build/scripts/make_runtime_features_utilities.py",
+-             "../build/scripts/make_runtime_features.py",
+-             "../build/scripts/templates/internal_runtime_flags.h.tmpl",
+-             "../build/scripts/templates/internal_runtime_flags.idl.tmpl",
+-             "../platform/runtime_enabled_features.json5",
+-             "../platform/runtime_enabled_features.override.json5",
+-           ]
++    inputs = scripts_for_json5_files + [
++               "../build/scripts/make_runtime_features_utilities.py",
++               "../build/scripts/make_runtime_features.py",
++               "../build/scripts/templates/internal_runtime_flags.h.tmpl",
++               "../build/scripts/templates/internal_runtime_flags.idl.tmpl",
++               "../platform/runtime_enabled_features.json5",
++               "../platform/runtime_enabled_features.override.json5",
++             ]
+
+-  args = [
+-    rebase_path("../platform/runtime_enabled_features.json5", root_build_dir),
+-    "--output_dir",
+-    "$rel_blink_core_gen_dir/testing",
+-  ]
++    args = [
++      rebase_path("../platform/runtime_enabled_features.json5", root_build_dir),
++      "--output_dir",
++      "$rel_blink_core_gen_dir/testing",
++    ]
+
+-  outputs = [
+-    "$blink_core_output_dir/testing/internal_runtime_flags.idl",
+-    "$blink_core_output_dir/testing/internal_runtime_flags.h",
+-  ]
++    outputs = [
++      "$blink_core_output_dir/testing/internal_runtime_flags.idl",
++      "$blink_core_output_dir/testing/internal_runtime_flags.h",
++    ]
++  }
+ }
+
+ css_properties("make_core_generated_computed_style_initial_values") {
+   script = "../build/scripts/core/style/make_computed_style_initial_values.py"

@@ -368,6 +368,8 @@ Fil-C C++ runs the full Mojo generation chain for Blink's runtime-feature and or
 
 Fil-C C++ generates `v8_build_config.json` with the script interpreter disabled. The regression verified all 59 GN settings in both Linux profiles and in WebEngine Core's V8 snapshot toolchain. It checked JSON types, duplicate settings, Unicode escaping, and file preservation on invalid input. Changing the GN code-comments setting rebuilt the JSON and restoring the setting recovered the original output. Run `build/qt-filc-test v8-build-config GN_DIR [TARGET]`. Logs are in `build/port-tests/webengine-filc-v8-build-config`. [V8 build configuration patch](../patches/qtwebengine/0169-generate-v8-build-config-with-filc.patch)
 
+Fil-C C++ generates Blink's internal runtime-flags header and Web IDL from the runtime feature data and its downstream overrides. Both Linux profiles produced matching files with the script interpreter disabled. The regression verified all 980 getters in source order and syntax-checked the header against a C++ fixture for Blink's runtime APIs. A linked fixture exercised writable flags, conditions, and direct and inherited origin trials. Ninja regenerated both outputs after an isolated override edit. Run `build/qt-filc-test blink-internal-runtime-flags GN_DIR`. Logs are in `build/port-tests/webengine-filc-blink-internal-flags`. [Blink internal runtime-flags patch](../patches/qtwebengine/0170-generate-blink-internal-runtime-flags-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
