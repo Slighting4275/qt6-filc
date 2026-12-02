@@ -1,0 +1,302 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 52f94095d0d21aefcfa24164d10ee334ac8215a5..4da3dbb745ee5b5fdcbad2553a4daaee611b4a32 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1223,8 +1223,10 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateBlinkLookupTrie(argv[2], argv[3],
+                                      qt_filc::BlinkTrieKind::kHtmlAttribute);
+     } else if (command == "blink-color-data" && argc == 4) {
+       qt_filc::GenerateBlinkColorData(argv[2], argv[3]);
++    } else if (command == "blink-deprecation-info" && argc == 4) {
++      qt_filc::GenerateBlinkDeprecationInfo(argv[2], argv[3]);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+@@ -1278,9 +1280,9 @@ int main(int argc, char* argv[]) {
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+-          "blink-html-attribute-trie, blink-color-data, "
++          "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 332504c2fbf954128de5a583cc46ffc49daf653d..001fa4027c6cd14a74d00798f79af8b388ad0f60 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -254,15 +254,22 @@ struct NameTable {
+   std::string export_macro;
+   std::vector<Name> entries;
+ };
+
+-std::string Parameter(const Value& doc, const Value& entry, const char* key) {
+-  if (Member(entry, key)) {
+-    return StringMember(entry, key);
++const Value* ParameterValue(const Value& doc,
++                            const Value& entry,
++                            const char* key) {
++  if (const auto* value = Member(entry, key)) {
++    return value;
+   }
+   const auto* parameters = Member(doc, "parameters");
+   const auto* parameter = parameters ? Member(*parameters, key) : nullptr;
+-  return parameter ? StringMember(*parameter, "default") : "";
++  return parameter ? Member(*parameter, "default") : nullptr;
++}
++
++std::string Parameter(const Value& doc, const Value& entry, const char* key) {
++  const auto* value = ParameterValue(doc, entry, key);
++  return value && !value->IsNull() ? std::string(AsString(*value, key)) : "";
+ }
+
+ bool SameEntry(const Value& left, const Value& right) {
+   if (left == right) {
+@@ -380,10 +387,13 @@ std::string CppString(std::string_view text) {
+   }
+   return literal + '"';
+ }
+
+-std::string Preamble(std::string_view template_file, const fs::path& source) {
+-  return "// Copyright 2014 The Chromium Authors\n"
++std::string Preamble(std::string_view template_file,
++                     const fs::path& source,
++                     std::string_view copyright_year = "2014") {
++  return "// Copyright " + std::string(copyright_year) +
++         " The Chromium Authors\n"
+          "// Use of this source code is governed by a BSD-style license that "
+          "can be\n"
+          "// found in the LICENSE file.\n\n"
+          "// Generated from template:\n//   " +
+@@ -740,15 +750,10 @@ std::string LookupResult(const Value& doc,
+   if (kind == BlinkTrieKind::kHtmlAttribute) {
+     return names + "::" + SymbolFor(name) + "Attr";
+   }
+
+-  const auto* origin_trial = Member(entry, "runtimeFlagHasOriginTrial");
+-  if (!origin_trial) {
+-    const auto* parameters = Member(doc, "parameters");
+-    const auto* parameter =
+-        parameters ? Member(*parameters, "runtimeFlagHasOriginTrial") : nullptr;
+-    origin_trial = parameter ? Member(*parameter, "default") : nullptr;
+-  }
++  const auto* origin_trial =
++      ParameterValue(doc, entry, "runtimeFlagHasOriginTrial");
+   const auto tag = names + "::HTMLTag::" + SymbolFor(name);
+   if (origin_trial && !origin_trial->IsNull()) {
+     if (!origin_trial->IsBool()) {
+       throw std::invalid_argument("Expected boolean runtimeFlagHasOriginTrial");
+@@ -979,8 +984,120 @@ void WriteLookupTrie(const fs::path& output_dir,
+   }
+   WriteGeneratedFile(output_dir / (basename + ".cc"), implementation + close);
+ }
+
++struct Deprecation {
++  std::string name;
++  std::string message;
++  std::vector<std::string> features;
++};
++
++std::vector<Deprecation> ParseDeprecations(const Value& doc) {
++  const auto* data = Member(doc, "data");
++  if (!data || (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected Blink deprecation entries");
++  }
++  std::vector<Deprecation> entries;
++  std::set<std::string> seen_features;
++  const auto add = [&](std::string name, const Value& entry) {
++    if (!IsIdentifier(name)) {
++      throw std::invalid_argument("Invalid Blink deprecation name: " + name);
++    }
++    if (const auto* obsolete = ParameterValue(
++            doc, entry, "obsolete_to_be_removed_after_milestone");
++        obsolete && !obsolete->IsNull()) {
++      if (!obsolete->IsInt64()) {
++        throw std::invalid_argument("Expected integer obsolete milestone for " +
++                                    name);
++      }
++      if (obsolete->GetInt64() != 0) {
++        return;
++      }
++    }
++    const auto* features = ParameterValue(doc, entry, "web_features");
++    if (!features || features->IsNull()) {
++      return;
++    }
++    if (!features->IsArray()) {
++      throw std::invalid_argument("Expected a WebFeature list for " + name);
++    }
++    if (features->Empty()) {
++      return;
++    }
++    const auto* message_value = ParameterValue(doc, entry, "message");
++    if (!message_value || message_value->IsNull()) {
++      throw std::invalid_argument("Expected a deprecation message for " + name);
++    }
++    const auto message = AsString(*message_value, "message");
++    if (message.contains('\0')) {
++      throw std::invalid_argument("Unexpected NUL in deprecation message for " +
++                                  name);
++    }
++    Deprecation deprecation{std::move(name), std::string(message), {}};
++    for (const auto& value : features->GetArray()) {
++      const auto feature = AsString(value, "web_features");
++      if (!IsIdentifier(feature) || !seen_features.emplace(feature).second) {
++        throw std::invalid_argument("Invalid or duplicate WebFeature: " +
++                                    std::string(feature));
++      }
++      deprecation.features.emplace_back(feature);
++    }
++    entries.push_back(std::move(deprecation));
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(entry.IsString() ? std::string(AsString(entry, "name"))
++                           : StringMember(entry, "name"),
++          entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      if (!entry.value.IsObject()) {
++        throw std::invalid_argument("Expected a Blink deprecation object");
++      }
++      add(std::string(AsString(entry.name, "name")), entry.value);
++    }
++    std::ranges::sort(entries, {}, &Deprecation::name);
++  }
++  return entries;
++}
++
++std::string RenderDeprecationInfo(const fs::path& source,
++                                  std::span<const Deprecation> entries) {
++  std::string output =
++      Preamble("templates/deprecation_info.cc.tmpl", source, "2023");
++  output +=
++      R"(#include "third_party/blink/renderer/core/frame/deprecation/deprecation_info.h"
++
++#include "third_party/blink/renderer/core/frame/web_feature.h"
++
++namespace blink {
++
++const char kNotDeprecated[] = "NotDeprecated";
++
++const DeprecationInfo GetDeprecationInfo(WebFeature feature) {
++  switch (feature) {
++)";
++  for (const auto& deprecation : entries) {
++    for (const auto& feature : deprecation.features) {
++      output += "    case WebFeature::" + feature + ":\n";
++    }
++    output +=
++        "      return DeprecationInfo::Create(\n"
++        "          feature, " +
++        CppString(deprecation.name) + ", " + CppString(deprecation.message) +
++        ");\n";
++  }
++  output += R"(    default:
++      return DeprecationInfo::Invalid(feature);
++  }
++}
++
++}  // namespace blink
++)";
++  return output;
++}
++
+ }  // namespace
+
+ void GenerateBlinkNames(const fs::path& output_dir,
+                         const fs::path& include_dir,
+@@ -1076,8 +1193,19 @@ void GenerateBlinkAtRuleDescriptors(const fs::path& output_dir,
+     throw std::runtime_error(source.string() + ": " + error.what());
+   }
+ }
+
++void GenerateBlinkDeprecationInfo(const fs::path& source,
++                                  const fs::path& output) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    WriteGeneratedFile(output,
++                       RenderDeprecationInfo(source, ParseDeprecations(doc)));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ void GenerateBlinkLookupTrie(const fs::path& output_dir,
+                              const fs::path& source,
+                              BlinkTrieKind kind) {
+   try {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index 871d29b7517db5c41bc78b62b819d6a9da8d6ae8..9976ca1777cf894543b0b267fe988b8bf787673b 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -18,8 +18,10 @@ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 const std::filesystem::path& source,
+                                 bool generate_names);
+ void GenerateBlinkAtRuleDescriptors(const std::filesystem::path& output_dir,
+                                     const std::filesystem::path& source);
++void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
++                                  const std::filesystem::path& output);
+
+ enum class BlinkTrieKind { kCssUnit, kHtmlTag, kHtmlAttribute };
+
+ void GenerateBlinkLookupTrie(const std::filesystem::path& output_dir,
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 959ce341010656e1018d30ea2755bdbe11f6c8c2..2a4892ccc401007a37273c397ad74c4a066a129b 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -222,25 +222,36 @@ jumbo_source_set("prerequisites") {
+     "//third_party/blink/renderer:inside_blink",
+   ]
+ }
+
+-blink_python_runner("make_deprecation_info") {
+-  script = "../build/scripts/make_deprecation_info.py"
++if (qt_filc_header_generators != "") {
++  action("make_deprecation_info") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [ "frame/deprecation/deprecation.json5" ]
++    outputs = [ "$root_gen_dir/third_party/blink/renderer/core/frame/deprecation/deprecation_info.cc" ]
++    args = [ "blink-deprecation-info" ] + rebase_path(inputs, root_build_dir) +
++           rebase_path(outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_deprecation_info") {
++    script = "../build/scripts/make_deprecation_info.py"
+
+-  inputs = scripts_for_json5_files + [
+-             "frame/deprecation/deprecation.json5",
+-             "../build/scripts/templates/deprecation_info.cc.tmpl",
+-           ]
++    inputs = scripts_for_json5_files + [
++               "frame/deprecation/deprecation.json5",
++               "../build/scripts/templates/deprecation_info.cc.tmpl",
++             ]
+
+-  outputs = [ "$root_gen_dir/third_party/blink/renderer/core/frame/deprecation/deprecation_info.cc" ]
++    outputs = [ "$root_gen_dir/third_party/blink/renderer/core/frame/deprecation/deprecation_info.cc" ]
+
+-  args = [
+-    rebase_path("frame/deprecation/deprecation.json5", root_build_dir),
+-    "--output_dir",
+-    rebase_path(
+-        "$root_gen_dir/third_party/blink/renderer/core/frame/deprecation",
+-        root_build_dir),
+-  ]
++    args = [
++      rebase_path("frame/deprecation/deprecation.json5", root_build_dir),
++      "--output_dir",
++      rebase_path(
++          "$root_gen_dir/third_party/blink/renderer/core/frame/deprecation",
++          root_build_dir),
++    ]
++  }
+ }
+
+ jumbo_component("core") {
+   output_name = "blink_core"

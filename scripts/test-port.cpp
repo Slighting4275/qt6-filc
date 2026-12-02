@@ -2261,6 +2261,54 @@ void blinkColors(const TestRun &test, const fs::path &gn)
     std::cout << "Blink color dispatch, ARGB aliases, validation, and incremental output passed\n";
 }
 
+void blinkDeprecations(const TestRun &test, const fs::path &gn)
+{
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s",
+             "gen/third_party/blink/renderer/core/frame/deprecation/deprecation_info.cc"}, gn));
+    require(command.size() == 4 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "blink-deprecation-info", "Blink deprecations must invoke Fil-C directly");
+
+    const auto input = test.out / "deprecation data.json5";
+    const auto output = test.out / "generated" / "deprecation_info.cc";
+    const Args generate{command[0], command[1], input, output};
+    writeFile(input, R"json({
+        data: [
+            {name: 'OldNotice', message: 'Skip this message.', web_features: ['kMain'],
+                obsolete_to_be_removed_after_milestone: 150},
+            {name: 'CurrentNotice', message: 'Use "new" at path C:\\test.',
+                web_features: ['kMain', 'kAlias'], obsolete_to_be_removed_after_milestone: 0},
+            {name: 'MetadataOnly', message: 'No feature is associated.'},
+        ],
+    })json");
+    execute(generate, gn);
+    const auto result = readFile(output);
+    const auto mainFeature = result.find("case WebFeature::kMain:");
+    const auto aliasFeature = result.find("case WebFeature::kAlias:");
+    const auto notice = result.find(R"cpp("CurrentNotice", "Use \"new\" at path C:\\test.")cpp");
+    require(mainFeature < aliasFeature && aliasFeature < notice && notice < result.size() &&
+            !result.contains("OldNotice") && !result.contains("MetadataOnly") &&
+            result.contains("DeprecationInfo::Invalid(feature)"),
+            "Blink deprecation aliases, escaping, or obsolete filtering changed");
+
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == stamp, "Unchanged Blink deprecations were rewritten");
+    for (const std::string_view invalid : {
+            "{data:[{name:'Dup',message:'duplicate',web_features:['kMain','kMain']}]}",
+            "{data:[{name:'Invalid',message:'invalid enum',web_features:['x::kMain']}]}",
+            "{data:[{name:'Invalid',message:'wrong type',web_features:['kMain'],"
+            "obsolete_to_be_removed_after_milestone:'150'}]}"}) {
+        writeFile(input, invalid);
+        require(test.capture(generate, gn, true).status != 0 &&
+                readFile(output) == result && fs::last_write_time(output) == stamp,
+                "Invalid Blink deprecation data must leave the old output intact");
+    }
+    std::cout << "Blink deprecation aliases, obsolescence, escaping, and incremental output passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2850,6 +2898,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-atrule-descriptors GN_DIR\n"
     "       build/qt-filc-test blink-tries GN_DIR\n"
     "       build/qt-filc-test blink-colors GN_DIR\n"
+    "       build/qt-filc-test blink-deprecations GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2951,6 +3000,8 @@ int main(int argc, char *argv[])
             blinkTries(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-colors") {
             blinkColors(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-deprecations") {
+            blinkDeprecations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
