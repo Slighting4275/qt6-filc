@@ -4601,6 +4601,76 @@ void mojomEnumVariants(const TestRun &test, const fs::path &gn, const fs::path &
     execute({runtime});
 }
 
+void mojomUiEnums(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const fs::path relative = "ui/base/mojom";
+    const auto output = gn / "gen" / relative;
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", fs::path("gen") / relative / "window_show_state.mojom-module"}, gn));
+    require(command.size() == 10 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+            command[1] == "parse-enum-mojom" && command[2] == "--input-root",
+            "The UI enum module action must use the Fil-C parser");
+    const auto chromium = (gn / command[3]).lexically_normal();
+    const auto verifier = test.out / "verify-mojom-ui-enums";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+             test.root / "tests/webengine/mojom-enum-module.cpp", "-o", verifier});
+    const std::string_view sources[]{"dialog_button", "menu_source_type", "window_show_state"};
+    for (const auto name : sources) {
+        const auto filename = std::string(name) + ".mojom";
+        execute({verifier, chromium / relative / filename, output / (filename + "-module"),
+                 relative / filename, ""});
+    }
+
+    const auto fixture = test.out / "versioned.mojom";
+    const auto list = test.out / "files.rsp";
+    const auto generated = test.out / "generated";
+    const auto output_file = generated / "versioned.mojom-module";
+    const std::string valid = R"MOJOM(module fixture.mojom;
+      [Stable, Extensible]
+      enum Versioned {
+        kZero = 0,
+        [Default] kFallback = 5,
+        [MinVersion=2] kLater = 9,
+      };
+    )MOJOM";
+    writeFile(fixture, valid);
+    writeFile(list, fixture.string() + '\n');
+    const Args build{command[0], command[1], "--input-root", test.out,
+                     "--output-root", generated, "--mojom-file-list", list};
+    execute(build, gn);
+    execute({verifier, fixture, output_file, "versioned.mojom", ""});
+    const auto original = readFile(output_file);
+    const std::pair<std::string_view, std::string_view> invalid[]{
+        {"Stable, Extensible", "Stable"},
+        {"[Default] kFallback", "kFallback"},
+        {"[MinVersion=2] kLater", "[Default] kLater"},
+        {"MinVersion=2", "MinVersion=-1"},
+    };
+    for (const auto &[from, to] : invalid) {
+        writeFile(fixture, replace(valid, from, to));
+        require(test.capture(build, gn, true).status != 0 && readFile(output_file) == original,
+                "Invalid enum attributes must preserve the existing module");
+    }
+
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    auto compile_objects = compile;
+    std::erase(compile_objects, std::string("-Wl,--gc-sections"));
+    compile_objects.push_back("-c");
+    for (const auto name : sources) {
+        const auto stem = std::string(name) + ".mojom";
+        for (const auto *suffix : {".cc", "-blink.cc", "-shared.cc"}) {
+            auto arguments = compile_objects;
+            arguments.insert(arguments.end(), {output / (stem + suffix), "-o",
+                             test.out / (stem + suffix + ".o")});
+            execute(arguments);
+        }
+    }
+    const auto runtime = test.out / "mojom-ui-enum-runtime";
+    compile.insert(compile.end(), {test.root / "tests/webengine/mojom-ui-enums.cpp", "-o", runtime});
+    execute(compile);
+    execute({runtime});
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5719,6 +5789,7 @@ constexpr auto usage =
     "       build/qt-filc-test mojom-enum-modules GN_DIR\n"
     "       build/qt-filc-test mojom-enum-bindings GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-enum-variants GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-ui-enums GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5911,6 +5982,8 @@ int main(int argc, char *argv[])
             mojomEnumBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-enum-variants") {
             mojomEnumVariants(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-ui-enums") {
+            mojomUiEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {

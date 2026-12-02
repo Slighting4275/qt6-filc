@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <regex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -182,26 +183,50 @@ private:
     std::map<uint32_t, Reference> memo_;
 };
 
+using Attributes = std::map<std::string, std::optional<int32_t>, std::less<>>;
+
 struct Field {
     std::string name;
     std::optional<std::string> initializer;
     int32_t value;
+    Attributes attributes;
 };
 
 struct Enum {
     std::string name;
     std::vector<Field> fields;
+    Attributes attributes;
 };
+
+Attributes readAttributes(const std::string &body)
+{
+    Attributes result;
+    std::istringstream input(body);
+    for (std::string entry; std::getline(input, entry, ',');) {
+        std::erase_if(entry, [](char character) {
+            return std::string_view(" \t\r").contains(character);
+        });
+        const auto equal = entry.find('=');
+        const auto name = entry.substr(0, equal);
+        std::optional<int32_t> value;
+        if (equal != entry.npos)
+            value = static_cast<int32_t>(std::stoll(entry.substr(equal + 1), nullptr, 0));
+        require(!name.empty() && result.emplace(name, value).second, "Invalid source attribute list");
+    }
+    return result;
+}
 
 std::pair<std::string, std::vector<Enum>> readSource(const char *path)
 {
     std::ifstream source(path);
     require(bool(source), "Cannot read the pinned Mojom file");
     const std::regex module(R"(^\s*module\s+(\w+(\.\w+)*)\s*;\s*$)");
+    const std::regex attributes(R"(^\s*\[([^\]]+)\]\s*$)");
     const std::regex declaration(R"(^\s*enum\s+(\w+)\s*\{\s*$)");
-    const std::regex field(R"(^\s*(\w+)(?:\s*=\s*(-?(?:0[xX][0-9a-fA-F]+|[0-9]+)))?\s*,?\s*$)");
+    const std::regex field(R"(^\s*(?:\[([^\]]+)\]\s+)?(\w+)(?:\s*=\s*(-?(?:0[xX][0-9a-fA-F]+|[0-9]+)))?\s*,?\s*$)");
     std::string module_name;
     std::vector<Enum> enums;
+    Attributes pending_attributes;
     bool inside_enum = false;
     for (std::string line; std::getline(source, line);) {
         if (const auto start = line.find("//"); start != line.npos)
@@ -211,23 +236,44 @@ std::pair<std::string, std::vector<Enum>> readSource(const char *path)
         std::smatch match;
         if (!inside_enum && std::regex_match(line, match, module)) {
             module_name = match[1];
+        } else if (!inside_enum && std::regex_match(line, match, attributes)) {
+            pending_attributes = readAttributes(match[1].str());
         } else if (!inside_enum && std::regex_match(line, match, declaration)) {
-            enums.push_back({match[1].str(), {}});
+            enums.push_back({match[1].str(), {}, std::exchange(pending_attributes, {})});
             inside_enum = true;
         } else if (inside_enum && std::regex_match(line, match, field)) {
             auto &fields = enums.back().fields;
-            const auto value = match[2].matched ? std::stoll(match[2].str(), nullptr, 0)
+            const auto value = match[3].matched ? std::stoll(match[3].str(), nullptr, 0)
                                                : (fields.empty() ? 0 : fields.back().value + int64_t{1});
-            fields.push_back({match[1].str(), match[2].matched ? std::optional(match[2].str())
-                                                            : std::nullopt, static_cast<int32_t>(value)});
+            fields.push_back({match[2].str(), match[3].matched ? std::optional(match[3].str())
+                                                            : std::nullopt, static_cast<int32_t>(value),
+                              readAttributes(match[1].str())});
         } else if (inside_enum && line.find("};") != line.npos) {
             inside_enum = false;
         } else {
             throw std::runtime_error("Unexpected line in Mojom enum test source: " + line);
         }
     }
-    require(!module_name.empty() && !enums.empty() && !inside_enum, "Missing test source declarations");
+    require(!module_name.empty() && !enums.empty() && !inside_enum && pending_attributes.empty(),
+            "Missing test source declarations");
     return {std::move(module_name), std::move(enums)};
+}
+
+void verifyAttributes(const ModuleReader &reader, Reference attribute_map, const Attributes &expected)
+{
+    const auto &map = reader.at(attribute_map);
+    if (expected.empty()) {
+        require(map.type == Type::None, "An unannotated declaration must have no attributes");
+        return;
+    }
+    require(map.type == Type::Map && map.properties.size() == expected.size(),
+            "The emitted attribute list must match the source");
+    for (const auto &[name, value] : expected) {
+        const auto &actual = reader.value(attribute_map, name);
+        require(value ? actual.type == Type::Number && actual.number == *value
+                      : actual.type == Type::Boolean && actual.number == 1,
+                "The emitted enum attribute must preserve its type and value");
+    }
 }
 
 void verify(const ModuleReader &reader, Reference module, std::string_view path,
@@ -240,7 +286,10 @@ void verify(const ModuleReader &reader, Reference module, std::string_view path,
             reader.value(module, "namespace").type == Type::None &&
             reader.value(module, "attributes").type == Type::None,
             "Mojom module identity and namespace");
-    require(reader.value(reader.property(module, "metadata"), "webui_module_path").text == metadata &&
+    const auto meta = reader.property(module, "metadata");
+    const bool matches_metadata = metadata.empty() ? reader.at(meta).properties.empty()
+            : reader.value(meta, "webui_module_path").text == metadata;
+    require(matches_metadata &&
             reader.value(module, "imported_kinds").type == Type::OrderedMap,
             "Mojom metadata and imported kind map");
     for (const auto *key : {"structs", "unions", "interfaces", "features", "constants", "imports"})
@@ -265,9 +314,9 @@ void verify(const ModuleReader &reader, Reference module, std::string_view path,
         const auto shared = reader.property(id, "shared_definition");
         require(reader.at(id).text == "mojom.generate.module.Enum" &&
                 reader.property(id, "module") == module && reader.property(kinds, spec) == id &&
-                reader.value(id, "spec").text == spec && reader.value(shared, "mojom_name").text == definition.name &&
-                reader.value(shared, "default_field").type == Type::None,
+                reader.value(id, "spec").text == spec && reader.value(shared, "mojom_name").text == definition.name,
                 "Enum kinds must refer back to their module and share identity");
+        verifyAttributes(reader, reader.property(shared, "attributes"), definition.attributes);
         const auto &fields = reader.value(shared, "fields").items;
         require(fields.size() == definition.fields.size(), "Mojom field count");
         field_count += fields.size();
@@ -276,6 +325,7 @@ void verify(const ModuleReader &reader, Reference module, std::string_view path,
             require(reader.value(shared, "min_value").number == range.min->value &&
                     reader.value(shared, "max_value").number == range.max->value, "Mojom numeric bounds");
         }
+        std::optional<Reference> default_field;
         for (size_t field_index = 0; field_index < fields.size(); ++field_index) {
             const auto id_field = fields[field_index];
             const auto &field = definition.fields[field_index];
@@ -287,11 +337,17 @@ void verify(const ModuleReader &reader, Reference module, std::string_view path,
                     reader.value(id_field, "numeric_value").number == field.value &&
                     (field.initializer ? initializer.text == *field.initializer : initializer.type == Type::None),
                     "Mojom field initializer or resolved numeric value");
+            verifyAttributes(reader, reader.property(id_field, "attributes"), field.attributes);
+            if (field.attributes.contains("Default"))
+                default_field = id_field;
             require(reader.at(value).text == "mojom.generate.module.EnumValue" &&
                     reader.property(value, "module") == module && reader.property(value, "enum") == id &&
                     reader.property(value, "field") == id_field,
                     "Named enum values must refer to the same field, enum, and module objects");
         }
+        require(default_field ? reader.property(shared, "default_field") == *default_field
+                              : reader.value(shared, "default_field").type == Type::None,
+                "An extensible Mojo enum must refer to its declared default field");
     }
     require(reader.at(values).properties.size() == field_count, "Mojom named enum values");
 }

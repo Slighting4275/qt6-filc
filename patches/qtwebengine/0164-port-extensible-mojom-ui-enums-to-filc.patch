@@ -1,0 +1,279 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+index 89210a57bb41390e38c61b876ecaa1cc3ef3d137..f34b9f5d6600080f069771906a17072892845a41 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -90,9 +90,10 @@ std::string InternalHeader(const EnumModule& module, std::string_view cpp_namesp
+          "namespace " << cpp_namespace << "::internal {\n";
+   for (const auto& declaration : module.enums) {
+     const auto values = GroupValues(declaration);
+     out << "\nstruct " << declaration.name << "_Data {\n"
+-           "  static constexpr bool kIsExtensible = false;\n"
++           "  static constexpr bool kIsExtensible = "
++        << (declaration.extensible ? "true" : "false") << ";\n"
+            "\n"
+            "  static bool IsKnownValue(int32_t value) {\n"
+            "    switch (value) {\n";
+     for (const auto& [value, _] : values) {
+@@ -107,9 +108,9 @@ std::string InternalHeader(const EnumModule& module, std::string_view cpp_namesp
+            "  }\n"
+            "\n"
+            "  static bool Validate(int32_t value,\n"
+            "                       mojo::internal::ValidationContext* context) {\n"
+-           "    if (IsKnownValue(value))\n"
++           "    if (kIsExtensible || IsKnownValue(value))\n"
+            "      return true;\n"
+            "    mojo::internal::ReportValidationError(\n"
+            "        context, mojo::internal::VALIDATION_ERROR_UNKNOWN_ENUM_VALUE);\n"
+            "    return false;\n"
+@@ -133,9 +134,10 @@ std::string DataViewHeader(const EnumModule& module,
+          "namespace " << cpp_namespace << " {\n";
+   for (const auto& declaration : module.enums) {
+     out << "\nenum class " << declaration.name << " : int32_t {\n";
+     for (const auto& field : declaration.fields) {
+-      if (field.name == "kMinValue" || field.name == "kMaxValue") {
++      if (field.name == "kMinValue" || field.name == "kMaxValue" ||
++          (declaration.default_field && field.name == "kDefaultValue")) {
+         throw std::runtime_error("An enum field conflicts with a Mojom C++ bound: " +
+                                  field.name);
+       }
+       out << "  " << field.name << " = " << field.numeric_value << ",\n";
+@@ -145,15 +147,27 @@ std::string DataViewHeader(const EnumModule& module,
+           declaration.fields, {}, &EnumField::numeric_value);
+       out << "  kMinValue = " << bounds.min->numeric_value << ",\n"
+              "  kMaxValue = " << bounds.max->numeric_value << ",\n";
+     }
++    if (declaration.default_field) {
++      out << "  kDefaultValue = "
++          << declaration.fields[*declaration.default_field].numeric_value
++          << ",\n";
++    }
+     out << "};\n"
+            "\n"
+            "std::ostream& operator<<(std::ostream& stream, " << declaration.name << " value);\n"
+            "\n"
+            "inline bool IsKnownEnumValue(" << declaration.name << " value) {\n"
+            "  return internal::" << declaration.name << "_Data::IsKnownValue(static_cast<int32_t>(value));\n"
+            "}\n";
++    if (declaration.default_field) {
++      out << "\ninline " << declaration.name << " ToKnownEnumValue("
++          << declaration.name << " value) {\n"
++             "  return IsKnownEnumValue(value) ? value : "
++          << declaration.name << "::kDefaultValue;\n"
++             "}\n";
++    }
+   }
+   out << "\n}  // namespace " << cpp_namespace << "\n";
+   return std::move(out).str();
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+index 5b8016881719672a6312b81d5d5e2cc4983e8480..1e179f813630a9a8d04305997356f89535d1db67 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -163,40 +163,88 @@ class Parser {
+     return {negative ? "-" + std::string(token) : std::string(token),
+             negative ? -magnitude : magnitude};
+   }
+
++  template <typename Reader>
++  void ReadAttributes(const Reader& read_attribute) {
++    if (!Consume("[")) {
++      return;
++    }
++    std::set<std::string> names;
++    do {
++      const auto name = Identifier();
++      if (!names.insert(name).second) {
++        Error("Duplicate Mojom attribute " + name);
++      }
++      read_attribute(name);
++    } while (Consume(","));
++    Expect("]");
++  }
++
+   MojomEnum ParseEnum() {
++    MojomEnum definition;
++    ReadAttributes([&](const std::string& attribute) {
++      if (attribute == "Stable") {
++        definition.stable = true;
++      } else if (attribute == "Extensible") {
++        definition.extensible = true;
++      } else {
++        Error("Unsupported Mojom enum attribute " + attribute);
++      }
++    });
+     Expect("enum");
+-    MojomEnum definition{Identifier(), {}};
++    definition.name = Identifier();
+     Expect("{");
+     std::set<std::string> names;
+     int64_t previous = -1;
+     while (!Consume("}")) {
+-      auto name = Identifier();
+-      if (!names.insert(name).second) {
+-        Error("Duplicate Mojom enum field " + name);
++      EnumField field;
++      ReadAttributes([&](const std::string& attribute) {
++        if (attribute == "Default") {
++          if (!definition.extensible || definition.default_field) {
++            Error("Only a single field of an extensible enum can be Default");
++          }
++          field.is_default = true;
++          definition.default_field = definition.fields.size();
++        } else if (attribute == "MinVersion") {
++          Expect("=");
++          const auto minimum_version = Integer().second;
++          if (minimum_version < 0 ||
++              minimum_version > std::numeric_limits<int32_t>::max()) {
++            Error("Invalid Mojom enum field version");
++          }
++          field.minimum_version = static_cast<int32_t>(minimum_version);
++        } else {
++          Error("Unsupported Mojom enum field attribute " + attribute);
++        }
++      });
++      field.name = Identifier();
++      if (!names.insert(field.name).second) {
++        Error("Duplicate Mojom enum field " + field.name);
+       }
+-      std::optional<std::string> initializer;
+       int64_t value = previous + 1;
+       if (Consume("=")) {
+         auto [token, parsed_value] = Integer();
+-        initializer = std::move(token);
++        field.initializer = std::move(token);
+         value = parsed_value;
+       }
+       if (value < std::numeric_limits<int32_t>::min() ||
+           value > std::numeric_limits<int32_t>::max() || value == -128 ||
+           value == -127) {
+         Error("Mojom enum value is out of range or reserved");
+       }
+-      definition.fields.push_back(
+-          {std::move(name), std::move(initializer), static_cast<int32_t>(value)});
++      field.numeric_value = static_cast<int32_t>(value);
++      definition.fields.push_back(std::move(field));
+       previous = value;
+       if (!Consume(",")) {
+         Expect("}");
+         break;
+       }
+     }
+     Expect(";");
++    if (definition.extensible && !definition.default_field) {
++      Error("An extensible Mojom enum must have a Default field");
++    }
+     return definition;
+   }
+
+   const fs::path& input_;
+@@ -326,9 +374,21 @@ ModuleWriter::Reference WriteField(ModuleWriter& writer, const EnumField& field)
+     writer.TextProperty("value", *field.initializer);
+   } else {
+     writer.NoneProperty("value");
+   }
+-  writer.NoneProperty("attributes");
++  if (field.is_default || field.minimum_version) {
++    writer.Property("attributes", [&] {
++      writer.EmptyDict();
++      if (field.is_default) {
++        writer.Property("Default", [&] { writer.Bool(true); });
++      }
++      if (field.minimum_version) {
++        writer.Property("MinVersion", [&] { writer.Number(*field.minimum_version); });
++      }
++    });
++  } else {
++    writer.NoneProperty("attributes");
++  }
+   writer.Property("numeric_value", [&] { writer.Number(field.numeric_value); });
+   writer.Build();
+   return reference;
+ }
+@@ -351,9 +411,21 @@ EnumReferences WriteEnum(ModuleWriter& writer,
+         references.fields.push_back(WriteField(writer, field));
+         writer.Append();
+       }
+     });
+-    writer.NoneProperty("attributes");
++    if (definition.stable || definition.extensible) {
++      writer.Property("attributes", [&] {
++        writer.EmptyDict();
++        if (definition.stable) {
++          writer.Property("Stable", [&] { writer.Bool(true); });
++        }
++        if (definition.extensible) {
++          writer.Property("Extensible", [&] { writer.Bool(true); });
++        }
++      });
++    } else {
++      writer.NoneProperty("attributes");
++    }
+     if (definition.fields.empty()) {
+       writer.NoneProperty("min_value");
+       writer.NoneProperty("max_value");
+     } else {
+@@ -361,9 +433,14 @@ EnumReferences WriteEnum(ModuleWriter& writer,
+           definition.fields, {}, &EnumField::numeric_value);
+       writer.Property("min_value", [&] { writer.Number(bounds.min->numeric_value); });
+       writer.Property("max_value", [&] { writer.Number(bounds.max->numeric_value); });
+     }
+-    writer.NoneProperty("default_field");
++    if (definition.default_field) {
++      writer.ReferenceProperty("default_field",
++                                references.fields[*definition.default_field]);
++    } else {
++      writer.NoneProperty("default_field");
++    }
+   });
+   writer.Build();
+   return references;
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+index 5902f879e033042a6ee7cb419549cc13743b8c10..7b6c23c428f91ad58a5eb9de723c004220c1d84a 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -4,8 +4,9 @@
+
+ #ifndef BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
+ #define BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
+
++#include <cstddef>
+ #include <cstdint>
+ #include <optional>
+ #include <string>
+ #include <vector>
+@@ -14,14 +15,19 @@ namespace qt_filc {
+
+ struct EnumField {
+   std::string name;
+   std::optional<std::string> initializer;
+-  int32_t numeric_value;
++  int32_t numeric_value = 0;
++  bool is_default = false;
++  std::optional<int32_t> minimum_version;
+ };
+
+ struct MojomEnum {
+   std::string name;
+   std::vector<EnumField> fields;
++  bool stable = false;
++  bool extensible = false;
++  std::optional<size_t> default_field;
+ };
+
+ struct EnumModule {
+   std::string namespace_name;
+diff --git a/src/3rdparty/chromium/ui/base/mojom/BUILD.gn b/src/3rdparty/chromium/ui/base/mojom/BUILD.gn
+index a1087702193237e023d6a7ae09f25269743af831..09282e464a019d313a58555123aa3708eb022c72 100644
+--- a/src/3rdparty/chromium/ui/base/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/base/mojom/BUILD.gn
+@@ -61,8 +61,9 @@ mojom("mojom") {
+ # TODO(crbug.com/359910414): Move back DialogButton enum to ui_base_types.mojom.
+ # TODO(crbug.com/361008605): Move back `WindowShowState` enum to ui_base_types.mojom.
+ # TODO(crbug.com/370252254): Move back `MenuSourceType` enum to ui_base_types.mojom.
+ mojom("ui_base_types") {
++  filc_enum_parser = true
+   generate_java = true
+   sources = [
+     "dialog_button.mojom",
+     "menu_source_type.mojom",
