@@ -1,0 +1,198 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 8cbd233099771ecd1975c4f33ea1a7aa2191e374..11798379bb3f7d91894a69a77b1caf80427e60b8 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -149,7 +149,7 @@ void CollectScriptEdits(const fs::path& path,
+   const auto kind = Kind(node);
+   if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+-      kind == "interface_declaration") {
++      kind == "interface_declaration" || kind == "implements_clause") {
+     edits.push_back(RemoveNode(node));
+     return;
+   }
+@@ -182,20 +182,33 @@ void CollectScriptEdits(const fs::path& path,
+   if (kind == "identifier" && enums.contains(NodeText(source, node))) {
+     Unsupported(path, node);
+   }
+-  if (kind == "optional_parameter") {
++  const bool class_member =
++      kind == "public_field_definition" || kind == "method_definition";
++  if (kind == "optional_parameter" || class_member) {
+     for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+       const auto child = ts_node_child(node, i);
+-      if (!ts_node_is_named(child) && Kind(child) == "?") {
++      const auto child_kind = Kind(child);
++      if (child_kind == "?") {
+         edits.push_back(RemoveNode(child));
+-        break;
++      } else if (class_member && (child_kind == "accessibility_modifier" ||
++                                  child_kind == "override_modifier" ||
++                                  child_kind == "readonly")) {
++        edits.push_back(RemoveNode(child));
++      } else if (class_member &&
++                 (child_kind == "declare" || child_kind == "abstract" ||
++                  child_kind == "!")) {
++        Unsupported(path, node);
++      } else if (ts_node_is_named(child)) {
++        CollectScriptEdits(path, source, child, enums, edits);
+       }
+     }
++    return;
+   }
+   if (kind == "enum_declaration" || kind == "internal_module" ||
+       kind == "function_signature" || kind == "non_null_expression" ||
+       kind == "satisfies_expression" || kind == "type_assertion" ||
+-      kind == "class_declaration" || kind == "abstract_class_declaration" ||
+-      kind == "ambient_declaration" || kind == "accessibility_modifier") {
++      kind == "abstract_class_declaration" || kind == "ambient_declaration" ||
++      kind == "accessibility_modifier") {
+     Unsupported(path, node);
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+@@ -344,6 +357,95 @@ void AppendConstantDeclaration(const fs::path& path,
+   declarations += ";\n";
+ }
+
++void AppendClassDeclaration(const fs::path& path,
++                            std::string_view source,
++                            TSNode statement,
++                            TSNode declaration,
++                            std::string& declarations) {
++  const auto name = Field(declaration, "name");
++  const auto body = Field(declaration, "body");
++  if (HasToken(statement, "default") || Kind(name) != "type_identifier" ||
++      Kind(body) != "class_body") {
++    Unsupported(path, declaration);
++  }
++  declarations += "export declare class ";
++  declarations += NodeText(source, name);
++  if (const auto generics = Field(declaration, "type_parameters");
++      !ts_node_is_null(generics)) {
++    declarations += NodeText(source, generics);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++    const auto child = ts_node_named_child(declaration, i);
++    if (Kind(child) == "class_heritage") {
++      declarations += ' ';
++      declarations += NodeText(source, child);
++    }
++  }
++  declarations += " {\n";
++  bool private_brand_emitted = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto member = ts_node_named_child(body, i);
++    const auto kind = Kind(member);
++    if (kind == "comment") {
++      continue;
++    }
++    const auto member_name = Field(member, "name");
++    if (Kind(member_name) == "private_property_identifier" &&
++        (kind == "public_field_definition" || kind == "method_definition")) {
++      if (!private_brand_emitted) {
++        declarations += "  #private;\n";
++        private_brand_emitted = true;
++      }
++      continue;
++    }
++    if (Kind(member_name) != "property_identifier") {
++      Unsupported(path, member);
++    }
++    const auto start = ts_node_start_byte(member);
++    declarations += "  ";
++    if (kind == "public_field_definition") {
++      bool private_field = false;
++      for (uint32_t j = 0; j < ts_node_named_child_count(member); ++j) {
++        const auto property = ts_node_named_child(member, j);
++        if (Kind(property) == "accessibility_modifier") {
++          private_field = NodeText(source, property) == "private";
++        }
++      }
++      const auto end_node = private_field ? member_name : Field(member, "type");
++      if (!private_field && Kind(end_node) != "type_annotation") {
++        Unsupported(path, member);
++      }
++      declarations += source.substr(start, ts_node_end_byte(end_node) - start);
++    } else if (kind == "method_definition") {
++      const auto parameters = Field(member, "parameters");
++      const auto result = Field(member, "return_type");
++      const bool constructor = NodeText(source, member_name) == "constructor";
++      if (Kind(parameters) != "formal_parameters" ||
++          (!constructor && !IsTypeAnnotation(Kind(result))) ||
++          HasToken(member, "async") || HasToken(member, "*") ||
++          HasToken(member, "?") || HasToken(member, "set") ||
++          (constructor && HasToken(member, "static"))) {
++        Unsupported(path, member);
++      }
++      declarations +=
++          source.substr(start, ts_node_end_byte(member_name) - start);
++      if (const auto generics = Field(member, "type_parameters");
++          !ts_node_is_null(generics)) {
++        declarations += NodeText(source, generics);
++      }
++      AppendDeclarationParameters(path, source, parameters, declarations);
++      if (!constructor) {
++        declarations += ": ";
++        declarations += TypeText(source, result);
++      }
++    } else {
++      Unsupported(path, member);
++    }
++    declarations += ";\n";
++  }
++  declarations += "}\n";
++}
++
+ void AppendExportDeclaration(const fs::path& path,
+                              std::string_view source,
+                              TSNode statement,
+@@ -564,6 +666,13 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       result.declarations += NodeText(source, declaration);
+       result.declarations += '\n';
+       edits.push_back(RemoveNode(statement));
++    } else if (annotated && declaration_kind == "class_declaration") {
++      if (exported) {
++        AppendClassDeclaration(path, source, statement, declaration,
++                               result.declarations);
++      }
++      CollectScriptEdits(path, source, declaration, enums, edits);
++      runtime = true;
+     } else if (annotated && exported &&
+                declaration_kind == "function_signature") {
+       AppendExportDeclaration(path, source, statement, result.declarations);
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index 3092eb1327620d8cc95c9529be0c9b436dd91712..c8ba81b5ae851edef50665408094f752a7f425c8 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -31,12 +31,15 @@ if (_native_platform_types) {
+       "DateUtilities.ts",
+       "DevToolsPath.ts",
+       "KeyboardUtilities.ts",
++      "MapUtilities.ts",
+       "MimeType.ts",
+       "NumberUtilities.ts",
+       "StringUtilities.ts",
+       "Timing.ts",
++      "TypedArrayUtilities.ts",
+       "TypescriptUtilities.ts",
+       "UIString.ts",
++      "UserVisibleError.ts",
+     ]
+     deps = [ ":platform_types" ]
+     native_annotated_functions = true
+@@ -71,12 +74,15 @@ devtools_module("platform") {
+       "DateUtilities.ts",
+       "DevToolsPath.ts",
+       "KeyboardUtilities.ts",
++      "MapUtilities.ts",
+       "MimeType.ts",
+       "NumberUtilities.ts",
+       "StringUtilities.ts",
+       "Timing.ts",
++      "TypedArrayUtilities.ts",
+       "TypescriptUtilities.ts",
+       "UIString.ts",
++      "UserVisibleError.ts",
+     ]
+     deps = [
+       ":platform_annotated",

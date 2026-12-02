@@ -1964,6 +1964,62 @@ void devToolsEnumsAndOverloads(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools const-enum inlining, overload declarations, and invalid-input handling passed\n";
 }
 
+void devToolsClasses(const TestRun &test, const fs::path &gn)
+{
+    const std::string platform = "gen/third_party/devtools-frontend/src/front_end/core/platform/";
+    const auto action = [&](std::string_view output) {
+        return splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", platform + std::string(output)}, gn));
+    };
+    const auto command = action("MapUtilities.js");
+    require(command.size() >= 3 && command == action("TypedArrayUtilities.js") &&
+            command == action("UserVisibleError.js") &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "DevTools classes must invoke Fil-C directly");
+    const auto aggregate = action("platform-tsconfig.json");
+    require(aggregate.size() >= 2 && aggregate[0] == command[0] &&
+            aggregate[1] == "devtools-project-config",
+            "The platform aggregate must use its native project config");
+
+    const auto root = test.out / "source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto source = root / "Classes.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Classes.js";
+    const auto declarations = config.parent_path() / "Classes.d.ts";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "export interface View<T> { current(): T; }\n"
+                      "export class Box<T> extends Error implements View<T> {\n"
+                      "  private entry: T;\n  override readonly message: string;\n"
+                      "  constructor(entry: T) { super('box'); this.entry = entry; this.message = 'box'; }\n"
+                      "  current(): T { return this.entry; }\n"
+                      "}\n"
+                      "class Hidden implements View<number> {\n"
+                      "  #slot: number = 1;\n  current(): number { return this.#slot; }\n"
+                      "}\n"
+                      "export function makeView(): View<number> { return new Hidden(); }\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("export class Box extends Error") &&
+            script.contains("constructor(entry) { super('box');") &&
+            script.contains("#slot = 1;") && script.contains("return this.#slot;") &&
+            !script.contains("implements") && !script.contains("override") &&
+            dts.contains("export declare class Box<T> extends Error implements View<T>") &&
+            dts.contains("private entry;") && dts.contains("readonly message: string;") &&
+            dts.contains("constructor(entry: T);") && dts.contains("current(): T;") &&
+            !dts.contains("class Hidden"),
+            "DevTools class declarations or JavaScript fields changed");
+    writeFile(source, "export class Unsupported { constructor(private value: number) {} }\n");
+    require(test.capture(generate, gn, true).status != 0 &&
+            readFile(js) == script && readFile(declarations) == dts,
+            "Unsupported class parameter properties must preserve prior native outputs");
+    std::cout << "DevTools class fields, interfaces, constructors and private members passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3189,6 +3245,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-extended-signatures GN_DIR\n"
     "       build/qt-filc-test devtools-exported-constants GN_DIR\n"
     "       build/qt-filc-test devtools-enums-and-overloads GN_DIR\n"
+    "       build/qt-filc-test devtools-classes GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3292,6 +3349,8 @@ int main(int argc, char *argv[])
             devToolsExportedConstants(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-enums-and-overloads") {
             devToolsEnumsAndOverloads(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-classes") {
+            devToolsClasses(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
