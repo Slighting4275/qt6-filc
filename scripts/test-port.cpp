@@ -3691,6 +3691,31 @@ uint32_t readDataPackInteger(std::string_view data, size_t offset, size_t bytes)
     return value;
 }
 
+std::optional<std::string_view> readDataPackResource(std::string_view data, uint16_t id)
+{
+    require(readDataPackInteger(data, 0, 4) == 5 && readDataPackInteger(data, 4, 1) == 1,
+            "Expected a UTF-8 version-5 data pack");
+    const auto resources = readDataPackInteger(data, 8, 2);
+    const auto aliases = readDataPackInteger(data, 10, 2);
+    const auto contents = [&](size_t index) {
+        require(index < resources, "Data pack alias points past the resource table");
+        const auto start = readDataPackInteger(data, 14 + index * 6, 4);
+        const auto end = readDataPackInteger(data, 20 + index * 6, 4);
+        require(start <= end && end <= data.size(), "Data pack payload is out of range");
+        return data.substr(start, end - start);
+    };
+    for (size_t index = 0; index < resources; ++index)
+        if (readDataPackInteger(data, 12 + index * 6, 2) == id)
+            return contents(index);
+    const auto alias_start = 12 + (resources + 1) * 6;
+    for (size_t index = 0; index < aliases; ++index) {
+        const auto offset = alias_start + index * 4;
+        if (readDataPackInteger(data, offset, 2) == id)
+            return contents(readDataPackInteger(data, offset + 2, 2));
+    }
+    return std::nullopt;
+}
+
 void gritBinaryDataPack(const TestRun &test, const fs::path &gn)
 {
     const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
@@ -4096,6 +4121,93 @@ void gritLocalizedDataPack(const TestRun &test, const fs::path &gn)
             readFile(out / "fixture.pak") == result && readFile(dep) == dependencies,
             "A mismatched translation language must preserve the existing pack and depfile");
     std::cout << "GRIT localized font settings, platform IDs, fallback, and gender outputs passed\n";
+}
+
+void gritChromeLocalePacks(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/chrome";
+    const auto nativeCommand = [&](std::string_view stem) {
+        const auto path = directory / (std::string(stem) + "_ja.pak");
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", path}, gn));
+        require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+                command[1] == "--build-localized-data-pack" && fs::path(command[3]) == directory,
+                "Both Chromium locale settings actions must run Fil-C");
+        return command;
+    };
+    const auto browser = nativeCommand("locale_settings");
+    nativeCommand("platform_locale_settings");
+    const auto verify = [&](std::string_view name, uint16_t id, std::string_view value) {
+        const auto bytes = readFile(gn / directory / name);
+        require(readDataPackResource(bytes, id) == value,
+                std::string(name) + " did not preserve resource " + std::to_string(id));
+    };
+    verify("locale_settings_de.pak", 17000, "de");
+    verify("locale_settings_en-US.pak", 17000, "en-US");
+    verify("locale_settings_de.pak", 17003, "https://chrome.google.com/webstore?hl=de");
+    verify("locale_settings_en-XA.pak", 17003, "https://chrome.google.com/webstore?hl=en-XA");
+    verify("platform_locale_settings_en-US.pak", 17100, "Times New Roman");
+    verify("platform_locale_settings_en-US.pak", 17102, "Times New Roman");
+    verify("platform_locale_settings_ja.pak", 17100, ",Noto Sans JP,Noto Sans CJK JP,VL PGothic");
+    verify("platform_locale_settings_ja.pak", 17121, "10");
+    const auto english = readFile(gn / directory / "platform_locale_settings_en-US.pak");
+    require(readDataPackInteger(english, 10, 2) > 0, "Equal font values must alias in the English pack");
+    const auto header = readFile(gn / directory / "grit/locale_settings.h");
+    require(header.contains("#define IDS_WEBSTORE_URL 17003") &&
+            header.contains("#define IDS_SETTINGS_CLEAR_DATA_MYACTIVITY_URL_IN_DIALOG 17007") &&
+            !header.contains("IDS_FACTORY_RESET_HELP_URL"),
+            "Inactive ChromeOS strings must keep their ID positions without appearing in the header");
+    const bool genders = std::ranges::find(browser, "--translate-genders") != browser.end();
+    size_t browser_count = 0;
+    size_t platform_count = 0;
+    for (const auto &entry : fs::directory_iterator(gn / directory)) {
+        const auto name = entry.path().filename().string();
+        if (entry.path().extension() != ".pak")
+            continue;
+        if (name.starts_with("locale_settings_"))
+            ++browser_count;
+        if (name.starts_with("platform_locale_settings_"))
+            ++platform_count;
+    }
+    require(browser_count == (genders ? 336 : 84) && platform_count == (genders ? 228 : 57),
+            "Both actions must produce the exact Chromium locale inventories");
+    if (genders) {
+        for (const auto *name : {"locale_settings_de_MASCULINE.pak", "platform_locale_settings_ja_FEMININE.pak"}) {
+            const auto data = readFile(gn / directory / name);
+            require(data.size() == 18 && !readDataPackResource(data, 17000) &&
+                    readFile((gn / directory / name).string() + ".info").empty(),
+                    "Gender packs must omit values identical to the default pack");
+        }
+    }
+
+    const auto source = test.out / "locale.grd";
+    const auto xtb = test.out / "de.xtb";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated";
+    const auto expected = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    writeFile(source, R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package" lang="de"/>
+      </outputs>
+      <translations><file path="de.xtb" lang="de"/></translations>
+      <release seq="1" allow_pseudo="false"><messages fallback_to_english="true">
+        <message name="IDS_LITERAL" translateable="false">lang=[GRITLANGCODE]</message>
+        <message name="IDS_NORMAL" use_name_for_id="true">Open</message>
+      </messages></release>
+    </grit>)GRD");
+    writeFile(xtb, R"XTB(<translationbundle lang="de">
+      <translation id="IDS_LITERAL">Attempt to translate a fixed string</translation>
+      <translation id="IDS_NORMAL">Öffnen</translation>
+    </translationbundle>)XTB");
+    writeFile(ids, R"({"SRCDIR":".","locale.grd":{"messages":[900]}})");
+    writeFile(expected, (out / "fixture.h").string() + '\n' + (out / "fixture.pak").string() + '\n');
+    execute({browser[0], browser[1], source, out, ids, expected, dep}, gn);
+    const auto data = readFile(out / "fixture.pak");
+    require(readDataPackResource(data, 900) == "lang=de" &&
+            readDataPackResource(data, 901) == "Öffnen",
+            "An untranslated entry uses the locale token and ignores any stale XTB entry");
+    std::cout << "GRIT Chromium locale inventories, font aliases, and untranslated settings passed\n";
 }
 
 void gritResourceIds(const TestRun &test, const fs::path &gn)
@@ -5210,6 +5322,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-generated-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-lottie-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-localized-data-pack GN_DIR\n"
+    "       build/qt-filc-test grit-chrome-locale-packs GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5390,6 +5503,8 @@ int main(int argc, char *argv[])
             gritLottieDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-localized-data-pack") {
             gritLocalizedDataPack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-chrome-locale-packs") {
+            gritChromeLocalePacks(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
