@@ -1630,6 +1630,44 @@ void devToolsEntrypoints(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools HTML template bytes, workspace UUID, and incremental outputs passed\n";
 }
 
+void devToolsTsconfig(const TestRun &test, const fs::path &gn)
+{
+    const std::string dir = "gen/third_party/devtools-frontend/src/front_end/core/common/";
+    const auto config = splitCommand(test.output({"ninja", "-t", "commands", "-s", dir + "bundle-tsconfig.json"}, gn));
+    const auto declaration = splitCommand(test.output({"ninja", "-t", "commands", "-s", dir + "common.d.ts"}, gn));
+    require(config.size() >= 4 && declaration.size() == 4 &&
+            fs::path(config[0]).filename() == "qt_filc_header_generators" &&
+            config[0] == declaration[0] && config[1] == "devtools-tsconfig" &&
+            declaration[1] == "devtools-copy" && declaration[2] == dir + "common.prebundle.d.ts" &&
+            declaration[3] == dir + "common.d.ts", "The DevTools TypeScript build-support actions must invoke Fil-C directly");
+    require(test.output({"ninja", "-t", "query", dir + "common.d.ts"}, gn).contains(dir + "common.prebundle.d.ts"),
+            "Ninja must track the declaration copied from the prebundle output");
+
+    const Args generate{config[0], config[1], "gen/bundle-tsconfig.json", "src \"input\"/module.ts",
+                        ":sibling", "../imports:explicit", "../mod"};
+    execute(generate, test.out);
+    const auto output = test.out / "gen/bundle-tsconfig.json";
+    const std::string expected =
+            R"({"compilerOptions":{"composite":true,"outDir":".","baseUrl":".","rootDir":"../src \"input\""},"files":["../src \"input\"/module.ts"],"references":[{"path":"./sibling-tsconfig.json"},{"path":"../imports/explicit-tsconfig.json"},{"path":"../mod/mod-tsconfig.json"}]})";
+    require(readFile(output) == expected, "Entrypoint paths, JSON escaping, and the three reference forms must match");
+    execute({config[0], config[1], "gen/local-tsconfig.json", "gen/local.ts"}, test.out);
+    require(readFile(test.out / "gen/local-tsconfig.json") ==
+            R"({"compilerOptions":{"composite":true,"outDir":".","baseUrl":".","rootDir":"."},"files":["local.ts"],"references":[]})",
+            "An entrypoint next to its config must use a dot root and allow no dependencies");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, test.out);
+    require(fs::last_write_time(output) == stamp, "An unchanged TypeScript config was rewritten");
+
+    const auto prebundle = test.out / "gen/common.prebundle.d.ts";
+    const auto copied = test.out / "gen/common.d.ts";
+    writeFile(prebundle, "declaration fixture\r\n");
+    execute({declaration[0], declaration[1], prebundle, copied}, test.out);
+    require(readFile(copied) == readFile(prebundle) && !fs::equivalent(copied, prebundle),
+            "The declaration must be copied byte for byte to an independent output");
+    std::cout << "DevTools TypeScript config paths, declaration copies, and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2207,6 +2245,7 @@ constexpr auto usage =
     "       build/qt-filc-test inspector-client-checks GN_DIR\n"
     "       build/qt-filc-test browser-protocol GN_DIR [content|chrome]\n"
     "       build/qt-filc-test devtools-entrypoints GN_DIR\n"
+    "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2284,6 +2323,8 @@ int main(int argc, char *argv[])
             browserProtocol(TestRun{}, fs::absolute(arguments[2]), argc == 4 ? arguments[3] : "");
         } else if (argc == 3 && command == "devtools-entrypoints") {
             devToolsEntrypoints(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-tsconfig") {
+            devToolsTsconfig(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

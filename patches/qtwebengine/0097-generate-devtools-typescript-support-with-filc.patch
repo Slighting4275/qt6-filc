@@ -1,0 +1,275 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 8e482c4c18f7d2415b20628a06aa27fe3e8b780f..fe444ae138bfc888593e00acea200632b9be4751 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -793,8 +793,12 @@ std::string ReadNormalizedText(const fs::path& file) {
+   text.resize(output);
+   return text;
+ }
+
++void CopyDevToolsFile(const fs::path& source, const fs::path& output) {
++  qt_filc::WriteGeneratedFile(output, ReadBinaryFile(source));
++}
++
+ void CopyDevToolsFiles(const fs::path& response_file) {
+   const auto paths = qt_filc::SplitShellWords(ReadBinaryFile(response_file));
+   if (paths.empty() || paths.size() % 2 != 0) {
+     throw std::invalid_argument(
+@@ -802,10 +806,9 @@ void CopyDevToolsFiles(const fs::path& response_file) {
+   }
+   // GN writes the input list followed by the corresponding output list.
+   const size_t input_count = paths.size() / 2;
+   for (size_t i = 0; i < input_count; ++i) {
+-    qt_filc::WriteGeneratedFile(paths[input_count + i],
+-                               ReadBinaryFile(paths[i]));
++    CopyDevToolsFile(paths[i], paths[input_count + i]);
+   }
+ }
+
+ void GenerateGpuWorkarounds(const fs::path& output,
+@@ -980,13 +983,18 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsGrd(ReadNormalizedText(argv[2]), argv[3],
+                                    argc == 5);
+     } else if (command == "devtools-copy" && argc == 3) {
+       CopyDevToolsFiles(argv[2]);
++    } else if (command == "devtools-copy" && argc == 4) {
++      CopyDevToolsFile(argv[2], argv[3]);
+     } else if (command == "devtools-html" && argc >= 5) {
+       qt_filc::GenerateDevToolsHtml(ReadBinaryFile(argv[2]), argv[3],
+                                    std::span(argv + 4, argc - 4));
+     } else if (command == "devtools-workspace" && argc == 4) {
+       qt_filc::GenerateDevToolsWorkspace(argv[2], argv[3]);
++    } else if (command == "devtools-tsconfig" && argc >= 4) {
++      qt_filc::GenerateDevToolsTsconfig(argv[2], argv[3],
++                                       std::span(argv + 4, argc - 4));
+     } else if (command == "devtools-check-grd" && argc == 5) {
+       qt_filc::ValidateDevToolsGrd(ReadBinaryFile(argv[2]),
+                                   ReadBinaryFile(argv[3]), argv[4]);
+     } else if (command == "devtools-check-readmes" && argc == 5) {
+@@ -1029,9 +1037,9 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+-          "devtools-check-grd, devtools-check-readmes, "
++          "devtools-tsconfig, devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 274d2a84b38b2d8670d512630cdbcc2846c069ac..e73362f51435283192e2ebf2d0b9f6d0baed03f9 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -23,8 +23,35 @@
+ namespace qt_filc {
+ namespace {
+
+ namespace fs = std::filesystem;
++using Utf8 = rapidjson::UTF8<>;
++
++void WriteJsonPath(auto& writer, std::string_view path) {
++  if (!writer.String(path.data(), path.size())) {
++    throw std::invalid_argument("DevTools path is not UTF-8");
++  }
++}
++
++std::string TsconfigReference(std::string_view dependency) {
++  const auto separator = dependency.find(':');
++  auto directory = dependency.substr(0, separator);
++  std::string_view target;
++  if (separator == dependency.npos) {
++    const auto last_character = dependency.find_last_not_of('/');
++    const auto trimmed = dependency.substr(
++        0, last_character == dependency.npos ? 0 : last_character + 1);
++    const auto slash = trimmed.rfind('/');
++    target = slash == trimmed.npos ? trimmed : trimmed.substr(slash + 1);
++  } else {
++    target = dependency.substr(separator + 1);
++    target = target.substr(0, target.find(':'));
++  }
++  if (directory.empty()) {
++    directory = ".";
++  }
++  return std::string(directory) + "/" + std::string(target) + "-tsconfig.json";
++}
+
+ std::string WorkspaceUuid(std::string_view root) {
+   // The namespace used by DevTools' workspace discovery.
+   constexpr std::array<unsigned char, 16> kNamespace{
+@@ -79,9 +106,8 @@ void GenerateDevToolsHtml(std::string_view html_template,
+ void GenerateDevToolsWorkspace(const fs::path& checkout,
+                                const fs::path& output) {
+   const auto root = (fs::canonical(checkout) / "front_end").string();
+   const auto uuid = WorkspaceUuid(root);
+-  using Utf8 = rapidjson::UTF8<>;
+   rapidjson::StringBuffer buffer;
+   rapidjson::PrettyWriter<rapidjson::StringBuffer, Utf8, Utf8,
+                           rapidjson::CrtAllocator,
+                           rapidjson::kWriteValidateEncodingFlag>
+@@ -90,15 +116,55 @@ void GenerateDevToolsWorkspace(const fs::path& checkout,
+   writer.StartObject();
+   writer.Key("workspace");
+   writer.StartObject();
+   writer.Key("root");
+-  if (!writer.String(root.data(), root.size())) {
+-    throw std::invalid_argument("DevTools workspace path is not UTF-8");
+-  }
++  WriteJsonPath(writer, root);
+   writer.Key("uuid");
+   writer.String(uuid.data(), uuid.size());
+   writer.EndObject();
+   writer.EndObject();
+   WriteGeneratedFile(output, std::string(buffer.GetString(), buffer.GetSize()));
+ }
+
++void GenerateDevToolsTsconfig(const fs::path& output,
++                              const fs::path& entrypoint,
++                              std::span<char* const> dependencies) {
++  const auto base = fs::absolute(output).parent_path().lexically_normal();
++  const auto source =
++      fs::absolute(entrypoint).lexically_normal().lexically_relative(base);
++  const auto root = source.parent_path();
++
++  rapidjson::StringBuffer buffer;
++  rapidjson::Writer<rapidjson::StringBuffer, Utf8, Utf8,
++                    rapidjson::CrtAllocator,
++                    rapidjson::kWriteValidateEncodingFlag>
++      writer(buffer);
++  writer.StartObject();
++  writer.Key("compilerOptions");
++  writer.StartObject();
++  writer.Key("composite");
++  writer.Bool(true);
++  writer.Key("outDir");
++  writer.String(".");
++  writer.Key("baseUrl");
++  writer.String(".");
++  writer.Key("rootDir");
++  WriteJsonPath(writer, root.empty() ? "." : root.generic_string());
++  writer.EndObject();
++  writer.Key("files");
++  writer.StartArray();
++  WriteJsonPath(writer, source.generic_string());
++  writer.EndArray();
++  writer.Key("references");
++  writer.StartArray();
++  for (const auto* dependency : dependencies) {
++    writer.StartObject();
++    writer.Key("path");
++    WriteJsonPath(writer, TsconfigReference(dependency));
++    writer.EndObject();
++  }
++  writer.EndArray();
++  writer.EndObject();
++  WriteGeneratedFile(output, std::string(buffer.GetString(), buffer.GetSize()));
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index e3a89e7f037544fbad1f2ed993b6b7942f13d0da..05bc12fe96560c802eee2c41691d48119b339543 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -15,8 +15,11 @@ void GenerateDevToolsHtml(std::string_view html_template,
+                           const std::filesystem::path& output_dir,
+                           std::span<char* const> names);
+ void GenerateDevToolsWorkspace(const std::filesystem::path& checkout,
+                                const std::filesystem::path& output);
++void GenerateDevToolsTsconfig(const std::filesystem::path& output,
++                              const std::filesystem::path& entrypoint,
++                              std::span<char* const> dependencies);
+
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 91b0958eb123b357bf162ac96742453ff72a9d74..c611a19fba88333f884cfa440a0c6b904ca94e4d 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -7,8 +7,18 @@ import("./bundle.gni")
+ import("./copy.gni")
+ import("./node.gni")
+ import("./vars.gni")
+
++_filc_entrypoint_tool = ""
++_entrypoint_action_type = "node_action"
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_entrypoint_tool = qt_filc_header_generators
++  if (_filc_entrypoint_tool != "") {
++    _entrypoint_action_type = "action"
++  }
++}
++
+ # This defines an entrypoint for DevTools, which uses Rollup
+ # in release mode, but creates an unbundled JavaScript file
+ # in debug mode. This entrypoint should only be used if:
+ # 1. it defines a file that is statically imported. E.g. in
+@@ -145,22 +155,29 @@ template("devtools_entrypoint") {
+       # TypeScript requires a `module.d.ts` that describes
+       # the public API of the `module.js` entrypoint. To do so, we copy
+       # the generated `prebundle.d.ts` over, as the public API for a
+       # rolled up bundle remains the same.
+-      node_action(_generated_declaration_target_name) {
+-        script = "scripts/build/ninja/generate-declaration.js"
+-
+-        args = [
+-          rebase_path(target_gen_dir, root_build_dir),
+-          invoker.entrypoint,
+-        ]
++      target(_entrypoint_action_type, _generated_declaration_target_name) {
++        sources = [ "$_output_file_name.d.ts" ]
++        outputs = [ "$target_gen_dir/$_entrypoint_output_file_name.d.ts" ]
++        if (_filc_entrypoint_tool != "") {
++          script = _filc_entrypoint_tool
++          run_script_directly = true
++          # Each copy has one input and output. Passing them directly keeps
++          # long GN target names out of response filenames.
++          args = [ "devtools-copy" ] + rebase_path(sources + outputs, root_build_dir)
++        } else {
++          script = "scripts/build/ninja/generate-declaration.js"
++          args = [
++            rebase_path(target_gen_dir, root_build_dir),
++            invoker.entrypoint,
++          ]
++        }
+
+         public_deps = [
+           ":$_bundle_target_name",
+           ":$_prebundle_target_name",
+         ]
+-
+-        outputs = [ "$target_gen_dir/$_entrypoint_output_file_name.d.ts" ]
+       }
+
+       _devtools_entrypoint_deps += [ ":$_generated_declaration_target_name" ]
+     } else {
+@@ -189,15 +206,21 @@ template("devtools_entrypoint") {
+   _generated_tsconfig_location =
+       target_gen_dir + "/" + invoker.target_name + "-tsconfig.json"
+   _target_outputs = [ _entrypoint_gen_file_location ]
+
+-  node_action(target_name) {
+-    script = "scripts/build/ninja/generate-tsconfig.js"
+-
+-    args = [
+-             rebase_path(_generated_tsconfig_location, root_build_dir),
+-             rebase_path(invoker.entrypoint, root_build_dir),
+-           ] + invoker.deps
++  target(_entrypoint_action_type, target_name) {
++    args = []
++    if (_filc_entrypoint_tool != "") {
++      script = _filc_entrypoint_tool
++      run_script_directly = true
++      args += [ "devtools-tsconfig" ]
++    } else {
++      script = "scripts/build/ninja/generate-tsconfig.js"
++    }
++    args += [
++              rebase_path(_generated_tsconfig_location, root_build_dir),
++              rebase_path(invoker.entrypoint, root_build_dir),
++            ] + invoker.deps
+
+     public_deps = _devtools_entrypoint_deps
+
+     outputs = [ _generated_tsconfig_location ]
