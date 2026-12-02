@@ -1,0 +1,113 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index ac5c47fae323e276f08fcd0b1d674364408f186a..732c530dc16e7f1ef10fd6219921dc094786606a 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1948,9 +1948,18 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+     bool generate_maps) {
+-  const auto tree = ParseSource(entrypoint, entrypoint_source);
+-  const auto links = ReadNamespaceLinks(entrypoint, entrypoint_source,
+-                                        ts_tree_root_node(tree.get()), sources);
++  NamespaceLinks links;
++  const auto implementation =
++      std::ranges::find(sources, entrypoint, &DevToolsBundleModule::path);
++  if (implementation == sources.end()) {
++    const auto tree = ParseSource(entrypoint, entrypoint_source);
++    links = ReadNamespaceLinks(entrypoint, entrypoint_source,
++                               ts_tree_root_node(tree.get()), sources);
++  } else {
++    const auto index = static_cast<size_t>(implementation - sources.begin());
++    links.import_order.push_back(index);
++    links.exports.push_back({index, {}, {}, true});
++  }
+   std::string prefix = "__qtFilcBundle";
+   while (std::ranges::any_of(sources, [&](const auto& source) {
+     return source.source.contains(prefix);
+@@ -1967,7 +1976,10 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+   std::map<fs::path, size_t> module_paths;
+   modules.reserve(sources.size());
+   for (const auto& source : sources) {
+-    module_paths.emplace(source.path, modules.size());
++    if (!module_paths.emplace(source.path, modules.size()).second) {
++      throw std::invalid_argument("Duplicate DevTools bundle module: " +
++                                  source.path.string());
++    }
+     modules.push_back(ReadNamespaceModule(source, output_directory));
+   }
+   const auto root = entrypoint.parent_path();
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn
+index af926bd1b8ebdeed647cbcd9a94df995dc7203f5..003694731f39366c16daae53aba91e548f1b1188 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn
+@@ -30,6 +30,8 @@ copy_to_gen("estree") {
+ devtools_entrypoint("bundle") {
+   entrypoint = "acorn.ts"
+   native_annotated_functions = true
++  namespace_modules = [ "$target_gen_dir/package/dist/acorn.mjs" ]
++  bundle_entrypoint_as_module = true
+
+   inputs =
+       [ devtools_location_prepend + "node_modules/@types/estree/index.d.ts" ]
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+index 826d09cc96c1ce1fcd238b04eba564d32d189bec..5176d6cf816e4ab2c1d79d4506c6609ea46044b3 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+@@ -39,6 +39,11 @@ template("bundle") {
+       defined(invoker.standalone_module) && invoker.standalone_module
+   _generate_source_maps =
+       defined(invoker.generate_source_maps) && invoker.generate_source_maps
++  _bundle_entrypoint_as_module =
++      defined(invoker.bundle_entrypoint_as_module) &&
++      invoker.bundle_entrypoint_as_module
++  assert(!_bundle_entrypoint_as_module || (_linked_modules != [] && !_stylesheets),
++         "An implementation entrypoint requires namespace bundle modules.")
+   not_needed([
+                "_leaf_es_module",
+                "_linked_modules",
+@@ -70,11 +75,15 @@ template("bundle") {
+       } else if (_linked_modules != []) {
+         sources = [ invoker.entrypoint ] + _linked_modules
+         inputs = []
++        _bundle_modules = _linked_modules
++        if (_bundle_entrypoint_as_module) {
++          _bundle_modules += [ invoker.entrypoint ]
++        }
+         _command = "devtools-namespace-bundle"
+         if (_stylesheets) {
+           _command = "devtools-stylesheet-bundle"
+         } else if (!_generate_source_maps) {
+-          foreach(module, _linked_modules) {
++          foreach(module, _bundle_modules) {
+             inputs += [ module + ".map" ]
+           }
+         }
+@@ -83,7 +92,7 @@ template("bundle") {
+           args += [ "--generate-source-maps" ]
+         }
+         args += rebase_path([ invoker.entrypoint, invoker.output_file_location ] +
+-                            _linked_modules, root_build_dir)
++                            _bundle_modules, root_build_dir)
+       } else {
+         sources = [ invoker.entrypoint, _leaf_es_module ]
+         args = [ "devtools-leaf-bundle" ] +
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 868a2ec9765529b5effe98ba3da773d427918f81..bdacf6b811f037e5da788106cf7dee04de8af597 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -52,6 +52,7 @@ template("devtools_entrypoint") {
+                  "stylesheet_modules",
+                  "standalone_module",
+                  "generate_source_maps",
++                 "bundle_entrypoint_as_module",
+                ])
+     _ts_library_target_name = _entrypoint_target_name + "-typescript"
+
+@@ -155,6 +156,7 @@ template("devtools_entrypoint") {
+                                "stylesheet_modules",
+                                "standalone_module",
+                                "generate_source_maps",
++                               "bundle_entrypoint_as_module",
+                              ])
+
+       # Since bundles both the entrypoint and the files it imports,

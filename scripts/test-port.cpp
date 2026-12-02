@@ -2832,6 +2832,49 @@ void devToolsAcornDeclarations(const TestRun &test, const fs::path &gn, const st
     std::cout << "DevTools Acorn type and runtime re-exports, namespace types and bound methods passed\n";
 }
 
+void devToolsAcornBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/third_party/devtools-frontend/src/front_end/third_party/acorn/acorn.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[3] == target &&
+            command[2] == command[5] && fs::path(command[4]).extension() == ".mjs",
+            "The Acorn release must bundle its implementation entrypoint and staged ESM");
+
+    const auto root = test.out / "acorn source";
+    const auto entry = root / "entry.prebundle.js";
+    const auto module = root / "lib/vendor.mjs";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(module.parent_path());
+    const std::string source = "import * as Vendor from './lib/vendor.mjs';\n"
+                               "export {Parser as VendorParser} from './lib/vendor.mjs';\n"
+                               "export const Parser = Vendor.Parser;\n";
+    writeFile(entry, source);
+    writeFile(module, "export class Parser {}\n");
+    writeFile(root / "entry.prebundle.js.map",
+              R"({"version":3,"sources":["entry.ts"],"mappings":"AAAA;AACA;AACA"})");
+    writeFile(module.parent_path() / "vendor.mjs.map",
+              R"({"version":3,"sources":["../upstream/parser.js"],"mappings":"AAAA"})");
+    const Args generate{command[0], command[1], entry, output, module, entry};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains("       class Parser") && script.contains("const Parser = Vendor.Parser;") &&
+            script.contains(" as Parser,") && script.contains(" as VendorParser,") &&
+            !script.contains("from './lib/vendor.mjs'") &&
+            map.find("upstream/parser.js") < map.find("entry.ts"),
+            "The release must include both mapped modules and expose both parser bindings");
+    const auto unchanged = [&] { return readFile(output) == script && readFile(outputMap) == map; };
+    require(test.capture({command[0], command[1], entry, output, module, entry, entry}, gn, true).status != 0 &&
+            unchanged(), "A duplicate implementation entrypoint must preserve both bundle outputs");
+    writeFile(entry, source + "export {Missing} from './lib/vendor.mjs';\n");
+    require(test.capture(generate, gn, true).status != 0 && unchanged(),
+            "An unresolved re-export must preserve both release outputs");
+    std::cout << "DevTools Acorn implementation entrypoint and indexed source maps passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -4075,6 +4118,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-runtime-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-web-vitals-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-acorn-declarations GN_DIR GEN_FILE\n"
+    "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4215,6 +4259,8 @@ int main(int argc, char *argv[])
             devToolsWebVitalsBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "devtools-acorn-declarations") {
             devToolsAcornDeclarations(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
+        } else if (argc == 3 && command == "devtools-acorn-bundle") {
+            devToolsAcornBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
