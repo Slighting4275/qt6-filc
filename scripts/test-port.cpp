@@ -1471,6 +1471,45 @@ void inspectorCompatibility(const TestRun &test, const fs::path &gn)
     std::cout << "Inspector compatibility, stable API rules, and baseline dependency tracking passed\n";
 }
 
+void inspectorClientChecks(const TestRun &test, const fs::path &gn)
+{
+    const auto commandFor = [&](const std::string &target, std::string_view schema) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == "inspector-compat" && command[2] == target &&
+                fs::path(command[4]).filename() == schema,
+                "The inspector client check must invoke Fil-C directly with its own schema");
+        return command[0];
+    };
+    const auto ui = commandFor("gen/components/ui_devtools/protocol.stamp", "protocol.json");
+    require(commandFor("gen/v8/src/inspector/js_protocol.stamp", "js_protocol.pdl") == ui,
+            "V8 and UI DevTools must share the Fil-C checker");
+
+    const auto source = test.out / "inspector schema.json";
+    const auto baseline = test.out / "inspector schema-1.3.json";
+    const auto stamp = test.out / "gen/protocol.stamp";
+    const auto depfile = test.out / "gen/protocol.d";
+    const Args check{ui, "inspector-compat", stamp, depfile, source};
+    const std::string unresolved = R"({
+        "version":{"major":"1","minor":"3"},
+        "domains":[{"domain":"Ui","types":[{"id":"Payload","type":"object"}],
+          "commands":[{"name":"get","returns":[{"name":"result","$ref":"Missing"}]}]}]
+    })";
+    writeFile(source, unresolved);
+    const auto rejected = test.capture(check, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("Cannot resolve type Ui.Missing") &&
+            !fs::exists(stamp) && !fs::exists(depfile),
+            "A standalone JSON schema must reject unresolved references before publishing outputs");
+    writeFile(source, replace(unresolved, "\"Missing\"", "\"Payload\""));
+    writeFile(baseline, R"({"version":{"major":"1","minor":"3"},"domains":[{"domain":"Legacy"}]})");
+    execute(check, gn);
+    const auto dependencies = readFile(depfile);
+    require(readFile(stamp).empty() && dependencies.contains("inspector\\ schema.json") &&
+            !dependencies.contains("inspector\\ schema-1.3.json"),
+            "Standalone JSON validation must track the input schema itself");
+    std::cout << "V8 and UI DevTools checker dispatch and standalone JSON reference validation passed\n";
+}
+
 void browserProtocol(const TestRun &test, const fs::path &gn, std::string_view route)
 {
     const std::string blink = "gen/third_party/blink/public/devtools_protocol/protocol.json";
@@ -2107,6 +2146,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-validation GN_DIR\n"
     "       build/qt-filc-test inspector-protocol GN_DIR\n"
     "       build/qt-filc-test inspector-compat GN_DIR\n"
+    "       build/qt-filc-test inspector-client-checks GN_DIR\n"
     "       build/qt-filc-test browser-protocol GN_DIR [content|chrome]\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
@@ -2179,6 +2219,8 @@ int main(int argc, char *argv[])
             inspectorProtocol(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "inspector-compat") {
             inspectorCompatibility(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "inspector-client-checks") {
+            inspectorClientChecks(TestRun{}, fs::absolute(arguments[2]));
         } else if ((argc == 3 || argc == 4) && command == "browser-protocol") {
             browserProtocol(TestRun{}, fs::absolute(arguments[2]), argc == 4 ? arguments[3] : "");
         } else if (argc == 5 && command == "google-api-key-check") {
