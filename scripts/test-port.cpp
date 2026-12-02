@@ -3433,6 +3433,74 @@ styleMod.register('foo-style');)web", "The Polymer wrapper must reuse the paired
     std::cout << "WebUI Polymer and Lit stylesheet wrapping, minification and incremental outputs passed\n";
 }
 
+void angleCommitId(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/angle/angle_commit.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "angle-commit-id" && command[3] == target,
+            "The ANGLE commit header must be generated with Fil-C");
+
+    const auto root = test.out / "source archive";
+    const auto repo = test.out / "ANGLE checkout";
+    const auto linked = test.out / "ANGLE worktree";
+    const auto output = test.out / "generated version/angle_commit.h";
+    const auto dep = output.string() + ".d";
+    fs::create_directory(root);
+    const auto generate = [&](const fs::path &source) {
+        execute({"env", "-u", "ANGLE_UPSTREAM_HASH", command[0], command[1], source, output, dep}, gn);
+    };
+    generate(root);
+    constexpr std::string_view archive =
+            "#define ANGLE_COMMIT_HASH \"unknown hash\"\n"
+            "#define ANGLE_COMMIT_HASH_SIZE 12\n"
+            "#define ANGLE_COMMIT_DATE \"unknown date\"\n"
+            "#define ANGLE_COMMIT_POSITION 0\n";
+    require(readFile(output) == archive && readFile(dep).ends_with("angle_commit.h: \n"),
+            "The native generator must preserve the release-archive defaults");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    generate(root);
+    require(fs::last_write_time(output) == stamp, "The unchanged ANGLE header was rewritten");
+    execute({"env", "ANGLE_UPSTREAM_HASH=abcdef123456", command[0], command[1], root, output, dep}, gn);
+    require(readFile(output).contains("\"abcdef123456\"") &&
+            readFile(output).contains("ANGLE_COMMIT_POSITION 0"),
+            "The explicit ANGLE upstream hash must work for release archives");
+
+    execute({"git", "-c", "init.defaultRefFormat=files", "init", "-q", "-b", "source", repo});
+    const Args commit{"git", "-C", repo, "-c", "user.name=Fil-C Port Test",
+                      "-c", "user.email=filc@example.test", "-c", "commit.gpgsign=false",
+                      "-c", "core.hooksPath=/dev/null",
+                      "commit", "-q", "--allow-empty", "-m", "Test ANGLE history"};
+    execute(commit);
+    const auto hash = test.output({"git", "-C", repo, "rev-parse", "--short=12", "HEAD"});
+    const auto date = test.output({"git", "-C", repo, "show", "-s", "--format=%ci", "HEAD"});
+    generate(repo);
+    const auto first = readFile(output);
+    require(first.contains("\"" + hash + "\"") && first.contains("\"" + date + "\"") &&
+            first.ends_with("ANGLE_COMMIT_POSITION 1\n") &&
+            readFile(dep).contains("ANGLE\\ checkout/.git/refs/heads/source"),
+            "A Git checkout must contribute its commit, date, history count, and loose branch dependency");
+    execute({"git", "-C", repo, "worktree", "add", "-q", "--detach", linked});
+    generate(linked);
+    require(readFile(output) == first && readFile(dep).contains("/.git/worktrees/") &&
+            readFile(dep).contains("ANGLE\\ worktree/.git"),
+            "A linked worktree must track its own detached HEAD and gitdir marker");
+
+    execute({"git", "-C", repo, "pack-refs", "--all"});
+    generate(repo);
+    require(readFile(output) == first && readFile(dep).contains("/.git/packed-refs") &&
+            readFile(dep).contains("/.git/refs/heads") &&
+            !fs::exists(repo / ".git/refs/heads/source"),
+            "Packed references must be tracked without modifying the checkout");
+    execute(commit);
+    generate(repo);
+    require(readFile(output) != first && readFile(output).ends_with("ANGLE_COMMIT_POSITION 2\n") &&
+            readFile(dep).contains("/.git/refs/heads/source"),
+            "A new commit after packing must refresh the header and restore the loose dependency");
+    std::cout << "ANGLE revision header, Git worktree, packed references, and archive defaults passed\n";
+}
+
 void webRtcFieldTrials(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/third_party/webrtc/experiments/registered_field_trials.h";
@@ -4599,6 +4667,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test grit-resource-ids GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
+    "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
@@ -4766,6 +4835,8 @@ int main(int argc, char *argv[])
             gritResourceIds(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "angle-commit-id") {
+            angleCommitId(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {

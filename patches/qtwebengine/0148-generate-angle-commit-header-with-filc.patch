@@ -1,0 +1,184 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index cb2038ca9698f0283b0364db7590f2d86bf50857..6ab985253f2df905fb58b334d72f28762087218d 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -21,6 +21,7 @@
+ #include <ctime>
+ #include <filesystem>
+ #include <fstream>
++#include <initializer_list>
+ #include <iostream>
+ #include <iterator>
+ #include <limits>
+@@ -39,6 +40,7 @@
+ #include "toolchain/qt_filc_autofill_patterns.h"
+ #include "toolchain/qt_filc_blink_names.h"
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
++#include "toolchain/qt_filc_c_string.h"
+ #include "toolchain/qt_filc_ct_logs.h"
+ #include "toolchain/qt_filc_devtools_collect_strings.h"
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+@@ -53,6 +55,7 @@
+ #include "toolchain/qt_filc_inspector_protocol.h"
+ #include "toolchain/qt_filc_lookup_tables.h"
+ #include "toolchain/qt_filc_permission_strings.h"
++#include "toolchain/qt_filc_process.h"
+ #include "toolchain/qt_filc_read_text.h"
+ #include "toolchain/qt_filc_shell_words.h"
+ #include "toolchain/qt_filc_spirv_core_tables.h"
+@@ -1068,6 +1071,107 @@ void GenerateGpuWorkarounds(const fs::path& output,
+   qt_filc::WriteGeneratedFile(output, text);
+ }
+
++std::string ReadAngleGit(const fs::path& checkout,
++                         std::initializer_list<std::string_view> arguments) {
++  qt_filc::Command command{"git", "-C", checkout.string()};
++  for (const auto argument : arguments) {
++    command.emplace_back(argument);
++  }
++  std::string text;
++  if (qt_filc::Run(std::move(command), environ, &text, true) != 0) {
++    return {};
++  }
++  while (text.ends_with('\n') || text.ends_with('\r')) {
++    text.pop_back();
++  }
++  return text;
++}
++
++std::string AngleCommitDepPath(const fs::path& path) {
++  std::string escaped;
++  for (const char c : path.generic_string()) {
++    if (c == ' ' || c == '\t' || c == '#' || c == '\\') {
++      escaped += '\\';
++    } else if (c == '$') {
++      escaped += '$';
++    }
++    escaped += c;
++  }
++  return escaped;
++}
++
++void GenerateAngleCommitId(const fs::path& source,
++                           const fs::path& output,
++                           const fs::path& depfile) {
++  const fs::path aosp("external/angle");
++  const auto checkout = fs::is_directory(aosp) ? aosp : source;
++  const auto git_marker = checkout / ".git";
++  const char* override = std::getenv("ANGLE_UPSTREAM_HASH");
++  std::string hash = override ? override : "";
++  std::string date;
++  std::string position;
++  std::set<fs::path> dependencies;
++  if (fs::exists(git_marker) &&
++      ReadAngleGit(checkout, {"rev-parse", "--is-inside-work-tree"}) == "true") {
++    const auto git_path = [&](std::string_view name) -> fs::path {
++      return ReadAngleGit(
++          checkout, {"rev-parse", "--path-format=absolute", "--git-path", name});
++    };
++    const auto add_existing = [&](const fs::path& path) {
++      if (fs::is_regular_file(path)) {
++        dependencies.insert(fs::absolute(path).lexically_normal());
++      }
++    };
++    add_existing(git_marker);
++    add_existing(git_path("HEAD"));
++    if (ReadAngleGit(checkout, {"config", "--get", "extensions.refStorage"}) ==
++        "reftable") {
++      add_existing(git_path("reftable/tables.list"));
++    } else {
++      const auto reference = ReadAngleGit(checkout, {"symbolic-ref", "-q", "HEAD"});
++      if (!reference.empty()) {
++        const auto loose_ref = git_path(reference);
++        add_existing(loose_ref);
++        if (!loose_ref.empty() && !fs::exists(loose_ref)) {
++          add_existing(git_path("packed-refs"));
++          // New commits may recreate a packed branch as a loose reference.
++          auto directory = loose_ref.parent_path();
++          while (!directory.empty() && !fs::is_directory(directory)) {
++            directory = directory.parent_path();
++          }
++          if (!directory.empty()) {
++            dependencies.insert(std::move(directory));
++          }
++        }
++      }
++    }
++    if (hash.empty()) {
++      hash = ReadAngleGit(checkout, {"rev-parse", "--short=12", "HEAD"});
++      date = ReadAngleGit(checkout, {"show", "-s", "--format=%ci", "HEAD"});
++      position = ReadAngleGit(checkout, {"rev-list", "HEAD", "--count"});
++    }
++  }
++
++  std::string header = "#define ANGLE_COMMIT_HASH " +
++                       qt_filc::QuoteCString(hash.empty() ? "unknown hash" : hash);
++  header += "\n#define ANGLE_COMMIT_HASH_SIZE 12\n#define ANGLE_COMMIT_DATE ";
++  header += qt_filc::QuoteCString(date.empty() ? "unknown date" : date);
++  header += "\n#define ANGLE_COMMIT_POSITION " +
++            (position.empty() ? "0" : position) + '\n';
++  const auto root = fs::current_path();
++  std::string dep = AngleCommitDepPath(output) + ':';
++  for (const auto& dependency : dependencies) {
++    dep += ' ';
++    dep += AngleCommitDepPath(dependency.lexically_relative(root));
++  }
++  if (dependencies.empty()) {
++    dep += ' ';
++  }
++  dep += '\n';
++  qt_filc::WriteGeneratedFile(depfile, dep);
++  qt_filc::WriteGeneratedFile(output, header);
++}
++
+ void GenerateAngleProgramVersion(const fs::path& output,
+                                  const fs::path& response_file) {
+   const auto files =
+@@ -1148,6 +1252,8 @@ int main(int argc, char* argv[]) {
+       GenerateAccessibilityManifest(ParseVersionArguments(argc - 2, argv + 2));
+     } else if (command == "merge-jumbo") {
+       GenerateJumbo(argc - 2, argv + 2);
++    } else if (command == "angle-commit-id" && argc == 5) {
++      GenerateAngleCommitId(argv[2], argv[3], argv[4]);
+     } else if (command == "angle-program-version" && argc == 4) {
+       GenerateAngleProgramVersion(argv[2], argv[3]);
+     } else if (command == "metadata-parser-version" && argc == 5) {
+@@ -1323,7 +1429,7 @@ int main(int argc, char* argv[]) {
+           "Expected buildflags, partition-buildflags, "
+           "perfetto-buildflags, perfetto-proto-descriptor, build-date, "
+           "timestamp, version, accessibility-manifest, merge-jumbo, "
+-          "angle-program-version, metadata-parser-version, libdrm-fourcc, "
++          "angle-commit-id, angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+diff --git a/src/3rdparty/chromium/third_party/angle/BUILD.gn b/src/3rdparty/chromium/third_party/angle/BUILD.gn
+index c8cf1ae02ec39c87ba233a6889d4fb2c8beccddf..946529d8bb210e30d39ba8469cbc9427b7425415 100644
+--- a/src/3rdparty/chromium/third_party/angle/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/angle/BUILD.gn
+@@ -898,13 +898,22 @@ config("angle_commit_id_config") {
+
+ action("angle_commit_id") {
+   _commit_id_header = "$root_gen_dir/angle/angle_commit.h"
+-  script = "src/commit_id.py"
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [
++      "angle-commit-id",
++      rebase_path(".", root_build_dir),
++    ]
++  } else {
++    script = "src/commit_id.py"
++    args = [ "gen" ]
++  }
+   outputs = [ _commit_id_header ]
+   depfile = "${_commit_id_header}.d"
+   visibility = [ ":angle_version" ]
+
+-  args = [
+-    "gen",
++  args += [
+     rebase_path(_commit_id_header, root_build_dir),
+     rebase_path(depfile, root_build_dir),
+   ]

@@ -324,6 +324,8 @@ Fil-C C++ compiles DevTools' Lit whitespace and localization helpers plus their 
 
 Fil-C C++ packages the DevTools Lit UI release with a two-section source map and preserves live re-exports from the public Lit package. Both Qt profiles produced identical releases with Node and Python disabled. Brave's Chromium engine verified translated rendering and identity of the re-exported Lit bindings. A second fixture verified that an external live binding reflects updates and that modules initialize in import order. Run `build/qt-filc-test devtools-ui-lit-bundle GN_DIR` after building the release. Logs are in `build/port-tests/webengine-filc-devtools-ui-lit-release`. [DevTools Lit UI release patch](../patches/qtwebengine/0147-package-devtools-ui-lit-release-with-filc.patch)
 
+Fil-C C++ generates ANGLE's revision header and tracks Git metadata for working trees, packed references, and reftable repositories. The source archive retains ANGLE's default revision values. Both Qt profiles compiled ANGLE's version library with Python disabled, and linked Fil++ probes read those values back. Ninja rebuilt the header after a new commit in both packed-reference and reftable fixtures. Run `build/qt-filc-test angle-commit-id GN_DIR` for the checkout and archive regression. Logs are in `build/port-tests/webengine-filc-angle-commit`. [ANGLE revision header patch](../patches/qtwebengine/0148-generate-angle-commit-header-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
