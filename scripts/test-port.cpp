@@ -1816,6 +1816,52 @@ void devToolsRuntimeTypeScript(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools annotated functions, type erasure, declarations and incremental outputs passed\n";
 }
 
+void devToolsExtendedSignatures(const TestRun &test, const fs::path &gn)
+{
+    const std::string platform = "gen/third_party/devtools-frontend/src/front_end/core/platform/";
+    const auto action = [&](std::string_view output) {
+        return splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", platform + std::string(output)}, gn));
+    };
+    const auto command = action("NumberUtilities.js");
+    require(command.size() >= 3 && command == action("TypescriptUtilities.js") &&
+            command == action("DOMUtilities.js") &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "DevTools extended signatures must invoke Fil-C directly");
+
+    const auto root = test.out / "source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto source = root / "Demo.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Demo.js";
+    const auto declarations = config.parent_path() / "Demo.d.ts";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "export const compute = function(value: number, precision = 0,"
+                      " extra?: number, ...weights: number[]): number { return value; };\n"
+                      "export function guard<T>(value: T, reason?: string): asserts value is NonNullable<T> {"
+                      " if (value == null) throw new Error(reason); }\n"
+                      "export function ready(value: unknown): value is boolean { return typeof value === 'boolean'; }\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("function(value, precision = 0, extra, ...weights) {") &&
+            script.contains("export function guard(value, reason) {") &&
+            script.contains("export function ready(value) {") &&
+            dts.contains("compute: (value: number, precision?: number, extra?: number, ...weights: number[]) => number;") &&
+            dts.contains("guard<T>(value: T, reason?: string): asserts value is NonNullable<T>;") &&
+            dts.contains("ready(value: unknown): value is boolean;"),
+            "DevTools optional, defaulted, rest, or assertion declarations changed");
+
+    writeFile(source, "export function unsupported(n = createDefault()): number { return n; }\n");
+    require(test.capture(generate, gn, true).status != 0 &&
+            readFile(js) == script && readFile(declarations) == dts,
+            "An uninferable parameter initializer must preserve prior native outputs");
+    std::cout << "DevTools optional, defaulted, rest, assertion and predicate signatures passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3038,6 +3084,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-project-config GN_DIR\n"
     "       build/qt-filc-test devtools-type-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-annotated-functions GN_DIR\n"
+    "       build/qt-filc-test devtools-extended-signatures GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3135,6 +3182,8 @@ int main(int argc, char *argv[])
             devToolsTypeDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-annotated-functions") {
             devToolsRuntimeTypeScript(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-extended-signatures") {
+            devToolsExtendedSignatures(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

@@ -1,0 +1,225 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 069f8f56c11a62f0d16664b6cf05aa6cefe7fe02..8928686a85a071ae237e4947e9f6d1fe53a5ea59 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -65,11 +65,16 @@ RemovedType RemoveNode(TSNode node) {
+       ")");
+ }
+
++bool IsTypeAnnotation(std::string_view kind) {
++  return kind == "type_annotation" || kind == "asserts_annotation" ||
++         kind == "type_predicate_annotation";
++}
++
+ void CollectRemovedTypes(const fs::path& path,
+                          TSNode node,
+                          std::vector<RemovedType>& types) {
+   const auto kind = Kind(node);
+-  if (kind == "type_annotation" || kind == "type_parameters" ||
++  if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+       kind == "interface_declaration") {
+     types.push_back(RemoveNode(node));
+@@ -81,13 +86,20 @@ void CollectRemovedTypes(const fs::path& path,
+     types.push_back({ts_node_end_byte(value), ts_node_end_byte(node)});
+     return;
+   }
+-  // Declaration emit for these forms needs information beyond their types.
++  if (kind == "optional_parameter") {
++    for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
++      const auto child = ts_node_child(node, i);
++      if (!ts_node_is_named(child) && Kind(child) == "?") {
++        types.push_back(RemoveNode(child));
++        break;
++      }
++    }
++  }
+   if (kind == "enum_declaration" || kind == "internal_module" ||
+-      kind == "optional_parameter" || kind == "function_signature" ||
+-      kind == "non_null_expression" || kind == "satisfies_expression" ||
+-      kind == "type_assertion" || kind == "class_declaration" ||
+-      kind == "abstract_class_declaration" || kind == "ambient_declaration" ||
+-      kind == "accessibility_modifier") {
++      kind == "function_signature" || kind == "non_null_expression" ||
++      kind == "satisfies_expression" || kind == "type_assertion" ||
++      kind == "class_declaration" || kind == "abstract_class_declaration" ||
++      kind == "ambient_declaration" || kind == "accessibility_modifier") {
+     Unsupported(path, node);
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+@@ -95,6 +107,90 @@ void CollectRemovedTypes(const fs::path& path,
+   }
+ }
+
++std::string_view TypeText(std::string_view source, TSNode annotation) {
++  auto text = NodeText(source, annotation);
++  text.remove_prefix(1);  // Annotation nodes begin with a colon.
++  const auto start = text.find_first_not_of(" \t\r\n");
++  return start == text.npos ? std::string_view{} : text.substr(start);
++}
++
++std::string_view DefaultParameterType(std::string_view source, TSNode value) {
++  const auto kind = Kind(value);
++  if (kind == "number") {
++    return NodeText(source, value).ends_with('n') ? "bigint" : "number";
++  }
++  if (kind == "string") {
++    return "string";
++  }
++  if (kind == "true" || kind == "false") {
++    return "boolean";
++  }
++  return {};
++}
++
++void AppendDeclarationParameters(const fs::path& path,
++                                 std::string_view source,
++                                 TSNode parameters,
++                                 std::string& declarations) {
++  const auto count = ts_node_named_child_count(parameters);
++  uint32_t required_end = 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    const auto param = ts_node_named_child(parameters, i);
++    if (Kind(param) == "required_parameter" &&
++        Kind(Field(param, "pattern")) != "rest_pattern" &&
++        ts_node_is_null(Field(param, "value"))) {
++      required_end = i + 1;
++    }
++  }
++  declarations += '(';
++  bool first = true;
++  for (uint32_t i = 0; i < count; ++i) {
++    const auto param = ts_node_named_child(parameters, i);
++    const auto kind = Kind(param);
++    if (kind == "comment") {
++      continue;
++    }
++    const auto pattern = Field(param, "pattern");
++    const auto pattern_kind = Kind(pattern);
++    const auto annotation = Field(param, "type");
++    const auto value = Field(param, "value");
++    const bool has_default = !ts_node_is_null(value);
++    const bool annotated = Kind(annotation) == "type_annotation";
++    if ((kind != "required_parameter" && kind != "optional_parameter") ||
++        (pattern_kind != "identifier" &&
++         (pattern_kind != "rest_pattern" ||
++          Kind(ts_node_named_child(pattern, 0)) != "identifier")) ||
++        (!annotated && !has_default) ||
++        (has_default &&
++         (kind == "optional_parameter" || pattern_kind == "rest_pattern"))) {
++      Unsupported(path, param);
++    }
++    if (!first) {
++      declarations += ", ";
++    }
++    first = false;
++    if (!has_default) {
++      declarations += NodeText(source, param);
++      continue;
++    }
++    const auto type = annotated ? TypeText(source, annotation)
++                                : DefaultParameterType(source, value);
++    if (type.empty()) {
++      Unsupported(path, param);
++    }
++    declarations += NodeText(source, pattern);
++    if (i >= required_end) {
++      declarations += "?: ";
++      declarations += type;
++    } else {
++      declarations += ": (";
++      declarations += type;
++      declarations += ") | undefined";
++    }
++  }
++  declarations += ')';
++}
++
+ void AppendFunctionDeclaration(const fs::path& path,
+                                std::string_view source,
+                                TSNode statement,
+@@ -112,29 +208,18 @@ void AppendFunctionDeclaration(const fs::path& path,
+     const auto variable = ts_node_named_child(declaration, 0);
+     function = Field(variable, "value");
+     name = Field(variable, "name");
+-    if (Kind(function) != "arrow_function") {
++    if (Kind(function) != "arrow_function" &&
++        Kind(function) != "function_expression") {
+       Unsupported(path, variable);
+     }
+   }
+   const auto params = Field(function, "parameters");
+   const auto result = Field(function, "return_type");
+   if (HasToken(statement, "default") || Kind(name) != "identifier" ||
+-      Kind(params) != "formal_parameters" ||
+-      Kind(result) != "type_annotation" || HasToken(function, "async")) {
++      Kind(params) != "formal_parameters" || !IsTypeAnnotation(Kind(result)) ||
++      HasToken(function, "async")) {
+     Unsupported(path, function);
+   }
+-  for (uint32_t i = 0; i < ts_node_named_child_count(params); ++i) {
+-    const auto param = ts_node_named_child(params, i);
+-    if (Kind(param) == "comment") {
+-      continue;
+-    }
+-    if (Kind(param) != "required_parameter" ||
+-        Kind(Field(param, "pattern")) != "identifier" ||
+-        Kind(Field(param, "type")) != "type_annotation" ||
+-        !ts_node_is_null(Field(param, "value"))) {
+-      Unsupported(path, param);
+-    }
+-  }
+   declarations += named ? "export declare function " : "export declare const ";
+   declarations += NodeText(source, name);
+   if (!named) {
+@@ -144,9 +229,9 @@ void AppendFunctionDeclaration(const fs::path& path,
+       !ts_node_is_null(generic)) {
+     declarations += NodeText(source, generic);
+   }
+-  declarations += NodeText(source, params);
++  AppendDeclarationParameters(path, source, params, declarations);
+   declarations += named ? ": " : " => ";
+-  declarations += NodeText(source, ts_node_named_child(result, 0));
++  declarations += TypeText(source, result);
+   declarations += ";\n";
+ }
+
+@@ -284,6 +369,10 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       AppendFunctionDeclaration(path, source, statement, result.declarations);
+       CollectRemovedTypes(path, declaration, types);
+       runtime = true;
++    } else if (mode == DevToolsTypeScriptMode::kAnnotatedFunctions &&
++               kind == "lexical_declaration" && HasToken(statement, "const")) {
++      CollectRemovedTypes(path, statement, types);
++      runtime = true;
+     } else {
+       Unsupported(path, statement);
+     }
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index e25ad7c86e39f5b1eeff4ac1c359879098dd0045..196695acd9aeca39d0645d5a7259482316975c2e 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -26,8 +26,11 @@ if (_native_platform_types) {
+   }
+   ts_library("platform_annotated") {
+     sources = [
++      "DOMUtilities.ts",
+       "DateUtilities.ts",
++      "NumberUtilities.ts",
+       "Timing.ts",
++      "TypescriptUtilities.ts",
+     ]
+     deps = [ ":platform_types" ]
+     native_annotated_functions = true
+@@ -57,8 +60,11 @@ devtools_module("platform") {
+     sources -= [
+       "Brand.ts",
+       "Constructor.ts",
++      "DOMUtilities.ts",
+       "DateUtilities.ts",
++      "NumberUtilities.ts",
+       "Timing.ts",
++      "TypescriptUtilities.ts",
+     ]
+     deps = [
+       ":platform_annotated",
