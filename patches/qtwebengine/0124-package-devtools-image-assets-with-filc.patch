@@ -1,0 +1,178 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 04e840881bc8c884fe1da70bbadffdd9185aabc9..de6bed44fce312ddf86aecc0e1b94a3297c27411 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1212,4 +1212,7 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsImageCss(ParseUnixTimestamp(argv[2]), argv[3],
+                                        argv[4], std::span(argv + 5, argc - 5));
++    } else if (command == "devtools-image-bundle" && argc >= 5) {
++      qt_filc::GenerateDevToolsImageBundle(argv[2], argv[3],
++                                           std::span(argv + 4, argc - 4));
+     } else if (command == "devtools-locales") {
+       qt_filc::GenerateDevToolsLocales(std::span(argv + 2, argc - 2));
+@@ -1299,4 +1302,5 @@ int main(int argc, char* argv[]) {
+           "devtools-annotated-functions, devtools-module-entrypoint, "
+           "devtools-leaf-bundle, devtools-namespace-bundle, "
++          "devtools-image-bundle, "
+           "devtools-minify-json, "
+           "devtools-image-css, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 1913f7c26b4c46a75ee93a78ac7103be4ae646b5..b314426d4e8b314ec3eca9f9101312372782e03e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -682,5 +682,5 @@ const style = sheet.cssRules[0].style;
+       output += '\n';
+     }
+-    // Keep the source URL intact for Rollup's asset rewriting.
++    // Keep the staged asset URL for the bundling action.
+     output += "style.setProperty(";
+     AppendModuleString(output, "--image-file-" + key);
+@@ -702,4 +702,52 @@ const style = sheet.cssRules[0].style;
+ }
+
++void GenerateDevToolsImageBundle(const fs::path& entrypoint,
++                                 const fs::path& output,
++                                 std::span<char* const> sources) {
++  const auto entry_path = fs::absolute(entrypoint).lexically_normal();
++  const auto output_path = fs::absolute(output).lexically_normal();
++  const auto root = output_path.parent_path();
++  if (entry_path == output_path || entry_path.parent_path() != root ||
++      sources.empty()) {
++    throw std::invalid_argument("Expected an image prebundle and staged assets beside " +
++                                output_path.string());
++  }
++  auto script = ReadBinaryFile(entry_path);
++  const auto make_url = [](std::string_view path) {
++    std::string url = "new URL(";
++    AppendModuleString(url, path);
++    url += ", import.meta.url)";
++    return url;
++  };
++  std::set<fs::path> names;
++  std::vector<std::pair<fs::path, std::string>> images;
++  images.reserve(sources.size());
++  for (const auto* input : sources) {
++    const auto path = fs::absolute(input).lexically_normal();
++    const auto name = path.filename();
++    if (path.parent_path() != root / "src" || name.extension() != ".svg" ||
++        !names.insert(name).second) {
++      throw std::invalid_argument("Invalid staged DevTools SVG: " +
++                                  path.string());
++    }
++    const auto source = make_url("./src/" + name.generic_string());
++    const auto index = script.find(source);
++    if (index == script.npos ||
++        script.find(source, index + source.size()) != script.npos) {
++      throw std::invalid_argument("Expected one DevTools image URL for " +
++                                  name.string());
++    }
++    script.replace(index, source.size(), make_url("./" + name.generic_string()));
++    images.emplace_back(root / name, ReadBinaryFile(path));
++  }
++  if (script.contains("new URL('./src/")) {
++    throw std::invalid_argument("The image prebundle contains an unlisted staged image URL");
++  }
++  for (const auto& [path, contents] : images) {
++    WriteGeneratedFile(path, contents);
++  }
++  WriteGeneratedFile(output_path, script);
++}
++
+ void GenerateDevToolsLocales(std::span<char* const> args) {
+   // GN emits the directory, the two lists, then the three scalar options.
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index d75fe49a38a079aa96347db4b015579579d84658..ee8f1f9fd412469885aa59fd8d70da9f496d81e7 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -39,4 +39,7 @@ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               std::string_view target,
+                               std::span<char* const> sources);
++void GenerateDevToolsImageBundle(const std::filesystem::path& entrypoint,
++                                 const std::filesystem::path& output,
++                                 std::span<char* const> sources);
+ void GenerateDevToolsLocales(std::span<char* const> args);
+ void GenerateDevToolsEasterEgg(const std::filesystem::path& output_dir,
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn
+index 7b86a999bce1e8126ded647cd477fbd05458c2f7..cbcd1995407748d66dda2af7de95d43befe780c7 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn
+@@ -9,4 +9,14 @@ import("../../scripts/build/ninja/node.gni")
+ import("../../scripts/build/ninja/vars.gni")
+
++_filc_image_bundle_tool = ""
++_image_bundle_action = "node_action"
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_image_bundle_tool = qt_filc_header_generators
++  if (_filc_image_bundle_tool != "") {
++    _image_bundle_action = "action"
++  }
++}
++
+ devtools_pre_built("Images") {
+   sources = devtools_image_files + devtools_src_svg_files
+@@ -29,18 +39,13 @@ devtools_generator("generate_css_vars") {
+ }
+
+-node_action("optimize_images") {
+-  script = "node_modules/@rollup/wasm-node/dist/bin/rollup"
+-
++target(_image_bundle_action, "optimize_images") {
+   _bundled_entrypoint = target_gen_dir + "/Images.prebundle.js"
+   _output_file_location = target_gen_dir + "/Images.js"
+
+-  inputs = [
+-    _bundled_entrypoint,
+-    "rollup.config.mjs",
+-    devtools_location_prepend + "node_modules/svgo/package.json",
+-  ]
++  _staged_svg = []
+   foreach(svg_image, devtools_src_svg_files) {
+-    inputs += [ "$target_gen_dir/$svg_image" ]
++    _staged_svg += [ "$target_gen_dir/$svg_image" ]
+   }
++  inputs = [ _bundled_entrypoint ] + _staged_svg
+
+   public_deps = [
+@@ -49,16 +54,29 @@ node_action("optimize_images") {
+   ]
+
+-  args = [
+-    # TODO(crbug.com/1098074): We need to hide warnings that are written stderr,
+-    # as Chromium does not process the returncode of the subprocess correctly
+-    # and instead looks if `stderr` is empty.
+-    "--silent",
+-    "--config",
+-    rebase_path("rollup.config.mjs", root_build_dir),
+-    "--input",
+-    rebase_path(_bundled_entrypoint, root_build_dir),
+-    "--file",
+-    rebase_path(_output_file_location, root_build_dir),
+-  ]
++  if (_filc_image_bundle_tool != "") {
++    script = _filc_image_bundle_tool
++    run_script_directly = true
++    args = [ "devtools-image-bundle" ] +
++           rebase_path([ _bundled_entrypoint, _output_file_location ] +
++                       _staged_svg, root_build_dir)
++  } else {
++    script = "node_modules/@rollup/wasm-node/dist/bin/rollup"
++    inputs += [
++      "rollup.config.mjs",
++      devtools_location_prepend + "node_modules/svgo/package.json",
++    ]
++    args = [
++      # TODO(crbug.com/1098074): We need to hide warnings that are written stderr,
++      # as Chromium does not process the returncode of the subprocess correctly
++      # and instead looks if `stderr` is empty.
++      "--silent",
++      "--config",
++      rebase_path("rollup.config.mjs", root_build_dir),
++      "--input",
++      rebase_path(_bundled_entrypoint, root_build_dir),
++      "--file",
++      rebase_path(_output_file_location, root_build_dir),
++    ]
++  }
+
+   outputs = [ _output_file_location ]

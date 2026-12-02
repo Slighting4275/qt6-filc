@@ -2271,6 +2271,49 @@ void devToolsI18n(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools i18n imports, constructor properties and inferred fields passed\n";
 }
 
+void devToolsImageBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/Images/Images.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() > 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-image-bundle" && command[3] == target,
+            "DevTools image bundle must invoke Fil-C directly");
+    const auto root = test.out / "image package";
+    const auto prebundle = root / "Images.prebundle.js";
+    const auto output = root / "Images.js";
+    const auto first = root / "src/arrow.svg";
+    const auto second = root / "src/mark image.svg";
+    fs::create_directories(first.parent_path());
+    const std::string svg = R"(<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 2"/></svg>)";
+    const std::string source = "const a = new URL('./src/arrow.svg', import.meta.url);\n"
+                               "const b = new URL('./src/mark image.svg', import.meta.url);\n"
+                               "const c = new URL('./theme.png', import.meta.url);\n";
+    writeFile(first, svg);
+    writeFile(second, svg + "\n");
+    writeFile(prebundle, source);
+    const Args generate{command[0], command[1], prebundle, output, first, second};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    require(script == "const a = new URL('./arrow.svg', import.meta.url);\n"
+                      "const b = new URL('./mark image.svg', import.meta.url);\n"
+                      "const c = new URL('./theme.png', import.meta.url);\n" &&
+            readFile(root / "arrow.svg") == svg && readFile(root / "mark image.svg") == svg + "\n",
+            "The image bundle must rewrite staged URLs and preserve the SVG bytes");
+    const auto timestamp = fs::last_write_time(output);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == timestamp, "A repeat image bundle changed its timestamp");
+    writeFile(first, svg + "\n");
+    writeFile(prebundle, source + "const d = new URL('./src/missing.svg', import.meta.url);\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(root / "arrow.svg") == svg,
+            "An unlisted image URL must preserve all previous outputs");
+    writeFile(prebundle, source + "const d = new URL('./src/arrow.svg', import.meta.url);\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(root / "arrow.svg") == svg,
+            "A duplicate staged reference must preserve all previous outputs");
+    std::cout << "DevTools image paths, SVG bytes, incremental output and invalid inventories passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3502,6 +3545,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-leaf-bundle GN_DIR [GEN_FILE]\n"
     "       build/qt-filc-test devtools-platform-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-i18n GN_DIR\n"
+    "       build/qt-filc-test devtools-image-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3618,6 +3662,8 @@ int main(int argc, char *argv[])
             devToolsPlatformBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-i18n") {
             devToolsI18n(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-image-bundle") {
+            devToolsImageBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
