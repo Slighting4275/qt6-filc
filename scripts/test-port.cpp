@@ -2013,10 +2013,11 @@ void devToolsClasses(const TestRun &test, const fs::path &gn)
             dts.contains("constructor(entry: T);") && dts.contains("current(): T;") &&
             !dts.contains("class Hidden"),
             "DevTools class declarations or JavaScript fields changed");
-    writeFile(source, "export class Unsupported { constructor(private value: number) {} }\n");
+    writeFile(source, "export class Unsupported extends Error {"
+                      " constructor(private value: number) { super(); } }\n");
     require(test.capture(generate, gn, true).status != 0 &&
             readFile(js) == script && readFile(declarations) == dts,
-            "Unsupported class parameter properties must preserve prior native outputs");
+            "Unsupported derived class parameter properties must preserve prior native outputs");
     std::cout << "DevTools class fields, interfaces, constructors and private members passed\n";
 }
 
@@ -2213,6 +2214,51 @@ void devToolsPlatformBundle(const TestRun &test, const fs::path &gn)
     require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
             readFile(map) == sourceMap, "An invalid input source map must preserve both bundle artifacts");
     std::cout << "DevTools platform namespaces, aliases, indexed source maps, and failure handling passed\n";
+}
+
+void devToolsI18n(const TestRun &test, const fs::path &gn)
+{
+    const std::string path = "gen/third_party/devtools-frontend/src/front_end/third_party/i18n/";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", path + "i18n-impl.js"}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions" &&
+            command == splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                  path + "localized-string-set.js"}, gn)),
+            "DevTools i18n sources must invoke Fil-C directly");
+    const auto root = test.out / "source";
+    const auto base = root / "tsconfig.base.json";
+    const auto source = root / "Locale.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Locale.js";
+    const auto declarations = config.parent_path() / "Locale.d.ts";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "import {mode} from './values.js';\n"
+                      "import * as Formatting from './format.js';\n"
+                      "export class Locale {\n"
+                      "  readonly resolved;\n"
+                      "  constructor(private label: string, resolved: string) {\n"
+                      "    this.resolved = resolved;\n"
+                      "  }\n"
+                      "  show(): string { return Formatting.display(mode, this.label); }\n"
+                      "}\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("import {mode} from './values.js';") &&
+            script.contains("import * as Formatting from './format.js';") &&
+            script.contains("class Locale { label;") && script.contains("this.label = label;") &&
+            !script.contains("private") && !script.contains("readonly") &&
+            dts.contains("import {mode} from './values.js';") && dts.contains("private label;") &&
+            dts.contains("readonly resolved: string;") &&
+            dts.contains("constructor(label: string, resolved: string);"),
+            "The i18n import, parameter property or inferred field declaration changed");
+    writeFile(source, "export class Unknown { readonly value; constructor() { this.value = make(); } }\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(js) == script &&
+            readFile(declarations) == dts, "An uninferable class field must preserve emitted files");
+    std::cout << "DevTools i18n imports, constructor properties and inferred fields passed\n";
 }
 
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
@@ -3445,6 +3491,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-module-entrypoint GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-leaf-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-platform-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-i18n GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3558,6 +3605,8 @@ int main(int argc, char *argv[])
             devToolsLeafBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-platform-bundle") {
             devToolsPlatformBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-i18n") {
+            devToolsI18n(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

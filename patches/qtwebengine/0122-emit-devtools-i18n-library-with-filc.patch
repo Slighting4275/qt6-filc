@@ -1,0 +1,324 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index cad9826cdfa2627d79d272e00c7c9a110eac81ef..a2e650dd7d2453f7f17d9b2a4fd51da7f896db3e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -81,2 +81,119 @@ using ConstEnums = std::map<std::string_view, EnumMembers>;
+
++std::string_view Visibility(std::string_view source, TSNode member) {
++  for (uint32_t i = 0; i < ts_node_named_child_count(member); ++i) {
++    const auto child = ts_node_named_child(member, i);
++    if (Kind(child) == "accessibility_modifier") {
++      return NodeText(source, child);
++    }
++  }
++  return {};
++}
++
++bool IsClassConstructor(std::string_view source, TSNode node) {
++  const auto name = Field(node, "name");
++  return Kind(node) == "method_definition" &&
++         Kind(ts_node_parent(node)) == "class_body" &&
++         Kind(ts_node_parent(ts_node_parent(node))) == "class_declaration" &&
++         Kind(name) == "property_identifier" &&
++         NodeText(source, name) == "constructor" && !HasToken(node, "static");
++}
++
++TSNode ClassConstructor(std::string_view source, TSNode body) {
++  if (Kind(body) != "class_body") {
++    return {};
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto member = ts_node_named_child(body, i);
++    if (IsClassConstructor(source, member)) {
++      return member;
++    }
++  }
++  return {};
++}
++
++std::vector<TSNode> PrivateConstructorProperties(const fs::path& path,
++                                                 std::string_view source,
++                                                 TSNode constructor) {
++  std::vector<TSNode> properties;
++  const auto parameters = Field(constructor, "parameters");
++  if (Kind(parameters) != "formal_parameters") {
++    return properties;
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(parameters); ++i) {
++    const auto param = ts_node_named_child(parameters, i);
++    const auto visibility = Visibility(source, param);
++    if (visibility.empty() && !HasToken(param, "readonly")) {
++      continue;
++    }
++    if (visibility != "private" || Kind(param) != "required_parameter" ||
++        Kind(Field(param, "pattern")) != "identifier" ||
++        Kind(Field(param, "type")) != "type_annotation" ||
++        !ts_node_is_null(Field(param, "value"))) {
++      Unsupported(path, param);
++    }
++    properties.push_back(param);
++  }
++  return properties;
++}
++
++void InsertConstructorProperties(const fs::path& path,
++                                 std::string_view source,
++                                 TSNode declaration,
++                                 std::vector<SourceEdit>& edits) {
++  const auto body = Field(declaration, "body");
++  const auto constructor = ClassConstructor(source, body);
++  const auto properties =
++      PrivateConstructorProperties(path, source, constructor);
++  if (properties.empty()) {
++    return;
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++    const auto child = ts_node_named_child(declaration, i);
++    if (Kind(child) == "class_heritage") {
++      for (uint32_t j = 0; j < ts_node_named_child_count(child); ++j) {
++        if (Kind(ts_node_named_child(child, j)) == "extends_clause") {
++          Unsupported(path, constructor);
++        }
++      }
++    }
++  }
++  const auto code = Field(constructor, "body");
++  if (Kind(code) != "statement_block") {
++    Unsupported(path, constructor);
++  }
++  const auto field_position = ts_node_start_byte(body) + 1;
++  auto assignment_position = ts_node_start_byte(code) + 1;
++  for (uint32_t i = 0; i < ts_node_named_child_count(code); ++i) {
++    const auto statement = ts_node_named_child(code, i);
++    if (Kind(statement) == "comment") {
++      continue;
++    }
++    if (Kind(statement) != "expression_statement" ||
++        Kind(ts_node_named_child(statement, 0)) != "string") {
++      break;
++    }
++    assignment_position = ts_node_end_byte(statement);
++  }
++  std::string fields;
++  std::string assignments;
++  if (assignment_position > ts_node_start_byte(code) + 1 &&
++      source[assignment_position - 1] != ';') {
++    assignments = ";";
++  }
++  for (const auto param : properties) {
++    const auto name = NodeText(source, Field(param, "pattern"));
++    fields += ' ';
++    fields += name;
++    fields += ';';
++    assignments += " this.";
++    assignments += name;
++    assignments += " = ";
++    assignments += name;
++    assignments += ';';
++  }
++  edits.push_back({field_position, field_position, std::move(fields)});
++  edits.push_back(
++      {assignment_position, assignment_position, std::move(assignments)});
++}
++
+ void ReadConstEnum(const fs::path& path,
+@@ -150,2 +267,5 @@ void CollectScriptEdits(const fs::path& path,
+   const auto kind = Kind(node);
++  if (kind == "class_declaration") {
++    InsertConstructorProperties(path, source, node, edits);
++  }
+   if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
+@@ -187,3 +307,6 @@ void CollectScriptEdits(const fs::path& path,
+       kind == "public_field_definition" || kind == "method_definition";
+-  if (kind == "optional_parameter" || class_member) {
++  const bool constructor_property =
++      kind == "required_parameter" && Visibility(source, node) == "private" &&
++      IsClassConstructor(source, ts_node_parent(ts_node_parent(node)));
++  if (kind == "optional_parameter" || class_member || constructor_property) {
+     for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+@@ -193,5 +316,6 @@ void CollectScriptEdits(const fs::path& path,
+         edits.push_back(RemoveNode(child));
+-      } else if (class_member && (child_kind == "accessibility_modifier" ||
+-                                  child_kind == "override_modifier" ||
+-                                  child_kind == "readonly")) {
++      } else if ((class_member || constructor_property) &&
++                 (child_kind == "accessibility_modifier" ||
++                  child_kind == "override_modifier" ||
++                  child_kind == "readonly")) {
+         edits.push_back(RemoveNode(child));
+@@ -260,3 +384,4 @@ void AppendDeclarationParameters(const fs::path& path,
+                                  TSNode parameters,
+-                                 std::string& declarations) {
++                                 std::string& declarations,
++                                 bool constructor = false) {
+   const auto count = ts_node_named_child_count(parameters);
+@@ -300,3 +425,8 @@ void AppendDeclarationParameters(const fs::path& path,
+     if (!has_default) {
+-      declarations += NodeText(source, param);
++      if (constructor && Visibility(source, param) == "private") {
++        const auto start = ts_node_start_byte(pattern);
++        declarations += source.substr(start, ts_node_end_byte(param) - start);
++      } else {
++        declarations += NodeText(source, param);
++      }
+       continue;
+@@ -377,2 +507,47 @@ void AppendConstantDeclaration(const fs::path& path,
+
++TSNode ConstructorFieldType(std::string_view source,
++                            TSNode constructor,
++                            std::string_view name) {
++  const auto body = Field(constructor, "body");
++  const auto parameters = Field(constructor, "parameters");
++  if (Kind(body) != "statement_block" ||
++      Kind(parameters) != "formal_parameters") {
++    return {};
++  }
++  TSNode assigned{};
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto statement = ts_node_named_child(body, i);
++    if (Kind(statement) != "expression_statement") {
++      continue;
++    }
++    const auto assignment = ts_node_named_child(statement, 0);
++    const auto left = Field(assignment, "left");
++    const auto property = Field(left, "property");
++    if (Kind(assignment) == "assignment_expression" &&
++        Kind(left) == "member_expression" &&
++        Kind(Field(left, "object")) == "this" &&
++        Kind(property) == "property_identifier" &&
++        NodeText(source, property) == name) {
++      const auto right = Field(assignment, "right");
++      if (!ts_node_is_null(assigned) || Kind(right) != "identifier") {
++        return {};
++      }
++      assigned = right;
++    }
++  }
++  if (ts_node_is_null(assigned)) {
++    return {};
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(parameters); ++i) {
++    const auto parameter = ts_node_named_child(parameters, i);
++    const auto pattern = Field(parameter, "pattern");
++    if (Kind(parameter) == "required_parameter" &&
++        Kind(pattern) == "identifier" &&
++        NodeText(source, pattern) == NodeText(source, assigned)) {
++      return Field(parameter, "type");
++    }
++  }
++  return {};
++}
++
+ void AppendClassDeclaration(const fs::path& path,
+@@ -402,2 +577,9 @@ void AppendClassDeclaration(const fs::path& path,
+   declarations += " {\n";
++  const auto class_constructor = ClassConstructor(source, body);
++  for (const auto param :
++       PrivateConstructorProperties(path, source, class_constructor)) {
++    declarations += "  private ";
++    declarations += NodeText(source, Field(param, "pattern"));
++    declarations += ";\n";
++  }
+   bool private_brand_emitted = false;
+@@ -424,14 +606,19 @@ void AppendClassDeclaration(const fs::path& path,
+     if (kind == "public_field_definition") {
+-      bool private_field = false;
+-      for (uint32_t j = 0; j < ts_node_named_child_count(member); ++j) {
+-        const auto property = ts_node_named_child(member, j);
+-        if (Kind(property) == "accessibility_modifier") {
+-          private_field = NodeText(source, property) == "private";
+-        }
+-      }
++      const bool private_field = Visibility(source, member) == "private";
+       const auto end_node = private_field ? member_name : Field(member, "type");
+-      if (!private_field && Kind(end_node) != "type_annotation") {
+-        Unsupported(path, member);
++      if (private_field || Kind(end_node) == "type_annotation") {
++        declarations +=
++            source.substr(start, ts_node_end_byte(end_node) - start);
++      } else {
++        const auto inferred = ConstructorFieldType(
++            source, class_constructor, NodeText(source, member_name));
++        if (!HasToken(member, "readonly") ||
++            !ts_node_is_null(Field(member, "value")) ||
++            Kind(inferred) != "type_annotation") {
++          Unsupported(path, member);
++        }
++        declarations +=
++            source.substr(start, ts_node_end_byte(member_name) - start);
++        declarations += NodeText(source, inferred);
+       }
+-      declarations += source.substr(start, ts_node_end_byte(end_node) - start);
+     } else if (kind == "method_definition") {
+@@ -453,3 +640,4 @@ void AppendClassDeclaration(const fs::path& path,
+       }
+-      AppendDeclarationParameters(path, source, parameters, declarations);
++      AppendDeclarationParameters(path, source, parameters, declarations,
++                                  constructor);
+       if (!constructor) {
+@@ -630,2 +818,32 @@ TSNode ModuleClause(const fs::path& path,
+
++void CheckRuntimeImport(const fs::path& path, TSNode statement) {
++  const auto clause = ModuleClause(path, statement, "import_clause");
++  if (Kind(Field(statement, "source")) != "string" ||
++      ts_node_named_child_count(clause) != 1) {
++    Unsupported(path, statement);
++  }
++  const auto binding = ts_node_named_child(clause, 0);
++  if (Kind(binding) == "namespace_import" &&
++      ts_node_named_child_count(binding) == 1 &&
++      Kind(ts_node_named_child(binding, 0)) == "identifier") {
++    return;
++  }
++  if (Kind(binding) != "named_imports") {
++    Unsupported(path, statement);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(binding); ++i) {
++    const auto specifier = ts_node_named_child(binding, i);
++    if (Kind(specifier) == "comment") {
++      continue;
++    }
++    const auto name = Field(specifier, "name");
++    const auto alias = Field(specifier, "alias");
++    if (Kind(specifier) != "import_specifier" || HasToken(specifier, "type") ||
++        Kind(name) != "identifier" ||
++        (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
++      Unsupported(path, specifier);
++    }
++  }
++}
++
+ DevToolsTypeScriptOutput EmitModuleEntrypoint(const fs::path& path,
+@@ -1241,3 +1459,3 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+     }
+-    module |= exported || type_import;
++    module |= exported || kind == "import_statement";
+     if (type_import || declaration_kind == "type_alias_declaration" ||
+@@ -1247,2 +1465,7 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       edits.push_back(RemoveNode(statement));
++    } else if (annotated && kind == "import_statement") {
++      CheckRuntimeImport(path, statement);
++      result.declarations += NodeText(source, statement);
++      result.declarations += '\n';
++      runtime = true;
+     } else if (annotated && declaration_kind == "enum_declaration") {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/i18n/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/i18n/BUILD.gn
+index 77edbb99765ad9286158248358cd1aeb6220b406..9dfb06a86d8fdec164fc6a85a4b4903b3615e95c 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/i18n/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/i18n/BUILD.gn
+@@ -13,2 +13,3 @@ devtools_module("i18n") {
+   ]
++  native_annotated_functions = true
+
+@@ -19,2 +20,3 @@ devtools_entrypoint("bundle") {
+   entrypoint = "i18n.ts"
++  native_module_entrypoint = true
+   deps = [ ":i18n" ]
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni
+index da55ff063deb5054a9c816637d021fc7e02d6f4d..42096a139d4959c867ef367bf309fa343ab9e40b 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_module.gni
+@@ -14,2 +14,3 @@ template("devtools_module") {
+                              "data",
++                             "native_annotated_functions",
+                            ])
