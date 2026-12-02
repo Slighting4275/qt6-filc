@@ -1354,6 +1354,59 @@ void devToolsValidation(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools resource and license inventory validation passed\n";
 }
 
+void inspectorProtocol(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/blink/public/devtools_protocol/protocol.json";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "inspector-protocol" && command[2] == target,
+            "The Blink protocol rule must invoke Fil-C directly");
+
+    const auto root = test.out / "schema.pdl";
+    const auto included = test.out / "included file.pdl";
+    const auto extra = test.out / "extra.json";
+    const auto output = test.out / "gen/protocol.json";
+    const auto depfile = test.out / "gen/protocol.d";
+    const std::string schema =
+            "version\n  major 1\n  minor 2\ninclude included file.pdl\n"
+            "# Main API.\n# Another line.\n#\nexperimental deprecated domain Example\n"
+            "  depends on Shared\n  type Raw extends binary\n"
+            "  type State extends string\n    enum\n      ready\n        paused\n"
+            "  command fetch\n    parameters\n      optional array of Shared.Value values\n"
+            "      enum kind\n        value\n    returns\n      Raw data\n"
+            "  event changed\n    parameters\n      string value\n"
+            "  command oldFetch\n    redirect Shared\n";
+    writeFile(root, schema);
+    writeFile(included, "version\n  major 3\n  minor 4\ndomain Shared\n  type Value extends object\n");
+    writeFile(extra, R"({"version":{"major":"2","minor":"9"},"domains":[{"domain":"Extra"}]})");
+    const Args generate{command[0], command[1], output, depfile, root, extra};
+    execute(generate, gn);
+    const auto json = readFile(output);
+    const auto dependency = readFile(depfile);
+    require(json.contains("\"major\": \"2\"") && json.contains("\"minor\": \"9\"") &&
+            json.find("\"domain\": \"Shared\"") < json.find("\"domain\": \"Example\"") &&
+            json.find("\"domain\": \"Example\"") < json.find("\"domain\": \"Extra\""),
+            "Domain order and the final input's version must survive concatenation");
+    for (const std::string_view token : {"\"description\": \"Main API.\\nAnother line.\"",
+                                        "\"binary\"", "\"ready\"", "\"paused\"", "\"events\"",
+                                        "\"experimental\": true", "\"deprecated\": true",
+                                        "\"redirect\": \"Shared\"", "\"optional\": true",
+                                        "\"type\": \"array\"", "\"$ref\": \"Shared.Value\""}) {
+        require(json.contains(token), "Missing protocol field " + std::string(token));
+    }
+    require(dependency.starts_with(output.string() + ":") && dependency.contains("schema.pdl") &&
+            dependency.contains("included\\ file.pdl") && dependency.contains("extra.json"),
+            "The Ninja depfile must track included PDL and JSON inputs");
+    const auto timestamp = fs::last_write_time(output);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == timestamp, "An unchanged protocol was rewritten");
+    writeFile(included, "include schema.pdl\n");
+    const auto rejected = test.capture(generate, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("cycle") && readFile(output) == json &&
+            readFile(depfile) == dependency, "An include cycle replaced the existing protocol or depfile");
+    std::cout << "Inspector protocol order, types, include dependencies, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1926,6 +1979,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-compress GN_DIR\n"
     "       build/qt-filc-test devtools-copy GN_DIR\n"
     "       build/qt-filc-test devtools-validation GN_DIR\n"
+    "       build/qt-filc-test inspector-protocol GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1993,6 +2047,8 @@ int main(int argc, char *argv[])
             devToolsCopy(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-validation") {
             devToolsValidation(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "inspector-protocol") {
+            inspectorProtocol(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

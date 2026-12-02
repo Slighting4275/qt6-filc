@@ -1,0 +1,512 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index a361175f771463ac286da9b2bbf0231848aa919a..aaccf5a5c230994e42e7d4337f69eda32d647cf9 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -582,6 +582,7 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_glslang_headers.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_permission_strings.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 4ede817c0c038c8ba765ce2d9aa1094c90ce326d..2e681ea020c343b295401fd7c807536400c0917a 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -41,6 +41,7 @@
+ #include "toolchain/qt_filc_glslang_headers.h"
+ #include "toolchain/qt_filc_gpu_control_lists.h"
+ #include "toolchain/qt_filc_hyphenation_zip.h"
++#include "toolchain/qt_filc_inspector_protocol.h"
+ #include "toolchain/qt_filc_lookup_tables.h"
+ #include "toolchain/qt_filc_permission_strings.h"
+ #include "toolchain/qt_filc_shell_words.h"
+@@ -985,6 +986,9 @@ int main(int argc, char* argv[]) {
+     } else if (command == "devtools-check-readmes" && argc == 5) {
+       qt_filc::ValidateDevToolsReadmes(ReadBinaryFile(argv[2]),
+                                       ReadBinaryFile(argv[3]), argv[4]);
++    } else if (command == "inspector-protocol" && argc >= 5) {
++      qt_filc::GenerateInspectorProtocol(argv[2], argv[3],
++                                         std::span(argv + 4, argc - 4));
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+       GenerateGpuWorkarounds(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "gpu-control-lists" && argc == 5) {
+@@ -1017,6 +1021,7 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-check-grd, devtools-check-readmes, "
++          "inspector-protocol, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..93fdcbcf33bd92dc087f0e868f02f74e75c24dd5
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
+@@ -0,0 +1,399 @@
++// Copyright 2018 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_inspector_protocol.h"
++
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++
++#include <algorithm>
++#include <array>
++#include <fstream>
++#include <iterator>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using Json = rapidjson::Value;
++
++constexpr std::string_view kWhitespace = " \t\r\n";
++
++std::string_view Trim(std::string_view text) {
++  const auto first = text.find_first_not_of(kWhitespace);
++  if (first == text.npos) {
++    return {};
++  }
++  return text.substr(first, text.find_last_not_of(kWhitespace) - first + 1);
++}
++
++std::string_view Word(std::string_view& text) {
++  const auto split = text.find_first_of(kWhitespace);
++  const auto word = text.substr(0, split);
++  text = split == text.npos ? std::string_view{} : Trim(text.substr(split));
++  return word;
++}
++
++bool Consume(std::string_view& text, std::string_view expected) {
++  auto remainder = text;
++  if (Word(remainder) != expected) {
++    return false;
++  }
++  text = remainder;
++  return true;
++}
++
++void Require(bool valid, std::string_view message) {
++  if (!valid) {
++    throw std::invalid_argument(std::string(message));
++  }
++}
++
++std::string ReadFile(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  std::string data(std::istreambuf_iterator<char>(input), {});
++  Require(!data.contains('\0'), "NUL in protocol source");
++  return data;
++}
++
++void AppendDepfilePath(std::string& dependencies, const fs::path& path) {
++  for (const char ch : path.generic_string()) {
++    Require(ch != '\r' && ch != '\n' && ch != '\t',
++            "Invalid whitespace in protocol dependency path");
++    if (ch == '$') {
++      dependencies += '$';
++    } else if (ch == ' ' || ch == '#' || ch == ':' || ch == '\\') {
++      dependencies += '\\';
++    }
++    dependencies += ch;
++  }
++}
++
++struct Schema {
++  Json version{rapidjson::kObjectType};
++  Json domains{rapidjson::kArrayType};
++};
++
++struct PdlContext {
++  Json* domain = nullptr;
++  Json* item = nullptr;
++  Json* fields = nullptr;
++  Json* values = nullptr;
++  std::string description;
++};
++
++class ProtocolParser {
++ public:
++  void Generate(const fs::path& output,
++                const fs::path& depfile,
++                std::span<char* const> inputs) {
++    Schema combined;
++    for (const auto* input : inputs) {
++      auto schema = ReadSchema(fs::path(input).lexically_normal());
++      combined.version = schema.version;
++      MergeDomains(combined.domains, schema.domains);
++    }
++    rapidjson::Document json(rapidjson::kObjectType);
++    json.AddMember("version", combined.version, allocator_);
++    json.AddMember("domains", combined.domains, allocator_);
++    rapidjson::StringBuffer buffer;
++    using Utf8 = rapidjson::UTF8<>;
++    rapidjson::PrettyWriter<rapidjson::StringBuffer, Utf8, Utf8,
++                            rapidjson::CrtAllocator,
++                            rapidjson::kWriteValidateEncodingFlag>
++        writer(buffer);
++    Require(json.Accept(writer), "Cannot serialize inspector protocol");
++
++    std::string dependencies;
++    AppendDepfilePath(dependencies, output);
++    dependencies += ':';
++    for (const auto& input : dependencies_) {
++      dependencies += ' ';
++      AppendDepfilePath(dependencies, input);
++    }
++    dependencies += '\n';
++    WriteGeneratedFile(depfile, dependencies);
++    WriteGeneratedFile(output,
++                       std::string(buffer.GetString(), buffer.GetSize()));
++  }
++
++ private:
++  using Allocator = rapidjson::Document::AllocatorType;
++
++  Json Text(std::string_view value) {
++    return Json(value.data(), value.size(), allocator_);
++  }
++
++  Json& List(Json& object, const char* key) {
++    auto member = object.FindMember(key);
++    if (member == object.MemberEnd()) {
++      object.AddMember(rapidjson::StringRef(key), Json(rapidjson::kArrayType),
++                       allocator_);
++      member = object.FindMember(key);
++    }
++    return member->value;
++  }
++
++  Json& Append(Json& list, Json value) {
++    list.PushBack(value, allocator_);
++    return list[list.Size() - 1];
++  }
++
++  void MergeDomains(Json& into, Json& domains) {
++    for (auto& domain : domains.GetArray()) {
++      into.PushBack(domain, allocator_);
++    }
++  }
++
++  Json Item(const char* key,
++            std::string_view name,
++            const PdlContext& context,
++            bool experimental,
++            bool deprecated) {
++    Require(!name.empty(), "Expected a protocol name");
++    Json item(rapidjson::kObjectType);
++    item.AddMember(rapidjson::StringRef(key), Text(name), allocator_);
++    if (!Trim(context.description).empty()) {
++      item.AddMember("description", Text(Trim(context.description)),
++                     allocator_);
++    }
++    if (experimental) {
++      item.AddMember("experimental", true, allocator_);
++    }
++    if (deprecated) {
++      item.AddMember("deprecated", true, allocator_);
++    }
++    return item;
++  }
++
++  void SetType(Json& value, std::string_view type, bool array) {
++    Require(!type.empty(), "Expected a protocol type");
++    if (array) {
++      value.AddMember("type", "array", allocator_);
++      Json items(rapidjson::kObjectType);
++      SetType(items, type, false);
++      value.AddMember("items", items, allocator_);
++      return;
++    }
++    constexpr std::array<std::string_view, 8> kPrimitives{
++        "integer", "number", "boolean", "string",
++        "object",  "any",    "array",   "binary"};
++    if (type == "enum") {
++      type = "string";
++    }
++    const char* key =
++        std::ranges::contains(kPrimitives, type) ? "type" : "$ref";
++    value.AddMember(rapidjson::StringRef(key), Text(type), allocator_);
++  }
++
++  void ParseDomainMember(Schema& schema,
++                         PdlContext& context,
++                         std::string_view line) {
++    const bool experimental = Consume(line, "experimental");
++    const bool deprecated = Consume(line, "deprecated");
++    const auto kind = Word(line);
++    context.item = nullptr;
++    context.fields = nullptr;
++    context.values = nullptr;
++    if (kind == "major" || kind == "minor") {
++      Require(
++          !line.empty() && line.find_first_not_of("0123456789") == line.npos,
++          "Invalid protocol version");
++      schema.version.AddMember(Text(kind), Text(line), allocator_);
++      return;
++    }
++    Require(context.domain != nullptr, "Expected a domain before its members");
++    if (kind == "depends") {
++      Require(Consume(line, "on") && !line.empty(),
++              "Expected a domain dependency");
++      Append(List(*context.domain, "dependencies"), Text(line));
++    } else if (kind == "type") {
++      const auto name = Word(line);
++      Require(Consume(line, "extends"), "Expected 'extends' after type");
++      auto item = Item("id", name, context, experimental, deprecated);
++      auto remainder = line;
++      const bool array =
++          Consume(remainder, "array") && Consume(remainder, "of");
++      SetType(item, array ? Word(remainder) : Word(line), array);
++      context.item = &Append(List(*context.domain, "types"), std::move(item));
++    } else if (kind == "command" || kind == "event") {
++      auto item = Item("name", line, context, experimental, deprecated);
++      context.item = &Append(
++          List(*context.domain, kind == "command" ? "commands" : "events"),
++          std::move(item));
++    } else {
++      throw std::invalid_argument("Unrecognized domain member");
++    }
++  }
++
++  void ParseItemMember(PdlContext& context, std::string_view line) {
++    Require(context.item != nullptr, "Expected a type, command, or event");
++    const auto section = Word(line);
++    context.fields = nullptr;
++    context.values = nullptr;
++    if (section == "redirect" && !line.empty()) {
++      context.item->AddMember("redirect", Text(line), allocator_);
++    } else if (section == "enum" && line.empty()) {
++      context.values = &List(*context.item, "enum");
++    } else if (line.empty() && section == "parameters") {
++      context.fields = &List(*context.item, "parameters");
++    } else if (line.empty() && section == "returns") {
++      context.fields = &List(*context.item, "returns");
++    } else if (line.empty() && section == "properties") {
++      context.fields = &List(*context.item, "properties");
++    } else {
++      throw std::invalid_argument("Unrecognized protocol section");
++    }
++  }
++
++  void ParseField(PdlContext& context, std::string_view line) {
++    Require(context.fields != nullptr, "Expected a field section");
++    const bool experimental = Consume(line, "experimental");
++    const bool deprecated = Consume(line, "deprecated");
++    const bool optional = Consume(line, "optional");
++    auto remainder = line;
++    const bool array = Consume(remainder, "array") && Consume(remainder, "of");
++    if (array) {
++      line = remainder;
++    }
++    const auto type = Word(line);
++    const auto name = Word(line);
++    Require(line.empty(), "Unexpected trailing field data");
++    auto field = Item("name", name, context, experimental, deprecated);
++    if (optional) {
++      field.AddMember("optional", true, allocator_);
++    }
++    SetType(field, type, array);
++    auto& entry = Append(*context.fields, std::move(field));
++    context.values = type == "enum" ? &List(entry, "enum") : nullptr;
++  }
++
++  void ParseLine(Schema& schema,
++                 PdlContext& context,
++                 const fs::path& path,
++                 size_t indent,
++                 std::string_view line) {
++    if (context.values && (indent == 6 || indent == 8) &&
++        line.find_first_of(kWhitespace) == line.npos) {
++      Append(*context.values, Text(line));
++    } else if (indent == 0) {
++      context.domain = nullptr;
++      context.item = nullptr;
++      context.fields = nullptr;
++      context.values = nullptr;
++      const bool experimental = Consume(line, "experimental");
++      const bool deprecated = Consume(line, "deprecated");
++      if (Consume(line, "domain")) {
++        context.domain =
++            &Append(schema.domains,
++                    Item("domain", line, context, experimental, deprecated));
++      } else if (Consume(line, "include")) {
++        const fs::path include(line);
++        Require(!include.empty() && !include.is_absolute(),
++                "Expected a relative protocol include path");
++        auto child =
++            ReadSchema((path.parent_path() / include).lexically_normal());
++        MergeDomains(schema.domains, child.domains);
++      } else {
++        Require(line == "version", "Unrecognized protocol declaration");
++      }
++    } else if (indent == 2) {
++      ParseDomainMember(schema, context, line);
++    } else if (indent == 4) {
++      ParseItemMember(context, line);
++    } else if (indent == 6) {
++      ParseField(context, line);
++    } else {
++      throw std::invalid_argument("Unrecognized protocol indentation");
++    }
++  }
++
++  Schema ReadPdl(const fs::path& path, std::string_view data) {
++    const auto canonical = fs::canonical(path);
++    Require(active_.insert(canonical).second, "Protocol include cycle");
++    Schema schema;
++    PdlContext context;
++    for (size_t number = 1; !data.empty(); ++number) {
++      const auto end = data.find('\n');
++      const auto raw = data.substr(0, end);
++      data = end == data.npos ? std::string_view{} : data.substr(end + 1);
++      auto line = Trim(raw);
++      if (line.starts_with('#')) {
++        line.remove_prefix(1);
++        if (line.starts_with(' ')) {
++          line.remove_prefix(1);
++        }
++        if (!context.description.empty()) {
++          context.description += '\n';
++        }
++        context.description += line;
++        continue;
++      }
++      if (!line.empty()) {
++        try {
++          ParseLine(schema, context, path, raw.find_first_not_of(' '), line);
++        } catch (const std::exception& error) {
++          throw std::runtime_error(path.string() + ":" +
++                                   std::to_string(number) + ": " +
++                                   error.what());
++        }
++      }
++      context.description.clear();
++    }
++    active_.erase(canonical);
++    return schema;
++  }
++
++  Schema ReadSchema(const fs::path& path) {
++    dependencies_.insert(path);
++    const auto data = ReadFile(path);
++    if (path.extension() == ".pdl") {
++      return ReadPdl(path, data);
++    }
++    rapidjson::Document document;
++    if (document
++            .Parse<rapidjson::kParseValidateEncodingFlag>(data.data(),
++                                                          data.size())
++            .HasParseError() ||
++        !document.IsObject() || !document.HasMember("version") ||
++        !document.HasMember("domains") || !document["domains"].IsArray()) {
++      throw std::invalid_argument("Invalid protocol JSON in " + path.string());
++    }
++    Schema result;
++    result.version.CopyFrom(document["version"], allocator_);
++    result.domains.CopyFrom(document["domains"], allocator_);
++    return result;
++  }
++
++  Allocator allocator_;
++  std::set<fs::path> active_;
++  std::set<fs::path> dependencies_;
++};
++
++}  // namespace
++
++void GenerateInspectorProtocol(const fs::path& output,
++                               const fs::path& depfile,
++                               std::span<char* const> inputs) {
++  ProtocolParser().Generate(output, depfile, inputs);
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6eb6dcf8bdd724d23fc0827d0ffd31103873f18
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_PROTOCOL_H_
++#define BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_PROTOCOL_H_
++
++#include <filesystem>
++#include <span>
++
++namespace qt_filc {
++
++void GenerateInspectorProtocol(const std::filesystem::path& output,
++                               const std::filesystem::path& depfile,
++                               std::span<char* const> inputs);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_PROTOCOL_H_
+diff --git a/src/3rdparty/chromium/third_party/blink/public/devtools_protocol/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/devtools_protocol/BUILD.gn
+index 1b5e0e675f53d23586b24c25a5ce24af080f6cad..d2a5ba03a58de638e815f012c38b46720059e35e 100644
+--- a/src/3rdparty/chromium/third_party/blink/public/devtools_protocol/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/devtools_protocol/BUILD.gn
+@@ -1,3 +1,4 @@
++import("//build/config/filc.gni")
+ import("//third_party/inspector_protocol/inspector_protocol.gni")
+ import("//v8/gni/v8.gni")
+
+@@ -25,7 +26,6 @@ action("protocol_compatibility_check") {
+
+ action("protocol_version") {
+   deps = [ ":protocol_compatibility_check" ]
+-  script = _inspector_protocol_dir + "/concatenate_protocols.py"
+
+   inputs = [
+     "browser_protocol.pdl",
+@@ -34,9 +34,17 @@ action("protocol_version") {
+   output_file = "$_protocol_out_dir/protocol.json"
+   outputs = [ output_file ]
+
+-  args = [
+-    rebase_path("browser_protocol.pdl", root_build_dir),
+-    rebase_path(v8_inspector_js_protocol, root_build_dir),
+-    rebase_path(output_file, root_build_dir),
+-  ]
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    depfile = "$output_file.d"
++    args = [
++             "inspector-protocol",
++             rebase_path(output_file, root_build_dir),
++             rebase_path(depfile, root_build_dir),
++           ] + rebase_path(inputs, root_build_dir)
++  } else {
++    script = _inspector_protocol_dir + "/concatenate_protocols.py"
++    args = rebase_path(inputs + outputs, root_build_dir)
++  }
+ }
