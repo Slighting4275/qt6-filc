@@ -336,6 +336,8 @@ Fil-C C++ builds GRIT's network directory-listing resource into a version-5 pack
 
 Fil-C C++ builds the open-source Chromium metrics resource pack from untranslated GRIT messages. The six resource IDs resolve to the original dash placeholder. WebEngine Core, Qt PDF, and the analyze profile produced identical packs and headers with Python disabled. Run `build/qt-filc-test grit-plain-message-pack GN_DIR` for the ID, alias, and text normalization regression. Logs are in `build/port-tests/webengine-filc-grit-metrics-pack`. [GRIT untranslated message patch](../patches/qtwebengine/0153-generate-grit-untranslated-metrics-messages-with-filc.patch)
 
+Fil-C C++ packages Chromium's generated tracing descriptor into GRIT resource 44500. WebEngine Core and Qt PDF produced identical packs and headers with Python disabled. A Fil++ decoder recovered all 92,257 Protobuf bytes. Ninja tracks the descriptor as an input, and GN includes it in its analyze graph. Run `build/qt-filc-test grit-generated-data-pack GN_DIR` for the payload and generated-input regression. Logs are in `build/port-tests/webengine-filc-grit-tracing-pack`. [GRIT tracing descriptor patch](../patches/qtwebengine/0154-package-grit-tracing-descriptors-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

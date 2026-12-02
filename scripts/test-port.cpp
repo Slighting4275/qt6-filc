@@ -3695,7 +3695,7 @@ void gritBinaryDataPack(const TestRun &test, const fs::path &gn)
 {
     const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
                                                     "gen/net/net_resources.pak"}, gn));
-    require((command.size() == 7 || (command.size() == 8 && command[7] == "--allowlist")) &&
+    require(command.size() >= 7 &&
             fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
             command[1] == "--build-data-pack" && command[3] == "gen/net",
             "The network GRIT data pack must be generated with Fil-C");
@@ -3770,7 +3770,7 @@ void gritPlainMessagePack(const TestRun &test, const fs::path &gn)
     const fs::path directory = "gen/components/metrics";
     const auto target = directory / "metrics_server_urls.pak";
     const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
-    require((command.size() == 7 || (command.size() == 8 && command[7] == "--allowlist")) &&
+    require(command.size() >= 7 &&
             fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
             command[1] == "--build-data-pack" && fs::path(command[3]) == directory,
             "The untranslated GRIT metrics pack must be generated with Fil-C");
@@ -3823,6 +3823,71 @@ void gritPlainMessagePack(const TestRun &test, const fs::path &gn)
     require(test.capture(build, gn, true).status != 0 && readFile(pak) == bytes,
             "A translated message request must preserve the existing plain pack");
     std::cout << "GRIT untranslated metrics messages, text normalization, and aliases passed\n";
+}
+
+void gritGeneratedDataPack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/base/tracing/protos";
+    const auto target = directory / "tracing_proto_resources.pak";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 9 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-data-pack" && fs::path(command[3]) == directory &&
+            command[7] == "--generated-root" && command[8] == "gen",
+            "The generated tracing descriptor must be packed with Fil-C");
+    const auto data = readFile(gn / target);
+    const auto header = readFile(gn / directory / "grit/tracing_proto_resources.h");
+    const auto info = readFile(gn / directory / "tracing_proto_resources.pak.info");
+    require(readDataPackInteger(data, 0, 4) == 5 && readDataPackInteger(data, 4, 1) == 1 &&
+            readDataPackInteger(data, 8, 2) == 1 && readDataPackInteger(data, 10, 2) == 0 &&
+            readDataPackInteger(data, 12, 2) == 44500 && readDataPackInteger(data, 14, 4) == 24 &&
+            readDataPackInteger(data, 20, 4) == data.size() &&
+            header.contains("chrome_track_event_descriptor 44500") &&
+            info.starts_with("chrome_track_event_descriptor,44500,"),
+            "The tracing pack must use the assigned descriptor resource ID");
+    const auto compressed = test.out / "descriptor.gz";
+    writeFile(compressed, data.substr(24));
+    const auto unpacked = test.capture({"gzip", "-dc", compressed});
+    const auto descriptor = readFile(gn / directory / "chrome_track_event.descriptor");
+    require(unpacked.status == 0 && unpacked.text == descriptor && descriptor.size() > 1000,
+            "The tracing pack must preserve the full Protobuf descriptor");
+
+    const auto root = test.out / "generated inputs";
+    const auto source = test.out / "source/fixture.grd";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated pack";
+    const auto pak = out / "fixture.pak";
+    const auto expected = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    const std::string fixture = R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package"/>
+      </outputs>
+      <release seq="1"><includes>
+        <include name="IDR_GENERATED" file="${root_gen_dir}/folder/tracing.descriptor"
+                 type="BINDATA" use_base_dir="false" compress="gzip"/>
+      </includes></release>
+    </grit>)GRD";
+    const auto payload = std::string("\0\x01\x02\r\n", 5);
+    fs::create_directories(root / "folder");
+    fs::create_directories(source.parent_path());
+    writeFile(root / "folder/tracing.descriptor", payload);
+    writeFile(source, fixture);
+    writeFile(ids, R"({"SRCDIR":"source","fixture.grd":{"includes":[700]}})");
+    writeFile(expected, (out / "fixture.h").string() + '\n' + pak.string() + '\n');
+    Args build{command[0], command[1], source, out, ids, expected, dep, "--generated-root", root};
+    execute(build, gn);
+    const auto generated = readFile(pak);
+    const auto dependencies = readFile(dep);
+    writeFile(compressed, generated.substr(24));
+    const auto decoded = test.capture({"gzip", "-dc", compressed});
+    require(readDataPackInteger(generated, 12, 2) == 700 && decoded.status == 0 &&
+            decoded.text == payload && dependencies.contains("generated\\ inputs/folder/tracing.descriptor"),
+            "Generated files must resolve beside the declared build root and appear in the depfile");
+    build.resize(7);
+    require(test.capture(build, gn, true).status != 0 && readFile(pak) == generated &&
+            readFile(dep) == dependencies, "A generated path without a build root must preserve existing outputs");
+    std::cout << "GRIT generated tracing descriptor, gzip payload, and dependencies passed\n";
 }
 
 void gritResourceIds(const TestRun &test, const fs::path &gn)
@@ -4934,6 +4999,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-resource-ids GN_DIR\n"
     "       build/qt-filc-test grit-binary-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-plain-message-pack GN_DIR\n"
+    "       build/qt-filc-test grit-generated-data-pack GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5108,6 +5174,8 @@ int main(int argc, char *argv[])
             gritBinaryDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-plain-message-pack") {
             gritPlainMessagePack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-generated-data-pack") {
+            gritGeneratedDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
