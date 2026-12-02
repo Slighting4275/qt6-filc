@@ -2935,6 +2935,52 @@ void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools core i18n mixed imports and location defaults passed\n";
 }
 
+void devToolsCoreI18nBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
+    const auto target = directory + "i18n.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 10 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[3] == target &&
+            std::ranges::find(command, directory + "locales.js") != command.end(),
+            "The core i18n release must bundle its generated locale data with Fil-C");
+    const auto generator = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                      directory + "locales.js.map"}, gn));
+    require(generator.size() > 8 && generator[0] == command[0] &&
+            generator[1] == "devtools-locales" && generator[2] == "--source-map",
+            "The native locale generator must supply the source map used by the release");
+
+    const auto root = test.out / "locale release";
+    const auto entry = root / "entry.prebundle.js";
+    const auto module = root / "impl space.js";
+    const auto data = root / "locales.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(root);
+    writeFile(entry, "import * as Localized from './impl space.js';\nexport {Localized};\n");
+    const std::string source = "import {pattern} from './locales.js';\n"
+                               "export const fetchUrl = new URL(pattern, import.meta.url).href;\n";
+    writeFile(module, source);
+    writeFile(data, "export const pattern = '?lang=en';\n");
+    writeFile(root / "impl space.js.map", R"({"version":3,"sources":["impl.ts"],"mappings":"AAAA;AACA"})");
+    writeFile(root / "locales.js.map", R"({"version":3,"sources":["locales.js"],"mappings":"AAAA"})");
+    const Args generate{command[0], command[1], entry, output, module, data};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains(R"(new globalThis.URL("./impl%20space.js", import.meta.url).href)") &&
+            script.contains("new URL(pattern, __") && script.contains(" as Localized,") &&
+            !script.contains("new URL(pattern, import.meta.url)") &&
+            map.find("locales.js") < map.find("impl.ts") &&
+            map.contains(R"("mappings":"AAAA;AACA")"),
+            "The release must preserve the original module URL and both indexed source maps");
+    const auto unchanged = [&] { return readFile(output) == script && readFile(outputMap) == map; };
+    writeFile(module, source + "export const bad = import.meta.resolve('sample');\n");
+    require(test.capture(generate, gn, true).status != 0 && unchanged(),
+            "Unsupported module metadata must preserve both release outputs");
+    std::cout << "DevTools core i18n release links, module URLs and source maps passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -4314,6 +4360,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-acorn-declarations GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
+    "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4460,6 +4507,8 @@ int main(int argc, char *argv[])
             devToolsAcornBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-core-i18n-bundle") {
+            devToolsCoreI18nBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

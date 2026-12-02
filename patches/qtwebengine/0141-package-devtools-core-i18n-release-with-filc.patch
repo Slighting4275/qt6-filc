@@ -1,0 +1,217 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 85c2fa844245b51535c4d784f21838288e8f2ea0..8526d45db642c6696dcba3d272f43aa337951291 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -883,6 +883,11 @@ void GenerateDevToolsImageBundle(const fs::path& entrypoint,
+ }
+
+ void GenerateDevToolsLocales(std::span<char* const> args) {
++  const bool source_map =
++      !args.empty() && std::string_view(args[0]) == "--source-map";
++  if (source_map) {
++    args = args.subspan(1);
++  }
+   // GN emits the directory, the two lists, then the three scalar options.
+   if (args.size() < 10 || std::string_view(args[0]) != "--target-gen-dir" ||
+       std::string_view(args[2]) != "--remote-locales") {
+@@ -922,7 +927,24 @@ void GenerateDevToolsLocales(std::span<char* const> args) {
+   output += ";\n\nexport const LOCAL_FETCH_PATTERN = ";
+   AppendModuleString(output, settings[5]);
+   output += ";\n";
+-  WriteGeneratedFile(fs::path(args[1]) / "locales.js", output);
++  const auto script = fs::path(args[1]) / "locales.js";
++  if (source_map) {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++    std::string mappings = "AAAA";
++    for (size_t i = 0; i + 1 < output.size(); ++i) {
++      if (output[i] == '\n') {
++        mappings += ";AACA";
++      }
++    }
++    auto map = script;
++    map += ".map";
++    WriteGeneratedFile(map,
++                       RenderTypeScriptSourceMap(script, script, output, mappings));
++#else
++    throw std::invalid_argument("DevTools locale maps require the Fil-C TypeScript generator");
++#endif
++  }
++  WriteGeneratedFile(script, output);
+ }
+
+ void GenerateDevToolsEasterEgg(const fs::path& output_dir, bool enabled) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 5c4d1ecb1c05d8bd55e4f4d16c044412ae689959..134091c3cc6df662c85ae90e1faf3db30cc4407d 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1383,10 +1383,30 @@ std::string_view ReadLeafEntrypoint(const fs::path& path,
+   return exported;
+ }
+
++bool IsModuleUrlArgument(std::string_view source, TSNode node) {
++  if (Kind(node) != "member_expression" ||
++      NodeText(source, node) != "import.meta.url") {
++    return false;
++  }
++  const auto arguments = ts_node_parent(node);
++  const auto constructor = ts_node_parent(arguments);
++  return Kind(arguments) == "arguments" &&
++         ts_node_named_child_count(arguments) == 2 &&
++         ts_node_eq(ts_node_named_child(arguments, 1), node) &&
++         Kind(constructor) == "new_expression" &&
++         NodeText(source, Field(constructor, "constructor")) == "URL";
++}
++
+ void CheckLeafDependencies(const fs::path& path,
+                            TSNode node,
+-                           bool allow_computed_import = false) {
++                           bool allow_computed_import = false,
++                           std::string_view source = {},
++                           std::vector<SourceEdit>* module_urls = nullptr) {
+   const auto kind = Kind(node);
++  if (module_urls && IsModuleUrlArgument(source, node)) {
++    module_urls->push_back(RemoveNode(node));
++    return;
++  }
+   if (allow_computed_import && kind == "call_expression" &&
+       Kind(Field(node, "function")) == "import") {
+     const auto arguments = Field(node, "arguments");
+@@ -1402,7 +1422,7 @@ void CheckLeafDependencies(const fs::path& path,
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+     CheckLeafDependencies(path, ts_node_named_child(node, i),
+-                          allow_computed_import);
++                          allow_computed_import, source, module_urls);
+   }
+ }
+
+@@ -1732,6 +1752,7 @@ struct NamespaceModule {
+   std::string script;
+   std::map<std::string_view, std::string_view> exports;
+   std::set<std::string_view> assigned;
++  std::vector<SourceEdit> module_urls;
+   struct Dependency {
+     fs::path module;
+     std::string_view member;
+@@ -1784,7 +1805,9 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+       BlankMappedText(result.script, statement);
+       continue;
+     }
+-    CheckLeafDependencies(path, statement, allow_computed_import);
++    CheckLeafDependencies(
++        path, statement, allow_computed_import, source,
++        allow_computed_import ? &result.module_urls : nullptr);
+     if (kind == "comment" &&
+         NodeText(source, statement).starts_with("//# sourceMappingURL=")) {
+       BlankMappedText(result.script, statement);
+@@ -1879,6 +1902,38 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+   return result;
+ }
+
++std::string BindModuleUrl(const fs::path& path, NamespaceModule& module) {
++  std::string name = "__filcUrl";
++  while (module.script.contains(name)) {
++    name += '_';
++  }
++  const auto call = name + "()";
++  for (const auto& edit : module.module_urls) {
++    if (call.size() > edit.end - edit.begin) {
++      throw std::invalid_argument(
++          "Cannot reserve a mapped module URL binding: " + path.string());
++    }
++    auto first = module.script.begin() + edit.begin;
++    std::fill(std::copy(call.begin(), call.end(), first),
++              module.script.begin() + edit.end, ' ');
++  }
++  constexpr std::string_view uri_characters =
++      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
++  constexpr std::string_view hex = "0123456789ABCDEF";
++  std::string relative = "./";
++  for (const unsigned char c : path.filename().string()) {
++    if (uri_characters.contains(static_cast<char>(c))) {
++      relative += static_cast<char>(c);
++    } else {
++      relative += '%';
++      relative += hex[c >> 4];
++      relative += hex[c & 15];
++    }
++  }
++  return "const " + name + " = () => new globalThis.URL(\"" + relative +
++         "\", import.meta.url).href;\n";
++}
++
+ DevToolsTypeScriptOutput ReadStylesheetModule(const DevToolsBundleModule& input,
+                                               std::string_view binding) {
+   const auto& path = input.path;
+@@ -2140,7 +2195,7 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+ )";
+   size_t line = CountBundleLines(script);
+   for (const auto index : ordered) {
+-    const auto& module = modules[index];
++    auto& module = modules[index];
+     auto& exports = module_exports[index];
+     Bindings imported;
+     script += "const " + namespace_var(index) + " = " + prefix +
+@@ -2229,6 +2284,10 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+         }
+       }
+     }
++    if (!module.module_urls.empty()) {
++      script += BindModuleUrl(sources[index].path, module);
++      ++line;
++    }
+     result.sections.push_back({index, line});
+     if (generate_maps) {
+       std::vector<SourceEdit> edits;
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
+index a18978a800a12e5fafac3566ddff43dc4eb2c06b..8c61e69534b80a871f7f53f28dcf37020004f870 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
+@@ -11,6 +11,14 @@ import("../../../scripts/build/typescript/typescript.gni")
+
+ import("//$devtools_root_location/config/gni/i18n.gni")
+
++_native_i18n_bundle = false
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _native_i18n_bundle =
++      devtools_bundle && qt_filc_devtools_type_declarations &&
++      qt_filc_header_generators != "" && !devtools_skip_typecheck
++}
++
+ devtools_module("i18n") {
+   sources = [
+     "ByteUtilities.ts",
+@@ -34,6 +42,9 @@ devtools_module("i18n") {
+ devtools_entrypoint("bundle") {
+   entrypoint = "i18n.ts"
+   native_module_entrypoint = true
++  namespace_modules = filter_include(get_target_outputs(":i18n"), [ "*.js" ])
++  namespace_modules -= [ "$target_gen_dir/i18nTypes.js" ]
++  namespace_modules += [ "$target_gen_dir/locales.js" ]
+   deps = [ ":i18n" ]
+
+   visibility = [ "*" ]
+@@ -43,7 +54,11 @@ devtools_generator("generate_locales_js") {
+   script = "front_end/core/i18n/generate-locales-js.js"
+   filc_command = "devtools-locales"
+
+-  args = [
++  args = []
++  if (_native_i18n_bundle) {
++    args += [ "--source-map" ]
++  }
++  args += [
+     "--target-gen-dir",
+     rebase_path(target_gen_dir, root_build_dir),
+   ]
+@@ -69,6 +84,9 @@ devtools_generator("generate_locales_js") {
+   ]
+
+   outputs = [ "$target_gen_dir/locales.js" ]
++  if (_native_i18n_bundle) {
++    outputs += [ "$target_gen_dir/locales.js.map" ]
++  }
+   data = outputs
+
+   if (!devtools_bundle) {
