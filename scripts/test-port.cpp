@@ -2985,6 +2985,49 @@ void devToolsUiLit(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools Lit UI helpers, mixed exports, and source maps passed\n";
 }
 
+void devToolsUiLitBundle(const TestRun &test, const fs::path &gn)
+{
+    const fs::path base = "gen/third_party/devtools-frontend/src/front_end/ui/lit";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", base / "lit.js"}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle",
+            "The DevTools Lit UI release must link with Fil-C");
+    const auto actual = readFile(gn / base / "lit.js");
+    const auto actualMap = readFile(gn / base / "lit.js.map");
+    require(actual.contains(R"(export {LitElement} from "../../third_party/lit/lit.js";)") &&
+            actual.contains(" as i18nTemplate") && actual.contains(" as html") &&
+            actualMap.contains("i18n-template.ts") && actualMap.contains("strip-whitespace.ts"),
+            "The Lit release must re-export the public library and map both local helpers");
+
+    const auto root = test.out / "ui";
+    const auto entry = root / "entry.js";
+    const auto output = root / "release.js";
+    const auto outputMap = root / "release.js.map";
+    const auto local = root / "local.js";
+    fs::create_directories(root);
+    writeFile(local, "import * as second from '../external/second/second.js';\n"
+                     "export const local = second.other;\n"
+                     "export const liveEpoch = 99;\n");
+    writeFile(root / "local.js.map", R"({"version":3,"sources":["local.ts"],"mappings":"AAAA"})");
+    writeFile(entry, "export {epoch as liveEpoch, advance} from '../external/first/first.js';\n"
+                     "export * from './local.js';\n"
+                     "export {other} from '../external/second/second.js';\n");
+    const Args link{command[0], command[1], entry, output, local};
+    execute(link, gn);
+    const auto code = readFile(output);
+    const auto map = readFile(outputMap);
+    const auto first = code.find(R"(from "../external/first/first.js")");
+    const auto second = code.find(R"(from "../external/second/second.js")");
+    require(first < second && second != code.npos &&
+            code.contains(R"(export {epoch as liveEpoch} from "../external/first/first.js";)") &&
+            code.find(" as liveEpoch") == code.rfind(" as liveEpoch") && map.contains("local.ts"),
+            "External aliases must preserve live ESM exports and take precedence over local wildcards");
+    writeFile(entry, "export {unsafe} from './missing.js';\nexport * from './local.js';\n");
+    require(test.capture(link, gn, true).status != 0 && readFile(output) == code && readFile(outputMap) == map,
+            "An unresolved local re-export must preserve the previous bundle and source map");
+    std::cout << "DevTools Lit UI package, live re-exports, and helper source maps passed\n";
+}
+
 void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
 {
     const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
@@ -4545,6 +4588,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-code-highlighter GN_DIR\n"
     "       build/qt-filc-test devtools-code-highlighter-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-ui-lit GN_DIR\n"
+    "       build/qt-filc-test devtools-ui-lit-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-collect-strings GN_DIR\n"
@@ -4700,6 +4744,8 @@ int main(int argc, char *argv[])
             devToolsCodeHighlighterBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-ui-lit") {
             devToolsUiLit(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-ui-lit-bundle") {
+            devToolsUiLitBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-bundle") {

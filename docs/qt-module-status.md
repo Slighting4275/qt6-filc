@@ -322,6 +322,8 @@ Fil-C C++ packages the CodeHighlighter release with its generated stylesheet and
 
 Fil-C C++ compiles DevTools' Lit whitespace and localization helpers plus their entrypoint. Both Qt profiles produced identical prebundles and source maps with Node and Python disabled. Brave's Chromium engine used the generated helpers to cache template strings, render them into the DOM, and apply a translation that reorders text and a nested element. Run `build/qt-filc-test devtools-ui-lit GN_DIR` after building the helpers and entrypoint. Logs are in `build/port-tests/webengine-filc-devtools-ui-lit`. [DevTools Lit UI compilation patch](../patches/qtwebengine/0146-compile-devtools-ui-lit-helpers-with-filc.patch)
 
+Fil-C C++ packages the DevTools Lit UI release with a two-section source map and preserves live re-exports from the public Lit package. Both Qt profiles produced identical releases with Node and Python disabled. Brave's Chromium engine verified translated rendering and identity of the re-exported Lit bindings. A second fixture verified that an external live binding reflects updates and that modules initialize in import order. Run `build/qt-filc-test devtools-ui-lit-bundle GN_DIR` after building the release. Logs are in `build/port-tests/webengine-filc-devtools-ui-lit-release`. [DevTools Lit UI release patch](../patches/qtwebengine/0147-package-devtools-ui-lit-release-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

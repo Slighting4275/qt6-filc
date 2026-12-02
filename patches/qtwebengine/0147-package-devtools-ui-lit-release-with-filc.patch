@@ -1,0 +1,246 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index a5a26686dc7228e5965794bae5dbf51d4588ddb6..9b58ed24a283c31f175128381f67850d87ed2406 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -15,8 +15,9 @@
+ #include <optional>
+ #include <set>
+ #include <stdexcept>
+ #include <utility>
++#include <variant>
+ #include <vector>
+
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -1615,18 +1616,47 @@ fs::path ResolveBundleModule(const fs::path& entrypoint,
+   }
+   return (entrypoint.parent_path() / relative).lexically_normal();
+ }
+
++fs::path ExternalBundleSpecifier(const fs::path& module,
++                                 const fs::path& directory) {
++  const auto relative = module.lexically_relative(directory);
++  if (relative.empty() || *relative.begin() != ".." ||
++      module.extension() != ".js" ||
++      module.stem() != module.parent_path().filename()) {
++    return {};
++  }
++  return relative;
++}
++
++void AppendBundleSpecifier(std::string& output, const fs::path& specifier) {
++  output += '"';
++  for (const char c : specifier.generic_string()) {
++    if (c == '"' || c == '\\') {
++      output += '\\';
++    }
++    output += c;
++  }
++  output += '"';
++}
++
+ struct BundleExport {
+   size_t module_index;
+   std::string_view member;
+   std::string_view alias;
+   bool all = false;
+ };
+
++struct ExternalBundleExport {
++  fs::path module;
++  std::string_view member;
++  std::string_view alias;
++};
++
+ struct NamespaceLinks {
+-  std::vector<size_t> import_order;
++  std::vector<std::variant<size_t, fs::path>> import_order;
+   std::vector<BundleExport> exports;
++  std::vector<ExternalBundleExport> external_exports;
+ };
+
+ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+                                   std::string_view source,
+@@ -1642,8 +1672,9 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+   }
+   NamespaceLinks result;
+   std::map<std::string_view, std::pair<size_t, std::string_view>> imports;
+   std::set<size_t> used_modules;
++  std::set<fs::path> used_external_modules;
+   std::set<std::string_view> aliases;
+   bool has_wildcard = false;
+   bool side_effect_import = false;
+   const auto use_module = [&](size_t index) {
+@@ -1727,16 +1758,26 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+       continue;
+     }
+     const auto clause = ModuleClause(path, statement, "export_clause");
+     const bool direct = !ts_node_is_null(Field(statement, "source"));
+-    const auto reexport =
+-        direct ? paths.find(ResolveBundleModule(path, source, statement))
+-               : paths.end();
+-    if (direct && (stylesheets || reexport == paths.end())) {
++    if (direct && stylesheets) {
+       Unsupported(path, statement);
+     }
++    fs::path from;
++    auto reexport = paths.end();
+     if (direct) {
+-      use_module(reexport->second);
++      from = ResolveBundleModule(path, source, statement, true);
++      reexport = paths.find(from);
++      if (reexport != paths.end()) {
++        use_module(reexport->second);
++      } else {
++        if (ExternalBundleSpecifier(from, path.parent_path()).empty()) {
++          Unsupported(path, statement);
++        }
++        if (used_external_modules.insert(from).second) {
++          result.import_order.emplace_back(from);
++        }
++      }
+     }
+     for (uint32_t j = 0; j < ts_node_named_child_count(clause); ++j) {
+       const auto specifier = ts_node_named_child(clause, j);
+       if (Kind(specifier) == "comment") {
+@@ -1757,16 +1798,21 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+           (!direct && imported == imports.end())) {
+         Unsupported(path, specifier);
+       }
+       if (direct) {
+-        result.exports.push_back({reexport->second, member, exported});
++        if (reexport == paths.end()) {
++          result.external_exports.push_back({from, member, exported});
++        } else {
++          result.exports.push_back({reexport->second, member, exported});
++        }
+       } else {
+         const auto& [module_index, imported_member] = imported->second;
+         result.exports.push_back({module_index, imported_member, exported});
+       }
+     }
+   }
+-  if ((result.exports.empty() && !side_effect_import) ||
++  if ((result.exports.empty() && result.external_exports.empty() &&
++       !side_effect_import) ||
+       (stylesheets && result.import_order.size() != inputs.size())) {
+     Unsupported(path, root);
+   }
+   return result;
+@@ -2312,8 +2358,14 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+   }
+   const auto root = entrypoint.parent_path();
+   std::map<fs::path, size_t> external_ids;
+   std::vector<fs::path> external_paths;
++  const auto add_external = [&](const fs::path& module,
++                                const fs::path& specifier) {
++    if (external_ids.try_emplace(module, external_paths.size()).second) {
++      external_paths.push_back(specifier);
++    }
++  };
+   std::vector<size_t> ordered;
+   enum class State { kWaiting, kVisiting, kVisited };
+   std::vector<State> states(sources.size(), State::kWaiting);
+   const auto visit = [&](auto&& recurse, size_t index) -> void {
+@@ -2330,24 +2382,25 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+       if (local != module_paths.end()) {
+         recurse(recurse, local->second);
+         continue;
+       }
+-      const auto relative = link.module.lexically_relative(root);
+-      if (link.reexport || !link.member.empty() || relative.empty() ||
+-          *relative.begin() != ".." || link.module.extension() != ".js" ||
+-          link.module.stem() != link.module.parent_path().filename()) {
++      const auto specifier = ExternalBundleSpecifier(link.module, root);
++      if (link.reexport || !link.member.empty() || specifier.empty()) {
+         throw std::invalid_argument("Unresolved DevTools bundle dependency: " +
+                                     link.module.string());
+       }
+-      if (external_ids.try_emplace(link.module, external_paths.size()).second) {
+-        external_paths.push_back(relative);
+-      }
++      add_external(link.module, specifier);
+     }
+     states[index] = State::kVisited;
+     ordered.push_back(index);
+   };
+-  for (const auto index : links.import_order) {
+-    visit(visit, index);
++  for (const auto& dependency : links.import_order) {
++    if (const auto* index = std::get_if<size_t>(&dependency)) {
++      visit(visit, *index);
++    } else {
++      const auto& module = std::get<fs::path>(dependency);
++      add_external(module, ExternalBundleSpecifier(module, root));
++    }
+   }
+   if (ordered.size() != modules.size()) {
+     const auto unused = std::ranges::find(states, State::kWaiting);
+     const auto index = static_cast<size_t>(unused - states.begin());
+@@ -2369,16 +2422,11 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+   };
+   DevToolsNamespaceBundle result;
+   auto& script = result.script;
+   for (size_t i = 0; i < external_paths.size(); ++i) {
+-    script += "import * as " + external_var(i) + " from \"";
+-    for (const char c : external_paths[i].generic_string()) {
+-      if (c == '"' || c == '\\') {
+-        script += '\\';
+-      }
+-      script += c;
+-    }
+-    script += "\";\n";
++    script += "import * as " + external_var(i) + " from ";
++    AppendBundleSpecifier(script, external_paths[i]);
++    script += ";\n";
+   }
+   script += "const " + prefix + R"(MakeNamespace = (bindings) => {
+   const ns = Object.create(null);
+   for (const [name, get] of bindings) {
+@@ -2515,8 +2563,20 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     script += "];\n})());\n";
+     line += CountBundleLines(std::string_view(script).substr(start));
+   }
+   std::set<std::string_view> explicit_names;
++  for (const auto& link : links.external_exports) {
++    explicit_names.insert(link.alias);
++    script += "export {";
++    script += link.member;
++    if (link.member != link.alias) {
++      script += " as ";
++      script += link.alias;
++    }
++    script += "} from ";
++    AppendBundleSpecifier(script, external_paths[external_ids.at(link.module)]);
++    script += ";\n";
++  }
+   for (const auto& link : links.exports) {
+     if (!link.all) {
+       explicit_names.insert(link.alias);
+     }
+@@ -2571,9 +2631,10 @@ DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
+     return "__qtFilcStylesheet" + std::to_string(index);
+   };
+   DevToolsNamespaceBundle result;
+   size_t line = 0;
+-  for (const auto index : links.import_order) {
++  for (const auto& dependency : links.import_order) {
++    const auto index = std::get<size_t>(dependency);
+     auto stylesheet = ReadStylesheetModule(sources[index], binding(index));
+     if (!stylesheet.script.ends_with('\n')) {
+       stylesheet.script += '\n';
+     }
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/lit/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/lit/BUILD.gn
+index bb8f58617fc5040ac7d64b9b58db0104bba8cf14..7914b6c39bc55bde23540dc9fb6846eb91b5880f 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/lit/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/lit/BUILD.gn
+@@ -23,8 +23,9 @@ devtools_module("lit") {
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "lit.ts"
+   native_annotated_functions = true
++  namespace_modules = filter_include(get_target_outputs(":lit"), [ "*.js" ])
+
+   deps = [ ":lit" ]
+
+   visibility = [
