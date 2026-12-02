@@ -1709,6 +1709,65 @@ void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools locale and CSS JSON dispatch, compact output, and incremental writes passed\n";
 }
 
+void devToolsAssets(const TestRun &test, const fs::path &gn)
+{
+    const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
+    const auto action = [&](std::string_view file, std::string_view verb) {
+        const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", frontend + std::string(file)}, gn));
+        require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == verb, "DevTools asset metadata must be generated directly by Fil-C");
+        return command;
+    };
+    const auto images = action("Images/Images.prebundle.js", "devtools-image-css");
+    const auto locales = action("core/i18n/locales.js", "devtools-locales");
+    const auto timeline = action("panels/timeline/EasterEgg.js", "devtools-easter-egg");
+
+    const auto output = test.out / "asset metadata";
+    const Args imageArgs{images[0], images[1], "1735689599", output, "image-metadata",
+                         "badge.dark.png", "src/3d-center.svg"};
+    execute(imageArgs, gn);
+    const auto imageModule = output / "Images.prebundle.js";
+    const auto imageData = readFile(imageModule);
+    const auto png = imageData.find(R"(style.setProperty('--image-file-badge.dark', 'url(\"' + new URL('./badge.dark.png', import.meta.url).toString() + '\")');)");
+    const auto svg = imageData.find(R"(style.setProperty('--image-file-3d-center', 'url(\"' + new URL('./src/3d-center.svg', import.meta.url).toString() + '\")');)");
+    require(imageData.starts_with("\n// Copyright 2024. ") && png != imageData.npos && svg > png &&
+            svg != imageData.npos && imageData.ends_with("document.adoptedStyleSheets, sheet];\n"),
+            "Image CSS variables must retain order, URLs and the UTC copyright year");
+    require(readFile(output / "image-metadata-tsconfig.json") ==
+            "{\n  \"compilerOptions\": {\n      \"composite\": true\n  },\n  \"files\": [\n      \"Images.js\"\n  ]\n}\n",
+            "Image TypeScript configuration must reference the bundle");
+    const auto stamp = fs::last_write_time(imageModule) - std::chrono::hours(24);
+    fs::last_write_time(imageModule, stamp);
+    execute(imageArgs, gn);
+    require(fs::last_write_time(imageModule) == stamp, "Unchanged image metadata was rewritten");
+    const auto invalid = test.capture({images[0], images[1], "bad-date", output, "image-metadata"}, gn, true);
+    require(invalid.status != 0 && readFile(imageModule) == imageData &&
+            fs::last_write_time(imageModule) == stamp, "An invalid build timestamp must leave image metadata intact");
+
+    const Args localeArgs{locales[0], locales[1], "--target-gen-dir", output, "--remote-locales",
+                          "fr", "pt-PT", "--bundled-locales", "en-US", "en-XL", "--default-locale",
+                          "en-US", "--remote-fetch-pattern", "@HOST@/@VERSION@/@LOCALE@.json",
+                          "--local-fetch-pattern", "./locales/@LOCALE@.json"};
+    execute(localeArgs, gn);
+    require(readFile(output / "locales.js") ==
+            "\nexport const LOCALES = [\n  'fr',\n  'pt-PT',\n  'en-US',\n  'en-XL',\n];\n\n"
+            "export const BUNDLED_LOCALES = [\n  'en-US',\n  'en-XL',\n];\n\n"
+            "export const DEFAULT_LOCALE = 'en-US';\n\n"
+            "export const REMOTE_FETCH_PATTERN = '@HOST@/@VERSION@/@LOCALE@.json';\n\n"
+            "export const LOCAL_FETCH_PATTERN = './locales/@LOCALE@.json';\n",
+            "Remote and bundled locales must retain their order, default and fetch patterns");
+
+    const auto egg = output / "EasterEgg.js";
+    execute({timeline[0], timeline[1], output}, gn);
+    require(readFile(egg) == "export const SHOULD_SHOW_EASTER_EGG = false;",
+            "Unbranded DevTools must disable the timeline Easter egg");
+    execute({timeline[0], timeline[1], output, "--should-enable"}, gn);
+    require(readFile(egg) == "export const SHOULD_SHOW_EASTER_EGG = true;",
+            "Branded DevTools must enable the timeline Easter egg");
+    std::cout << "DevTools image, locale and timeline metadata and incremental writes passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2288,6 +2347,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-entrypoints GN_DIR\n"
     "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
+    "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2369,6 +2429,8 @@ int main(int argc, char *argv[])
             devToolsTsconfig(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-assets") {
+            devToolsAssets(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

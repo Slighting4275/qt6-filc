@@ -1,0 +1,318 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index b9d5d157828384a4ad874ba83deff3abe3421a5c..df5aa61e7a4975d85cf6835293b42dc3f7e50894 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1033,8 +1033,17 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsTsconfig(argv[2], argv[3],
+                                        std::span(argv + 4, argc - 4));
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "devtools-image-css" && argc >= 5) {
++      qt_filc::GenerateDevToolsImageCss(ParseUnixTimestamp(argv[2]), argv[3],
++                                       argv[4], std::span(argv + 5, argc - 5));
++    } else if (command == "devtools-locales") {
++      qt_filc::GenerateDevToolsLocales(std::span(argv + 2, argc - 2));
++    } else if (command == "devtools-easter-egg" &&
++               (argc == 3 ||
++                (argc == 4 && std::string_view(argv[3]) == "--should-enable"))) {
++      qt_filc::GenerateDevToolsEasterEgg(argv[2], argc == 4);
+     } else if (command == "devtools-check-grd" && argc == 5) {
+       qt_filc::ValidateDevToolsGrd(ReadBinaryFile(argv[2]),
+                                   ReadBinaryFile(argv[3]), argv[4]);
+     } else if (command == "devtools-check-readmes" && argc == 5) {
+@@ -1077,9 +1086,10 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+-          "devtools-tsconfig, devtools-minify-json, devtools-check-grd, "
++          "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
++          "devtools-locales, devtools-easter-egg, devtools-check-grd, "
+           "devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index e73362f51435283192e2ebf2d0b9f6d0baed03f9..32555e14e4c1b3c16def00dd85b9c3103ce3cbe7 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -9,9 +9,11 @@
+ #define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
+ #include <rapidjson/prettywriter.h>
+ #include <rapidjson/stringbuffer.h>
+
++#include <algorithm>
+ #include <array>
++#include <ctime>
+ #include <stdexcept>
+ #include <string>
+
+ #include "toolchain/qt_filc_write_generated_file.h"
+@@ -31,8 +33,30 @@ void WriteJsonPath(auto& writer, std::string_view path) {
+     throw std::invalid_argument("DevTools path is not UTF-8");
+   }
+ }
+
++void AppendModuleString(std::string& output, std::string_view contents) {
++  output += '\'';
++  for (const char c : contents) {
++    switch (c) {
++      case '\'':
++      case '\\':
++        output += '\\';
++        output += c;
++        break;
++      case '\r':
++        output += "\\r";
++        break;
++      case '\n':
++        output += "\\n";
++        break;
++      default:
++        output += c;
++    }
++  }
++  output += '\'';
++}
++
+ std::string TsconfigReference(std::string_view dependency) {
+   const auto separator = dependency.find(':');
+   auto directory = dependency.substr(0, separator);
+   std::string_view target;
+@@ -166,5 +190,108 @@ void GenerateDevToolsTsconfig(const fs::path& output,
+   writer.EndObject();
+   WriteGeneratedFile(output, std::string(buffer.GetString(), buffer.GetSize()));
+ }
+
++void GenerateDevToolsImageCss(std::time_t timestamp,
++                              const fs::path& output_dir,
++                              std::string_view target,
++                              std::span<char* const> sources) {
++  std::tm date;
++  if (!gmtime_r(&timestamp, &date)) {
++    throw std::invalid_argument("Image timestamp is outside the supported range");
++  }
++  const fs::path basename(target);
++  if (basename.empty() || basename != basename.filename()) {
++    throw std::invalid_argument("Invalid DevTools image target: " +
++                                std::string(target));
++  }
++
++  std::string output = "\n// Copyright " + std::to_string(1900LL + date.tm_year);
++  output += R"(. The Chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++const sheet = new CSSStyleSheet();
++sheet.replaceSync(':root {}');
++const style = sheet.cssRules[0].style;
++
++)";
++  for (size_t i = 0; i < sources.size(); ++i) {
++    const std::string_view source = sources[i];
++    std::string key(source);
++    if (const auto prefix = key.find("src/"); prefix != key.npos) {
++      key.erase(prefix, 4);
++    }
++    const auto extension = fs::path(source).extension().string();
++    key.erase(key.find(extension), extension.size());
++    if (i != 0) {
++      output += '\n';
++    }
++    // Keep the source URL intact for Rollup's asset rewriting.
++    output += "style.setProperty(";
++    AppendModuleString(output, "--image-file-" + key);
++    output += R"js(, 'url(\"' + new URL()js";
++    AppendModuleString(output, "./" + std::string(source));
++    output += R"js(, import.meta.url).toString() + '\")');)js";
++  }
++  output += "\n\ndocument.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];\n";
++  WriteGeneratedFile(output_dir / "Images.prebundle.js", output);
++  WriteGeneratedFile(output_dir / (std::string(target) + "-tsconfig.json"), R"({
++  "compilerOptions": {
++      "composite": true
++  },
++  "files": [
++      "Images.js"
++  ]
++}
++)");
++}
++
++void GenerateDevToolsLocales(std::span<char* const> args) {
++  // GN emits the directory, the two lists, then the three scalar options.
++  if (args.size() < 10 || std::string_view(args[0]) != "--target-gen-dir" ||
++      std::string_view(args[2]) != "--remote-locales") {
++    throw std::invalid_argument("Expected a DevTools locale output directory and locale lists");
++  }
++  const auto settings = args.last(6);
++  if (std::string_view(settings[0]) != "--default-locale" ||
++      std::string_view(settings[2]) != "--remote-fetch-pattern" ||
++      std::string_view(settings[4]) != "--local-fetch-pattern") {
++    throw std::invalid_argument("Expected DevTools default locale and fetch patterns");
++  }
++  const auto lists = args.subspan(3, args.size() - 9);
++  const auto separator = std::ranges::find(
++      lists, "--bundled-locales", [](const char* arg) {
++        return std::string_view(arg);
++      });
++  if (separator == lists.end()) {
++    throw std::invalid_argument("Expected a DevTools bundled locale list");
++  }
++  std::string remote;
++  std::string bundled;
++  for (auto locale = lists.begin(); locale != lists.end(); ++locale) {
++    if (locale == separator) {
++      continue;
++    }
++    auto& contents = locale < separator ? remote : bundled;
++    contents += "\n  ";
++    AppendModuleString(contents, *locale);
++    contents += ',';
++  }
++  std::string output = "\nexport const LOCALES = [" + remote + bundled +
++                       "\n];\n\nexport const BUNDLED_LOCALES = [" + bundled +
++                       "\n];\n\nexport const DEFAULT_LOCALE = ";
++  AppendModuleString(output, settings[1]);
++  output += ";\n\nexport const REMOTE_FETCH_PATTERN = ";
++  AppendModuleString(output, settings[3]);
++  output += ";\n\nexport const LOCAL_FETCH_PATTERN = ";
++  AppendModuleString(output, settings[5]);
++  output += ";\n";
++  WriteGeneratedFile(fs::path(args[1]) / "locales.js", output);
++}
++
++void GenerateDevToolsEasterEgg(const fs::path& output_dir, bool enabled) {
++  WriteGeneratedFile(output_dir / "EasterEgg.js",
++                     enabled ? "export const SHOULD_SHOW_EASTER_EGG = true;"
++                             : "export const SHOULD_SHOW_EASTER_EGG = false;");
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index 05bc12fe96560c802eee2c41691d48119b339543..8b0bade8e46688f3c92ccc2f04aba788f503c3ab 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -4,8 +4,9 @@
+
+ #ifndef BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
+ #define BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
+
++#include <ctime>
+ #include <filesystem>
+ #include <span>
+ #include <string_view>
+
+@@ -18,8 +19,15 @@ void GenerateDevToolsWorkspace(const std::filesystem::path& checkout,
+                                const std::filesystem::path& output);
+ void GenerateDevToolsTsconfig(const std::filesystem::path& output,
+                               const std::filesystem::path& entrypoint,
+                               std::span<char* const> dependencies);
++void GenerateDevToolsImageCss(std::time_t timestamp,
++                              const std::filesystem::path& output_dir,
++                              std::string_view target,
++                              std::span<char* const> sources);
++void GenerateDevToolsLocales(std::span<char* const> args);
++void GenerateDevToolsEasterEgg(const std::filesystem::path& output_dir,
++                               bool enabled);
+
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn
+index ab62a8a810d7cee401c8f90c4203af6f7dcedf55..7b86a999bce1e8126ded647cd477fbd05458c2f7 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/Images/BUILD.gn
+@@ -11,10 +11,11 @@ import("../../scripts/build/ninja/vars.gni")
+ devtools_pre_built("Images") {
+   sources = devtools_image_files + devtools_src_svg_files
+ }
+
+-node_action("generate_css_vars") {
++devtools_generator("generate_css_vars") {
+   script = "front_end/Images/generate-css-vars.js"
++  filc_command = "devtools-image-css"
+
+   args = [
+            build_timestamp,
+            rebase_path(target_gen_dir, root_build_dir),
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
+index 723e66c71be9313b0e8a6460e7d84c2672805570..35cb33f97a9a06a800b97b6ac2efb9e3a9ab91b5 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
+@@ -36,10 +36,11 @@ devtools_entrypoint("bundle") {
+
+   visibility = [ "*" ]
+ }
+
+-node_action("generate_locales_js") {
++devtools_generator("generate_locales_js") {
+   script = "front_end/core/i18n/generate-locales-js.js"
++  filc_command = "devtools-locales"
+
+   args = [
+     "--target-gen-dir",
+     rebase_path(target_gen_dir, root_build_dir),
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/timeline/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/timeline/BUILD.gn
+index e0b5607cd56c9f9be7696482892d1d0faa00b275..aa3bfb076b7fd945ccd519657ddfa529de55e46f 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/timeline/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/timeline/BUILD.gn
+@@ -10,10 +10,11 @@ import("../../../scripts/build/ninja/node.gni")
+ import("../../../scripts/build/ninja/vars.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
+
+-node_action("generate_easter_egg_file") {
++devtools_generator("generate_easter_egg_file") {
+   script = "front_end/panels/timeline/enable-easter-egg.js"
++  filc_command = "devtools-easter-egg"
+
+   args = [ rebase_path(target_gen_dir, root_build_dir) ]
+
+   if (is_chrome_branded) {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
+index 45d74ca286408f36af13e946cb0f3a7aa06d43f6..07e80538d5e049e7fec657f87b049299ff7776af 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
+@@ -4,11 +4,17 @@
+
+ import("./vars.gni")
+
+ _filc_node_runner = ""
++_filc_devtools_generator = ""
++_devtools_generator_action_type = "node_action"
+ if (path_exists("//build/config/filc.gni")) {
+   import("//build/config/filc.gni")
+   _filc_node_runner = qt_filc_node_runner
++  _filc_devtools_generator = qt_filc_header_generators
++  if (_filc_devtools_generator != "") {
++    _devtools_generator_action_type = "action"
++  }
+ }
+
+ template("node_action") {
+   assert(defined(invoker.script),
+@@ -44,4 +50,24 @@ set_defaults("node_action") {
+   inputs = []
+
+   args = []
+ }
++
++template("devtools_generator") {
++  target(_devtools_generator_action_type, target_name) {
++    forward_variables_from(invoker,
++                           "*",
++                           [
++                             "args",
++                             "filc_command",
++                             "script",
++                           ])
++    if (_filc_devtools_generator != "") {
++      script = _filc_devtools_generator
++      run_script_directly = true
++      args = [ invoker.filc_command ] + invoker.args
++    } else {
++      script = invoker.script
++      args = invoker.args
++    }
++  }
++}
