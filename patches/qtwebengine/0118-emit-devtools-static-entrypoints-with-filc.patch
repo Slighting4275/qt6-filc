@@ -1,0 +1,249 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 5085566ba001d8678041bcb68d50be974d52913c..c1399df470a69fefd874b0d2a7ca54f1555b3c3b 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1191,10 +1191,14 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsProjectConfig(argv[2],
+                                             std::span(argv + 3, argc - 3));
+     } else if ((command == "devtools-type-declarations" ||
+-                command == "devtools-annotated-functions") && argc >= 4) {
+-      const auto mode = command == "devtools-type-declarations"
+-                            ? qt_filc::DevToolsTypeScriptMode::kDeclarations
+-                            : qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctions;
++                command == "devtools-annotated-functions" ||
++                command == "devtools-module-entrypoint") && argc >= 4) {
++      auto mode = qt_filc::DevToolsTypeScriptMode::kDeclarations;
++      if (command == "devtools-annotated-functions") {
++        mode = qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctions;
++      } else if (command == "devtools-module-entrypoint") {
++        mode = qt_filc::DevToolsTypeScriptMode::kModuleEntrypoint;
++      }
+       qt_filc::GenerateDevToolsTypeScript(argv[2], std::span(argv + 3, argc - 3),
+                                           mode);
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+@@ -1287,7 +1291,7 @@ int main(int argc, char* argv[]) {
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-project-config, devtools-type-declarations, "
+-          "devtools-annotated-functions, "
++          "devtools-annotated-functions, devtools-module-entrypoint, "
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 66cf61afc7b4ce9629d2fab6c46ab0f10a8bacad..4ecb94e4a5fcfb30bead84b5eb302ba4e44b600a 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -13,6 +13,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <stdexcept>
+ #include <utility>
+ #include <vector>
+@@ -605,6 +606,94 @@ void RenderErasedSource(std::string_view source,
+   advance(source.size(), true);
+ }
+
++TSNode ModuleClause(const fs::path& path,
++                    TSNode statement,
++                    std::string_view clause_kind) {
++  const auto source = Field(statement, "source");
++  TSNode clause{};
++  for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++    const auto child = ts_node_named_child(statement, i);
++    if (Kind(child) == "comment" || ts_node_eq(child, source)) {
++      continue;
++    }
++    if (Kind(child) != clause_kind || !ts_node_is_null(clause)) {
++      Unsupported(path, child);
++    }
++    clause = child;
++  }
++  if (ts_node_is_null(clause) || HasToken(statement, "type")) {
++    Unsupported(path, statement);
++  }
++  return clause;
++}
++
++DevToolsTypeScriptOutput EmitModuleEntrypoint(const fs::path& path,
++                                              std::string_view source,
++                                              TSNode root) {
++  std::set<std::string_view> imports;
++  std::set<std::string_view> exports;
++  std::vector<TSNode> local_exports;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    const auto kind = Kind(statement);
++    if (kind == "comment" || kind == "empty_statement") {
++      continue;
++    }
++    if (kind == "import_statement") {
++      const auto clause = ModuleClause(path, statement, "import_clause");
++      auto binding = ts_node_named_child(clause, 0);
++      if (Kind(binding) == "namespace_import" &&
++          ts_node_named_child_count(binding) == 1) {
++        binding = ts_node_named_child(binding, 0);
++      }
++      if (Kind(Field(statement, "source")) != "string" ||
++          ts_node_named_child_count(clause) != 1 ||
++          Kind(binding) != "identifier" ||
++          !imports.insert(NodeText(source, binding)).second) {
++        Unsupported(path, statement);
++      }
++    } else if (kind == "export_statement") {
++      const auto clause = ModuleClause(path, statement, "export_clause");
++      const bool has_source = !ts_node_is_null(Field(statement, "source"));
++      for (uint32_t j = 0; j < ts_node_named_child_count(clause); ++j) {
++        const auto specifier = ts_node_named_child(clause, j);
++        if (Kind(specifier) == "comment") {
++          continue;
++        }
++        const auto name = Field(specifier, "name");
++        const auto alias = Field(specifier, "alias");
++        if (Kind(specifier) != "export_specifier" ||
++            HasToken(specifier, "type") || Kind(name) != "identifier" ||
++            (!ts_node_is_null(alias) && Kind(alias) != "identifier") ||
++            !exports
++                 .insert(
++                     NodeText(source, ts_node_is_null(alias) ? name : alias))
++                 .second) {
++          Unsupported(path, specifier);
++        }
++        if (!has_source) {
++          local_exports.push_back(name);
++        }
++      }
++    } else {
++      Unsupported(path, statement);
++    }
++  }
++  if (exports.empty()) {
++    Unsupported(path, root);
++  }
++  for (const auto name : local_exports) {
++    if (!imports.contains(NodeText(source, name))) {
++      Unsupported(path, name);
++    }
++  }
++  DevToolsTypeScriptOutput result;
++  result.declarations = source;
++  std::vector<SourceEdit> edits;
++  RenderErasedSource(source, edits, result);
++  return result;
++}
++
+ }  // namespace
+
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+@@ -628,6 +717,9 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+     throw std::invalid_argument("Cannot parse TypeScript in " + path.string());
+   }
+   const auto root = ts_tree_root_node(tree.get());
++  if (mode == DevToolsTypeScriptMode::kModuleEntrypoint) {
++    return EmitModuleEntrypoint(path, source, root);
++  }
+   DevToolsTypeScriptOutput result;
+   const bool annotated = mode == DevToolsTypeScriptMode::kAnnotatedFunctions;
+   ConstEnums enums;
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index 4d92e386d520b0e23fe00a9601577571f5000bba..796c777e241b8b6d75e86824006db072786755b2 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -11,7 +11,11 @@
+
+ namespace qt_filc {
+
+-enum class DevToolsTypeScriptMode { kDeclarations, kAnnotatedFunctions };
++enum class DevToolsTypeScriptMode {
++  kDeclarations,
++  kAnnotatedFunctions,
++  kModuleEntrypoint,
++};
+
+ struct DevToolsTypeScriptOutput {
+   std::string script;
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index c8ba81b5ae851edef50665408094f752a7f425c8..752078cdc5a00555ade970ff92969da9cc315cdb 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -93,6 +93,7 @@ devtools_module("platform") {
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "platform.ts"
++  native_module_entrypoint = true
+
+   deps = [ ":platform" ]
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn
+index f7da8422dbe752ed715f0c554d85ba948329ed23..dfe2310213c318ec5862892bc80bb1e7875100f1 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn
+@@ -25,6 +25,7 @@ devtools_pre_built("intl-messageformat") {
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "intl-messageformat.ts"
++  native_module_entrypoint = true
+
+   deps = [ ":intl-messageformat" ]
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index c611a19fba88333f884cfa440a0c6b904ca94e4d..82efeffc72a3123f871a4441bee67b324e973c29 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -39,6 +39,8 @@ template("devtools_entrypoint") {
+   _devtools_entrypoint_deps = []
+
+   _is_web_worker = defined(invoker.is_web_worker) && invoker.is_web_worker
++  _native_module_entrypoint =
++      defined(invoker.native_module_entrypoint) && invoker.native_module_entrypoint
+
+   # If we don't bundle, the entrypoint is kept as-is. This means we only
+   # need to compile with TypeScript/esbuild, which means it will fetch all
+@@ -53,6 +55,7 @@ template("devtools_entrypoint") {
+       deps = invoker.deps
+
+       is_web_worker = _is_web_worker
++      native_module_entrypoint = _native_module_entrypoint
+     }
+
+     _devtools_entrypoint_deps += [ ":$_ts_library_target_name" ]
+@@ -129,6 +132,7 @@ template("devtools_entrypoint") {
+       public_deps = [ ":$_copy_target_name" ]
+
+       is_web_worker = _is_web_worker
++      native_module_entrypoint = _native_module_entrypoint
+     }
+
+     bundle(_bundle_target_name) {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+index 7700b77c564b55bdfbf3b9cee556ecee86f02dc0..3c2847a925c515dc75efa35115c8c02ee9dff66f 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -78,9 +78,13 @@ template("ts_library") {
+     _native_annotated_functions = defined(invoker.native_annotated_functions) &&
+                                   invoker.native_annotated_functions &&
+                                   _native_typescript
++    _native_module_entrypoint = defined(invoker.native_module_entrypoint) &&
++                                invoker.native_module_entrypoint &&
++                                _native_typescript
+     _native_project_action = _native_project_config ||
+                              _native_type_declarations ||
+-                             _native_annotated_functions
++                             _native_annotated_functions ||
++                             _native_module_entrypoint
+     _base_config =
+         devtools_location_prepend + "config/typescript/tsconfig.base.json"
+     inputs += [ _base_config ]
+@@ -115,7 +119,9 @@ template("ts_library") {
+
+     args = []
+     if (_native_project_action) {
+-      if (_native_annotated_functions) {
++      if (_native_module_entrypoint) {
++        args += [ "devtools-module-entrypoint" ]
++      } else if (_native_annotated_functions) {
+         args += [ "devtools-annotated-functions" ]
+       } else if (_native_type_declarations) {
+         args += [ "devtools-type-declarations" ]

@@ -2056,6 +2056,50 @@ void devToolsColorUtils(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools color utility destructuring and module initialization passed\n";
 }
 
+void devToolsModuleEntrypoint(const TestRun &test, const fs::path &gn, const std::string &output)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-module-entrypoint", "DevTools module entrypoint must invoke Fil-C directly");
+
+    const auto root = test.out / "source";
+    const auto base = root / "tsconfig.base.json";
+    const auto source = root / "entry.prebundle.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "entry.prebundle.js";
+    const auto declarations = config.parent_path() / "entry.prebundle.d.ts";
+    const auto map = config.parent_path() / "entry.prebundle.js.map";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    const std::string entry = "// Modules in their original evaluation order\n"
+                              "import Default from './default.js';\n"
+                              "import * as Namespace from './namespace.js';\n"
+                              "export {Default, Namespace as Module};\n"
+                              "export {assert} from './assertion.js';\n";
+    writeFile(source, entry);
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto sourceMap = readFile(map);
+    require(script == entry + "//# sourceMappingURL=entry.prebundle.js.map\n" &&
+            readFile(declarations) == entry &&
+            sourceMap.contains(R"("sources":["../source/entry.prebundle.ts"])") &&
+            sourceMap.contains(R"("mappings":"AAAA;)"),
+            "Static entrypoint imports, declarations, or source maps changed");
+    for (const std::string_view invalid : {
+            "import type {OnlyType} from './types.js';\nexport {OnlyType};\n",
+            "import * as Namespace from './namespace.js';\nexport {Missing};\n",
+            "export {type OnlyType} from './types.js';\n",
+            "export default 1;\n"}) {
+        writeFile(source, invalid);
+        require(test.capture(generate, gn, true).status != 0 &&
+                readFile(js) == script && readFile(declarations) == entry && readFile(map) == sourceMap,
+                "Unsupported entrypoints must preserve the native artifacts");
+    }
+    std::cout << "DevTools static module imports, re-exports, and source mappings passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3282,6 +3326,8 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-exported-constants GN_DIR\n"
     "       build/qt-filc-test devtools-enums-and-overloads GN_DIR\n"
     "       build/qt-filc-test devtools-classes GN_DIR\n"
+    "       build/qt-filc-test devtools-color-utils GN_DIR\n"
+    "       build/qt-filc-test devtools-module-entrypoint GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3389,6 +3435,8 @@ int main(int argc, char *argv[])
             devToolsClasses(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-color-utils") {
             devToolsColorUtils(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "devtools-module-entrypoint") {
+            devToolsModuleEntrypoint(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
