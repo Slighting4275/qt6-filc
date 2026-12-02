@@ -2981,6 +2981,78 @@ void devToolsCoreI18nBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools core i18n release links, module URLs and source maps passed\n";
 }
 
+void devToolsCollectStrings(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/third_party/devtools-frontend/src/front_end/core/i18n/locales/generated/en-US.json";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-collect-strings",
+            "The DevTools English catalogue must be collected with Fil-C");
+
+    const auto root = test.out / "front end";
+    const auto input = root / "core/Inspector.ts";
+    const auto buildFile = input.parent_path() / "BUILD.gn";
+    const auto out = test.out / "locales";
+    const auto english = out / "en-US.json";
+    const auto pseudo = out / "en-XL.json";
+    const auto depfile = out / "collected-ui-strings.d";
+    fs::create_directories(input.parent_path());
+    fs::create_directories(root / "third_party");
+    const std::string source = R"TS(const UIStrings = {
+  /**
+   * @description Message with a runtime count
+   * @example{2} count
+   */
+  open: 'Open ' + '`file` {count}',
+  /** @description Link to the guide */
+  guide: 'Read [guide](https://example.test/)',
+  /** @description List count */
+  items: `{items, plural,
+    =1 {One item} other {# items}
+  }`,
+  /** @description Decoded string escape */
+  escaped: 'Caf\u00e9',
+} as const;
+)TS";
+    writeFile(input, source);
+    writeFile(buildFile, "# changes to this inventory trigger recollection\n");
+    writeFile(root / "third_party/ignored.ts", source);
+    writeFile(input.parent_path() / "skip.test.ts", source);
+    const Args collect{command[0], command[1], "--input-directories", root,
+                       "--output-directory", out, "--include-en-xl"};
+    execute(collect, gn);
+    const auto original = readFile(english);
+    const auto accented = readFile(pseudo);
+    const auto dependencies = readFile(depfile);
+    require(original.contains("\"core/Inspector.ts | open\"") &&
+            original.contains(R"("message": "Open file {count}")") &&
+            original.contains("Read [guide](https://example.test/)") &&
+            original.contains("Café") &&
+            original.contains(R"({items, plural,\n    =1 {One item} other {# items}\n  })") &&
+            !original.contains("ignored.ts") && !original.contains("skip.test.ts"),
+            "Collection must decode strings, bake placeholders, and skip excluded sources");
+    require(accented.contains("O\xcc\x82p\xcc\x81" "e\xcc\x82n\xcc\x81 file {count}") &&
+            accented.contains("](https://example.test/)") &&
+            accented.contains(R"({items, plural,\n    =1 {Ôńê)") &&
+            accented.contains("other {# "),
+            "Pseudo-localization must accent visible letters and retain message syntax");
+    require(dependencies.contains("/core/Inspector.ts") && dependencies.contains("/core/BUILD.gn") &&
+            !dependencies.contains("ignored.ts") && !dependencies.contains("skip.test.ts"),
+            "The catalogue depfile must track source and GN changes");
+    const auto stamp = fs::last_write_time(english) - std::chrono::hours(24);
+    fs::last_write_time(english, stamp);
+    execute(collect, gn);
+    require(fs::last_write_time(english) == stamp, "An unchanged catalogue was rewritten");
+    auto invalid = source;
+    invalid.replace(invalid.find("{2} count"), std::string_view("{2} count").size(), "{2} other");
+    writeFile(input, invalid);
+    require(test.capture(collect, gn, true).status != 0 && readFile(english) == original &&
+            readFile(pseudo) == accented && readFile(depfile) == dependencies,
+            "A bad ICU example must preserve both catalogues and the depfile");
+    std::cout << "DevTools English collection, pseudo-localization and dependencies passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -4361,6 +4433,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-collect-strings GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4509,6 +4582,8 @@ int main(int argc, char *argv[])
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-bundle") {
             devToolsCoreI18nBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-collect-strings") {
+            devToolsCollectStrings(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

@@ -1,0 +1,701 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index c03e4716c2a025069f9b10ab8afaf255dfdc5137..8afc3e2ff50286fc11535d1d9e8ca96e1c714fbd 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -625,6 +625,7 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             if(filc_devtools_type_declarations)
+                 target_sources(${filc_generator_target} PRIVATE
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.cc"
+                     "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc"
+                     "${filc_tree_sitter_runtime}/src/lib.c"
+                     "${filc_typescript_grammar}/parser.c"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index eb57b57e2901b02185474e471f55b0def2d021fa..b56987eb589575568efcaeb38ec9d994a3052855 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -40,6 +40,7 @@
+ #include "toolchain/qt_filc_blink_names.h"
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
+ #include "toolchain/qt_filc_ct_logs.h"
++#include "toolchain/qt_filc_devtools_collect_strings.h"
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
+ #include "toolchain/qt_filc_dafsa.h"
+@@ -1232,6 +1233,12 @@ int main(int argc, char* argv[]) {
+                                            std::span(argv + 4, argc - 4));
+     } else if (command == "devtools-locales") {
+       qt_filc::GenerateDevToolsLocales(std::span(argv + 2, argc - 2));
++    } else if (command == "devtools-collect-strings") {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++      qt_filc::GenerateDevToolsCatalogs(std::span(argv + 2, argc - 2));
++#else
++      throw std::invalid_argument("DevTools string collection requires the Fil-C TypeScript generator");
++#endif
+     } else if (command == "devtools-css" && argc == 8 &&
+                (std::string_view(argv[3]) == "true" ||
+                 std::string_view(argv[3]) == "false")) {
+@@ -1323,7 +1330,7 @@ int main(int argc, char* argv[]) {
+           "devtools-standalone-bundle, "
+           "devtools-minify-json, "
+           "devtools-image-css, "
+-          "devtools-locales, devtools-css, devtools-easter-egg, "
++          "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..d664ca4faa5f366acb2f3032b6252fc1c54e8e66
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.cc
+@@ -0,0 +1,383 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_devtools_collect_strings.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <map>
++#include <regex>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_devtools_typescript.h"
++#include "toolchain/qt_filc_read_text.h"
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++using Examples = std::map<std::string, std::string>;
++using Catalog = std::map<std::string, std::string>;
++
++constexpr std::string_view kBlank = " \t\r\n\v\f";
++
++std::string_view Trim(std::string_view text) {
++  const auto first = text.find_first_not_of(kBlank);
++  return first == text.npos
++             ? std::string_view{}
++             : text.substr(first, text.find_last_not_of(kBlank) - first + 1);
++}
++
++[[noreturn]] void Invalid(std::string_view key, std::string message) {
++  throw std::invalid_argument(std::string(key) + ": " + message);
++}
++
++Examples ReadExamples(std::string_view key, std::string_view documentation) {
++  documentation.remove_prefix(3);
++  documentation.remove_suffix(2);
++  std::vector<std::pair<std::string_view, std::string>> sections(1);
++  while (!documentation.empty()) {
++    const auto newline = documentation.find('\n');
++    auto line = Trim(documentation.substr(0, newline));
++    if (line.starts_with('*')) {
++      line = Trim(line.substr(1));
++    }
++    if (line.starts_with('@')) {
++      const auto end = line.find_first_not_of(
++          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", 1);
++      sections.emplace_back(line.substr(1, end == line.npos ? end : end - 1),
++                            std::string{});
++      line = end == line.npos ? std::string_view{} : Trim(line.substr(end));
++    }
++    auto& content = sections.back().second;
++    if (!line.empty()) {
++      if (!content.empty()) {
++        content += ' ';
++      }
++      content += line;
++    }
++    if (newline == documentation.npos) {
++      break;
++    }
++    documentation.remove_prefix(newline + 1);
++  }
++
++  bool has_description = sections.size() == 1 && !sections[0].second.empty();
++  Examples examples;
++  for (size_t i = 1; i < sections.size(); ++i) {
++    const auto& [tag, value] = sections[i];
++    if (tag == "description") {
++      has_description = !value.empty();
++    } else if (tag == "example") {
++      const auto close = value.find('}');
++      if (!value.starts_with('{') || close == value.npos || close <= 1 ||
++          close + 2 >= value.size() || value[close + 1] != ' ') {
++        Invalid(key, "Invalid @example");
++      }
++      examples[std::string(Trim(std::string_view(value).substr(close + 2)))] =
++          value.substr(1, close - 1);
++    } else if (tag != "meaning") {
++      Invalid(key, "Unexpected JSDoc tag @" + std::string(tag));
++    }
++  }
++  if (!has_description) {
++    Invalid(key, "Missing message description");
++  }
++  return examples;
++}
++
++template <typename Replace>
++std::string ReplaceMatches(const std::string& text,
++                           const std::regex& pattern,
++                           Replace replace) {
++  std::string output;
++  size_t previous = 0;
++  for (auto match = std::sregex_iterator(text.begin(), text.end(), pattern);
++       match != std::sregex_iterator(); ++match) {
++    const auto at = static_cast<size_t>(match->position());
++    output += std::string_view(text).substr(previous, at - previous);
++    output += replace(*match);
++    previous = at + static_cast<size_t>(match->length());
++  }
++  output += std::string_view(text).substr(previous);
++  return output;
++}
++
++struct Message {
++  std::string text;
++  std::vector<std::pair<std::string, std::string>> placeholders;
++
++  std::string Mask(std::string value) {
++    auto token = "$QT_FILC_" + std::to_string(placeholders.size()) + '$';
++    placeholders.emplace_back(token, std::move(value));
++    return token;
++  }
++};
++
++Message MaskMessage(std::string_view key,
++                    std::string text,
++                    const Examples& examples) {
++  if (text.contains("\\n")) {
++    Invalid(key, "Unexpected escaped newline");
++  }
++  if (std::ranges::count(text, '`') % 2 != 0) {
++    Invalid(key, "Unmatched Markdown code span");
++  }
++  Message message{std::move(text), {}};
++  const auto mask = [&](std::string content) {
++    return message.Mask(std::move(content));
++  };
++  static const std::regex code_span("`(.*?)`");
++  message.text = ReplaceMatches(
++      message.text, code_span, [&](const auto& match) -> std::string {
++        return match.length(1) ? mask(match.str(1)) : std::string{};
++      });
++  static const std::regex bad_link(R"(\[.*\] \(.*\)|\[\]\(.*\))");
++  if (std::regex_search(message.text, bad_link)) {
++    Invalid(key, "Malformed Markdown link");
++  }
++  static const std::regex link(R"(\[([^\]]+?)\]\((https?://.*?)\))");
++  message.text = ReplaceMatches(message.text, link, [&](const auto& match) {
++    auto opening = mask("[");
++    const auto closing = mask("](" + match.str(2) + ')');
++    return opening + match.str(1) + closing;
++  });
++
++  static const std::regex custom_icu(R"(\{(\w+), (\w+), (\w+)\})");
++  constexpr std::string_view formats[] = {"milliseconds", "seconds", "bytes",
++                                          "percent", "extendedPercent"};
++  std::map<std::string, std::string> styles;
++  message.text =
++      ReplaceMatches(message.text, custom_icu, [&](const auto& match) {
++        const auto style = match.str(3);
++        if (match.str(2) != "number" ||
++            std::ranges::find(formats, style) == std::end(formats)) {
++          Invalid(key, "Unsupported formatted ICU argument " + match.str());
++        }
++        const auto [previous, inserted] = styles.emplace(match.str(1), style);
++        if (!inserted && previous->second != style) {
++          Invalid(key, "Inconsistent format for ICU argument " + match.str(1));
++        }
++        return mask(match.str());
++      });
++
++  static const std::regex plurals(R"(\{\w+, plural, (.+)\})");
++  std::smatch plural;
++  if (std::regex_search(message.text, plural, plurals)) {
++    const auto groups = plural.str(1);
++    if (!groups.contains("=1 {") || !groups.contains("other {")) {
++      Invalid(key, "A plural message requires =1 and other groups");
++    }
++  }
++
++  static const std::regex direct_icu(R"(\{(\w+)\})");
++  std::set<std::string> used;
++  message.text =
++      ReplaceMatches(message.text, direct_icu, [&](const auto& match) {
++        const auto argument = match.str(1);
++        if (!examples.contains(argument)) {
++          Invalid(key, "Missing @example for ICU argument " + argument);
++        }
++        used.insert(argument);
++        return mask(match.str());
++      });
++  for (const auto& [argument, example] : examples) {
++    if (!used.contains(argument)) {
++      Invalid(key, "Unused @example for ICU argument " + argument);
++    }
++  }
++  const auto dollar = message.text.find('$');
++  if (dollar != message.text.npos &&
++      std::string_view(message.text).substr(dollar).starts_with("$$")) {
++    Invalid(key, "A message cannot start its placeholder sequence with $$");
++  }
++  return message;
++}
++
++std::string Accent(std::string_view message) {
++  bool accent_hat = true;
++  bool inside_placeholder = false;
++  int braces = 0;
++  std::string output;
++  for (const char c : message) {
++    output += c;
++    if (c == '$') {
++      inside_placeholder = !inside_placeholder;
++    } else if (!inside_placeholder) {
++      braces += (c == '{') - (c == '}');
++      if (braces % 2 != 1 &&
++          ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
++        output += accent_hat ? "\xcc\x82" : "\xcc\x81";
++        accent_hat = !accent_hat;
++      }
++    }
++  }
++  return output;
++}
++
++std::string Bake(std::string_view key,
++                 const Message& message,
++                 std::string text) {
++  for (const auto& [placeholder, value] : message.placeholders) {
++    size_t at = text.find(placeholder);
++    if (at == text.npos) {
++      Invalid(key, "Missing generated placeholder " + placeholder);
++    }
++    while (at != text.npos) {
++      text.replace(at, placeholder.size(), value);
++      at = text.find(placeholder, at + value.size());
++    }
++  }
++  static const std::regex remaining(R"(\$\w+\$)");
++  if (std::regex_search(text, remaining)) {
++    Invalid(key, "An unresolved placeholder remains in the message");
++  }
++  return text;
++}
++
++struct Options {
++  std::vector<fs::path> inputs;
++  fs::path output;
++  bool pseudo = false;
++};
++
++Options ReadOptions(std::span<char* const> args) {
++  if (args.empty() || std::string_view(args.front()) != "--input-directories") {
++    throw std::invalid_argument("Expected DevTools input directories");
++  }
++  args = args.subspan(1);
++  Options options;
++  while (!args.empty() && !std::string_view(args.front()).starts_with("--")) {
++    options.inputs.emplace_back(args.front());
++    args = args.subspan(1);
++  }
++  if (options.inputs.empty() || args.size() < 2 ||
++      std::string_view(args[0]) != "--output-directory") {
++    throw std::invalid_argument("Expected DevTools catalogue output directory");
++  }
++  options.output = args[1];
++  args = args.subspan(2);
++  if (!args.empty()) {
++    if (args.size() != 1 || std::string_view(args[0]) != "--include-en-xl") {
++      throw std::invalid_argument("Unexpected DevTools catalogue option");
++    }
++    options.pseudo = true;
++  }
++  return options;
++}
++
++std::string CatalogJson(const Catalog& catalog) {
++  rapidjson::StringBuffer buffer;
++  rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
++  writer.SetIndent(' ', 2);
++  writer.StartObject();
++  for (const auto& [key, value] : catalog) {
++    writer.Key(key.data(), key.size());
++    writer.StartObject();
++    writer.Key("message");
++    writer.String(value.data(), value.size());
++    writer.EndObject();
++  }
++  writer.EndObject();
++  return std::string(buffer.GetString(), buffer.GetSize()) + '\n';
++}
++
++std::string DepPath(const fs::path& path) {
++  std::string escaped;
++  for (const char c : path.native()) {
++    if (c == ' ' || c == '\t' || c == '#' || c == '\\') {
++      escaped += '\\';
++    } else if (c == '$') {
++      escaped += '$';
++    }
++    escaped += c;
++  }
++  return escaped;
++}
++
++bool IgnoreDirectory(std::string_view name) {
++  return name.starts_with('.') || name == "third_party" ||
++         name.ends_with("_test_runner");
++}
++
++void CollectDirectory(const fs::path& directory,
++                      Catalog& english,
++                      Catalog* pseudo,
++                      std::set<fs::path>& dependencies) {
++  for (auto entry = fs::recursive_directory_iterator(directory);
++       entry != fs::recursive_directory_iterator(); ++entry) {
++    const auto path = entry->path();
++    const auto name = path.filename().string();
++    if (entry->is_directory()) {
++      if (IgnoreDirectory(name)) {
++        entry.disable_recursion_pending();
++      }
++      continue;
++    }
++    if (!entry->is_regular_file() || name.starts_with('.') ||
++        name.ends_with(".test.ts")) {
++      continue;
++    }
++    const auto suffix = path.extension();
++    if (suffix == ".gn" || suffix == ".js" || suffix == ".ts") {
++      dependencies.insert(path);
++    }
++    if (suffix != ".js" && suffix != ".ts") {
++      continue;
++    }
++    const auto relative = path.lexically_relative(directory).generic_string();
++    for (auto& item : ReadDevToolsUiStrings(path, ReadNormalizedText(path))) {
++      const auto key = relative + " | " + item.key;
++      const auto examples = ReadExamples(key, item.documentation);
++      const auto message = MaskMessage(key, std::move(item.message), examples);
++      if (!english.emplace(key, Bake(key, message, message.text)).second) {
++        Invalid(key, "Duplicate DevTools message");
++      }
++      if (pseudo) {
++        pseudo->emplace(key, Bake(key, message, Accent(message.text)));
++      }
++    }
++  }
++}
++
++}  // namespace
++
++void GenerateDevToolsCatalogs(std::span<char* const> args) {
++  const auto options = ReadOptions(args);
++  Catalog english;
++  Catalog pseudo;
++  std::set<fs::path> dependencies;
++  for (const auto& directory : options.inputs) {
++    CollectDirectory(directory, english, options.pseudo ? &pseudo : nullptr,
++                     dependencies);
++  }
++  const auto english_path = options.output / "en-US.json";
++  std::string depfile = '\n' + DepPath(english_path) + ':';
++  for (const auto& item : dependencies) {
++    depfile += ' ' + DepPath(item);
++  }
++  depfile += '\n';
++  if (options.pseudo) {
++    WriteGeneratedFile(options.output / "en-XL.json", CatalogJson(pseudo));
++  }
++  WriteGeneratedFile(options.output / "collected-ui-strings.d", depfile);
++  WriteGeneratedFile(english_path, CatalogJson(english));
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6321de56137e3a8232ddea838839e4f72c76aa2
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_COLLECT_STRINGS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_COLLECT_STRINGS_H_
++
++#include <span>
++
++namespace qt_filc {
++
++void GenerateDevToolsCatalogs(std::span<char* const> args);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_COLLECT_STRINGS_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 134091c3cc6df662c85ae90e1faf3db30cc4407d..8196477ef9a8e1f5dd0b5cd81377c1dafb791058 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1329,6 +1329,130 @@ SyntaxTree ParseSource(const fs::path& path, std::string_view source) {
+   return tree;
+ }
+
++uint32_t ReadStringEscape(const fs::path& path,
++                          TSNode node,
++                          std::string_view literal,
++                          size_t& offset,
++                          size_t digits) {
++  if (literal.size() - offset < digits || digits == 0) {
++    Unsupported(path, node);
++  }
++  uint32_t value = 0;
++  const auto* first = literal.data() + offset;
++  const auto* end = first + digits;
++  const auto result = std::from_chars(first, end, value, 16);
++  if (result.ec != std::errc{} || result.ptr != end) {
++    Unsupported(path, node);
++  }
++  offset += digits;
++  return value;
++}
++
++void AppendMessageCodePoint(const fs::path& path,
++                            TSNode node,
++                            uint32_t value,
++                            std::string& output) {
++  if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) {
++    Unsupported(path, node);
++  }
++  if (value < 0x80) {
++    output += static_cast<char>(value);
++    return;
++  }
++  const int count = value < 0x800 ? 2 : value < 0x10000 ? 3 : 4;
++  const auto prefix = static_cast<uint32_t>(0xff << (8 - count));
++  output += static_cast<char>(prefix | (value >> (6 * (count - 1))));
++  for (int index = count - 2; index >= 0; --index) {
++    output += static_cast<char>(0x80 | ((value >> (6 * index)) & 0x3f));
++  }
++}
++
++void AppendMessageLiteral(const fs::path& path,
++                          std::string_view source,
++                          TSNode node,
++                          std::string& output) {
++  const auto kind = Kind(node);
++  if (kind == "binary_expression" && HasToken(node, "+")) {
++    AppendMessageLiteral(path, source, Field(node, "left"), output);
++    AppendMessageLiteral(path, source, Field(node, "right"), output);
++    return;
++  }
++  if (kind != "string" && kind != "template_string") {
++    Unsupported(path, node);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    const auto part = ts_node_named_child(node, i);
++    if (Kind(part) != "string_fragment" && Kind(part) != "escape_sequence") {
++      Unsupported(path, part);
++    }
++  }
++  const auto quoted = NodeText(source, node);
++  const auto literal = quoted.substr(1, quoted.size() - 2);
++  size_t offset = 0;
++  while (offset < literal.size()) {
++    char c = literal[offset++];
++    if (c != '\\') {
++      output += c;
++      continue;
++    }
++    if (offset == literal.size()) {
++      Unsupported(path, node);
++    }
++    c = literal[offset++];
++    if (c == 'u' || c == 'x') {
++      uint32_t value;
++      if (c == 'u' && literal.substr(offset).starts_with('{')) {
++        ++offset;
++        const auto close = literal.find('}', offset);
++        if (close == literal.npos) {
++          Unsupported(path, node);
++        }
++        value = ReadStringEscape(path, node, literal, offset, close - offset);
++        ++offset;
++      } else {
++        value = ReadStringEscape(path, node, literal, offset, c == 'u' ? 4 : 2);
++      }
++      if (value >= 0xd800 && value <= 0xdbff &&
++          literal.substr(offset).starts_with("\\u")) {
++        offset += 2;
++        const auto low = ReadStringEscape(path, node, literal, offset, 4);
++        if (low < 0xdc00 || low > 0xdfff) {
++          Unsupported(path, node);
++        }
++        value = 0x10000 + ((value - 0xd800) << 10) + (low - 0xdc00);
++      }
++      AppendMessageCodePoint(path, node, value, output);
++      continue;
++    }
++    switch (c) {
++      case '\n':
++        continue;
++      case '0':
++        c = '\0';
++        break;
++      case 'b':
++        c = '\b';
++        break;
++      case 'f':
++        c = '\f';
++        break;
++      case 'n':
++        c = '\n';
++        break;
++      case 'r':
++        c = '\r';
++        break;
++      case 't':
++        c = '\t';
++        break;
++      case 'v':
++        c = '\v';
++        break;
++    }
++    output += c;
++  }
++}
++
+ std::string_view ReadLeafEntrypoint(const fs::path& path,
+                                     std::string_view source,
+                                     TSNode root,
+@@ -2408,6 +2532,51 @@ void VerifyDevToolsStandaloneModule(const fs::path& path,
+   }
+ }
+
++std::vector<DevToolsUiString> ReadDevToolsUiStrings(const fs::path& path,
++                                                    std::string_view source) {
++  const auto begin = source.find("UIStrings = ");
++  const auto end = source.find("} as const;\n", begin);
++  if (begin == source.npos || end == source.npos) {
++    return {};
++  }
++  const std::string declaration =
++      "const " + std::string(source.substr(begin, end - begin + 1)) + ';';
++  const auto tree = ParseSource(path, declaration);
++  const auto root = ts_tree_root_node(tree.get());
++  const auto statement = ts_node_named_child(root, 0);
++  const auto variable = ts_node_named_child(statement, 0);
++  const auto object = Field(variable, "value");
++  if (ts_node_named_child_count(root) != 1 ||
++      Kind(statement) != "lexical_declaration" ||
++      Kind(variable) != "variable_declarator" || Kind(object) != "object") {
++    Unsupported(path, root);
++  }
++
++  std::vector<DevToolsUiString> messages;
++  std::string_view documentation;
++  for (uint32_t i = 0; i < ts_node_named_child_count(object); ++i) {
++    const auto property = ts_node_named_child(object, i);
++    if (Kind(property) == "comment") {
++      const auto comment = NodeText(declaration, property);
++      if (comment.starts_with("/**")) {
++        documentation = comment;
++      }
++      continue;
++    }
++    const auto name = Field(property, "key");
++    if (Kind(property) != "pair" || Kind(name) != "property_identifier" ||
++        documentation.empty()) {
++      Unsupported(path, property);
++    }
++    std::string message;
++    AppendMessageLiteral(path, declaration, Field(property, "value"), message);
++    messages.push_back({std::string(NodeText(declaration, name)),
++                        std::move(message), std::string(documentation)});
++    documentation = {};
++  }
++  return messages;
++}
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+                                                 std::string_view source,
+                                                 DevToolsTypeScriptMode mode) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index 2b8b76003a0fc3d80749257504c01181f9f3f15c..d963553caea2d1c6ce08855d3ea4b69f4efc4a21 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -30,6 +30,16 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(
+     std::string_view source,
+     DevToolsTypeScriptMode mode);
+
++struct DevToolsUiString {
++  std::string key;
++  std::string message;
++  std::string documentation;
++};
++
++std::vector<DevToolsUiString> ReadDevToolsUiStrings(
++    const std::filesystem::path& path,
++    std::string_view source);
++
+ DevToolsTypeScriptOutput EmitDevToolsLeafBundle(
+     const std::filesystem::path& entrypoint,
+     std::string_view entrypoint_source,
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/locales/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/locales/BUILD.gn
+index 3188b7a74f6247ad396beec6d39abcf4da3a32eb..23692fceaa0d8653655879b13fdae3ce4c1bbb57 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/locales/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/locales/BUILD.gn
+@@ -7,10 +7,28 @@ import("../../../../scripts/build/ninja/node.gni")
+
+ import("//$devtools_root_location/config/gni/i18n.gni")
+
+-node_action("collect_strings") {
+-  script = "front_end/core/i18n/collect-ui-strings.js"
++_filc_collector = ""
++_collector_action = "node_action"
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  if (qt_filc_devtools_type_declarations) {
++    _filc_collector = qt_filc_header_generators
++    if (_filc_collector != "") {
++      _collector_action = "action"
++    }
++  }
++}
+
+-  args = [ "--input-directories" ]
++target(_collector_action, "collect_strings") {
++  if (_filc_collector != "") {
++    script = _filc_collector
++    run_script_directly = true
++    args = [ "devtools-collect-strings" ]
++  } else {
++    script = "front_end/core/i18n/collect-ui-strings.js"
++    args = []
++  }
++  args += [ "--input-directories" ]
+   foreach(dir, devtools_collection_directories) {
+     args += [ rebase_path(dir, root_build_dir) ]
+   }

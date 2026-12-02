@@ -312,6 +312,8 @@ Fil-C C++ compiles all six DevTools core i18n sources and the static prebundle e
 
 Fil-C C++ packages the DevTools core i18n release with its generated locale data and preserves the module URL used to resolve locale files. Both profiles produced identical bundles with a six-section source map. Brave's Chromium engine fetched a test locale and formatted its message using the isolated release and its public dependencies. Run `build/qt-filc-test devtools-core-i18n-bundle GN_DIR` for the URL and source-map regression. Logs are in `build/port-tests/webengine-filc-devtools-core-i18n-release`. [DevTools core i18n release patch](../patches/qtwebengine/0141-package-devtools-core-i18n-release-with-filc.patch)
 
+Fil-C C++ collects 5,782 DevTools English messages from the pinned source and generates the en-XL debug pseudo-locale. The collector tracks TypeScript, JavaScript, and GN files and preserves ICU arguments and Markdown links. The WebEngine Core and Qt PDF GN profiles produced identical English catalogues with Node and Python disabled. Brave's Chromium engine fetched the generated catalogue and formatted both branches of a multiline plural. Run `build/qt-filc-test devtools-collect-strings GN_DIR` for the collection and dependency regression. Logs are in `build/port-tests/webengine-filc-devtools-collect-strings`. [DevTools locale collection patch](../patches/qtwebengine/0142-collect-devtools-localization-strings-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
