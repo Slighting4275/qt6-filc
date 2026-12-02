@@ -1830,6 +1830,71 @@ void devToolsCss(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools CSS wrapping, minification, TypeScript inputs and incremental writes passed\n";
 }
 
+void webUiCss(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/chrome/browser/resources/app_settings/preprocessed/app.css.ts";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 8 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "webui-css-wrapper", "WebUI stylesheets must use the Fil-C wrapper generator");
+
+    const auto input = test.out / "source CSS";
+    const auto output = test.out / "wrapped CSS";
+    fs::create_directories(input / "nested");
+    writeFile(input / "nested/foo_style.css", "/* #css_wrapper_metadata_start\r\n"
+            " * #type=style\r\n * #scheme=relative\r\n * #import=./some_vars.css.js\r\n"
+            " * #include=shared-style\r\n * #css_wrapper_metadata_end */\r\n.old { color: red; }\r\n");
+    writeFile(input / "nested/foo_style_lit.css", "/* #css_wrapper_metadata_start\n"
+            " * #type=style-lit\n * #import=./shared_style.css.js\n * #import=./some_vars.css.js\n"
+            " * #include=shared-style\n * #css_wrapper_metadata_end */\n"
+            "\n/* formatting comment */\n.new  .child { color: blue; }\n");
+    writeFile(input / "vars.css", "/* #css_wrapper_metadata_start\n"
+            " * #type=vars-lit\n * #css_wrapper_metadata_end */\n:root { --value: 2; }\n");
+    const Args wrap{command[0], command[1], "--in_folder", input, "--out_folder", output,
+                    "--in_files", "nested/foo_style.css", "nested/foo_style_lit.css", "vars.css"};
+    execute(wrap, gn);
+    const auto file = output / "nested/foo_style.css.ts";
+    const auto polymer = readFile(file);
+    const auto lit = readFile(output / "nested/foo_style_lit.css.ts");
+    const auto vars = readFile(output / "vars.css.ts");
+    require(polymer == R"web(import {html} from '//resources/polymer/v3_0/polymer/polymer_bundled.min.js';
+import './some_vars.css.js';
+
+const styleMod = document.createElement('dom-module');
+styleMod.appendChild(html`
+  <template>
+    <style include="shared-style">
+
+/* formatting comment */
+.new  .child { color: blue; }
+    </style>
+  </template>
+`.content);
+styleMod.register('foo-style');)web", "The Polymer wrapper must reuse the paired Lit CSS but keep its own metadata");
+    require(lit.starts_with("import {css, CSSResultGroup} from 'chrome://resources/lit/v3_0/lit.rollup.js';\n"
+                            "import {getCss as getSharedStyle} from './shared_style.css.js';\n"
+                            "import './some_vars.css.js';\n") &&
+            lit.contains("[...[getSharedStyle()], css`") &&
+            vars.contains("sheet.replaceSync(`:root { --value: 2; }`);"),
+            "Lit styles and variable sheets must preserve imports, dependency order and CSS");
+    const auto stamp = fs::last_write_time(file) - std::chrono::hours(24);
+    fs::last_write_time(file, stamp);
+    execute(wrap, gn);
+    require(fs::last_write_time(file) == stamp, "An unchanged WebUI stylesheet wrapper was rewritten");
+
+    auto minify = wrap;
+    minify.insert(minify.end(), {"--minify", "--use_js", "--is_ios"});
+    execute(minify, gn);
+    require(readFile(output / "nested/foo_style_lit.css.js").contains("css`.new .child { color: blue; }`") &&
+            readFile(output / "vars.css.js").contains("document.head.appendChild(style);"),
+            "The minified JavaScript mode must preserve the iOS CSSStyleSheet fallback");
+    writeFile(input / "nested/foo_style.css", "missing CSS wrapper metadata");
+    const auto rejected = test.capture(wrap, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("foo_style.css") &&
+            readFile(file) == polymer && fs::last_write_time(file) == stamp,
+            "Malformed metadata must be diagnosed without replacing existing outputs");
+    std::cout << "WebUI Polymer and Lit stylesheet wrapping, minification and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2411,6 +2476,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
+    "       build/qt-filc-test webui-css GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2496,6 +2562,8 @@ int main(int argc, char *argv[])
             devToolsAssets(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-css") {
             devToolsCss(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "webui-css") {
+            webUiCss(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

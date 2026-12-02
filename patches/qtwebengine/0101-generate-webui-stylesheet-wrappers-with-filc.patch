@@ -1,0 +1,772 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 25b9a08ea1f06739a793e2ed14e1e2a7c2cd6bd0..8a191e7b12eb1a7b9077329c8eb561a46816d744 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -590,8 +590,9 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_permission_strings.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_core_tables.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_language.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_spirv_metadata.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc"
+                 "${filc_expat_lib}/xmlparse.c"
+                 "${filc_expat_lib}/xmlrole.c"
+                 "${filc_expat_lib}/xmltok.c"
+                 "${filc_expat_lib}/random_dev_urandom.c"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 6d72bd384dc18b642288219151aa5be61c70a2ca..f28028b454735f3e4c700a94e76eb2ca5b84ad99 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -53,8 +53,9 @@
+ #include "toolchain/qt_filc_shell_words.h"
+ #include "toolchain/qt_filc_spirv_core_tables.h"
+ #include "toolchain/qt_filc_spirv_language.h"
+ #include "toolchain/qt_filc_spirv_metadata.h"
++#include "toolchain/qt_filc_stylesheets.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -888,8 +889,41 @@ void GenerateDevToolsCss(std::time_t timestamp,
+   qt_filc::WriteGeneratedFile(output_dir / (target.string() + "-tsconfig.json"),
+                                config);
+ }
+
++void GenerateWebUiCss(std::span<char* const> args) {
++  if (args.size() < 6 || std::string_view(args[0]) != "--in_folder" ||
++      std::string_view(args[2]) != "--out_folder" ||
++      std::string_view(args[4]) != "--in_files") {
++    throw std::invalid_argument("Expected WebUI CSS input and output folders and files");
++  }
++  const fs::path source_dir(args[1]);
++  qt_filc::WebUiCssOptions options;
++  std::vector<qt_filc::WebUiStylesheet> sources;
++  for (const std::string_view arg : args.subspan(5)) {
++    if (arg == "--minify") {
++      options.minify = true;
++    } else if (arg == "--use_js") {
++      options.use_js = true;
++    } else if (arg == "--is_ios") {
++      options.is_ios = true;
++    } else {
++      const fs::path file(arg);
++      if (arg.starts_with("--") || file.is_absolute() ||
++          file.extension() != ".css" ||
++          std::ranges::find(file, fs::path("..")) != file.end()) {
++        throw std::invalid_argument("Expected a relative WebUI stylesheet: " +
++                                    file.string());
++      }
++      sources.push_back({file, ReadNormalizedText(source_dir / file)});
++    }
++  }
++  if (sources.empty()) {
++    throw std::invalid_argument("Expected at least one WebUI stylesheet");
++  }
++  qt_filc::GenerateWebUiCssWrappers(args[3], options, sources);
++}
++
+ void GenerateGpuWorkarounds(const fs::path& output,
+                             std::span<char* const> files) {
+   constexpr std::string_view whitespace = " \t\v\f";
+   constexpr std::string_view identifier_chars =
+@@ -1084,8 +1118,10 @@ int main(int argc, char* argv[]) {
+                 std::string_view(argv[3]) == "false")) {
+       GenerateDevToolsCss(ParseUnixTimestamp(argv[2]),
+                           std::string_view(argv[3]) == "true", argv[4], argv[5],
+                           argv[6], argv[7]);
++    } else if (command == "webui-css-wrapper") {
++      GenerateWebUiCss(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+                 (argc == 4 && std::string_view(argv[3]) == "--should-enable"))) {
+       qt_filc::GenerateDevToolsEasterEgg(argv[2], argc == 4);
+@@ -1133,9 +1169,9 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+-          "devtools-locales, devtools-css, devtools-easter-egg, "
++          "devtools-locales, devtools-css, webui-css-wrapper, devtools-easter-egg, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index a8faa3bd6019ee977718f14a6c928f9a443720ed..32232b923d461fa6a25187b26af6533f15e2ea34 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -15,8 +15,9 @@
+ #include <ctime>
+ #include <stdexcept>
+ #include <string>
+
++#include "toolchain/qt_filc_stylesheets.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -63,134 +64,8 @@ void AppendModuleString(std::string& output, std::string_view contents) {
+   }
+   output += '\'';
+ }
+
+-bool CssWhitespace(char c) {
+-  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
+-}
+-
+-unsigned CssHexDigit(unsigned char c) {
+-  if (c >= '0' && c <= '9') {
+-    return c - '0';
+-  }
+-  c |= 0x20;
+-  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : 16;
+-}
+-
+-struct CssEscape {
+-  size_t end;
+-  unsigned value;
+-};
+-
+-CssEscape ReadCssEscape(std::string_view css, size_t start) {
+-  size_t end = start + 1;
+-  unsigned value = 0;
+-  while (end < css.size() && end - start <= 6) {
+-    const unsigned digit = CssHexDigit(css[end]);
+-    if (digit == 16) {
+-      break;
+-    }
+-    value = value * 16 + digit;
+-    ++end;
+-  }
+-  if (end == start + 1 && end < css.size()) {
+-    value = static_cast<unsigned char>(css[end]);
+-    ++end;
+-  } else if (end < css.size() && CssWhitespace(css[end])) {
+-    ++end;
+-  }
+-  if (end < css.size() && css[end - 1] == '\r' && css[end] == '\n') {
+-    ++end;
+-  }
+-  return {end, value};
+-}
+-
+-bool CssNameByte(unsigned char c) {
+-  return c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+-         (c >= '0' && c <= '9') || c == '-' || c == '_';
+-}
+-
+-size_t FindCssClosing(std::string_view css, size_t start, char closing) {
+-  size_t end = start;
+-  while (end < css.size()) {
+-    const char c = css[end];
+-    if (c == closing) {
+-      return end + 1;
+-    }
+-    end = c == '\\' ? ReadCssEscape(css, end).end : end + 1;
+-  }
+-  return end;
+-}
+-
+-size_t ReadCssNameOrUrl(std::string_view css, size_t start) {
+-  constexpr std::string_view kUrl = "url";
+-  size_t end = start;
+-  size_t letters = 0;
+-  bool is_url = true;
+-  while (end < css.size() && (CssNameByte(css[end]) || css[end] == '\\')) {
+-    const auto piece = css[end] == '\\'
+-                           ? ReadCssEscape(css, end)
+-                           : CssEscape{end + 1, static_cast<unsigned char>(css[end])};
+-    end = piece.end;
+-    is_url = is_url && letters < kUrl.size() &&
+-             (piece.value | 0x20) == static_cast<unsigned>(kUrl[letters]);
+-    ++letters;
+-  }
+-  if (is_url && letters == kUrl.size() && end < css.size() && css[end] == '(' &&
+-      (start == 0 || (css[start - 1] != '@' && css[start - 1] != '#'))) {
+-    const auto argument = css.find_first_not_of(" \t\n\r\f", end + 1);
+-    if (argument != css.npos && css[argument] != '\'' && css[argument] != '"') {
+-      return FindCssClosing(css, argument, ')');
+-    }
+-  }
+-  return end;
+-}
+-
+-std::string CompactDevToolsCss(std::string_view css) {
+-  std::string output;
+-  output.reserve(css.size());
+-  bool pending_space = false;
+-  for (size_t start = 0; start < css.size();) {
+-    const char c = css[start];
+-    if (CssWhitespace(c)) {
+-      pending_space = !output.empty();
+-      ++start;
+-      continue;
+-    }
+-
+-    size_t end = start + 1;
+-    if (c == '\'' || c == '"') {
+-      end = FindCssClosing(css, end, c);
+-    } else if (CssNameByte(c) || c == '\\') {
+-      end = ReadCssNameOrUrl(css, start);
+-    }
+-    auto chunk = css.substr(start, end - start);
+-    if (css.substr(start).starts_with("/*")) {
+-      const auto close = css.find("*/", start + 2);
+-      if (close == css.npos) {
+-        throw std::invalid_argument("Unterminated CSS comment");
+-      }
+-      end = close + 2;
+-      chunk = css.substr(start, end - start);
+-      if (!chunk.starts_with("/*!") && !chunk.starts_with("/*#")) {
+-        if (output.empty() || pending_space) {
+-          start = end;
+-          continue;
+-        }
+-        // CSS comments can separate tokens without adding a descendant space.
+-        chunk = "/**/";
+-      }
+-    }
+-    if (pending_space) {
+-      output += ' ';
+-      pending_space = false;
+-    }
+-    output += chunk;
+-    start = end;
+-  }
+-  return output;
+-}
+-
+ std::string TsconfigReference(std::string_view dependency) {
+   const auto separator = dependency.find(':');
+   auto directory = dependency.substr(0, separator);
+   std::string_view target;
+@@ -427,9 +302,9 @@ void GenerateDevToolsEasterEgg(const fs::path& output_dir, bool enabled) {
+ std::string RenderDevToolsCss(std::time_t timestamp,
+                               bool is_debug,
+                               std::string_view filename,
+                               std::string_view source) {
+-  const std::string compact = is_debug ? std::string() : CompactDevToolsCss(source);
++  const std::string compact = is_debug ? std::string() : CompactCss(source);
+   if (!is_debug) {
+     source = compact;
+   }
+   std::string output = "// Copyright " + DevToolsYear(timestamp);
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..47dedba5227eb2a39c4a8cda665f1eb4ac477038
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc
+@@ -0,0 +1,409 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_stylesheets.h"
++
++#include <algorithm>
++#include <cctype>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
++#include <vector>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++bool CssWhitespace(char c) {
++  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
++}
++
++unsigned CssHexDigit(unsigned char c) {
++  if (c >= '0' && c <= '9') {
++    return c - '0';
++  }
++  c |= 0x20;
++  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : 16;
++}
++
++struct CssEscape {
++  size_t end;
++  unsigned value;
++};
++
++CssEscape ReadCssEscape(std::string_view css, size_t start) {
++  size_t end = start + 1;
++  unsigned value = 0;
++  while (end < css.size() && end - start <= 6) {
++    const unsigned digit = CssHexDigit(css[end]);
++    if (digit == 16) {
++      break;
++    }
++    value = value * 16 + digit;
++    ++end;
++  }
++  if (end == start + 1 && end < css.size()) {
++    value = static_cast<unsigned char>(css[end]);
++    ++end;
++  } else if (end < css.size() && CssWhitespace(css[end])) {
++    ++end;
++  }
++  if (end < css.size() && css[end - 1] == '\r' && css[end] == '\n') {
++    ++end;
++  }
++  return {end, value};
++}
++
++bool CssNameByte(unsigned char c) {
++  return c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++         (c >= '0' && c <= '9') || c == '-' || c == '_';
++}
++
++size_t FindCssClosing(std::string_view css, size_t start, char closing) {
++  size_t end = start;
++  while (end < css.size()) {
++    const char c = css[end];
++    if (c == closing) {
++      return end + 1;
++    }
++    end = c == '\\' ? ReadCssEscape(css, end).end : end + 1;
++  }
++  return end;
++}
++
++size_t ReadCssNameOrUrl(std::string_view css, size_t start) {
++  constexpr std::string_view kUrl = "url";
++  size_t end = start;
++  size_t letters = 0;
++  bool is_url = true;
++  while (end < css.size() && (CssNameByte(css[end]) || css[end] == '\\')) {
++    const auto piece =
++        css[end] == '\\'
++            ? ReadCssEscape(css, end)
++            : CssEscape{end + 1, static_cast<unsigned char>(css[end])};
++    end = piece.end;
++    is_url = is_url && letters < kUrl.size() &&
++             (piece.value | 0x20) == static_cast<unsigned>(kUrl[letters]);
++    ++letters;
++  }
++  if (is_url && letters == kUrl.size() && end < css.size() && css[end] == '(' &&
++      (start == 0 || (css[start - 1] != '@' && css[start - 1] != '#'))) {
++    const auto argument = css.find_first_not_of(" \t\n\r\f", end + 1);
++    if (argument != css.npos && css[argument] != '\'' && css[argument] != '"') {
++      return FindCssClosing(css, argument, ')');
++    }
++  }
++  return end;
++}
++
++}  // namespace
++
++std::string CompactCss(std::string_view css) {
++  std::string output;
++  output.reserve(css.size());
++  bool pending_space = false;
++  for (size_t start = 0; start < css.size();) {
++    const char c = css[start];
++    if (CssWhitespace(c)) {
++      pending_space = !output.empty();
++      ++start;
++      continue;
++    }
++
++    size_t end = start + 1;
++    if (c == '\'' || c == '"') {
++      end = FindCssClosing(css, end, c);
++    } else if (CssNameByte(c) || c == '\\') {
++      end = ReadCssNameOrUrl(css, start);
++    }
++    auto chunk = css.substr(start, end - start);
++    if (css.substr(start).starts_with("/*")) {
++      const auto close = css.find("*/", start + 2);
++      if (close == css.npos) {
++        throw std::invalid_argument("Unterminated CSS comment");
++      }
++      end = close + 2;
++      chunk = css.substr(start, end - start);
++      if (!chunk.starts_with("/*!") && !chunk.starts_with("/*#")) {
++        if (output.empty() || pending_space) {
++          start = end;
++          continue;
++        }
++        // CSS comments can separate tokens without adding a descendant space.
++        chunk = "/**/";
++      }
++    }
++    if (pending_space) {
++      output += ' ';
++      pending_space = false;
++    }
++    output += chunk;
++    start = end;
++  }
++  return output;
++}
++
++namespace {
++
++enum class WebUiStyleType { kPolymerStyle, kLitStyle, kVars, kLitVars };
++
++struct WebUiStyleMetadata {
++  std::optional<WebUiStyleType> type;
++  bool relative = false;
++  std::vector<std::string_view> imports;
++  std::optional<std::string_view> include;
++  std::string_view body;
++};
++
++WebUiStyleType ParseWebUiStyleType(std::string_view value) {
++  if (value == "style") {
++    return WebUiStyleType::kPolymerStyle;
++  }
++  if (value == "style-lit") {
++    return WebUiStyleType::kLitStyle;
++  }
++  if (value == "vars") {
++    return WebUiStyleType::kVars;
++  }
++  if (value == "vars-lit") {
++    return WebUiStyleType::kLitVars;
++  }
++  throw std::invalid_argument("Unknown CSS wrapper type: " +
++                              std::string(value));
++}
++
++WebUiStyleMetadata ParseWebUiStyleMetadata(std::string_view source) {
++  constexpr std::string_view kStart = "#css_wrapper_metadata_start";
++  constexpr std::string_view kEnd = "#css_wrapper_metadata_end";
++  WebUiStyleMetadata metadata;
++  const auto start = source.find(kStart);
++  const auto header_end = source.find('\n', start);
++  if (header_end == source.npos) {
++    throw std::invalid_argument("Missing CSS wrapper metadata");
++  }
++  source.remove_prefix(header_end + 1);
++  while (!source.empty()) {
++    const auto newline = source.find('\n');
++    const auto line = source.substr(0, newline);
++    source.remove_prefix(newline == source.npos ? source.size() : newline + 1);
++    if (line.contains(kEnd)) {
++      if (!metadata.type) {
++        throw std::invalid_argument("Missing CSS wrapper type");
++      }
++      if (source.ends_with('\n')) {
++        source.remove_suffix(1);
++      }
++      metadata.body = source;
++      return metadata;
++    }
++
++    const auto marker = line.find('#');
++    const auto field = line.substr(marker == line.npos ? line.size() : marker);
++    const auto separator = field.find('=');
++    const auto key = field.substr(0, separator);
++    const auto value = separator == field.npos ? std::string_view()
++                                               : field.substr(separator + 1);
++    if (key == "#type") {
++      if (metadata.type) {
++        throw std::invalid_argument("Duplicate CSS wrapper type");
++      }
++      metadata.type = ParseWebUiStyleType(value);
++    } else if (key == "#scheme") {
++      if (value != "relative" && value != "chrome") {
++        throw std::invalid_argument("Unknown CSS wrapper import scheme: " +
++                                    std::string(value));
++      }
++      metadata.relative = value == "relative";
++    } else if (key == "#import") {
++      metadata.imports.push_back(value);
++    } else if (key == "#include") {
++      if (metadata.include) {
++        throw std::invalid_argument("Duplicate CSS wrapper include");
++      }
++      metadata.include = value;
++    }
++  }
++  throw std::invalid_argument("Unterminated CSS wrapper metadata");
++}
++
++std::string WebUiStyleId(const fs::path& file) {
++  auto id = file.stem().string();
++  std::ranges::replace(id, '_', '-');
++  return id;
++}
++
++std::string LitStyleFunction(std::string_view id) {
++  std::string name = "get";
++  bool uppercase = true;
++  for (const unsigned char c : id) {
++    if (c != '-') {
++      name += static_cast<char>(uppercase ? std::toupper(c) : std::tolower(c));
++    }
++    uppercase = !std::isalpha(c);
++  }
++  return name;
++}
++
++std::string RenderWebUiStylesheet(const WebUiStyleMetadata& metadata,
++                                  const fs::path& file,
++                                  std::string_view content,
++                                  bool is_ios) {
++  const auto type = *metadata.type;
++  const bool lit_style = type == WebUiStyleType::kLitStyle;
++  std::vector<std::string> dependencies;
++  if (lit_style && metadata.include) {
++    std::istringstream includes{std::string(*metadata.include)};
++    for (std::string id; includes >> id;) {
++      dependencies.push_back(id);
++    }
++  }
++  if (content.empty() && !(lit_style && !dependencies.empty())) {
++    throw std::invalid_argument("Unexpected empty stylesheet");
++  }
++
++  std::string imports;
++  for (const auto url : metadata.imports) {
++    if (!imports.empty()) {
++      imports += '\n';
++    }
++    imports += "import ";
++    if (!dependencies.empty()) {
++      std::string id = fs::path(url).filename().string();
++      if (id.ends_with(".css.js")) {
++        id.resize(id.size() - std::string_view(".css.js").size());
++      }
++      std::ranges::replace(id, '_', '-');
++      if (std::ranges::find(dependencies, id) != dependencies.end()) {
++        imports += "{getCss as " + LitStyleFunction(id) + "} from ";
++      }
++    }
++    imports += "'" + std::string(url) + "';";
++  }
++
++  const std::string scheme = metadata.relative ? "" : "chrome:";
++  std::string output;
++  switch (type) {
++    case WebUiStyleType::kPolymerStyle:
++      output = "import {html} from '" + scheme +
++               "//resources/polymer/v3_0/polymer/polymer_bundled.min.js';\n" +
++               imports + "\n\n";
++      output += R"(const styleMod = document.createElement('dom-module');
++styleMod.appendChild(html`
++  <template>
++    <style)";
++      if (metadata.include && !metadata.include->empty()) {
++        output += " include=\"" + std::string(*metadata.include) + "\"";
++      }
++      output += ">\n";
++      output += content;
++      output +=
++          "\n    </style>\n  </template>\n`.content);\nstyleMod.register('" +
++          WebUiStyleId(file) + "');";
++      return output;
++
++    case WebUiStyleType::kLitStyle:
++      output = "import {css, CSSResultGroup} from '" + scheme +
++               "//resources/lit/v3_0/lit.rollup.js';\n" + imports + "\n\n";
++      output += R"(let instance: CSSResultGroup|null = null;
++export function getCss() {
++  return instance || (instance = [...[)";
++      for (size_t i = 0; i < dependencies.size(); ++i) {
++        if (i != 0) {
++          output += ',';
++        }
++        output += LitStyleFunction(dependencies[i]) + "()";
++      }
++      output += "], css`";
++      output += content;
++      output += "`]);\n}";
++      return output;
++
++    case WebUiStyleType::kVars:
++    case WebUiStyleType::kLitVars:
++      output = imports + "\nexport {};\n\n";
++      if (type == WebUiStyleType::kLitVars && is_ios) {
++        output += "const css = `";
++        output += content;
++        output += R"(`;
++
++try {
++  const sheet = new CSSStyleSheet();
++  sheet.replaceSync(css);
++  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
++} catch (e) {
++  const style = document.createElement('style');
++  style.textContent = css;
++  document.head.appendChild(style);
++}
++)";
++      } else {
++        output += "const sheet = new CSSStyleSheet();\nsheet.replaceSync(`";
++        output += content;
++        output +=
++            "`);\ndocument.adoptedStyleSheets = "
++            "[...document.adoptedStyleSheets, sheet];";
++      }
++      return output;
++  }
++  throw std::invalid_argument("Unsupported CSS wrapper type");
++}
++
++}  // namespace
++
++void GenerateWebUiCssWrappers(const fs::path& output_dir,
++                              WebUiCssOptions options,
++                              std::span<const WebUiStylesheet> sources) {
++  std::vector<WebUiStyleMetadata> metadata;
++  std::vector<std::string> compact;
++  metadata.reserve(sources.size());
++  compact.reserve(sources.size());
++  for (const auto& source : sources) {
++    try {
++      metadata.push_back(ParseWebUiStyleMetadata(source.contents));
++      if (options.minify) {
++        compact.push_back(CompactCss(source.contents));
++      }
++    } catch (const std::invalid_argument& error) {
++      throw std::invalid_argument(source.file.string() + ": " + error.what());
++    }
++  }
++
++  std::vector<std::string> wrappers;
++  wrappers.reserve(sources.size());
++  for (size_t i = 0; i < sources.size(); ++i) {
++    const auto& file = sources[i].file;
++    size_t css_index = i;
++    if (metadata[i].type == WebUiStyleType::kPolymerStyle) {
++      const auto lit = file.parent_path() / (file.stem().string() + "_lit.css");
++      const auto pair = std::ranges::find(sources, lit, &WebUiStylesheet::file);
++      if (pair != sources.end()) {
++        css_index = pair - sources.begin();
++      }
++    }
++    const std::string_view css = options.minify
++                                     ? std::string_view(compact[css_index])
++                                     : metadata[css_index].body;
++    try {
++      wrappers.push_back(
++          RenderWebUiStylesheet(metadata[i], file, css, options.is_ios));
++    } catch (const std::invalid_argument& error) {
++      throw std::invalid_argument(file.string() + ": " + error.what());
++    }
++  }
++
++  for (size_t i = 0; i < sources.size(); ++i) {
++    auto output = output_dir / sources[i].file;
++    output += options.use_js ? ".js" : ".ts";
++    WriteGeneratedFile(output, wrappers[i]);
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.h b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..31ac8c89acdf007b45da8bb57a7d5f9def68f561
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_STYLESHEETS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_STYLESHEETS_H_
++
++#include <filesystem>
++#include <span>
++#include <string>
++#include <string_view>
++
++namespace qt_filc {
++
++struct WebUiStylesheet {
++  std::filesystem::path file;
++  std::string contents;
++};
++
++struct WebUiCssOptions {
++  bool minify = false;
++  bool use_js = false;
++  bool is_ios = false;
++};
++
++std::string CompactCss(std::string_view css);
++void GenerateWebUiCssWrappers(const std::filesystem::path& output_dir,
++                              WebUiCssOptions options,
++                              std::span<const WebUiStylesheet> sources);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_STYLESHEETS_H_
+diff --git a/src/3rdparty/chromium/tools/polymer/css_to_wrapper.gni b/src/3rdparty/chromium/tools/polymer/css_to_wrapper.gni
+index e91bae8a58f8d72f511b21b9f7103ec05d18bce0..e5963ace82b6d032646c838a8d82cc67feb7acbb 100644
+--- a/src/3rdparty/chromium/tools/polymer/css_to_wrapper.gni
++++ b/src/3rdparty/chromium/tools/polymer/css_to_wrapper.gni
+@@ -1,11 +1,16 @@
+ # Copyright 2022 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
++_filc_css_wrapper = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_css_wrapper = qt_filc_header_generators
++}
++
+ template("css_to_wrapper") {
+   action(target_name) {
+-    script = "//tools/polymer/css_to_wrapper.py"
+     forward_variables_from(invoker,
+                            [
+                              "deps",
+                              "public_deps",
+@@ -40,15 +45,23 @@ template("css_to_wrapper") {
+       inputs += [ "$in_folder/" + css_file ]
+       outputs += [ "$out_folder/" + wrapper_file ]
+     }
+
+-    args = [
+-             "--in_folder",
+-             rebase_path(in_folder, root_build_dir),
+-             "--out_folder",
+-             rebase_path(out_folder, root_build_dir),
+-             "--in_files",
+-           ] + invoker.in_files
++    args = []
++    if (_filc_css_wrapper != "") {
++      script = _filc_css_wrapper
++      run_script_directly = true
++      args += [ "webui-css-wrapper" ]
++    } else {
++      script = "//tools/polymer/css_to_wrapper.py"
++    }
++    args += [
++              "--in_folder",
++              rebase_path(in_folder, root_build_dir),
++              "--out_folder",
++              rebase_path(out_folder, root_build_dir),
++              "--in_files",
++            ] + invoker.in_files
+
+     if (is_ios) {
+       args += [ "--is_ios" ]
+     }
+@@ -59,9 +72,10 @@ template("css_to_wrapper") {
+
+     if (defined(invoker.minify) && invoker.minify) {
+       args += [ "--minify" ]
+
+-      # Declare additional dependency.
+-      inputs += [ "//tools/polymer/css_minifier.js" ]
++      if (_filc_css_wrapper == "") {
++        inputs += [ "//tools/polymer/css_minifier.js" ]
++      }
+     }
+   }
+ }
