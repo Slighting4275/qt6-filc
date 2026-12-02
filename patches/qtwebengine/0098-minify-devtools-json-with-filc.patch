@@ -1,0 +1,133 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index fe444ae138bfc888593e00acea200632b9be4751..b9d5d157828384a4ad874ba83deff3abe3421a5c 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -3,10 +3,14 @@
+ // found in the LICENSE file.
+
+ // Pointer packing discards Fil-C capabilities.
+ #define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
+ #include <rapidjson/memorystream.h>
+ #include <rapidjson/reader.h>
++#include <rapidjson/stringbuffer.h>
++#include <rapidjson/writer.h>
+
+ #include <algorithm>
+ #include <array>
+ #include <cctype>
+@@ -810,8 +814,42 @@ void CopyDevToolsFiles(const fs::path& response_file) {
+     CopyDevToolsFile(paths[i], paths[input_count + i]);
+   }
+ }
+
++void MinifyDevToolsJson(const fs::path& output_dir,
++                        std::span<char* const> files) {
++  // Parse the entire batch before replacing any output.
++  std::vector<std::pair<fs::path, std::string>> outputs;
++  outputs.reserve(files.size());
++  for (const fs::path source : files) {
++    const std::string text = ReadBinaryFile(source);
++    const auto nul = text.find('\0');
++    if (nul != text.npos) {
++      throw std::invalid_argument(source.string() + ": NUL byte at offset " +
++                                  std::to_string(nul));
++    }
++    rapidjson::Document document;
++    document.Parse<rapidjson::kParseValidateEncodingFlag |
++                   rapidjson::kParseFullPrecisionFlag>(text.data(), text.size());
++    if (document.HasParseError()) {
++      throw std::invalid_argument(
++          source.string() + ": invalid JSON at byte " +
++          std::to_string(document.GetErrorOffset()) + ": " +
++          rapidjson::GetParseError_En(document.GetParseError()));
++    }
++    rapidjson::StringBuffer buffer;
++    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++    if (!document.Accept(writer)) {
++      throw std::runtime_error("Cannot serialize JSON from " + source.string());
++    }
++    outputs.emplace_back(output_dir / source.filename(),
++                         std::string(buffer.GetString(), buffer.GetSize()));
++  }
++  for (const auto& [path, contents] : outputs) {
++    qt_filc::WriteGeneratedFile(path, contents);
++  }
++}
++
+ void GenerateGpuWorkarounds(const fs::path& output,
+                             std::span<char* const> files) {
+   constexpr std::string_view whitespace = " \t\v\f";
+   constexpr std::string_view identifier_chars =
+@@ -993,8 +1031,10 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsWorkspace(argv[2], argv[3]);
+     } else if (command == "devtools-tsconfig" && argc >= 4) {
+       qt_filc::GenerateDevToolsTsconfig(argv[2], argv[3],
+                                        std::span(argv + 4, argc - 4));
++    } else if (command == "devtools-minify-json" && argc >= 4) {
++      MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-check-grd" && argc == 5) {
+       qt_filc::ValidateDevToolsGrd(ReadBinaryFile(argv[2]),
+                                   ReadBinaryFile(argv[3]), argv[4]);
+     } else if (command == "devtools-check-readmes" && argc == 5) {
+@@ -1037,9 +1077,10 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+-          "devtools-tsconfig, devtools-check-grd, devtools-check-readmes, "
++          "devtools-tsconfig, devtools-minify-json, devtools-check-grd, "
++          "devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/minify_json.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/minify_json.gni
+index 13d168c93f131e3310153904fe5b9ebce09b8f09..de08be7975a078ad663658c38c018462e2e49827 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/minify_json.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/minify_json.gni
+@@ -4,21 +4,39 @@
+
+ import("./node.gni")
+ import("./vars.gni")
+
++_filc_minify_json_tool = ""
++_minify_json_action_type = "node_action"
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_minify_json_tool = qt_filc_header_generators
++  if (_filc_minify_json_tool != "") {
++    _minify_json_action_type = "action"
++  }
++}
++
+ template("minify_json") {
+-  node_action(target_name) {
++  target(_minify_json_action_type, target_name) {
+     forward_variables_from(invoker,
+                            [
+                              "deps",
+                              "sources",
+                            ])
+
+-    script = "scripts/build/ninja/minify-json-files.js"
+-
+     _dest = rebase_path(target_gen_dir, root_build_dir)
+
+-    args = [ _dest ]
++    if (_filc_minify_json_tool != "") {
++      script = _filc_minify_json_tool
++      run_script_directly = true
++      args = [
++        "devtools-minify-json",
++        _dest,
++      ]
++    } else {
++      script = "scripts/build/ninja/minify-json-files.js"
++      args = [ _dest ]
++    }
+     outputs = []
+
+     foreach(_input, sources) {
+       args += [ rebase_path(_input, root_build_dir) ]

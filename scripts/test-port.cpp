@@ -1668,6 +1668,47 @@ void devToolsTsconfig(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools TypeScript config paths, declaration copies, and incremental outputs passed\n";
 }
 
+void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
+{
+    const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
+    const std::string locales = frontend + "core/i18n/locales";
+    const std::string css = frontend + "third_party/vscode.web-custom-data";
+    const auto localize = splitCommand(test.output({"ninja", "-t", "commands", "-s", locales + "/fr.json"}, gn));
+    const auto styles = splitCommand(test.output({"ninja", "-t", "commands", "-s", css + "/browsers.css-data.json"}, gn));
+    require(localize.size() > 4 && styles.size() == 4 &&
+            fs::path(localize[0]).filename() == "qt_filc_header_generators" &&
+            localize[0] == styles[0] && localize[1] == "devtools-minify-json" &&
+            styles[1] == localize[1] && localize[2] == locales && styles[2] == css,
+            "The DevTools locale and CSS JSON rules must invoke Fil-C directly");
+    require(std::ranges::find(localize, locales + "/generated/en-US.json") != localize.end(),
+            "The locale action must receive the generated English catalogue");
+
+    const auto input = test.out / "input files/café.json";
+    const auto second = test.out / "stylesheet.json";
+    const auto dest = test.out / "generated files";
+    const auto output = dest / input.filename();
+    const Args minify{styles[0], styles[1], dest, input, second};
+    fs::create_directory(input.parent_path());
+    writeFile(input, R"({ "message": "c\u0061fé / \"x\"", "parts": [true, null, {"value": "\u0007"}] })");
+    writeFile(second, " [ {\"version\": 1.1}, false ]\r\n");
+    execute(minify, gn);
+    const std::string expected = R"({"message":"café / \"x\"","parts":[true,null,{"value":"\u0007"}]})";
+    require(readFile(output) == expected &&
+            readFile(dest / second.filename()) == R"([{"version":1.1},false])",
+            "Minification must preserve JSON values and use each input's basename");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(minify, gn);
+    require(fs::last_write_time(output) == stamp, "Unchanged JSON was rewritten");
+    writeFile(input, "null");
+    writeFile(second, std::string("[]\0bad", 6));
+    const auto failure = test.capture(minify, gn, true);
+    require(failure.status != 0 && failure.text.contains(second.filename().string()) &&
+            readFile(output) == expected && fs::last_write_time(output) == stamp,
+            "An invalid input must be diagnosed without replacing an existing output");
+    std::cout << "DevTools locale and CSS JSON dispatch, compact output, and incremental writes passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2246,6 +2287,7 @@ constexpr auto usage =
     "       build/qt-filc-test browser-protocol GN_DIR [content|chrome]\n"
     "       build/qt-filc-test devtools-entrypoints GN_DIR\n"
     "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
+    "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2325,6 +2367,8 @@ int main(int argc, char *argv[])
             devToolsEntrypoints(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-tsconfig") {
             devToolsTsconfig(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-minify-json") {
+            devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
