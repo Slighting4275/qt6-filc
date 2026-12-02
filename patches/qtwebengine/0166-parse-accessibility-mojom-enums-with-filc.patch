@@ -1,0 +1,258 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+index 1e179f813630a9a8d04305997356f89535d1db67..162afcf7961642311448116156e382c4460dbc59 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -163,8 +163,30 @@ class Parser {
+     return {negative ? "-" + std::string(token) : std::string(token),
+             negative ? -magnitude : magnitude};
+   }
+
++  std::string Uuid() {
++    Expect("=");
++    Expect("\"");
++    const auto end = source_.find('"', cursor_);
++    if (end == source_.npos || end - cursor_ != 36) {
++      Error("Expected a quoted Mojom enum UUID");
++    }
++    const auto value = source_.substr(cursor_, 36);
++    for (size_t index = 0; index < value.size(); ++index) {
++      const bool separator =
++          index == 8 || index == 13 || index == 18 || index == 23;
++      const char c = value[index];
++      const bool valid = separator ? c == '-' :
++          IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
++      if (!valid) {
++        Error("Invalid Mojom enum UUID");
++      }
++    }
++    cursor_ = end + 1;
++    return std::string(value);
++  }
++
+   template <typename Reader>
+   void ReadAttributes(const Reader& read_attribute) {
+     if (!Consume("[")) {
+       return;
+@@ -186,16 +208,18 @@ class Parser {
+       if (attribute == "Stable") {
+         definition.stable = true;
+       } else if (attribute == "Extensible") {
+         definition.extensible = true;
++      } else if (attribute == "Uuid") {
++        definition.uuid = Uuid();
+       } else {
+         Error("Unsupported Mojom enum attribute " + attribute);
+       }
+     });
+     Expect("enum");
+     definition.name = Identifier();
+     Expect("{");
+-    std::set<std::string> names;
++    std::map<std::string, size_t, std::less<>> names;
+     int64_t previous = -1;
+     while (!Consume("}")) {
+       EnumField field;
+       ReadAttributes([&](const std::string& attribute) {
+@@ -217,23 +241,36 @@ class Parser {
+           Error("Unsupported Mojom enum field attribute " + attribute);
+         }
+       });
+       field.name = Identifier();
+-      if (!names.insert(field.name).second) {
++      if (names.contains(field.name)) {
+         Error("Duplicate Mojom enum field " + field.name);
+       }
+       int64_t value = previous + 1;
+       if (Consume("=")) {
+-        auto [token, parsed_value] = Integer();
+-        field.initializer = std::move(token);
+-        value = parsed_value;
++        SkipWhitespace();
++        if (cursor_ != source_.size() && IsIdentifierStart(source_[cursor_])) {
++          const auto alias = Identifier();
++          const auto earlier = names.find(alias);
++          if (earlier == names.end()) {
++            Error("Expected a previously declared value for enum alias " +
++                  alias);
++          }
++          field.alias_field = earlier->second;
++          value = definition.fields[earlier->second].numeric_value;
++        } else {
++          auto [token, parsed_value] = Integer();
++          field.initializer = std::move(token);
++          value = parsed_value;
++        }
+       }
+       if (value < std::numeric_limits<int32_t>::min() ||
+           value > std::numeric_limits<int32_t>::max() || value == -128 ||
+           value == -127) {
+         Error("Mojom enum value is out of range or reserved");
+       }
+       field.numeric_value = static_cast<int32_t>(value);
++      names.emplace(field.name, definition.fields.size());
+       definition.fields.push_back(std::move(field));
+       previous = value;
+       if (!Consume(",")) {
+         Expect("}");
+@@ -345,8 +382,9 @@ class ModuleWriter {
+
+ struct EnumReferences {
+   ModuleWriter::Reference definition;
+   std::vector<ModuleWriter::Reference> fields;
++  std::vector<std::optional<ModuleWriter::Reference>> values;
+ };
+
+ void WriteKindState(ModuleWriter& writer,
+                     std::string_view spec,
+@@ -364,14 +402,42 @@ void WriteKindState(ModuleWriter& writer,
+ std::string EnumSpec(const EnumModule& module, const MojomEnum& definition) {
+   return "x:" + module.namespace_name + '.' + definition.name;
+ }
+
+-ModuleWriter::Reference WriteField(ModuleWriter& writer, const EnumField& field) {
++void WriteNamedValue(ModuleWriter& writer,
++                     ModuleWriter::Reference module,
++                     const MojomEnum& definition,
++                     EnumReferences& references,
++                     size_t field_index) {
++  auto& value = references.values[field_index];
++  if (value) {
++    writer.ObjectReference(*value);
++    return;
++  }
++  value = writer.New("EnumValue");
++  writer.EmptyDict();
++  writer.ReferenceProperty("module", module);
++  writer.NoneProperty("parent_kind");
++  writer.TextProperty("mojom_name", definition.fields[field_index].name);
++  writer.ReferenceProperty("field", references.fields[field_index]);
++  writer.ReferenceProperty("enum", references.definition);
++  writer.Build();
++}
++
++ModuleWriter::Reference WriteField(ModuleWriter& writer,
++                                   const EnumField& field,
++                                   ModuleWriter::Reference module,
++                                   const MojomEnum& definition,
++                                   EnumReferences& references) {
+   const auto reference = writer.New("EnumField");
+   writer.EmptyDict();
+   writer.TextProperty("mojom_name", field.name);
+   writer.NoneProperty("name");
+-  if (field.initializer) {
++  if (field.alias_field) {
++    writer.Property("value", [&] {
++      WriteNamedValue(writer, module, definition, references, *field.alias_field);
++    });
++  } else if (field.initializer) {
+     writer.TextProperty("value", *field.initializer);
+   } else {
+     writer.NoneProperty("value");
+   }
+@@ -396,9 +462,10 @@ ModuleWriter::Reference WriteField(ModuleWriter& writer, const EnumField& field)
+ EnumReferences WriteEnum(ModuleWriter& writer,
+                          const EnumModule& module,
+                          ModuleWriter::Reference module_reference,
+                          const MojomEnum& definition) {
+-  EnumReferences references{writer.New("Enum"), {}};
++  EnumReferences references{writer.New("Enum"), {}, {}};
++  references.values.resize(definition.fields.size());
+   writer.EmptyDict();
+   WriteKindState(writer, EnumSpec(module, definition), module_reference);
+   writer.Property("shared_definition", [&] {
+     writer.EmptyDict();
+@@ -407,21 +474,25 @@ EnumReferences WriteEnum(ModuleWriter& writer,
+     writer.Property("native_only", [&] { writer.Bool(false); });
+     writer.Property("fields", [&] {
+       writer.EmptyList();
+       for (const auto& field : definition.fields) {
+-        references.fields.push_back(WriteField(writer, field));
++        references.fields.push_back(
++            WriteField(writer, field, module_reference, definition, references));
+         writer.Append();
+       }
+     });
+-    if (definition.stable || definition.extensible) {
++    if (definition.stable || definition.extensible || definition.uuid) {
+       writer.Property("attributes", [&] {
+         writer.EmptyDict();
+         if (definition.stable) {
+           writer.Property("Stable", [&] { writer.Bool(true); });
+         }
+         if (definition.extensible) {
+           writer.Property("Extensible", [&] { writer.Bool(true); });
+         }
++        if (definition.uuid) {
++          writer.TextProperty("Uuid", *definition.uuid);
++        }
+       });
+     } else {
+       writer.NoneProperty("attributes");
+     }
+@@ -479,25 +550,19 @@ void WriteKinds(ModuleWriter& writer,
+
+ void WriteValues(ModuleWriter& writer,
+                   const EnumModule& module,
+                   ModuleWriter::Reference module_reference,
+-                  const std::vector<EnumReferences>& enums) {
++                  std::vector<EnumReferences>& enums) {
+   writer.EmptyDict();
+   for (size_t index = 0; index < module.enums.size(); ++index) {
+     const auto& definition = module.enums[index];
+-    const auto& references = enums[index];
++    auto& references = enums[index];
+     for (size_t field_index = 0; field_index < definition.fields.size(); ++field_index) {
+       const auto& field = definition.fields[field_index];
+       const auto key = module.namespace_name + '.' + definition.name + '.' + field.name;
+       writer.Property(key, [&] {
+-        writer.New("EnumValue");
+-        writer.EmptyDict();
+-        writer.ReferenceProperty("module", module_reference);
+-        writer.NoneProperty("parent_kind");
+-        writer.TextProperty("mojom_name", field.name);
+-        writer.ReferenceProperty("field", references.fields[field_index]);
+-        writer.ReferenceProperty("enum", references.definition);
+-        writer.Build();
++        WriteNamedValue(writer, module_reference, definition, references,
++                        field_index);
+       });
+     }
+   }
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+index 7b6c23c428f91ad58a5eb9de723c004220c1d84a..4757d352f191dd84f0f3772f4802477dc7e2a80c 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -18,16 +18,18 @@ struct EnumField {
+   std::optional<std::string> initializer;
+   int32_t numeric_value = 0;
+   bool is_default = false;
+   std::optional<int32_t> minimum_version;
++  std::optional<size_t> alias_field;
+ };
+
+ struct MojomEnum {
+   std::string name;
+   std::vector<EnumField> fields;
+   bool stable = false;
+   bool extensible = false;
+   std::optional<size_t> default_field;
++  std::optional<std::string> uuid;
+ };
+
+ struct EnumModule {
+   std::string namespace_name;
+diff --git a/src/3rdparty/chromium/ui/accessibility/BUILD.gn b/src/3rdparty/chromium/ui/accessibility/BUILD.gn
+index 89b8fc7b80c960c8cde8d2b6b2e161d5238ed84b..1f41f89628c72e342f465db74c567dde7567d86e 100644
+--- a/src/3rdparty/chromium/ui/accessibility/BUILD.gn
++++ b/src/3rdparty/chromium/ui/accessibility/BUILD.gn
+@@ -26,8 +26,9 @@ mojom("ax_constants_mojo") {
+   sources = [ "ax_constants.mojom" ]
+ }
+
+ mojom_component("ax_enums_mojo") {
++  filc_enum_parser = true
+   generate_java = true
+   sources = [ "ax_enums.mojom" ]
+
+   macro_prefix = "UI_ACCESSIBILITY_AX_MOJOM"

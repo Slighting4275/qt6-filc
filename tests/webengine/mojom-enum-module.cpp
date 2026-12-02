@@ -12,6 +12,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #ifndef __FILC__
@@ -183,11 +184,13 @@ private:
     std::map<uint32_t, Reference> memo_;
 };
 
-using Attributes = std::map<std::string, std::optional<int32_t>, std::less<>>;
+using Attribute = std::variant<bool, int32_t, std::string>;
+using Attributes = std::map<std::string, Attribute, std::less<>>;
 
 struct Field {
     std::string name;
     std::optional<std::string> initializer;
+    std::optional<std::string> alias;
     int32_t value;
     Attributes attributes;
 };
@@ -208,9 +211,14 @@ Attributes readAttributes(const std::string &body)
         });
         const auto equal = entry.find('=');
         const auto name = entry.substr(0, equal);
-        std::optional<int32_t> value;
-        if (equal != entry.npos)
-            value = static_cast<int32_t>(std::stoll(entry.substr(equal + 1), nullptr, 0));
+        Attribute value = true;
+        if (equal != entry.npos) {
+            const auto token = entry.substr(equal + 1);
+            if (token.starts_with('"') && token.ends_with('"') && token.size() >= 2)
+                value = token.substr(1, token.size() - 2);
+            else
+                value = static_cast<int32_t>(std::stoll(token, nullptr, 0));
+        }
         require(!name.empty() && result.emplace(name, value).second, "Invalid source attribute list");
     }
     return result;
@@ -223,7 +231,7 @@ std::pair<std::string, std::vector<Enum>> readSource(const char *path)
     const std::regex module(R"(^\s*module\s+(\w+(\.\w+)*)\s*;\s*$)");
     const std::regex attributes(R"(^\s*\[([^\]]+)\]\s*$)");
     const std::regex declaration(R"(^\s*enum\s+(\w+)\s*\{\s*$)");
-    const std::regex field(R"(^\s*(?:\[([^\]]+)\]\s+)?(\w+)(?:\s*=\s*(-?(?:0[xX][0-9a-fA-F]+|[0-9]+)))?\s*,?\s*$)");
+    const std::regex field(R"(^\s*(?:\[([^\]]+)\]\s*)?(\w+)(?:\s*=\s*(?:(-?(?:0[xX][0-9a-fA-F]+|[0-9]+))|([a-zA-Z_]\w*)))?\s*,?\s*$)");
     std::string module_name;
     std::vector<Enum> enums;
     Attributes pending_attributes;
@@ -243,11 +251,19 @@ std::pair<std::string, std::vector<Enum>> readSource(const char *path)
             inside_enum = true;
         } else if (inside_enum && std::regex_match(line, match, field)) {
             auto &fields = enums.back().fields;
-            const auto value = match[3].matched ? std::stoll(match[3].str(), nullptr, 0)
-                                               : (fields.empty() ? 0 : fields.back().value + int64_t{1});
-            fields.push_back({match[2].str(), match[3].matched ? std::optional(match[3].str())
-                                                            : std::nullopt, static_cast<int32_t>(value),
-                              readAttributes(match[1].str())});
+            Field entry{match[2].str(), {}, {}, 0, readAttributes(match[1].str())};
+            if (match[3].matched) {
+                entry.initializer = match[3].str();
+                entry.value = static_cast<int32_t>(std::stoll(*entry.initializer, nullptr, 0));
+            } else if (match[4].matched) {
+                entry.alias = match[4].str();
+                const auto target = std::ranges::find(fields, *entry.alias, &Field::name);
+                require(target != fields.end(), "Expected an earlier field for a Mojom alias");
+                entry.value = target->value;
+            } else if (!fields.empty()) {
+                entry.value = fields.back().value + int64_t{1};
+            }
+            fields.push_back(std::move(entry));
         } else if (inside_enum && line.find("};") != line.npos) {
             inside_enum = false;
         } else {
@@ -270,9 +286,14 @@ void verifyAttributes(const ModuleReader &reader, Reference attribute_map, const
             "The emitted attribute list must match the source");
     for (const auto &[name, value] : expected) {
         const auto &actual = reader.value(attribute_map, name);
-        require(value ? actual.type == Type::Number && actual.number == *value
-                      : actual.type == Type::Boolean && actual.number == 1,
-                "The emitted enum attribute must preserve its type and value");
+        bool matches = false;
+        if (const auto *number = std::get_if<int32_t>(&value))
+            matches = actual.type == Type::Number && actual.number == *number;
+        else if (const auto *text = std::get_if<std::string>(&value))
+            matches = actual.type == Type::Text && actual.text == *text;
+        else
+            matches = actual.type == Type::Boolean && actual.number == std::get<bool>(value);
+        require(matches, "The emitted enum attribute must preserve its type and value");
     }
 }
 
@@ -332,10 +353,18 @@ void verify(const ModuleReader &reader, Reference module, std::string_view path,
             const auto symbol = module_name + '.' + definition.name + '.' + field.name;
             const auto value = reader.property(values, symbol);
             const auto &initializer = reader.value(id_field, "value");
+            bool matches_initializer = initializer.type == Type::None;
+            if (field.alias) {
+                const auto alias_symbol = module_name + '.' + definition.name + '.' + *field.alias;
+                matches_initializer = reader.property(id_field, "value") ==
+                                      reader.property(values, alias_symbol);
+            } else if (field.initializer) {
+                matches_initializer = initializer.type == Type::Text && initializer.text == *field.initializer;
+            }
             require(reader.at(id_field).text == "mojom.generate.module.EnumField" &&
                     reader.value(id_field, "mojom_name").text == field.name &&
                     reader.value(id_field, "numeric_value").number == field.value &&
-                    (field.initializer ? initializer.text == *field.initializer : initializer.type == Type::None),
+                    matches_initializer,
                     "Mojom field initializer or resolved numeric value");
             verifyAttributes(reader, reader.property(id_field, "attributes"), field.attributes);
             if (field.attributes.contains("Default"))
