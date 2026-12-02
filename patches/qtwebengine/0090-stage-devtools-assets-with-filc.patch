@@ -1,0 +1,133 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 056bf77f6475f2a842ee6a24775eefd65b546b70..8c24edf371f278f2648ed7d25b2207f69af7ab80 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -763,5 +763,5 @@ void GenerateJumbo(int argc, char* argv[]) {
+ }
+
+-std::string ReadNormalizedText(const fs::path& file) {
++std::string ReadBinaryFile(const fs::path& file) {
+   std::ifstream input(file, std::ios::binary);
+   if (!input) {
+@@ -769,5 +769,9 @@ std::string ReadNormalizedText(const fs::path& file) {
+   }
+   input.exceptions(std::ios::badbit);
+-  auto text = Read(input);
++  return Read(input);
++}
++
++std::string ReadNormalizedText(const fs::path& file) {
++  auto text = ReadBinaryFile(file);
+   size_t output = text.find('\r');
+   if (output == text.npos) {
+@@ -789,4 +793,18 @@ std::string ReadNormalizedText(const fs::path& file) {
+ }
+
++void CopyDevToolsFiles(const fs::path& response_file) {
++  const auto paths = qt_filc::SplitShellWords(ReadBinaryFile(response_file));
++  if (paths.empty() || paths.size() % 2 != 0) {
++    throw std::invalid_argument(
++        "DevTools copy needs paired input and output paths");
++  }
++  // GN writes the input list followed by the corresponding output list.
++  const size_t input_count = paths.size() / 2;
++  for (size_t i = 0; i < input_count; ++i) {
++    qt_filc::WriteGeneratedFile(paths[input_count + i],
++                               ReadBinaryFile(paths[i]));
++  }
++}
++
+ void GenerateGpuWorkarounds(const fs::path& output,
+                             std::span<char* const> files) {
+@@ -960,4 +978,6 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsGrd(ReadNormalizedText(argv[2]), argv[3],
+                                    argc == 5);
++    } else if (command == "devtools-copy" && argc == 3) {
++      CopyDevToolsFiles(argv[2]);
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+       GenerateGpuWorkarounds(argv[2], std::span(argv + 3, argc - 3));
+@@ -991,5 +1011,5 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+-          "devtools-grd, "
++          "devtools-grd, devtools-copy, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/copy.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/copy.gni
+index a15b0133917fbd1c0187e12515850b24fcbb525b..ae461d517a87f851daf6e80dc2a930f97f920d2e 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/copy.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/copy.gni
+@@ -5,6 +5,41 @@
+ import("./node.gni")
+ import("./vars.gni")
++
++_filc_copy_tool = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_copy_tool = qt_filc_header_generators
++}
++
++template("devtools_copy_action") {
++  _action_type = "node_action"
++  if (_filc_copy_tool != "") {
++    _action_type = "action"
++  }
++  target(_action_type, target_name) {
++    forward_variables_from(invoker,
++                           "*",
++                           [
++                             "script",
++                             "args",
++                           ])
++    if (_filc_copy_tool != "") {
++      script = _filc_copy_tool
++      run_script_directly = true
++      response_file_contents =
++          rebase_path(invoker.sources + invoker.outputs, root_build_dir)
++      args = [
++        "devtools-copy",
++        "{{response_file_name}}",
++      ]
++    } else {
++      script = invoker.script
++      args = invoker.args
++    }
++  }
++}
++
+ template("copy_to_gen") {
+-  node_action(target_name) {
++  devtools_copy_action(target_name) {
+     forward_variables_from(invoker,
+                            [
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 3b15a1e38790326e8e493dc71c341eef2d0a7d0a..91b0958eb123b357bf162ac96742453ff72a9d74 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -91,8 +91,8 @@ template("devtools_entrypoint") {
+     _prebundle_target_name = _entrypoint_target_name + "-tsconfig"
+
+-    node_action(_copy_target_name) {
++    devtools_copy_action(_copy_target_name) {
+       script = "scripts/build/ninja/copy-file.js"
+
+-      inputs = [ invoker.entrypoint ]
++      sources = [ invoker.entrypoint ]
+
+       outputs = [ _copy_output_file_name ]
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_pre_built.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_pre_built.gni
+index 39a64cc16ec4f9b8d91327acd08c91b6070b62b9..266ccf2acd0e1c99d1dc4c2a399a5a1f8faaf418 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_pre_built.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_pre_built.gni
+@@ -3,9 +3,9 @@
+ # found in the LICENSE file.
+
+-import("./node.gni")
++import("./copy.gni")
+ import("./vars.gni")
+
+ template("devtools_pre_built") {
+-  node_action(target_name) {
++  devtools_copy_action(target_name) {
+     forward_variables_from(invoker,
+                            [

@@ -1239,6 +1239,57 @@ void devToolsCompression(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools Brotli payloads, size headers, SHA-1 cache, and retry passed\n";
 }
 
+void devToolsCopy(const TestRun &test, const fs::path &gn)
+{
+    const auto commandFor = [&](std::string_view output) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                "gen/third_party/devtools-frontend/src/" + std::string(output)}, gn));
+        require(command.size() == 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == "devtools-copy", "The DevTools copy action must invoke Fil-C directly");
+        return command[0];
+    };
+    const auto tool = commandFor("favicon.ico");
+    require(commandFor("front_end/Images/accelerometer-bottom.png") == tool &&
+            commandFor("front_end/core/common/common.prebundle.ts") == tool,
+            "The DevTools copy rules must share one Fil-C tool");
+
+    const auto input = test.out / "asset list.rsp";
+    const auto asset = test.out / "source inputs/test, icon.png";
+    const auto script = test.out / "source inputs/main.ts";
+    const auto reference = test.out / "old asset.png";
+    const auto output = test.out / "generated files/icons/test, icon.png";
+    const auto renamed = test.out / "generated files/common.prebundle.ts";
+    const auto quote = [](const fs::path &file) { return "\"" + file.string() + "\""; };
+    const auto inventory = quote(asset) + "\n" + quote(script) + "\n" +
+            quote(output) + "\n" + quote(renamed);
+    const std::string bytes("\x00\xff\r\n\x80", 5);
+    fs::create_directories(asset.parent_path());
+    fs::create_directories(output.parent_path());
+    writeFile(asset, bytes);
+    writeFile(script, "source\r\n");
+    writeFile(reference, "previous asset");
+    fs::create_hard_link(reference, output);
+    writeFile(input, inventory);
+    const Args copy{tool, "devtools-copy", input};
+    execute(copy, gn);
+    require(readFile(output) == bytes && readFile(renamed) == "source\r\n",
+            "The copy must preserve binary bytes and line endings through a rename");
+    require(readFile(reference) == "previous asset" && !fs::equivalent(reference, output) &&
+            !fs::equivalent(asset, output), "Staging must leave the previous hardlink target intact");
+
+    const auto timestamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, timestamp);
+    execute(copy, gn);
+    require(fs::last_write_time(output) == timestamp, "An unchanged asset was rewritten");
+    writeFile(asset, "replacement");
+    execute(copy, gn);
+    require(readFile(output) == "replacement", "The changed source was not staged");
+    writeFile(input, inventory + "\n" + quote(reference));
+    require(test.capture(copy, gn, true).status != 0 && readFile(output) == "replacement",
+            "A mismatched copy inventory must preserve the previous outputs");
+    std::cout << "DevTools staging passed for binary bytes, renamed paths, hardlinks, and restat\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1809,6 +1860,7 @@ constexpr auto usage =
     "       build/qt-filc-test hyphenation-zip GN_DIR\n"
     "       build/qt-filc-test devtools-grd GN_DIR\n"
     "       build/qt-filc-test devtools-compress GN_DIR\n"
+    "       build/qt-filc-test devtools-copy GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1872,6 +1924,8 @@ int main(int argc, char *argv[])
             devToolsGrd(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-compress") {
             devToolsCompression(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-copy") {
+            devToolsCopy(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
