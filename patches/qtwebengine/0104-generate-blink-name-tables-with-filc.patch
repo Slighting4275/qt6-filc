@@ -1,0 +1,738 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 7c3a9f88e1cd673ca3e9c62c84dbb2584c19563d..22dd8912915161c193ed5e27e763afcc9aeb1b08 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -575,8 +575,9 @@ function(add_gn_command)
+             set(filc_expat_lib "${filc_expat_dir}/src/expat/lib")
+             add_executable(${filc_generator_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_autofill_patterns.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 0c6157b65b5ed4c4890a26329a2f5aacf1074de1..e643dcad2f886b8e16d3c0d22490c20074cbd341 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -36,8 +36,9 @@
+ #include <vector>
+
+ #include "base/md5.h"
+ #include "toolchain/qt_filc_autofill_patterns.h"
++#include "toolchain/qt_filc_blink_names.h"
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
+ #include "toolchain/qt_filc_ct_logs.h"
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
+@@ -1202,8 +1203,11 @@ int main(int argc, char* argv[]) {
+     } else if (command == "webui-css-wrapper") {
+       GenerateWebUiCss(std::span(argv + 2, argc - 2));
+     } else if (command == "webui-html-wrapper") {
+       qt_filc::GenerateWebUiHtmlWrappers(std::span(argv + 2, argc - 2));
++    } else if (command == "blink-make-names" && argc >= 5) {
++      qt_filc::GenerateBlinkNames(argv[2], argv[3],
++                                  std::span(argv + 4, argc - 4));
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+@@ -1254,9 +1258,9 @@ int main(int argc, char* argv[]) {
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+-          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, "
++          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4aa44a1b91c7650757334aed8cb17e368fc2600
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -0,0 +1,525 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_blink_names.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <cctype>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <regex>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_read_text.h"
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using rapidjson::Value;
++
++bool IdentifierStart(unsigned char c) {
++  return std::isalpha(c) || c == '_' || c == '$';
++}
++
++bool IdentifierPart(unsigned char c) {
++  return IdentifierStart(c) || std::isdigit(c);
++}
++
++bool IsIdentifier(std::string_view value) {
++  return !value.empty() && IdentifierStart(value.front()) &&
++         std::ranges::all_of(value, IdentifierPart) && !value.contains('$');
++}
++
++size_t SkipJson5Trivia(std::string_view text, size_t at) {
++  while (at < text.size()) {
++    if (std::isspace(static_cast<unsigned char>(text[at]))) {
++      ++at;
++    } else if (text.substr(at).starts_with("//")) {
++      const auto newline = text.find('\n', at + 2);
++      at = newline == text.npos ? text.size() : newline + 1;
++    } else if (text.substr(at).starts_with("/*")) {
++      const auto close = text.find("*/", at + 2);
++      if (close == text.npos) {
++        throw std::invalid_argument("Unclosed JSON5 comment");
++      }
++      at = close + 2;
++    } else {
++      break;
++    }
++  }
++  return at;
++}
++
++// Blink name tables use single-quoted strings, unquoted keys, comments and
++// trailing commas. Keep RapidJSON responsible for parsing the resulting data.
++std::string NormalizeJson5(std::string_view text) {
++  std::string json;
++  json.reserve(text.size());
++  for (size_t at = 0; at < text.size();) {
++    const auto next = SkipJson5Trivia(text, at);
++    if (next != at) {
++      json += ' ';
++      at = next;
++      continue;
++    }
++    const char c = text[at++];
++    if (c == '\'' || c == '"') {
++      json += '"';
++      bool closed = false;
++      while (at < text.size()) {
++        const char character = text[at++];
++        if (character == c) {
++          closed = true;
++          break;
++        }
++        if (character == '\\' && at < text.size()) {
++          const char escape = text[at++];
++          if (escape == '\n') {
++            continue;
++          }
++          if (escape == '\'') {
++            json += '\'';
++          } else {
++            json += '\\';
++            json += escape;
++          }
++        } else {
++          if (character == '"') {
++            json += '\\';
++          }
++          json += character;
++        }
++      }
++      if (!closed) {
++        throw std::invalid_argument("Unclosed JSON5 string");
++      }
++      json += '"';
++    } else if (IdentifierStart(c)) {
++      const size_t start = at - 1;
++      while (at < text.size() && IdentifierPart(text[at])) {
++        ++at;
++      }
++      const auto end = SkipJson5Trivia(text, at);
++      const bool key = end < text.size() && text[end] == ':';
++      if (key) {
++        json += '"';
++      }
++      json += text.substr(start, at - start);
++      if (key) {
++        json += '"';
++      }
++    } else {
++      json += c;
++    }
++  }
++  return json;
++}
++
++const Value* Member(const Value& object, const char* name) {
++  if (!object.IsObject()) {
++    return nullptr;
++  }
++  const auto it = object.FindMember(name);
++  return it == object.MemberEnd() ? nullptr : &it->value;
++}
++
++std::string_view AsString(const Value& value, const char* name) {
++  if (!value.IsString()) {
++    throw std::invalid_argument(std::string("Expected a string for ") + name);
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++std::string StringMember(const Value& object, const char* name) {
++  const auto* member = Member(object, name);
++  return member && !member->IsNull() ? std::string(AsString(*member, name))
++                                     : "";
++}
++
++std::string MetadataValue(const Value& metadata, const char* name) {
++  auto value = StringMember(metadata, name);
++  const auto begin = value.find_first_not_of('"');
++  return begin == value.npos
++             ? ""
++             : value.substr(begin, value.find_last_not_of('"') - begin + 1);
++}
++
++std::string Lower(std::string_view text) {
++  std::string lower(text);
++  for (auto& c : lower) {
++    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++  }
++  return lower;
++}
++
++// Keep the token precedence from Blink's name_style_converter.
++constexpr std::string_view kSpecialTokens[] = {
++    "WebCodecs", "WebSocket", "String16", "Float32", "Float64", "Base64",
++    "IFrame",    "Latin1",    "MathML",   "PlugIn",  "SQLite",  "Uint16",
++    "Uint32",    "WebGL2",    "webgl2",   "WebGPU",  "ASCII",   "CSSOM",
++    "CType",     "DList",     "Int16",    "Int32",   "MPath",   "OList",
++    "TSpan",     "UList",     "UTF16",    "Uint8",   "WebGL",   "XPath",
++    "ETC1",      "etc1",      "HTML",     "Int8",    "S3TC",    "s3tc",
++    "SPv2",      "UTF8",      "sRGB",     "URLs",    "API",     "CSS",
++    "DNS",       "DOM",       "EXT",      "RTC",     "SVG",     "XSS",
++    "2D",        "AX",        "FE",       "JS",      "V0",      "V8",
++    "v8",        "XR",
++};
++
++std::vector<std::string> NameTokens(const std::string& name) {
++  static const std::regex pattern = [] {
++    std::string alternatives;
++    for (const auto token : kSpecialTokens) {
++      alternatives += token;
++      alternatives += '|';
++    }
++    alternatives += "[A-Z]?[a-z]+|[A-Z]+(?![a-z])|[0-9][Dd](?![a-z])|[0-9]+";
++    return std::regex(alternatives);
++  }();
++  std::vector<std::string> tokens;
++  auto start = name.begin();
++  const auto lower = Lower(name);
++  for (const auto special : kSpecialTokens) {
++    if (special.find_first_of("0123456789") != special.npos &&
++        lower.starts_with(Lower(special))) {
++      tokens.push_back(name.substr(0, special.size()));
++      start += special.size();
++      break;
++    }
++  }
++  for (std::sregex_iterator match(start, name.end(), pattern), end;
++       match != end; ++match) {
++    tokens.push_back(match->str());
++  }
++  return tokens;
++}
++
++std::string SymbolFor(const std::string& name) {
++  auto tokens = NameTokens(name);
++  if (tokens.empty()) {
++    throw std::invalid_argument("Expected a Symbol override for '" + name +
++                                "'");
++  }
++  const auto special = std::ranges::find_if(
++      kSpecialTokens, [&](auto item) { return Lower(item) == tokens.front(); });
++  if (special != std::end(kSpecialTokens)) {
++    tokens.front() = *special;
++  }
++  std::string symbol = "k";
++  for (auto& token : tokens) {
++    token.front() = static_cast<char>(
++        std::toupper(static_cast<unsigned char>(token.front())));
++    symbol += token;
++  }
++  return symbol;
++}
++
++std::string HeaderGuard(const std::string& path) {
++  std::string guard;
++  for (auto token : NameTokens(path)) {
++    for (auto& c : token) {
++      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
++    }
++    guard += token + "_";
++  }
++  return guard;
++}
++
++struct Name {
++  std::string original;
++  std::string symbol;
++  std::string text;
++};
++
++struct NameTable {
++  std::string name_space;
++  std::string suffix;
++  std::string export_macro;
++  std::vector<Name> entries;
++};
++
++std::string Parameter(const Value& doc, const Value& entry, const char* key) {
++  if (Member(entry, key)) {
++    return StringMember(entry, key);
++  }
++  const auto* parameters = Member(doc, "parameters");
++  const auto* parameter = parameters ? Member(*parameters, key) : nullptr;
++  return parameter ? StringMember(*parameter, "default") : "";
++}
++
++bool SameEntry(const Value& left, const Value& right) {
++  if (left == right) {
++    return true;
++  }
++  // A bare name and an object containing only that name are equivalent.
++  if (left.IsString() && right.IsObject()) {
++    const auto* name = Member(right, "name");
++    return right.MemberCount() == 1 && name && *name == left;
++  }
++  if (right.IsString() && left.IsObject()) {
++    return SameEntry(right, left);
++  }
++  return false;
++}
++
++NameTable ParseTable(std::string_view contents) {
++  const auto json = NormalizeJson5(contents);
++  rapidjson::Document doc;
++  doc.Parse<rapidjson::kParseTrailingCommasFlag |
++            rapidjson::kParseValidateEncodingFlag>(json.data(), json.size());
++  if (doc.HasParseError()) {
++    throw std::invalid_argument(
++        "Invalid Blink JSON5 at normalized byte " +
++        std::to_string(doc.GetErrorOffset()) + ": " +
++        rapidjson::GetParseError_En(doc.GetParseError()));
++  }
++  const auto* metadata = Member(doc, "metadata");
++  const auto* data = Member(doc, "data");
++  if (!metadata || !metadata->IsObject() || !data ||
++      (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected Blink metadata and name entries");
++  }
++  NameTable table{MetadataValue(*metadata, "namespace"),
++                  MetadataValue(*metadata, "suffix"),
++                  MetadataValue(*metadata, "export"),
++                  {}};
++  if (!IsIdentifier(table.name_space) ||
++      Lower(table.name_space) != table.name_space ||
++      (!table.suffix.empty() && !IsIdentifier(table.suffix)) ||
++      (!table.export_macro.empty() && !IsIdentifier(table.export_macro))) {
++    throw std::invalid_argument(
++        "Expected a lowercase namespace and valid Blink suffix and export");
++  }
++  const auto* duplicates = Member(*metadata, "allowDuplicates");
++  if (duplicates && !duplicates->IsBool()) {
++    throw std::invalid_argument("Expected boolean allowDuplicates");
++  }
++  const bool allow_duplicates = duplicates && duplicates->GetBool();
++  std::map<std::string, const Value*, std::less<>> seen;
++  std::set<std::string> symbols;
++  const auto add = [&](std::string name, const Value& entry) {
++    if (const auto existing = seen.find(name); existing != seen.end()) {
++      if (allow_duplicates && SameEntry(*existing->second, entry)) {
++        return;
++      }
++      throw std::invalid_argument("Duplicate Blink name: " + name);
++    }
++    seen.emplace(name, &entry);
++    auto symbol = Parameter(doc, entry, "Symbol");
++    if (symbol.empty()) {
++      symbol = SymbolFor(name);
++    }
++    if (!IsIdentifier(symbol) || !symbols.insert(symbol).second) {
++      throw std::invalid_argument("Invalid or duplicate Blink symbol: " +
++                                  symbol);
++    }
++    auto text = Parameter(doc, entry, "ImplementedAs");
++    if (text.empty()) {
++      text = name;
++    }
++    if (text.size() > std::numeric_limits<unsigned char>::max() ||
++        text.contains('\0')) {
++      throw std::invalid_argument("Invalid length for Blink name: " + name);
++    }
++    table.entries.push_back(
++        {std::move(name), std::move(symbol), std::move(text)});
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(entry.IsString() ? std::string(AsString(entry, "name"))
++                           : StringMember(entry, "name"),
++          entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      add(std::string(AsString(entry.name, "name")), entry.value);
++    }
++  }
++  return table;
++}
++
++std::string CppString(std::string_view text) {
++  std::string literal = "\"";
++  for (const unsigned char c : text) {
++    if (c == '"' || c == '\\') {
++      literal += '\\';
++      literal += static_cast<char>(c);
++    } else if (c < 32 || c >= 127) {
++      literal += '\\';
++      literal += static_cast<char>('0' + (c >> 6));
++      literal += static_cast<char>('0' + ((c >> 3) & 7));
++      literal += static_cast<char>('0' + (c & 7));
++    } else {
++      literal += static_cast<char>(c);
++    }
++  }
++  return literal + '"';
++}
++
++std::string Preamble(std::string_view type, const fs::path& source) {
++  return "// Copyright 2014 The Chromium Authors\n"
++         "// Use of this source code is governed by a BSD-style license that "
++         "can be\n"
++         "// found in the LICENSE file.\n\n"
++         "// Generated from template:\n//   templates/make_names." +
++         std::string(type) + ".tmpl\n// and input files:\n//   " +
++         source.generic_string() + "\n\n";
++}
++
++std::string_view ExportHeader(std::string_view name) {
++  if (name == "CORE_EXPORT") {
++    return "third_party/blink/renderer/core/core_export.h";
++  }
++  if (name == "MODULES_EXPORT") {
++    return "third_party/blink/renderer/modules/modules_export.h";
++  }
++  if (name == "EXTENSIONS_CHROMEOS_EXPORT") {
++    return "third_party/blink/renderer/extensions/chromeos/"
++           "chromeos_extensions.h";
++  }
++  if (name == "EXTENSIONS_WEBVIEW_EXPORT") {
++    return "third_party/blink/renderer/extensions/webview/webview_extensions.h";
++  }
++  return "third_party/blink/renderer/platform/platform_export.h";
++}
++
++std::string NamesHeader(NameTable& table,
++                        const fs::path& source,
++                        const std::string& header) {
++  const auto guard = HeaderGuard(header);
++  const auto count = "k" + table.suffix + "NamesCount";
++  const auto export_prefix =
++      table.export_macro.empty() ? "" : table.export_macro + " ";
++  std::ranges::sort(table.entries, {}, &Name::symbol);
++  std::string output =
++      Preamble("h", source) + "#ifndef " + guard + "\n#define " + guard +
++      "\n\n"
++      "#include "
++      "\"third_party/blink/renderer/platform/wtf/text/atomic_string.h\"\n"
++      "#include \"" +
++      std::string(ExportHeader(table.export_macro)) +
++      "\"\n\nnamespace blink {\nnamespace " + table.name_space + " {\n\n";
++  for (const auto& entry : table.entries) {
++    output +=
++        export_prefix + "extern const AtomicString& " + entry.symbol + ";\n";
++  }
++  output += "\nconstexpr unsigned " + count + " = " +
++            std::to_string(table.entries.size()) + ";\n\n" + export_prefix +
++            "void Init" + table.suffix +
++            "();\n\n"
++            "}  // namespace " +
++            table.name_space + "\n}  // namespace blink\n\n#endif  // " +
++            guard + "\n";
++  return output;
++}
++
++std::string NamesImplementation(NameTable& table,
++                                const fs::path& source,
++                                const std::string& header) {
++  const auto count = "k" + table.suffix + "NamesCount";
++  const auto storage = Lower(table.suffix) + "names_storage";
++  std::ranges::sort(table.entries, {}, &Name::original);
++  std::string output = Preamble("cc", source) + "#include " +
++                       CppString(header) +
++                       R"(
++
++#include <iterator>
++
++#include "base/containers/span.h"
++#include "third_party/blink/renderer/platform/wtf/std_lib_extras.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_hasher.h"
++
++namespace blink {
++namespace )" + table.name_space +
++                       " {\n\n";
++  if (!table.entries.empty()) {
++    output += "void* " + storage + "[" + count +
++              " * ((sizeof(AtomicString) + sizeof(void *) - 1) / sizeof(void "
++              "*))];\n\n";
++    for (size_t i = 0; i < table.entries.size(); ++i) {
++      output += "const AtomicString& " + table.entries[i].symbol +
++                " = reinterpret_cast<AtomicString*>(&" + storage + ")[" +
++                std::to_string(i) + "];\n";
++    }
++    output += '\n';
++  }
++  output += "void Init" + table.suffix + "() {\n";
++  if (!table.entries.empty()) {
++    output += R"(  static bool is_loaded = false;
++  if (is_loaded) return;
++  is_loaded = true;
++
++  struct NameEntry {
++    const char* name;
++    unsigned char length;
++  };
++
++  static constexpr NameEntry kNames[] = {
++)";
++    for (const auto& entry : table.entries) {
++      output += "    { " + CppString(entry.text) + ", " +
++                std::to_string(entry.text.size()) + " },\n";
++    }
++    output += R"(  };
++
++  for (size_t i = 0; i < std::size(kNames); ++i) {
++    StringImpl* impl = StringImpl::CreateStatic(base::span(kNames[i].name, kNames[i].length));
++    void* address = reinterpret_cast<AtomicString*>(&)" +
++              storage + R"() + i;
++    new (address) AtomicString(impl);
++  }
++)";
++  }
++  return output + "}\n\n}  // namespace " + table.name_space +
++         "\n}  // namespace blink\n";
++}
++
++}  // namespace
++
++void GenerateBlinkNames(const fs::path& output_dir,
++                        const fs::path& include_dir,
++                        std::span<char* const> sources) {
++  std::vector<std::pair<fs::path, std::string>> outputs;
++  std::set<fs::path> output_names;
++  for (const fs::path source : sources) {
++    try {
++      if (source.extension() != ".json5") {
++        throw std::invalid_argument("Expected a Blink JSON5 input");
++      }
++      const auto basename = source.stem().string();
++      const auto header =
++          (include_dir / (basename + ".h")).lexically_normal().generic_string();
++      if (!output_names.insert(source.stem()).second) {
++        throw std::invalid_argument("Duplicate Blink output basename");
++      }
++      auto table = ParseTable(ReadNormalizedText(source));
++      outputs.emplace_back(basename + ".h", NamesHeader(table, source, header));
++      outputs.emplace_back(basename + ".cc",
++                           NamesImplementation(table, source, header));
++    } catch (const std::exception& error) {
++      throw std::runtime_error(source.string() + ": " + error.what());
++    }
++  }
++  for (const auto& [name, text] : outputs) {
++    WriteGeneratedFile(output_dir / name, text);
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e337349879e4ba499a9d60a1c2adeebbe99b24b
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_BLINK_NAMES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_BLINK_NAMES_H_
++
++#include <filesystem>
++#include <span>
++
++namespace qt_filc {
++
++void GenerateBlinkNames(const std::filesystem::path& output_dir,
++                        const std::filesystem::path& include_dir,
++                        std::span<char* const> sources);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_BLINK_NAMES_H_
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni b/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
+index 948f05a46d1156afcfb80f156111dd942c8823c7..90b4098846e6e3f23acc34526a69823fca029daa 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
++++ b/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
+@@ -6,8 +6,14 @@ import("//build/config/python.gni")
+ import("//build/toolchain/toolchain.gni")
+ import("//third_party/blink/renderer/config.gni")
+ import("//third_party/jinja2/jinja2.gni")
+
++_filc_blink_names = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_blink_names = qt_filc_header_generators
++}
++
+ if (is_ios) {
+   import("//build/config/ios/ios_sdk.gni")
+ } else if (host_os == "mac") {
+   import("//build/config/mac/mac_sdk.gni")
+@@ -261,24 +267,52 @@ template("css_properties") {
+ #   output_dir: output directory
+ #   deps [optional]:
+ #     Dependencies. See process_json5_files for definition.
+ template("make_names") {
+-  output_dir = invoker.output_dir
+-  outputs = process_file_template(invoker.in_files,
+-                                  [
+-                                    "$output_dir/{{source_name_part}}.cc",
+-                                    "$output_dir/{{source_name_part}}.h",
+-                                  ])
+-  process_json5_files(target_name) {
+-    script = "//third_party/blink/renderer/build/scripts/make_names.py"
+-    other_inputs = make_names_files
+-    forward_variables_from(invoker,
+-                           [
+-                             "deps",
+-                             "in_files",
+-                             "public_deps",
+-                             "visibility",
+-                           ])
++  _output_dir = invoker.output_dir
++  _outputs = process_file_template(invoker.in_files,
++                                   [
++                                     "$_output_dir/{{source_name_part}}.cc",
++                                     "$_output_dir/{{source_name_part}}.h",
++                                   ])
++  if (_filc_blink_names != "") {
++    action(target_name) {
++      script = _filc_blink_names
++      run_script_directly = true
++      inputs = invoker.in_files
++      outputs = _outputs
++      args = [
++               "blink-make-names",
++               rebase_path(_output_dir, root_build_dir),
++               rebase_path(_output_dir, root_gen_dir),
++             ] + rebase_path(invoker.in_files, root_build_dir)
++      forward_variables_from(invoker,
++                             [
++                               "deps",
++                               "public_deps",
++                               "visibility",
++                             ])
++
++      # Pinned tables only depend on their JSON5 inputs. Generated tables
++      # still need the targets that produce their metadata.
++      if (!defined(deps) &&
++          filter_include(invoker.in_files, [ "$root_gen_dir/*" ]) != []) {
++        deps = make_core_generated_deps
++      }
++    }
++  } else {
++    outputs = _outputs
++    process_json5_files(target_name) {
++      script = "//third_party/blink/renderer/build/scripts/make_names.py"
++      other_inputs = make_names_files
++      forward_variables_from(invoker,
++                             [
++                               "deps",
++                               "in_files",
++                               "public_deps",
++                               "visibility",
++                             ])
++    }
+   }
+ }
+
+ # Template to run the make_qualified_names script. This is a special case of
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 0db8e7f3851a7edaee27a0d2a47c3b78b5f5455e..2e63bb9629c09ed33652632bb19343bce02d1725 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1075,32 +1075,16 @@ make_names("make_core_generated_pointer_type_names") {
+   in_files = [ "events/pointer_type_names.json5" ]
+   output_dir = blink_core_output_dir
+ }
+
+-code_generator("make_core_generated_preference_names") {
+-  script = "../build/scripts/make_names.py"
+-  json_inputs = [ "preferences/preference_names.json5" ]
+-  templates = [
+-    "../build/scripts/templates/make_names.cc.tmpl",
+-    "../build/scripts/templates/make_names.h.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/preferences/preference_names.cc",
+-    "$blink_core_output_dir/preferences/preference_names.h",
+-  ]
++make_names("make_core_generated_preference_names") {
++  in_files = [ "preferences/preference_names.json5" ]
++  output_dir = "$blink_core_output_dir/preferences"
+ }
+
+-code_generator("make_core_generated_preference_values") {
+-  script = "../build/scripts/make_names.py"
+-  json_inputs = [ "preferences/preference_values.json5" ]
+-  templates = [
+-    "../build/scripts/templates/make_names.cc.tmpl",
+-    "../build/scripts/templates/make_names.h.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/preferences/preference_values.cc",
+-    "$blink_core_output_dir/preferences/preference_values.h",
+-  ]
++make_names("make_core_generated_preference_values") {
++  in_files = [ "preferences/preference_values.json5" ]
++  output_dir = "$blink_core_output_dir/preferences"
+ }
+
+ make_names("make_core_generated_script_type_names") {
+   in_files = [ "script/script_type_names.json5" ]

@@ -2017,6 +2017,49 @@ void webUiHtml(const TestRun &test, const fs::path &gn)
     std::cout << "WebUI HTML template detection, Lit imports, icon conversion and incremental outputs passed\n";
 }
 
+void blinkNames(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/blink/renderer/core/event_type_names.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "blink-make-names", "Blink name tables must use the Fil-C generator");
+
+    const auto input = test.out / "sample names.json5";
+    const auto output = test.out / "generated names";
+    const auto header = output / "sample names.h";
+    const auto source = output / "sample names.cc";
+    const Args generate{command[0], command[1], output, "third_party/blink/renderer/core", input};
+    writeFile(input, R"({
+  // Preserve symbol spelling separately from Atom contents.
+  metadata: {namespace: 'test_names', export: 'CORE_EXPORT', suffix: 'Modules', allowDuplicates: true},
+  data: ['cssParser', 'cssParser', 'DOMActivate', {name: 'alpha', Symbol: 'kZeta', ImplementedAs: 'Display'},],
+})");
+    execute(generate, gn);
+    const auto h = readFile(header);
+    const auto cc = readFile(source);
+    require(h.contains("#include \"third_party/blink/renderer/core/core_export.h\"") &&
+            h.contains("CORE_EXPORT extern const AtomicString& kCSSParser;") &&
+            h.contains("CORE_EXPORT extern const AtomicString& kDOMActivate;") &&
+            h.contains("constexpr unsigned kModulesNamesCount = 3;") &&
+            h.contains("CORE_EXPORT void InitModules();"),
+            "Blink name tables must preserve native symbol conventions, exports and suffixes");
+    require(cc.contains("#include \"third_party/blink/renderer/core/sample names.h\"") &&
+            cc.contains("modulesnames_storage)[1]") &&
+            cc.contains("{ \"DOMActivate\", 11 }") && cc.contains("{ \"Display\", 7 }"),
+            "Blink name tables must keep entries and their storage in original-name order");
+    const auto before = fs::last_write_time(header) - std::chrono::hours(24);
+    fs::last_write_time(header, before);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == before, "Unchanged Blink names were rewritten");
+
+    writeFile(input, "{metadata:{namespace:'test_names'}, data:['duplicate','duplicate']}");
+    const auto failure = test.capture(generate, gn, true);
+    require(failure.status != 0 && failure.text.contains("duplicate") &&
+            readFile(header) == h && readFile(source) == cc && fs::last_write_time(header) == before,
+            "Duplicate Blink names must fail before replacing existing outputs");
+    std::cout << "Blink name casing, exports, duplicate validation and incremental writes passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2601,6 +2644,7 @@ constexpr auto usage =
     "       build/qt-filc-test webui-css GN_DIR\n"
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
+    "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2692,6 +2736,8 @@ int main(int argc, char *argv[])
             gritPreprocess(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-names") {
+            blinkNames(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
