@@ -5161,6 +5161,129 @@ void blinkDeprecations(const TestRun &test, const fs::path &gn)
     std::cout << "Blink deprecation aliases, obsolescence, escaping, and incremental output passed\n";
 }
 
+std::vector<std::string> blinkFeatureMojomFields(const fs::path &output, std::string_view type)
+{
+    const auto text = readFile(output);
+    require(text.contains("\nmodule blink.mojom;\n"), "Unexpected Blink Mojom namespace");
+    const auto declaration = "enum " + std::string(type) + " {\n";
+    const auto start = text.find(declaration);
+    require(start != text.npos, "Missing " + std::string(type) + " declaration");
+    std::istringstream lines(text.substr(start + declaration.size()));
+    std::vector<std::string> fields;
+    for (std::string line; std::getline(lines, line);) {
+        if (line == "};")
+            return fields;
+        if (line.empty() || line.starts_with("  //"))
+            continue;
+        require(line.starts_with("  k") && line.ends_with(','), "Unexpected Blink Mojom enum field");
+        fields.push_back(line.substr(3, line.size() - 4));
+    }
+    throw std::runtime_error("Missing the end of a Blink Mojom enum");
+}
+
+void blinkFeatureMojom(const TestRun &test, const fs::path &runtimeGn, const fs::path &originGn)
+{
+    constexpr std::string_view runtimeTarget =
+            "gen/third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom";
+    constexpr std::string_view originTarget =
+            "gen/third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom";
+    const auto action = [&](const fs::path &gn, std::string_view target, std::string_view mode) {
+        const auto command = splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", std::string(target)}, gn));
+        require(command.size() == 5 &&
+                fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == mode && command[4] == target,
+                "Blink feature Mojom must invoke Fil-C directly");
+        return command;
+    };
+    const auto runtime = action(runtimeGn, runtimeTarget, "blink-runtime-feature-mojom");
+    const auto origin = action(originGn, originTarget, "blink-origin-trial-feature-mojom");
+
+    // Independently read the field order from Chromium's pinned data array.
+    std::vector<std::string> expectedRuntime;
+    std::vector<std::string> expectedOrigin{"NonExisting"};
+    std::istringstream rows(readFile(runtimeGn / runtime[2]));
+    std::string feature;
+    bool data = false;
+    bool browser = false;
+    bool trial = false;
+    for (std::string line; std::getline(rows, line);) {
+        if (!data) {
+            data = line == "  data: [";
+        } else if (line == "    {") {
+            feature.clear();
+            browser = false;
+            trial = false;
+        } else if (line.starts_with("      name: \"")) {
+            const auto start = line.find('"') + 1;
+            feature = line.substr(start, line.find('"', start) - start);
+        } else if (line.starts_with("      browser_process_read_access: true")
+                   || line.starts_with("      browser_process_read_write_access: true")) {
+            browser = true;
+        } else if (line.starts_with("      origin_trial_feature_name: \"")) {
+            trial = !line.starts_with("      origin_trial_feature_name: \"\"");
+        } else if (line == "    }," || line == "    }") {
+            if (browser)
+                expectedRuntime.push_back(feature);
+            if (trial)
+                expectedOrigin.push_back(feature);
+        }
+    }
+    require(!expectedRuntime.empty() && expectedOrigin.size() > 1 &&
+            blinkFeatureMojomFields(runtimeGn / runtimeTarget, "RuntimeFeature") == expectedRuntime &&
+            blinkFeatureMojomFields(originGn / originTarget, "OriginTrialFeature") == expectedOrigin,
+            "Blink feature Mojom fields differ from the source order or access and trial flags");
+
+    const auto input = test.out / "features source.json5";
+    const auto overrides = test.out / "features override.json5";
+    const auto runtimeOutput = test.out / "runtime_feature.mojom";
+    const auto originOutput = test.out / "origin_trial_feature.mojom";
+    const Args generateRuntime{runtime[0], runtime[1], input, overrides, runtimeOutput};
+    const Args generateOrigin{origin[0], origin[1], input, overrides, originOutput};
+    writeFile(input, R"json({
+        parameters: {browser_process_read_access: {default: true}},
+        data: [
+            {name: 'ZOriginal', origin_trial_feature_name: 'Shared'},
+            {name: 'Replaced', origin_trial_feature_name: 'Removed'},
+            {name: 'Both', browser_process_read_write_access: true, origin_trial_feature_name: 'Shared'},
+            {name: 'Dependent', browser_process_read_access: false, depends_on: ['Both']},
+            {name: 'ImpliedTrial', browser_process_read_access: false,
+                implied_by: ['Both'], origin_trial_feature_name: 'Shared'},
+            'AInherited',
+        ],
+    })json");
+    writeFile(overrides, R"json({data: [
+        {name: 'Replaced', browser_process_read_access: false},
+        {name: 'Added', browser_process_read_access: false, browser_process_read_write_access: true,
+            origin_trial_feature_name: 'Shared'},
+    ]})json");
+    execute(generateRuntime, runtimeGn);
+    execute(generateOrigin, originGn);
+    require(blinkFeatureMojomFields(runtimeOutput, "RuntimeFeature") ==
+                std::vector<std::string>{"ZOriginal", "Both", "AInherited", "Added"} &&
+            blinkFeatureMojomFields(originOutput, "OriginTrialFeature") ==
+                std::vector<std::string>{"NonExisting", "ZOriginal", "Both", "ImpliedTrial", "Added"},
+            "Blink Mojom defaults, override order, browser access, or direct trial membership changed");
+    const auto previous = readFile(runtimeOutput);
+    const auto stamp = fs::last_write_time(runtimeOutput) - std::chrono::hours(24);
+    fs::last_write_time(runtimeOutput, stamp);
+    execute(generateRuntime, runtimeGn);
+    require(fs::last_write_time(runtimeOutput) == stamp, "Unchanged Blink Mojom output was rewritten");
+    for (const std::string_view invalid : {
+            "{data:[{name:'Added',depends_on:['Unknown']}]}",
+            "{data:[{name:'Both',depends_on:['Dependent']}]}",
+            "{data:[{name:'Added',implied_by:['Both']}]}",
+            "{data:[{name:'Added',browser_process_read_access:'true'}]}",
+            "{data:[{name:'Added'},{name:'Added'}]}"}) {
+        writeFile(overrides, invalid);
+        require(test.capture(generateRuntime, runtimeGn, true).status != 0 &&
+                readFile(runtimeOutput) == previous && fs::last_write_time(runtimeOutput) == stamp,
+                "Invalid Blink runtime features must preserve generated Mojom");
+    }
+    std::cout << "Verified " << expectedRuntime.size() << " runtime features and "
+              << expectedOrigin.size() - 1 << " origin-trial features in Mojom order\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -5802,6 +5925,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-tries GN_DIR\n"
     "       build/qt-filc-test blink-colors GN_DIR\n"
     "       build/qt-filc-test blink-deprecations GN_DIR\n"
+    "       build/qt-filc-test blink-feature-mojom RUNTIME_GN_DIR ORIGIN_GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6008,6 +6132,8 @@ int main(int argc, char *argv[])
             blinkColors(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-deprecations") {
             blinkDeprecations(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "blink-feature-mojom") {
+            blinkFeatureMojom(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

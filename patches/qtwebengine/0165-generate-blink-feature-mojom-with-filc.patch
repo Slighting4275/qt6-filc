@@ -1,0 +1,430 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 5701fa4dfb40b3a9502ced5af8dfe92d0b5bc824..350fb86793676f8db7ee81b5c393a0b213408d1a 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1384,8 +1384,13 @@ int main(int argc, char* argv[]) {
+     } else if (command == "permissions-policy-public-names" && argc == 4) {
+       qt_filc::GeneratePublicPermissionsPolicyNames(argv[2], argv[3]);
+     } else if (command == "blink-deprecation-info" && argc == 4) {
+       qt_filc::GenerateBlinkDeprecationInfo(argv[2], argv[3]);
++    } else if ((command == "blink-runtime-feature-mojom" ||
++                command == "blink-origin-trial-feature-mojom") &&
++               argc == 5) {
++      qt_filc::GenerateBlinkFeatureMojom(
++          argv[2], argv[3], argv[4], command == "blink-origin-trial-feature-mojom");
+     } else if (command == "webrtc-field-trials" && argc == 4) {
+       qt_filc::GenerateWebRtcFieldTrials(argv[2], argv[3]);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+@@ -1450,8 +1455,9 @@ int main(int argc, char* argv[]) {
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
++          "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+           "permissions-policy-features, permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index cd2524ef525bc2574f4acf369a9e7f6b513f84e4..7e0ddf1dda235bcb1dce174d75bd6ef795bfdc55 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -370,8 +370,134 @@ NameTable ParseTable(std::string_view contents) {
+   }
+   return table;
+ }
+
++struct RuntimeFeature {
++  std::string name;
++  bool browser_access;
++  bool origin_trial;
++  bool implied;
++  std::vector<std::string> prerequisites;
++};
++
++RuntimeFeature ReadRuntimeFeature(const Value& parameters,
++                                  const Value& entry,
++                                  std::string name) {
++  if (!IsIdentifier(name)) {
++    throw std::invalid_argument("Invalid Blink runtime feature name: " + name);
++  }
++  const auto property = [&](const char* key) -> const Value* {
++    if (const auto* value = Member(entry, key)) {
++      return value;
++    }
++    if (const auto* parameter = Member(parameters, key)) {
++      return Member(*parameter, "default");
++    }
++    return nullptr;
++  };
++  const auto enabled = [&](const char* key) {
++    const auto* value = property(key);
++    if (value && !value->IsNull() && !value->IsBool()) {
++      throw std::invalid_argument(name + ": expected boolean " + key);
++    }
++    return value && value->IsBool() && value->GetBool();
++  };
++  const auto names = [&](const char* key) {
++    std::vector<std::string> result;
++    const auto* value = property(key);
++    if (!value || value->IsNull()) {
++      return result;
++    }
++    if (!value->IsArray()) {
++      throw std::invalid_argument(name + ": expected a list for " + key);
++    }
++    for (const auto& item : value->GetArray()) {
++      result.emplace_back(AsString(item, key));
++    }
++    return result;
++  };
++  const bool read = enabled("browser_process_read_access");
++  const bool write = enabled("browser_process_read_write_access");
++  const auto* trial = property("origin_trial_feature_name");
++  const bool origin_trial =
++      trial && !trial->IsNull() &&
++      !AsString(*trial, "origin_trial_feature_name").empty();
++  auto implied_by = names("implied_by");
++  auto depends_on = names("depends_on");
++  if (!implied_by.empty() && !depends_on.empty()) {
++    throw std::invalid_argument(
++        name + ": both implied_by and depends_on were specified");
++  }
++  const bool implied = !implied_by.empty();
++  return {std::move(name), read || write, origin_trial, implied,
++          implied ? std::move(implied_by) : std::move(depends_on)};
++}
++
++std::vector<RuntimeFeature> ReadRuntimeFeatures(const Value& doc,
++                                                const Value& parameters) {
++  const auto* entries = Member(doc, "data");
++  if (!entries || (!entries->IsArray() && !entries->IsObject())) {
++    throw std::invalid_argument("Expected Blink runtime feature data");
++  }
++  std::vector<RuntimeFeature> features;
++  if (entries->IsArray()) {
++    for (const auto& entry : entries->GetArray()) {
++      auto name = entry.IsObject() ? StringMember(entry, "name")
++                                   : std::string(AsString(entry, "name"));
++      features.push_back(ReadRuntimeFeature(parameters, entry, std::move(name)));
++    }
++  } else {
++    for (const auto& entry : entries->GetObject()) {
++      if (!entry.value.IsObject()) {
++        throw std::invalid_argument("Expected a Blink runtime feature object");
++      }
++      features.push_back(ReadRuntimeFeature(
++          parameters, entry.value, std::string(AsString(entry.name, "name"))));
++    }
++    std::ranges::sort(features, {}, &RuntimeFeature::name);
++  }
++  return features;
++}
++
++using RuntimeFeatureIndex = std::map<std::string, size_t, std::less<>>;
++
++void ValidateRuntimeFeatureGraph(std::span<const RuntimeFeature> features,
++                                 const RuntimeFeatureIndex& indices) {
++  std::vector<std::vector<size_t>> dependents(features.size());
++  std::vector<size_t> pending(features.size());
++  std::vector<size_t> ready;
++  for (size_t index = 0; index < features.size(); ++index) {
++    const auto& feature = features[index];
++    pending[index] = feature.prerequisites.size();
++    if (pending[index] == 0) {
++      ready.push_back(index);
++    }
++    for (const auto& prerequisite : feature.prerequisites) {
++      const auto found = indices.find(prerequisite);
++      if (found == indices.end()) {
++        throw std::invalid_argument(feature.name + ": unknown prerequisite " +
++                                    prerequisite);
++      }
++      if (feature.implied && !feature.origin_trial &&
++          features[found->second].origin_trial) {
++        throw std::invalid_argument(feature.name + ": implied by origin trial " +
++                                    prerequisite);
++      }
++      dependents[found->second].push_back(index);
++    }
++  }
++  for (size_t next = 0; next < ready.size(); ++next) {
++    for (const auto index : dependents[ready[next]]) {
++      if (--pending[index] == 0) {
++        ready.push_back(index);
++      }
++    }
++  }
++  if (ready.size() != features.size()) {
++    throw std::invalid_argument("Cycle in Blink runtime feature prerequisites");
++  }
++}
++
+ std::string CppString(std::string_view text) {
+   std::string literal = "\"";
+   for (const unsigned char c : text) {
+     if (c == '"' || c == '\\') {
+@@ -401,8 +527,39 @@ std::string Preamble(std::string_view template_file,
+          std::string(template_file) + "\n// and input files:\n//   " +
+          source.generic_string() + "\n\n";
+ }
+
++std::string RenderRuntimeFeatureMojom(
++    const fs::path& source,
++    std::span<const RuntimeFeature> features,
++    bool origin_trial) {
++  auto output =
++      Preamble(origin_trial ? "templates/origin_trial_feature.mojom.tmpl"
++                            : "templates/runtime_feature.mojom.tmpl",
++               source);
++  output += "module blink.mojom;\n\n";
++  if (!origin_trial) {
++    output +=
++        "\n// A RuntimeFeature represents a Blink runtime feature whose enablement state\n"
++        "// are tracked in both the browser and the renderer.\n//\n";
++  }
++  output += "// These enum values should not be persisted nor logged to histograms.\n";
++  output += origin_trial ? "enum OriginTrialFeature {\n"
++                           "  // For testing\n  kNonExisting,\n\n"
++                         : "enum RuntimeFeature {\n";
++  for (const auto& feature : features) {
++    if (origin_trial ? feature.origin_trial : feature.browser_access) {
++      if (origin_trial && feature.name == "NonExisting") {
++        throw std::invalid_argument(
++            "Blink origin trial conflicts with kNonExisting");
++      }
++      output += "  k" + feature.name + ",\n";
++    }
++  }
++  output += "};\n";
++  return output;
++}
++
+ std::string_view ExportHeader(std::string_view name) {
+   if (name == "CORE_EXPORT") {
+     return "third_party/blink/renderer/core/core_export.h";
+   }
+@@ -1436,8 +1593,54 @@ void GenerateBlinkDeprecationInfo(const fs::path& source,
+     throw std::runtime_error(source.string() + ": " + error.what());
+   }
+ }
+
++void GenerateBlinkFeatureMojom(const fs::path& source,
++                               const fs::path& overrides,
++                               const fs::path& output,
++                               bool origin_trial) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    const auto override_doc = ParseBlinkJson5(ReadNormalizedText(overrides));
++    const Value empty;
++    const auto* schema = Member(doc, "parameters");
++    const auto& parameters = schema ? *schema : empty;
++    auto features = ReadRuntimeFeatures(doc, parameters);
++    auto replacements = ReadRuntimeFeatures(override_doc, parameters);
++
++    RuntimeFeatureIndex indices;
++    for (size_t index = 0; index < features.size(); ++index) {
++      if (!indices.emplace(features[index].name, index).second) {
++        throw std::invalid_argument("Duplicate Blink feature " +
++                                    features[index].name);
++      }
++    }
++    // Blink's override loader applies replacements only for an array of entries.
++    if (Member(override_doc, "data")->IsArray()) {
++      std::set<std::string> seen;
++      for (auto& feature : replacements) {
++        if (!seen.insert(feature.name).second) {
++          throw std::invalid_argument("Duplicate Blink feature override " +
++                                      feature.name);
++        }
++        const auto [entry, inserted] =
++            indices.emplace(feature.name, features.size());
++        if (inserted) {
++          features.push_back(std::move(feature));
++        } else {
++          features[entry->second] = std::move(feature);
++        }
++      }
++    }
++    ValidateRuntimeFeatureGraph(features, indices);
++    WriteGeneratedFile(output,
++                       RenderRuntimeFeatureMojom(source, features, origin_trial));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + " and " + overrides.string() +
++                             ": " + error.what());
++  }
++}
++
+ void GeneratePermissionsPolicyFeatures(const fs::path& source,
+                                        const fs::path& output) {
+   try {
+     const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index 019b4e9dafde7e76e81a649d80a2499d24a8e9a8..ea97782535fbfb6f161d4b8d90fb2215d854709c 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -20,8 +20,12 @@ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+ void GenerateBlinkAtRuleDescriptors(const std::filesystem::path& output_dir,
+                                     const std::filesystem::path& source);
+ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+                                   const std::filesystem::path& output);
++void GenerateBlinkFeatureMojom(const std::filesystem::path& source,
++                               const std::filesystem::path& overrides,
++                               const std::filesystem::path& output,
++                               bool origin_trial);
+ void GeneratePermissionsPolicyFeatures(const std::filesystem::path& source,
+                                        const std::filesystem::path& output);
+ void GeneratePublicPermissionsPolicyNames(const std::filesystem::path& source,
+                                           const std::filesystem::path& output);
+diff --git a/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn
+index 5c619e10b69af19b6a13d99bac597d11c480eaf9..6bc8b834e47930e158912793184c9bb57d9031ff 100644
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn
+@@ -1,8 +1,9 @@
+ # Copyright 2023 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
++import("//build/config/filc.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//third_party/blink/renderer/build/scripts/scripts.gni")
+
+ mojom("origin_trial_feature") {
+@@ -42,26 +43,39 @@ mojom("origin_trial_state") {
+
+   generate_java = true
+ }
+
+-blink_python_runner("generate_origin_trial_feature") {
+-  script =
+-      "../../../renderer/build/scripts/make_origin_trial_feature_mojom_defs.py"
++if (qt_filc_header_generators != "") {
++  action("generate_origin_trial_feature") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "../../../renderer/platform/runtime_enabled_features.json5",
++      "../../../renderer/platform/runtime_enabled_features.override.json5",
++    ]
++    outputs = [ "$root_gen_dir/third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom" ]
++    args = [ "blink-origin-trial-feature-mojom" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("generate_origin_trial_feature") {
++    script = "../../../renderer/build/scripts/make_origin_trial_feature_mojom_defs.py"
+
+-  args = [
+-    rebase_path(
+-        "//third_party/blink/renderer/platform/runtime_enabled_features.json5",
+-        root_build_dir),
+-    "--output_dir",
+-    rebase_path("$root_gen_dir/third_party/blink/public/mojom/origin_trials/",
+-                root_build_dir),
+-  ]
++    args = [
++      rebase_path(
++          "//third_party/blink/renderer/platform/runtime_enabled_features.json5",
++          root_build_dir),
++      "--output_dir",
++      rebase_path("$root_gen_dir/third_party/blink/public/mojom/origin_trials/",
++                  root_build_dir),
++    ]
+
+-  inputs = scripts_for_json5_files + [
+-             "../../../renderer/build/scripts/make_runtime_features_utilities.py",
+-             "../../../renderer/build/scripts/make_runtime_features.py",
+-             "../../../renderer/build/scripts/templates/origin_trial_feature.mojom.tmpl",
+-             "../../../renderer/platform/runtime_enabled_features.json5",
+-             "../../../renderer/platform/runtime_enabled_features.override.json5",
+-           ]
+-  outputs = [ "$root_gen_dir/third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom" ]
++    inputs = scripts_for_json5_files + [
++               "../../../renderer/build/scripts/make_runtime_features_utilities.py",
++               "../../../renderer/build/scripts/make_runtime_features.py",
++               "../../../renderer/build/scripts/templates/origin_trial_feature.mojom.tmpl",
++               "../../../renderer/platform/runtime_enabled_features.json5",
++               "../../../renderer/platform/runtime_enabled_features.override.json5",
++             ]
++    outputs = [ "$root_gen_dir/third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom" ]
++  }
+ }
+diff --git a/src/3rdparty/chromium/third_party/blink/public/mojom/runtime_feature_state/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/mojom/runtime_feature_state/BUILD.gn
+index 637a05e483cafee4e9ce98380cc39fb30edfc163..515669cd3bcdb44e0ea4f13c13c0867b9ce288b8 100644
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/runtime_feature_state/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/runtime_feature_state/BUILD.gn
+@@ -1,8 +1,9 @@
+ # Copyright 2022 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
++import("//build/config/filc.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//third_party/blink/renderer/build/scripts/scripts.gni")
+
+ mojom("runtime_feature_state") {
+@@ -22,27 +23,41 @@ mojom("runtime_feature_state") {
+
+   generate_java = true
+ }
+
+-blink_python_runner("generate_runtime_feature") {
+-  script = "../../../renderer/build/scripts/make_runtime_feature_mojom_defs.py"
+-
+-  args = [
+-    rebase_path(
+-        "//third_party/blink/renderer/platform/runtime_enabled_features.json5",
+-        root_build_dir),
+-    "--output_dir",
+-    rebase_path(
+-        "$root_gen_dir/third_party/blink/public/mojom/runtime_feature_state/",
+-        root_build_dir),
+-  ]
+-
+-  inputs =
+-      scripts_for_json5_files + [
+-        "../../../renderer/build/scripts/make_runtime_features_utilities.py",
+-        "../../../renderer/build/scripts/make_runtime_features.py",
+-        "../../../renderer/build/scripts/templates/runtime_feature.mojom.tmpl",
+-        "../../../renderer/platform/runtime_enabled_features.json5",
+-        "../../../renderer/platform/runtime_enabled_features.override.json5",
+-      ]
+-  outputs = [ "$root_gen_dir/third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom" ]
++if (qt_filc_header_generators != "") {
++  action("generate_runtime_feature") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "../../../renderer/platform/runtime_enabled_features.json5",
++      "../../../renderer/platform/runtime_enabled_features.override.json5",
++    ]
++    outputs = [ "$root_gen_dir/third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom" ]
++    args = [ "blink-runtime-feature-mojom" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("generate_runtime_feature") {
++    script =
++        "../../../renderer/build/scripts/make_runtime_feature_mojom_defs.py"
++
++    args = [
++      rebase_path(
++          "//third_party/blink/renderer/platform/runtime_enabled_features.json5",
++          root_build_dir),
++      "--output_dir",
++      rebase_path(
++          "$root_gen_dir/third_party/blink/public/mojom/runtime_feature_state/",
++          root_build_dir),
++    ]
++
++    inputs = scripts_for_json5_files + [
++               "../../../renderer/build/scripts/make_runtime_features_utilities.py",
++               "../../../renderer/build/scripts/make_runtime_features.py",
++               "../../../renderer/build/scripts/templates/runtime_feature.mojom.tmpl",
++               "../../../renderer/platform/runtime_enabled_features.json5",
++               "../../../renderer/platform/runtime_enabled_features.override.json5",
++             ]
++    outputs = [ "$root_gen_dir/third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom" ]
++  }
+ }
