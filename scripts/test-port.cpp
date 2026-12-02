@@ -1807,7 +1807,7 @@ void devToolsRuntimeTypeScript(const TestRun &test, const fs::path &gn)
     execute(generate, gn);
     require(fs::last_write_time(js) == stamp, "Unchanged DevTools executable script was rewritten");
     for (const std::string_view unsupported : {"export const inferred = (n: number) => n;\n",
-                                               "export const enum Value {First}\n"}) {
+                                               "export enum Value {First}\n"}) {
         writeFile(source, unsupported);
         require(test.capture(generate, gn, true).status != 0 &&
                 readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == dts,
@@ -1907,6 +1907,61 @@ void devToolsExportedConstants(const TestRun &test, const fs::path &gn)
             readFile(js) == script && readFile(declarations) == dts,
             "An uninferable DevTools constant must preserve emitted outputs");
     std::cout << "DevTools exported literals, annotations and branded constants passed\n";
+}
+
+void devToolsEnumsAndOverloads(const TestRun &test, const fs::path &gn)
+{
+    const std::string platform = "gen/third_party/devtools-frontend/src/front_end/core/platform/";
+    const auto action = [&](std::string_view output) {
+        return splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", platform + std::string(output)}, gn));
+    };
+    const auto command = action("ArrayUtilities.js");
+    require(command.size() >= 3 && command == action("KeyboardUtilities.js") &&
+            command == action("MimeType.js") &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "DevTools enums and overloads must invoke Fil-C directly");
+
+    const auto root = test.out / "source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto source = root / "Enums.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Enums.js";
+    const auto declarations = config.parent_path() / "Enums.d.ts";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "export const enum Choice { Left = 'left', Right = 'right' }\n"
+                      "const enum Index { Zero, One, Ten = 10, Eleven }\n"
+                      "export function select(value: string): string;\n"
+                      "export function select(value: number): string;\n"
+                      "export function select(value: string|number): string {"
+                      " return Choice.Left + String(value) + Index.Eleven; }\n"
+                      "export const choices = new Set<Choice>([Choice.Left, Choice.Right]);\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(!script.contains("enum") && !script.contains("Choice.") && !script.contains("Index.") &&
+            script.contains("function select(value) { return ('left') + String(value) + (11); }") &&
+            script.contains("new Set([('left'), ('right')])") &&
+            dts.contains("export declare const enum Choice") && dts.contains("declare const enum Index") &&
+            dts.contains("export declare function select(value: string): string;") &&
+            dts.contains("export declare function select(value: number): string;") &&
+            !dts.contains("select(value: string|number)") &&
+            dts.contains("export declare const choices: Set<Choice>;"),
+            "DevTools enum inlining, declaration types, or overloads changed");
+
+    for (const std::string_view invalid : {
+            "const enum Choice { Left = 'left' }\n"
+            "export function select(): string { return Choice.Missing; }\n",
+            "export function select(value: string): string;\n"}) {
+        writeFile(source, invalid);
+        require(test.capture(generate, gn, true).status != 0 &&
+                readFile(js) == script && readFile(declarations) == dts,
+                "Invalid enum references or incomplete overloads must preserve prior outputs");
+    }
+    std::cout << "DevTools const-enum inlining, overload declarations, and invalid-input handling passed\n";
 }
 
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
@@ -3133,6 +3188,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-annotated-functions GN_DIR\n"
     "       build/qt-filc-test devtools-extended-signatures GN_DIR\n"
     "       build/qt-filc-test devtools-exported-constants GN_DIR\n"
+    "       build/qt-filc-test devtools-enums-and-overloads GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3234,6 +3290,8 @@ int main(int argc, char *argv[])
             devToolsExtendedSignatures(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-exported-constants") {
             devToolsExportedConstants(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-enums-and-overloads") {
+            devToolsEnumsAndOverloads(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

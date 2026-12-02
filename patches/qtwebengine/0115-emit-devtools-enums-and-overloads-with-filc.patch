@@ -1,0 +1,414 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 682bbf82116e33d31302a68d4c800f7c3af04b40..8cbd233099771ecd1975c4f33ea1a7aa2191e374 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -7,10 +7,14 @@
+ #include <tree_sitter/api.h>
+
+ #include <algorithm>
++#include <charconv>
+ #include <cstdint>
+ #include <limits>
++#include <map>
+ #include <memory>
++#include <optional>
+ #include <stdexcept>
++#include <utility>
+ #include <vector>
+
+ #ifndef __FILC__
+@@ -49,13 +53,14 @@ std::string_view NodeText(std::string_view source, TSNode node) {
+   return source.substr(begin, ts_node_end_byte(node) - begin);
+ }
+
+-struct RemovedType {
++struct SourceEdit {
+   size_t begin;
+   size_t end;
++  std::string replacement;
+ };
+
+-RemovedType RemoveNode(TSNode node) {
+-  return {ts_node_start_byte(node), ts_node_end_byte(node)};
++SourceEdit RemoveNode(TSNode node) {
++  return {ts_node_start_byte(node), ts_node_end_byte(node), {}};
+ }
+
+ [[noreturn]] void Unsupported(const fs::path& path, TSNode node) {
+@@ -70,27 +75,118 @@ bool IsTypeAnnotation(std::string_view kind) {
+          kind == "type_predicate_annotation";
+ }
+
+-void CollectRemovedTypes(const fs::path& path,
+-                         TSNode node,
+-                         std::vector<RemovedType>& types) {
++using EnumMembers = std::map<std::string_view, std::string>;
++using ConstEnums = std::map<std::string_view, EnumMembers>;
++
++void ReadConstEnum(const fs::path& path,
++                   std::string_view source,
++                   TSNode declaration,
++                   ConstEnums& enums) {
++  const auto name = Field(declaration, "name");
++  if (!HasToken(declaration, "const") || Kind(name) != "identifier") {
++    Unsupported(path, declaration);
++  }
++  const auto [existing, inserted] = enums.try_emplace(NodeText(source, name));
++  if (!inserted) {
++    Unsupported(path, declaration);
++  }
++  auto& entries = existing->second;
++  const auto body = Field(declaration, "body");
++  std::optional<int64_t> next = 0;
++  constexpr int64_t max_safe_integer = 9007199254740991;
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto member = ts_node_named_child(body, i);
++    if (Kind(member) == "comment") {
++      continue;
++    }
++    const auto value = Field(member, "value");
++    const auto key = ts_node_is_null(value) ? member : Field(member, "name");
++    if (Kind(key) != "property_identifier") {
++      Unsupported(path, member);
++    }
++    std::string initializer;
++    if (ts_node_is_null(value)) {
++      if (!next) {
++        Unsupported(path, member);
++      }
++      initializer = std::to_string(*next);
++    } else {
++      const auto raw = NodeText(source, value);
++      if (Kind(value) == "string" && raw.find_first_of("\n\r") == raw.npos) {
++        initializer = raw;
++        next.reset();
++      } else {
++        int64_t number = 0;
++        const auto end = raw.data() + raw.size();
++        const auto [stop, error] = std::from_chars(raw.data(), end, number);
++        if (error != std::errc{} || stop != end || number < -max_safe_integer ||
++            number > max_safe_integer) {
++          Unsupported(path, member);
++        }
++        initializer = std::to_string(number);
++        next = number;
++      }
++    }
++    if (next) {
++      if (*next == max_safe_integer) {
++        next.reset();
++      } else {
++        ++*next;
++      }
++    }
++    if (!entries.try_emplace(NodeText(source, key), std::move(initializer))
++             .second) {
++      Unsupported(path, member);
++    }
++  }
++}
++
++void CollectScriptEdits(const fs::path& path,
++                        std::string_view source,
++                        TSNode node,
++                        const ConstEnums& enums,
++                        std::vector<SourceEdit>& edits) {
+   const auto kind = Kind(node);
+   if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+       kind == "interface_declaration") {
+-    types.push_back(RemoveNode(node));
++    edits.push_back(RemoveNode(node));
+     return;
+   }
+   if (kind == "as_expression") {
+     const auto value = ts_node_named_child(node, 0);
+-    CollectRemovedTypes(path, value, types);
+-    types.push_back({ts_node_end_byte(value), ts_node_end_byte(node)});
++    CollectScriptEdits(path, source, value, enums, edits);
++    edits.push_back({ts_node_end_byte(value), ts_node_end_byte(node), {}});
+     return;
+   }
++  if (kind == "member_expression") {
++    const auto object = Field(node, "object");
++    if (Kind(object) == "identifier") {
++      if (const auto known = enums.find(NodeText(source, object));
++          known != enums.end()) {
++        const auto member = Field(node, "property");
++        if (Kind(member) != "property_identifier") {
++          Unsupported(path, node);
++        }
++        const auto value = known->second.find(NodeText(source, member));
++        if (value == known->second.end()) {
++          Unsupported(path, node);
++        }
++        auto edit = RemoveNode(node);
++        edit.replacement = "(" + value->second + ")";
++        edits.push_back(std::move(edit));
++        return;
++      }
++    }
++  }
++  if (kind == "identifier" && enums.contains(NodeText(source, node))) {
++    Unsupported(path, node);
++  }
+   if (kind == "optional_parameter") {
+     for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+       const auto child = ts_node_child(node, i);
+       if (!ts_node_is_named(child) && Kind(child) == "?") {
+-        types.push_back(RemoveNode(child));
++        edits.push_back(RemoveNode(child));
+         break;
+       }
+     }
+@@ -103,7 +199,8 @@ void CollectRemovedTypes(const fs::path& path,
+     Unsupported(path, node);
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+-    CollectRemovedTypes(path, ts_node_named_child(node, i), types);
++    CollectScriptEdits(path, source, ts_node_named_child(node, i), enums,
++                       edits);
+   }
+ }
+
+@@ -202,9 +299,22 @@ void AppendConstantDeclaration(const fs::path& path,
+   }
+   std::string_view type;
+   std::string_view literal;
++  std::string constructed_type;
+   if (const auto annotation = Field(variable, "type");
+       IsTypeAnnotation(Kind(annotation))) {
+     type = TypeText(source, annotation);
++  } else if (Kind(value) == "new_expression") {
++    const auto constructor = Field(value, "constructor");
++    const auto arguments = Field(value, "type_arguments");
++    if (Kind(constructor) == "identifier" &&
++        Kind(arguments) == "type_arguments") {
++      const auto name = NodeText(source, constructor);
++      if (name == "Set" || name == "Map") {
++        constructed_type =
++            std::string(name) + std::string(NodeText(source, arguments));
++        type = constructed_type;
++      }
++    }
+   } else if (Kind(value) == "as_expression" && !HasToken(value, "const")) {
+     const auto count = ts_node_named_child_count(value);
+     for (auto i = count; i > 1; --i) {
+@@ -242,7 +352,8 @@ void AppendExportDeclaration(const fs::path& path,
+     Unsupported(path, statement);
+   }
+   const auto declaration = Field(statement, "declaration");
+-  const bool named = Kind(declaration) == "function_declaration";
++  const bool named = Kind(declaration) == "function_declaration" ||
++                     Kind(declaration) == "function_signature";
+   TSNode function = declaration;
+   TSNode name = Field(declaration, "name");
+   if (!named) {
+@@ -298,16 +409,33 @@ struct Position {
+   int64_t column = 0;
+ };
+
++// Source maps measure columns in UTF-16 code units.
++int64_t ColumnWidth(unsigned char c) {
++  return (c & 0xc0) == 0x80 ? 0 : c >= 0xf0 ? 2 : 1;
++}
++
+ void RenderErasedSource(std::string_view source,
+-                        std::vector<RemovedType>& types,
++                        std::vector<SourceEdit>& edits,
+                         DevToolsTypeScriptOutput& output) {
+-  std::ranges::sort(types, {}, &RemovedType::begin);
++  std::ranges::sort(edits, {}, &SourceEdit::begin);
+   Position original;
+   Position previous_segment;
+   int64_t column = 0;
+   int64_t previous_column = 0;
+   bool first_segment = true;
+   size_t cursor = 0;
++  const auto mark_segment = [&] {
++    if (!first_segment) {
++      output.mappings += ',';
++    }
++    AppendVlq(output.mappings, column - previous_column);
++    AppendVlq(output.mappings, 0);  // One source file.
++    AppendVlq(output.mappings, original.line - previous_segment.line);
++    AppendVlq(output.mappings, original.column - previous_segment.column);
++    previous_segment = original;
++    previous_column = column;
++    first_segment = false;
++  };
+   const auto advance = [&](size_t end, bool keep) {
+     bool map_next = true;
+     while (cursor < end) {
+@@ -328,20 +456,11 @@ void RenderErasedSource(std::string_view source,
+         }
+         continue;
+       }
+-      // Source maps measure columns in UTF-16 code units.
+-      const int64_t width = (c & 0xc0) == 0x80 ? 0 : c >= 0xf0 ? 2 : 1;
++      const auto width = ColumnWidth(c);
+       if (keep) {
+         if (map_next) {
+-          if (!first_segment) {
+-            output.mappings += ',';
+-          }
+-          AppendVlq(output.mappings, column - previous_column);
+-          AppendVlq(output.mappings, 0);  // One source file.
+-          AppendVlq(output.mappings, original.line - previous_segment.line);
+-          AppendVlq(output.mappings, original.column - previous_segment.column);
+-          previous_segment = original;
+-          previous_column = column;
+-          map_next = first_segment = false;
++          mark_segment();
++          map_next = false;
+         }
+         output.script += source[offset];
+         column += width;
+@@ -349,13 +468,20 @@ void RenderErasedSource(std::string_view source,
+       original.column += width;
+     }
+   };
+-  for (const auto& type : types) {
+-    if (type.begin < cursor || type.end < type.begin ||
+-        type.end > source.size()) {
+-      throw std::logic_error("Invalid TypeScript type erasure range");
++  for (const auto& edit : edits) {
++    if (edit.begin < cursor || edit.end < edit.begin ||
++        edit.end > source.size()) {
++      throw std::logic_error("Invalid TypeScript edit range");
++    }
++    advance(edit.begin, true);
++    if (!edit.replacement.empty()) {
++      mark_segment();
++      output.script += edit.replacement;
++      for (const unsigned char c : edit.replacement) {
++        column += ColumnWidth(c);
++      }
+     }
+-    advance(type.begin, true);
+-    advance(type.end, false);
++    advance(edit.end, false);
+   }
+   advance(source.size(), true);
+ }
+@@ -384,7 +510,21 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+   }
+   const auto root = ts_tree_root_node(tree.get());
+   DevToolsTypeScriptOutput result;
+-  std::vector<RemovedType> types;
++  const bool annotated = mode == DevToolsTypeScriptMode::kAnnotatedFunctions;
++  ConstEnums enums;
++  if (annotated) {
++    for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++      auto declaration = ts_node_named_child(root, i);
++      if (Kind(declaration) == "export_statement") {
++        declaration = Field(declaration, "declaration");
++      }
++      if (Kind(declaration) == "enum_declaration") {
++        ReadConstEnum(path, source, declaration, enums);
++      }
++    }
++  }
++  std::vector<SourceEdit> edits;
++  std::string_view overload;
+   bool module = false;
+   bool runtime = false;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+@@ -404,30 +544,57 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+     const auto declaration =
+         exported ? Field(statement, "declaration") : statement;
+     const auto declaration_kind = Kind(declaration);
++    if (!overload.empty()) {
++      const auto name = Field(declaration, "name");
++      if (!exported ||
++          (declaration_kind != "function_signature" &&
++           declaration_kind != "function_declaration") ||
++          Kind(name) != "identifier" || NodeText(source, name) != overload) {
++        Unsupported(path, statement);
++      }
++    }
+     module |= exported || type_import;
+     if (type_import || declaration_kind == "type_alias_declaration" ||
+         declaration_kind == "interface_declaration") {
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+-      types.push_back(RemoveNode(statement));
+-    } else if (mode == DevToolsTypeScriptMode::kAnnotatedFunctions &&
+-               exported) {
++      edits.push_back(RemoveNode(statement));
++    } else if (annotated && declaration_kind == "enum_declaration") {
++      result.declarations += exported ? "export declare " : "declare ";
++      result.declarations += NodeText(source, declaration);
++      result.declarations += '\n';
++      edits.push_back(RemoveNode(statement));
++    } else if (annotated && exported &&
++               declaration_kind == "function_signature") {
+       AppendExportDeclaration(path, source, statement, result.declarations);
+-      CollectRemovedTypes(path, declaration, types);
++      overload = NodeText(source, Field(declaration, "name"));
++      edits.push_back(RemoveNode(statement));
++    } else if (annotated && exported) {
++      if (overload.empty()) {
++        AppendExportDeclaration(path, source, statement, result.declarations);
++      }
++      overload = {};
++      CollectScriptEdits(path, source, declaration, enums, edits);
+       runtime = true;
+-    } else if (mode == DevToolsTypeScriptMode::kAnnotatedFunctions &&
+-               kind == "lexical_declaration" && HasToken(statement, "const")) {
+-      CollectRemovedTypes(path, statement, types);
++    } else if (annotated && (kind == "function_declaration" ||
++                             (kind == "lexical_declaration" &&
++                              HasToken(statement, "const")))) {
++      CollectScriptEdits(path, source, statement, enums, edits);
+       runtime = true;
+     } else {
+       Unsupported(path, statement);
+     }
+   }
++  if (!overload.empty()) {
++    throw std::invalid_argument(path.string() +
++                                " lacks an implementation for " +
++                                std::string(overload));
++  }
+   if (mode == DevToolsTypeScriptMode::kDeclarations) {
+     result.declarations = source;
+     result.script = module ? "export {};\n" : "";
+   } else if (runtime) {
+-    RenderErasedSource(source, types, result);
++    RenderErasedSource(source, edits, result);
+   } else {
+     result.script = module ? "export {};\n" : "";
+   }
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index 0e34c0d5594d3edb320bf29a7a1c0eb971f2e2d5..3092eb1327620d8cc95c9529be0c9b436dd91712 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -26,9 +26,12 @@ if (_native_platform_types) {
+   }
+   ts_library("platform_annotated") {
+     sources = [
++      "ArrayUtilities.ts",
+       "DOMUtilities.ts",
+       "DateUtilities.ts",
+       "DevToolsPath.ts",
++      "KeyboardUtilities.ts",
++      "MimeType.ts",
+       "NumberUtilities.ts",
+       "StringUtilities.ts",
+       "Timing.ts",
+@@ -61,11 +64,14 @@ devtools_module("platform") {
+   ]
+   if (_native_platform_types) {
+     sources -= [
++      "ArrayUtilities.ts",
+       "Brand.ts",
+       "Constructor.ts",
+       "DOMUtilities.ts",
+       "DateUtilities.ts",
+       "DevToolsPath.ts",
++      "KeyboardUtilities.ts",
++      "MimeType.ts",
+       "NumberUtilities.ts",
+       "StringUtilities.ts",
+       "Timing.ts",
