@@ -1,0 +1,636 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 5fb1989d8979ff27514e345c9c8bd781385cb00d..4a5fd9cd0b846b97e7efd9260c86e86088a5df0e 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -624,6 +624,7 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             if(filc_devtools_type_declarations)
+                 target_sources(${filc_generator_target} PRIVATE
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc"
+                     "${filc_tree_sitter_runtime}/src/lib.c"
+                     "${filc_typescript_grammar}/parser.c"
+                     "${filc_typescript_grammar}/scanner.c")
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 766eb7a425f758e9dc941f18d2368d9c49066c8e..5085566ba001d8678041bcb68d50be974d52913c 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1190,9 +1190,13 @@ int main(int argc, char* argv[]) {
+     } else if (command == "devtools-project-config" && argc >= 4) {
+       qt_filc::GenerateDevToolsProjectConfig(argv[2],
+                                             std::span(argv + 3, argc - 3));
+-    } else if (command == "devtools-type-declarations" && argc >= 4) {
+-      qt_filc::GenerateDevToolsTypeDeclarations(argv[2],
+-                                                std::span(argv + 3, argc - 3));
++    } else if ((command == "devtools-type-declarations" ||
++                command == "devtools-annotated-functions") && argc >= 4) {
++      const auto mode = command == "devtools-type-declarations"
++                            ? qt_filc::DevToolsTypeScriptMode::kDeclarations
++                            : qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctions;
++      qt_filc::GenerateDevToolsTypeScript(argv[2], std::span(argv + 3, argc - 3),
++                                          mode);
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-image-css" && argc >= 5) {
+@@ -1283,6 +1287,7 @@ int main(int argc, char* argv[]) {
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-project-config, devtools-type-declarations, "
++          "devtools-annotated-functions, "
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index eee743017f5f88823f85a3683d7a8814588a602e..0778946d10d1c12103eebe17c94cc2527561c935 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -11,18 +11,10 @@
+ #include <rapidjson/prettywriter.h>
+ #include <rapidjson/stringbuffer.h>
+
+-#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+-#include <tree_sitter/api.h>
+-
+-extern "C" const TSLanguage* tree_sitter_typescript();
+-#endif
+-
+ #include <algorithm>
+ #include <array>
+ #include <ctime>
+ #include <initializer_list>
+-#include <limits>
+-#include <memory>
+ #include <optional>
+ #include <set>
+ #include <stdexcept>
+@@ -434,50 +426,10 @@ std::string RenderDevToolsProjectConfig(const fs::path& base_config,
+
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+
+-bool IsTypeOnlyModule(TSParser* parser,
+-                      const fs::path& path,
+-                      std::string_view source) {
+-  if (source.size() > std::numeric_limits<uint32_t>::max()) {
+-    throw std::invalid_argument("DevTools input is too large: " +
+-                                path.string());
+-  }
+-  const std::unique_ptr<TSTree, decltype(&ts_tree_delete)> tree(
+-      ts_parser_parse_string(parser, nullptr, source.data(),
+-                             static_cast<uint32_t>(source.size())),
+-      ts_tree_delete);
+-  if (!tree || ts_node_has_error(ts_tree_root_node(tree.get()))) {
+-    throw std::invalid_argument("Cannot parse TypeScript in " + path.string());
+-  }
+-  const auto root = ts_tree_root_node(tree.get());
+-  bool module = false;
+-  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+-    auto node = ts_node_named_child(root, i);
+-    const std::string_view kind(ts_node_type(node));
+-    if (kind == "comment" || kind == "empty_statement") {
+-      continue;
+-    }
+-    if (kind == "export_statement") {
+-      module = true;
+-      constexpr std::string_view field = "declaration";
+-      node = ts_node_child_by_field_name(node, field.data(), field.size());
+-    }
+-    if (!ts_node_is_null(node)) {
+-      const std::string_view declaration(ts_node_type(node));
+-      if (declaration == "type_alias_declaration" ||
+-          declaration == "interface_declaration") {
+-        continue;
+-      }
+-    }
+-    throw std::invalid_argument(path.string() +
+-                                " contains a non-type declaration (" +
+-                                std::string(kind) + ")");
+-  }
+-  return module;
+-}
+-
+-std::string RenderTypeOnlySourceMap(const fs::path& script,
+-                                    const fs::path& source,
+-                                    std::string_view contents) {
++std::string RenderTypeScriptSourceMap(const fs::path& script,
++                                      const fs::path& source,
++                                      std::string_view contents,
++                                      std::string_view mappings) {
+   rapidjson::StringBuffer buffer;
+   rapidjson::Writer<rapidjson::StringBuffer, Utf8, Utf8,
+                     rapidjson::CrtAllocator,
+@@ -499,7 +451,7 @@ std::string RenderTypeOnlySourceMap(const fs::path& script,
+   writer.StartArray();
+   writer.EndArray();
+   writer.Key("mappings");
+-  writer.String("");
++  writer.String(mappings.data(), mappings.size());
+   writer.Key("sourcesContent");
+   writer.StartArray();
+   if (!writer.String(contents.data(), contents.size())) {
+@@ -539,22 +491,17 @@ void GenerateDevToolsProjectConfig(const fs::path& base_config,
+                      RenderDevToolsProjectConfig(base_config, options));
+ }
+
+-void GenerateDevToolsTypeDeclarations(const fs::path& base_config,
+-                                      std::span<char* const> args) {
++void GenerateDevToolsTypeScript(const fs::path& base_config,
++                                std::span<char* const> args,
++                                DevToolsTypeScriptMode mode) {
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+   const auto options = ParseProjectConfigArguments(args);
+   if (options.sources.empty()) {
+-    throw std::invalid_argument("Expected DevTools type-only input files");
++    throw std::invalid_argument("Expected DevTools TypeScript input files");
+   }
+   const auto root = fs::absolute(options.root_dir).lexically_normal();
+   const auto output =
+       fs::absolute(options.output).lexically_normal().parent_path();
+-  const std::unique_ptr<TSParser, decltype(&ts_parser_delete)> parser(
+-      ts_parser_new(), ts_parser_delete);
+-  if (!parser ||
+-      !ts_parser_set_language(parser.get(), tree_sitter_typescript())) {
+-    throw std::runtime_error("Cannot initialize the Fil-C TypeScript grammar");
+-  }
+   std::vector<std::pair<fs::path, std::string>> files;
+   std::set<fs::path> paths;
+   for (const auto& file : options.sources) {
+@@ -567,21 +514,23 @@ void GenerateDevToolsTypeDeclarations(const fs::path& base_config,
+       throw std::invalid_argument("Expected a unique TypeScript module under " +
+                                   root.string() + ": " + file);
+     }
+-    auto contents = ReadBinaryFile(source);
+-    const bool module = IsTypeOnlyModule(parser.get(), source, contents);
++    const auto contents = ReadBinaryFile(source);
++    auto emitted = EmitDevToolsTypeScript(source, contents, mode);
+     const auto script = output / relative.replace_extension(".js");
+     if (!options.declaration_only) {
+       auto map = script;
+       map += ".map";
+-      auto javascript = module ? std::string("export {};\n") : std::string{};
+-      javascript += "//# sourceMappingURL=" +
+-                    SourceMapUrl(map.filename().generic_string()) + "\n";
+-      files.emplace_back(script, std::move(javascript));
+-      files.emplace_back(map,
+-                         RenderTypeOnlySourceMap(script, source, contents));
++      if (!emitted.script.empty() && !emitted.script.ends_with('\n')) {
++        emitted.script += '\n';
++      }
++      emitted.script += "//# sourceMappingURL=" +
++                        SourceMapUrl(map.filename().generic_string()) + "\n";
++      files.emplace_back(script, std::move(emitted.script));
++      files.emplace_back(map, RenderTypeScriptSourceMap(
++                                  script, source, contents, emitted.mappings));
+     }
+     files.emplace_back(output / relative.replace_extension(".d.ts"),
+-                       std::move(contents));
++                       std::move(emitted.declarations));
+   }
+   const auto project = RenderDevToolsProjectConfig(base_config, options);
+   for (const auto& [path, contents] : files) {
+@@ -591,6 +540,7 @@ void GenerateDevToolsTypeDeclarations(const fs::path& base_config,
+ #else
+   (void)base_config;
+   (void)args;
++  (void)mode;
+   throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
+ #endif
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index 810fdabcc170370da5f5414e7dab2322400a0c3e..9b1ffe57dd319cc65a0e88238ed9247e2361b877 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -11,6 +11,8 @@
+ #include <string>
+ #include <string_view>
+
++#include "toolchain/qt_filc_devtools_typescript.h"
++
+ namespace qt_filc {
+
+ void GenerateDevToolsHtml(std::string_view html_template,
+@@ -23,8 +25,9 @@ void GenerateDevToolsTsconfig(const std::filesystem::path& output,
+                               std::span<char* const> dependencies);
+ void GenerateDevToolsProjectConfig(const std::filesystem::path& base_config,
+                                    std::span<char* const> args);
+-void GenerateDevToolsTypeDeclarations(const std::filesystem::path& base_config,
+-                                       std::span<char* const> args);
++void GenerateDevToolsTypeScript(const std::filesystem::path& base_config,
++                                 std::span<char* const> args,
++                                 DevToolsTypeScriptMode mode);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const std::filesystem::path& output_dir,
+                               std::string_view target,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..069f8f56c11a62f0d16664b6cf05aa6cefe7fe02
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -0,0 +1,302 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_devtools_typescript.h"
++
++#include <tree_sitter/api.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <memory>
++#include <stdexcept>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++extern "C" const TSLanguage* tree_sitter_typescript();
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++std::string_view Kind(TSNode node) {
++  return ts_node_is_null(node) ? std::string_view{} : ts_node_type(node);
++}
++
++TSNode Field(TSNode node, std::string_view field) {
++  return ts_node_is_null(node)
++             ? TSNode{}
++             : ts_node_child_by_field_name(node, field.data(), field.size());
++}
++
++bool HasToken(TSNode node, std::string_view token) {
++  for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
++    const auto child = ts_node_child(node, i);
++    if (!ts_node_is_named(child) && Kind(child) == token) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::string_view NodeText(std::string_view source, TSNode node) {
++  const auto begin = ts_node_start_byte(node);
++  return source.substr(begin, ts_node_end_byte(node) - begin);
++}
++
++struct RemovedType {
++  size_t begin;
++  size_t end;
++};
++
++RemovedType RemoveNode(TSNode node) {
++  return {ts_node_start_byte(node), ts_node_end_byte(node)};
++}
++
++[[noreturn]] void Unsupported(const fs::path& path, TSNode node) {
++  throw std::invalid_argument(
++      path.string() + ":" + std::to_string(ts_node_start_point(node).row + 1) +
++      " contains unsupported TypeScript syntax (" + std::string(Kind(node)) +
++      ")");
++}
++
++void CollectRemovedTypes(const fs::path& path,
++                         TSNode node,
++                         std::vector<RemovedType>& types) {
++  const auto kind = Kind(node);
++  if (kind == "type_annotation" || kind == "type_parameters" ||
++      kind == "type_arguments" || kind == "type_alias_declaration" ||
++      kind == "interface_declaration") {
++    types.push_back(RemoveNode(node));
++    return;
++  }
++  if (kind == "as_expression") {
++    const auto value = ts_node_named_child(node, 0);
++    CollectRemovedTypes(path, value, types);
++    types.push_back({ts_node_end_byte(value), ts_node_end_byte(node)});
++    return;
++  }
++  // Declaration emit for these forms needs information beyond their types.
++  if (kind == "enum_declaration" || kind == "internal_module" ||
++      kind == "optional_parameter" || kind == "function_signature" ||
++      kind == "non_null_expression" || kind == "satisfies_expression" ||
++      kind == "type_assertion" || kind == "class_declaration" ||
++      kind == "abstract_class_declaration" || kind == "ambient_declaration" ||
++      kind == "accessibility_modifier") {
++    Unsupported(path, node);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    CollectRemovedTypes(path, ts_node_named_child(node, i), types);
++  }
++}
++
++void AppendFunctionDeclaration(const fs::path& path,
++                               std::string_view source,
++                               TSNode statement,
++                               std::string& declarations) {
++  const auto declaration = Field(statement, "declaration");
++  const bool named = Kind(declaration) == "function_declaration";
++  TSNode function = declaration;
++  TSNode name = Field(declaration, "name");
++  if (!named) {
++    if (Kind(declaration) != "lexical_declaration" ||
++        !HasToken(declaration, "const") ||
++        ts_node_named_child_count(declaration) != 1) {
++      Unsupported(path, statement);
++    }
++    const auto variable = ts_node_named_child(declaration, 0);
++    function = Field(variable, "value");
++    name = Field(variable, "name");
++    if (Kind(function) != "arrow_function") {
++      Unsupported(path, variable);
++    }
++  }
++  const auto params = Field(function, "parameters");
++  const auto result = Field(function, "return_type");
++  if (HasToken(statement, "default") || Kind(name) != "identifier" ||
++      Kind(params) != "formal_parameters" ||
++      Kind(result) != "type_annotation" || HasToken(function, "async")) {
++    Unsupported(path, function);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(params); ++i) {
++    const auto param = ts_node_named_child(params, i);
++    if (Kind(param) == "comment") {
++      continue;
++    }
++    if (Kind(param) != "required_parameter" ||
++        Kind(Field(param, "pattern")) != "identifier" ||
++        Kind(Field(param, "type")) != "type_annotation" ||
++        !ts_node_is_null(Field(param, "value"))) {
++      Unsupported(path, param);
++    }
++  }
++  declarations += named ? "export declare function " : "export declare const ";
++  declarations += NodeText(source, name);
++  if (!named) {
++    declarations += ": ";
++  }
++  if (const auto generic = Field(function, "type_parameters");
++      !ts_node_is_null(generic)) {
++    declarations += NodeText(source, generic);
++  }
++  declarations += NodeText(source, params);
++  declarations += named ? ": " : " => ";
++  declarations += NodeText(source, ts_node_named_child(result, 0));
++  declarations += ";\n";
++}
++
++void AppendVlq(std::string& output, int64_t delta) {
++  constexpr std::string_view alphabet =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  auto value = delta < 0 ? static_cast<uint64_t>(-delta) * 2 + 1
++                         : static_cast<uint64_t>(delta) * 2;
++  do {
++    const auto digit = (value & 31) | (value >= 32 ? 32 : 0);
++    output += alphabet[digit];
++    value >>= 5;
++  } while (value);
++}
++
++struct Position {
++  int64_t line = 0;
++  int64_t column = 0;
++};
++
++void RenderErasedSource(std::string_view source,
++                        std::vector<RemovedType>& types,
++                        DevToolsTypeScriptOutput& output) {
++  std::ranges::sort(types, {}, &RemovedType::begin);
++  Position original;
++  Position previous_segment;
++  int64_t column = 0;
++  int64_t previous_column = 0;
++  bool first_segment = true;
++  size_t cursor = 0;
++  const auto advance = [&](size_t end, bool keep) {
++    bool map_next = true;
++    while (cursor < end) {
++      const size_t offset = cursor++;
++      const auto c = static_cast<unsigned char>(source[offset]);
++      if (c == '\n' || c == '\r') {
++        if (c == '\r' && cursor < end && source[cursor] == '\n') {
++          ++cursor;
++        }
++        ++original.line;
++        original.column = 0;
++        if (keep) {
++          output.script += source.substr(offset, cursor - offset);
++          output.mappings += ';';
++          column = previous_column = 0;
++          first_segment = true;
++          map_next = true;
++        }
++        continue;
++      }
++      // Source maps measure columns in UTF-16 code units.
++      const int64_t width = (c & 0xc0) == 0x80 ? 0 : c >= 0xf0 ? 2 : 1;
++      if (keep) {
++        if (map_next) {
++          if (!first_segment) {
++            output.mappings += ',';
++          }
++          AppendVlq(output.mappings, column - previous_column);
++          AppendVlq(output.mappings, 0);  // One source file.
++          AppendVlq(output.mappings, original.line - previous_segment.line);
++          AppendVlq(output.mappings, original.column - previous_segment.column);
++          previous_segment = original;
++          previous_column = column;
++          map_next = first_segment = false;
++        }
++        output.script += source[offset];
++        column += width;
++      }
++      original.column += width;
++    }
++  };
++  for (const auto& type : types) {
++    if (type.begin < cursor || type.end < type.begin ||
++        type.end > source.size()) {
++      throw std::logic_error("Invalid TypeScript type erasure range");
++    }
++    advance(type.begin, true);
++    advance(type.end, false);
++  }
++  advance(source.size(), true);
++}
++
++}  // namespace
++
++DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
++                                                std::string_view source,
++                                                DevToolsTypeScriptMode mode) {
++  if (source.size() > std::numeric_limits<uint32_t>::max()) {
++    throw std::invalid_argument("DevTools input is too large: " +
++                                path.string());
++  }
++  const std::unique_ptr<TSParser, decltype(&ts_parser_delete)> parser(
++      ts_parser_new(), ts_parser_delete);
++  if (!parser ||
++      !ts_parser_set_language(parser.get(), tree_sitter_typescript())) {
++    throw std::runtime_error("Cannot initialize the Fil-C TypeScript grammar");
++  }
++  const std::unique_ptr<TSTree, decltype(&ts_tree_delete)> tree(
++      ts_parser_parse_string(parser.get(), nullptr, source.data(),
++                             static_cast<uint32_t>(source.size())),
++      ts_tree_delete);
++  if (!tree || ts_node_has_error(ts_tree_root_node(tree.get()))) {
++    throw std::invalid_argument("Cannot parse TypeScript in " + path.string());
++  }
++  const auto root = ts_tree_root_node(tree.get());
++  DevToolsTypeScriptOutput result;
++  std::vector<RemovedType> types;
++  bool module = false;
++  bool runtime = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    const auto kind = Kind(statement);
++    if (kind == "comment") {
++      result.declarations += NodeText(source, statement);
++      result.declarations += '\n';
++      continue;
++    }
++    if (kind == "empty_statement") {
++      continue;
++    }
++    const bool exported = kind == "export_statement";
++    const bool type_import =
++        kind == "import_statement" && HasToken(statement, "type");
++    const auto declaration =
++        exported ? Field(statement, "declaration") : statement;
++    const auto declaration_kind = Kind(declaration);
++    module |= exported || type_import;
++    if (type_import || declaration_kind == "type_alias_declaration" ||
++        declaration_kind == "interface_declaration") {
++      result.declarations += NodeText(source, statement);
++      result.declarations += '\n';
++      types.push_back(RemoveNode(statement));
++    } else if (mode == DevToolsTypeScriptMode::kAnnotatedFunctions &&
++               exported) {
++      AppendFunctionDeclaration(path, source, statement, result.declarations);
++      CollectRemovedTypes(path, declaration, types);
++      runtime = true;
++    } else {
++      Unsupported(path, statement);
++    }
++  }
++  if (mode == DevToolsTypeScriptMode::kDeclarations) {
++    result.declarations = source;
++    result.script = module ? "export {};\n" : "";
++  } else if (runtime) {
++    RenderErasedSource(source, types, result);
++  } else {
++    result.script = module ? "export {};\n" : "";
++  }
++  return result;
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4d92e386d520b0e23fe00a9601577571f5000bba
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_TYPESCRIPT_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_TYPESCRIPT_H_
++
++#include <filesystem>
++#include <string>
++#include <string_view>
++
++namespace qt_filc {
++
++enum class DevToolsTypeScriptMode { kDeclarations, kAnnotatedFunctions };
++
++struct DevToolsTypeScriptOutput {
++  std::string script;
++  std::string declarations;
++  std::string mappings;
++};
++
++DevToolsTypeScriptOutput EmitDevToolsTypeScript(
++    const std::filesystem::path& path,
++    std::string_view source,
++    DevToolsTypeScriptMode mode);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_TYPESCRIPT_H_
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index 779770b12713b9d812a6e226ea235657ddbecf87..e25ad7c86e39f5b1eeff4ac1c359879098dd0045 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -24,6 +24,14 @@ if (_native_platform_types) {
+     ]
+     native_type_declarations = true
+   }
++  ts_library("platform_annotated") {
++    sources = [
++      "DateUtilities.ts",
++      "Timing.ts",
++    ]
++    deps = [ ":platform_types" ]
++    native_annotated_functions = true
++  }
+ }
+
+ devtools_module("platform") {
+@@ -49,8 +57,13 @@ devtools_module("platform") {
+     sources -= [
+       "Brand.ts",
+       "Constructor.ts",
++      "DateUtilities.ts",
++      "Timing.ts",
++    ]
++    deps = [
++      ":platform_annotated",
++      ":platform_types",
+     ]
+-    deps = [ ":platform_types" ]
+   }
+ }
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+index 174788025fc4d518c6862d5ae5fb50c73dce4b0c..ba5fc52e1c4b4310f617670d7c0422a82a391564 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -70,11 +70,17 @@ template("ts_library") {
+         (_tsconfig_only ||
+          (!_verify_lib_check && !defined(invoker.sourceslist) &&
+           (!defined(sources) || sources == [])))
+-    _native_type_declarations =
+-        _filc_project_config_tool != "" && _filc_type_declarations &&
+-        !devtools_skip_typecheck && defined(invoker.native_type_declarations) &&
+-        invoker.native_type_declarations
+-    _native_project_action = _native_project_config || _native_type_declarations
++    _native_typescript = _filc_project_config_tool != "" &&
++                         _filc_type_declarations && !devtools_skip_typecheck
++    _native_type_declarations = _native_typescript &&
++                                defined(invoker.native_type_declarations) &&
++                                invoker.native_type_declarations
++    _native_annotated_functions = _native_typescript &&
++                                  defined(invoker.native_annotated_functions) &&
++                                  invoker.native_annotated_functions
++    _native_project_action = _native_project_config ||
++                             _native_type_declarations ||
++                             _native_annotated_functions
+     _base_config =
+         devtools_location_prepend + "config/typescript/tsconfig.base.json"
+     inputs += [ _base_config ]
+@@ -109,7 +115,9 @@ template("ts_library") {
+
+     args = []
+     if (_native_project_action) {
+-      if (_native_type_declarations) {
++      if (_native_annotated_functions) {
++        args += [ "devtools-annotated-functions" ]
++      } else if (_native_type_declarations) {
+         args += [ "devtools-type-declarations" ]
+       } else {
+         args += [ "devtools-project-config" ]

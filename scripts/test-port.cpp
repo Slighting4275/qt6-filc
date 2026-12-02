@@ -1763,6 +1763,59 @@ void devToolsTypeDeclarations(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools type declarations, ES modules, source maps, and runtime-code rejection passed\n";
 }
 
+void devToolsRuntimeTypeScript(const TestRun &test, const fs::path &gn)
+{
+    const std::string platform = "gen/third_party/devtools-frontend/src/front_end/core/platform/";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", platform + "DateUtilities.js"}, gn));
+    const auto timing = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", platform + "Timing.js"}, gn));
+    require(command.size() >= 3 && timing == command &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "DevTools annotated functions must invoke Fil-C directly");
+
+    const auto root = test.out / "devtools source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto source = root / "Demo.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Demo.js";
+    const auto map = config.parent_path() / "Demo.js.map";
+    const auto declarations = config.parent_path() / "Demo.d.ts";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"module":"esnext","sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "import type {A} from './A.js';\nexport type Count = number;\n"
+                      "export const amount = (value: number): number => { return value; };\n"
+                      "export function count(value: number): Count { return (value / 2) as Count; }\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto sourcemap = readFile(map);
+    const auto dts = readFile(declarations);
+    require(script.contains("export const amount = (value) => { return value; };") &&
+            script.contains("export function count(value) { return (value / 2); }") &&
+            !script.contains("import type") && !script.contains("export type") &&
+            dts.contains("import type {A} from './A.js';") &&
+            dts.contains("export type Count = number;") &&
+            dts.contains("export declare const amount: (value: number) => number;") &&
+            dts.contains("export declare function count(value: number): Count;") &&
+            sourcemap.contains("../devtools source/Demo.ts") &&
+            !sourcemap.contains(R"("mappings":"")"), "Annotated TypeScript emit or declaration shapes changed");
+
+    const auto stamp = fs::last_write_time(js) - std::chrono::hours(24);
+    fs::last_write_time(js, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(js) == stamp, "Unchanged DevTools executable script was rewritten");
+    for (const std::string_view unsupported : {"export const inferred = (n: number) => n;\n",
+                                               "export const enum Value {First}\n"}) {
+        writeFile(source, unsupported);
+        require(test.capture(generate, gn, true).status != 0 &&
+                readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == dts,
+                "Unsupported TypeScript must preserve prior native outputs");
+    }
+    std::cout << "DevTools annotated functions, type erasure, declarations and incremental outputs passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -2984,6 +3037,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
     "       build/qt-filc-test devtools-project-config GN_DIR\n"
     "       build/qt-filc-test devtools-type-declarations GN_DIR\n"
+    "       build/qt-filc-test devtools-annotated-functions GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3079,6 +3133,8 @@ int main(int argc, char *argv[])
             devToolsProjectConfig(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-type-declarations") {
             devToolsTypeDeclarations(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-annotated-functions") {
+            devToolsRuntimeTypeScript(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
