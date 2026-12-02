@@ -338,6 +338,8 @@ Fil-C C++ builds the open-source Chromium metrics resource pack from untranslate
 
 Fil-C C++ packages Chromium's generated tracing descriptor into GRIT resource 44500. WebEngine Core and Qt PDF produced identical packs and headers with Python disabled. A Fil++ decoder recovered all 92,257 Protobuf bytes. Ninja tracks the descriptor as an input, and GN includes it in its analyze graph. Run `build/qt-filc-test grit-generated-data-pack GN_DIR` for the payload and generated-input regression. Logs are in `build/port-tests/webengine-filc-grit-tracing-pack`. [GRIT tracing descriptor patch](../patches/qtwebengine/0154-package-grit-tracing-descriptors-with-filc.patch)
 
+Fil-C C++ packages Chromium's seven Aura cursor animations into the GRIT Lottie pack. The WebEngine Core and Qt PDF targets produced identical results with Python disabled. The regression recovered each animation byte for byte and verified the empty pack with Aura disabled. Inactive resources retain their assigned ID positions, and Ninja tracks only the animation files enabled by the build. Run `build/qt-filc-test grit-lottie-data-pack GN_DIR` for the payload and conditional resource regression. Logs are in `build/port-tests/webengine-filc-grit-lottie-pack`. [GRIT Aura cursor patch](../patches/qtwebengine/0155-package-grit-aura-cursors-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

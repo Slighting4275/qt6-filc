@@ -3890,6 +3890,106 @@ void gritGeneratedDataPack(const TestRun &test, const fs::path &gn)
     std::cout << "GRIT generated tracing descriptor, gzip payload, and dependencies passed\n";
 }
 
+void gritLottieDataPack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/ui/resources";
+    const auto target = directory / "ui_lottie_resources.pak";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 10 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-data-pack" && fs::path(command[3]) == directory &&
+            (command[9] == "--use-aura=true" || command[9] == "--use-aura=false"),
+            "The Lottie data pack must use Fil-C with the configured Aura value");
+    const bool aura = command[9] == "--use-aura=true";
+    const auto data = readFile(gn / target);
+    const auto header = readFile(gn / directory / "grit/ui_lottie_resources.h");
+    const auto info = readFile(gn / directory / "ui_lottie_resources.pak.info");
+    const std::pair<std::string_view, std::string_view> cursors[]{
+        {"PTR", "left_ptr.json"}, {"ALIAS", "alias.json"}, {"CELL", "cell.json"},
+        {"COPY", "copy.json"}, {"NO_DROP", "nodrop.json"}, {"IBEAM", "xterm.json"},
+        {"THROBBER", "throbber.json"}
+    };
+    const size_t count = aura ? std::size(cursors) : 0;
+    require(readDataPackInteger(data, 0, 4) == 5 && readDataPackInteger(data, 4, 1) == 1 &&
+            readDataPackInteger(data, 8, 2) == count && readDataPackInteger(data, 10, 2) == 0 &&
+            readDataPackInteger(data, 12 + count * 6, 2) == 0 &&
+            readDataPackInteger(data, 14 + count * 6, 4) == data.size(),
+            "The Lottie pack must contain exactly the active cursor resources");
+    const auto original = (gn / command[2]).parent_path() / "vector/common/pointers";
+    const auto compressed = test.out / "animation.gz";
+    for (size_t index = 0; index < count; ++index) {
+        const auto [cursor, path] = cursors[index];
+        const auto symbol = "IDR_AURA_CURSOR_" + std::string(cursor) + "_LOTTIE";
+        const auto id = 47560 + index;
+        const auto offset = readDataPackInteger(data, 14 + index * 6, 4);
+        const auto next = readDataPackInteger(data, 20 + index * 6, 4);
+        require(readDataPackInteger(data, 12 + index * 6, 2) == id &&
+                header.contains("#define " + symbol + ' ' + std::to_string(id)) &&
+                info.contains(symbol + ',' + std::to_string(id) + ',') &&
+                data.substr(offset, 6) == "LOTTIE" && next > offset + 16 &&
+                readDataPackInteger(data, offset + 6, 2) == 0x8b1f &&
+                readDataPackInteger(data, offset + 10, 4) == 0,
+                "The cursor ID, inventory, and deterministic Lottie prefix must match");
+        writeFile(compressed, data.substr(offset + 6, next - offset - 6));
+        const auto decoded = test.capture({"gzip", "-dc", compressed});
+        require(decoded.status == 0 && decoded.text == readFile(original / path),
+                "Decompressing a cursor entry must recover its original animation");
+    }
+    if (!aura)
+        require(data.size() == 18 && info.empty() && !header.contains("IDR_AURA_CURSOR_"),
+                "Disabling Aura must produce an empty pack and no cursor defines");
+
+    const auto source = test.out / "fixture.grd";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated";
+    const auto pack = out / "fixture.pak";
+    const auto expected = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    const auto hidden = test.out / "aura only.json";
+    const std::string fixture = R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package"/>
+      </outputs>
+      <release seq="1"><structures>
+        <if expr="use_aura">
+          <structure name="IDR_HIDDEN" type="lottie" file="aura only.json" compress="gzip"/>
+        </if>
+        <structure name="IDR_ALWAYS" type="lottie" file="always.json" compress="gzip"/>
+      </structures></release>
+    </grit>)GRD";
+    writeFile(source, fixture);
+    writeFile(ids, R"({"SRCDIR":".","fixture.grd":{"structures":[900]}})");
+    writeFile(expected, (out / "fixture.h").string() + '\n' + pack.string() + '\n');
+    writeFile(test.out / "always.json", "{\r\n\"v\":\"5\"\r}\n");
+    Args build{command[0], command[1], source, out, ids, expected, dep, "--use-aura=false"};
+    execute(build, gn);
+    const auto inactive = readFile(pack);
+    const auto dependencies = readFile(dep);
+    require(readDataPackInteger(inactive, 8, 2) == 1 &&
+            readDataPackInteger(inactive, 12, 2) == 901 &&
+            inactive.substr(24, 6) == "LOTTIE" && !dependencies.contains("aura\\ only.json") &&
+            dependencies.contains("always.json"),
+            "Inactive structures reserve IDs without depending on their input files");
+    writeFile(compressed, inactive.substr(30));
+    const auto decoded = test.capture({"gzip", "-dc", compressed});
+    require(decoded.status == 0 && decoded.text == "{\n\"v\":\"5\"\n}\n",
+            "Lottie assets must use GRIT newline conversion");
+    build.back() = "--use-aura=true";
+    require(test.capture(build, gn, true).status != 0 && readFile(pack) == inactive &&
+            readFile(dep) == dependencies, "A missing active animation must preserve existing outputs");
+    writeFile(hidden, "{\"v\":\"6\"}\n");
+    execute(build, gn);
+    const auto active = readFile(pack);
+    require(readDataPackInteger(active, 8, 2) == 2 &&
+            readDataPackInteger(active, 12, 2) == 900 && readDataPackInteger(active, 18, 2) == 901 &&
+            readFile(dep).contains("aura\\ only.json"),
+            "Enabling Aura must restore its cursor payloads, IDs, and dependencies");
+    build.pop_back();
+    require(test.capture(build, gn, true).status != 0 && readFile(pack) == active,
+            "An omitted condition value must preserve the current Lottie pack");
+    std::cout << "GRIT Lottie cursor payloads, conditional IDs, and dependencies passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5000,6 +5100,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-binary-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-plain-message-pack GN_DIR\n"
     "       build/qt-filc-test grit-generated-data-pack GN_DIR\n"
+    "       build/qt-filc-test grit-lottie-data-pack GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5176,6 +5277,8 @@ int main(int argc, char *argv[])
             gritPlainMessagePack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-generated-data-pack") {
             gritGeneratedDataPack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-lottie-data-pack") {
+            gritLottieDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
