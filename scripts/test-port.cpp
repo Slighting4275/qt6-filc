@@ -3528,6 +3528,34 @@ void publicPermissionsPolicyNames(const TestRun &test, const fs::path &gn)
     std::cout << "Blink public policy lookup maps and unconditional names passed\n";
 }
 
+void chromiumFlatMap(const TestRun &test, const fs::path &source, const fs::path &gn)
+{
+    const fs::path allocator = "base/allocator/partition_allocator/src";
+    const auto generated = gn / "gen";
+    const auto input = test.out / "flat-map.cpp";
+    const auto output = test.out / "flat-map";
+    writeFile(input, R"CPP(#include "base/containers/flat_map.h"
+
+#include <iostream>
+#include <string_view>
+
+int main()
+{
+    const base::flat_map<std::string_view, int> values{{"example", 42}, {"other", 7}};
+    const auto found = values.find(std::string_view("example"));
+    if (found == values.end() || found->second != 42 ||
+        values.find(std::string_view("missing")) != values.end())
+        return 1;
+    std::cout << "Chromium flat_map lookups passed with Fil-C\n";
+}
+)CPP");
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-DNDEBUG", "-Wall", "-Wextra", "-Werror",
+             "-I", generated, "-I", generated / allocator, "-I", source,
+             "-I", source / allocator, "-I", source / "third_party/abseil-cpp", input, "-o", output}, gn);
+    test.expect({output}, 0, "Chromium flat_map lookups passed with Fil-C");
+    std::cout << "Chromium flat_map hit and miss lookups passed without OFFICIAL_BUILD\n";
+}
+
 void angleCommitId(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/angle/angle_commit.h";
@@ -4765,6 +4793,7 @@ constexpr auto usage =
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
     "       build/qt-filc-test permissions-policy-public-names GN_DIR\n"
+    "       build/qt-filc-test chromium-flat-map CHROMIUM_DIR GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
@@ -4938,6 +4967,8 @@ int main(int argc, char *argv[])
             permissionsPolicyFeatures(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "permissions-policy-public-names") {
             publicPermissionsPolicyNames(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "chromium-flat-map") {
+            chromiumFlatMap(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {

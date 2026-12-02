@@ -330,6 +330,8 @@ Fil-C C++ generates the Chromium network permissions-policy table from the pinne
 
 Fil-C C++ generates Blink's public permissions-policy name maps from the same JSON5. WebEngine Core and Qt PDF produced identical sources with Python disabled. A Fil++ consumer using Chromium's `base::flat_map`, the official-build flags, and the pinned Mojo enum values verified all 105 lookups in both directions. Run `build/qt-filc-test permissions-policy-public-names GN_DIR` for the name and regeneration regression. Logs are in `build/port-tests/webengine-filc-permissions-policy-public`. [Blink public policy name patch](../patches/qtwebengine/0150-generate-blink-public-policy-names-with-filc.patch)
 
+Fil-C builds omit Chromium's `raw_ptr` Clang lint annotation so that `base::flat_map` lookups can run in non-official builds. The two-entry reproducer and all 105 public permissions-policy lookups passed with the non-official settings. A preprocessor comparison confirmed that ordinary Clang still receives the annotation. Run `build/qt-filc-test chromium-flat-map CHROMIUM_DIR GN_DIR` with generated WebEngine build flags. Logs are in `build/port-tests/webengine-filc-raw-ptr-annotation`. [Chromium raw pointer annotation patch](../patches/qtwebengine/0151-omit-chromium-raw-ptr-lint-annotations-under-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
