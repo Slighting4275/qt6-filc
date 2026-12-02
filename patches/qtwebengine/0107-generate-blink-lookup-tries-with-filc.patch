@@ -1,0 +1,493 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index d4ee22d6a14f899aa8897fa693f4e9437ef7282e..8fa0a18ee6768457a440db21e47da9213f6b1c7d 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1212,8 +1212,17 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+                                           command == "blink-media-feature-names");
+     } else if (command == "blink-atrule-descriptors" && argc == 4) {
+       qt_filc::GenerateBlinkAtRuleDescriptors(argv[2], argv[3]);
++    } else if (command == "blink-css-unit-trie" && argc == 4) {
++      qt_filc::GenerateBlinkLookupTrie(argv[2], argv[3],
++                                     qt_filc::BlinkTrieKind::kCssUnit);
++    } else if (command == "blink-html-tag-trie" && argc == 4) {
++      qt_filc::GenerateBlinkLookupTrie(argv[2], argv[3],
++                                     qt_filc::BlinkTrieKind::kHtmlTag);
++    } else if (command == "blink-html-attribute-trie" && argc == 4) {
++      qt_filc::GenerateBlinkLookupTrie(argv[2], argv[3],
++                                     qt_filc::BlinkTrieKind::kHtmlAttribute);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+@@ -1266,9 +1275,10 @@ int main(int argc, char* argv[]) {
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "blink-media-feature-names, blink-media-features, "
+-          "blink-atrule-descriptors, "
++          "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
++          "blink-html-attribute-trie, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 7e7c6bae86dfa6e5623647a936d1c6fbc20c4676..332504c2fbf954128de5a583cc46ffc49daf653d 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -719,8 +719,268 @@ AtRuleDescriptorID CSSPropertyIDAsAtRuleDescriptor(CSSPropertyID id) {
+ )";
+   return text;
+ }
+
++struct LookupEntry {
++  std::string name;
++  std::string result;
++};
++
++std::string LookupResult(const Value& doc,
++                         const Value& entry,
++                         const std::string& name,
++                         BlinkTrieKind kind,
++                         const std::string& names) {
++  if (kind == BlinkTrieKind::kCssUnit) {
++    const auto unit = Parameter(doc, entry, "unit_type");
++    if (!IsIdentifier(unit)) {
++      throw std::invalid_argument("Invalid CSS unit type for " + name);
++    }
++    return "CSSPrimitiveValue::UnitType::" + unit;
++  }
++  if (kind == BlinkTrieKind::kHtmlAttribute) {
++    return names + "::" + SymbolFor(name) + "Attr";
++  }
++
++  const auto* origin_trial = Member(entry, "runtimeFlagHasOriginTrial");
++  if (!origin_trial) {
++    const auto* parameters = Member(doc, "parameters");
++    const auto* parameter =
++        parameters ? Member(*parameters, "runtimeFlagHasOriginTrial") : nullptr;
++    origin_trial = parameter ? Member(*parameter, "default") : nullptr;
++  }
++  const auto tag = names + "::HTMLTag::" + SymbolFor(name);
++  if (origin_trial && !origin_trial->IsNull()) {
++    if (!origin_trial->IsBool()) {
++      throw std::invalid_argument("Expected boolean runtimeFlagHasOriginTrial");
++    }
++    if (origin_trial->GetBool()) {
++      return tag + "OrUnknown";
++    }
++  }
++  const auto feature = Parameter(doc, entry, "runtimeEnabled");
++  if (feature.empty()) {
++    return tag;
++  }
++  if (!IsIdentifier(feature)) {
++    throw std::invalid_argument("Invalid runtime feature for " + name);
++  }
++  return "RuntimeEnabledFeatures::" + feature + "Enabled() ? " + tag + " : " +
++         names + "::HTMLTag::kUnknown";
++}
++
++std::vector<LookupEntry> LookupEntries(const Value& doc,
++                                       BlinkTrieKind kind,
++                                       const std::string& names) {
++  const auto* data = Member(doc, "data");
++  if (!data || (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected Blink lookup entries");
++  }
++  std::map<std::string, std::string> entries;
++  const auto add = [&](std::string name, const Value& entry) {
++    if (name.empty() ||
++        !std::ranges::all_of(
++            name, [](unsigned char c) { return c >= 32 && c < 127; }) ||
++        (kind == BlinkTrieKind::kCssUnit && name != Lower(name))) {
++      throw std::invalid_argument("Invalid Blink lookup name: " + name);
++    }
++    auto result = LookupResult(doc, entry, name, kind, names);
++    entries.insert_or_assign(std::move(name), std::move(result));
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(entry.IsString() ? std::string(AsString(entry, "name"))
++                           : StringMember(entry, "name"),
++          entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      add(std::string(AsString(entry.name, "name")), entry.value);
++    }
++  }
++  std::vector<LookupEntry> sorted;
++  sorted.reserve(entries.size());
++  for (auto& [name, result] : entries) {
++    sorted.push_back({name, std::move(result)});
++  }
++  std::ranges::stable_sort(
++      sorted, {}, [](const LookupEntry& entry) { return entry.name.size(); });
++  return sorted;
++}
++
++std::string CaseCharacter(char c) {
++  std::string literal = "'";
++  if (c == '\'' || c == '\\') {
++    literal += '\\';
++  }
++  literal += c;
++  return literal + "'";
++}
++
++// A branch groups names with the same length and prefix. A singleton only
++// needs to compare the rest of its name.
++void EmitLookupBranch(std::string& output,
++                      std::span<const LookupEntry> entries,
++                      size_t offset,
++                      const std::string& indent,
++                      bool fold_case) {
++  const auto& first = entries.front();
++  if (entries.size() == 1) {
++    const auto suffix = std::string_view(first.name).substr(offset);
++    if (suffix.empty()) {
++      output += indent + "return " + first.result + ";\n";
++      return;
++    }
++    output +=
++        indent + "if (std::ranges::equal(chars.subspan(" +
++        std::to_string(offset) + "u), std::string_view(" + CppString(suffix) +
++        ")" +
++        (fold_case ? ", {}, [](auto c) { return ToASCIILower(c); }" : "") +
++        ")) {\n" + indent + "  return " + first.result + ";\n" + indent +
++        "}\n" + indent + "break;\n";
++    return;
++  }
++
++  const auto character = "chars[" + std::to_string(offset) + "]";
++  output += indent + "switch (" +
++            (fold_case ? "ToASCIILower(" + character + ")" : character) +
++            ") {\n";
++  while (!entries.empty()) {
++    const char c = entries.front().name[offset];
++    const auto end = std::ranges::find_if(
++        entries,
++        [&](const LookupEntry& entry) { return entry.name[offset] != c; });
++    const auto size = static_cast<size_t>(end - entries.begin());
++    output += indent + "  case " + CaseCharacter(c) + ":\n";
++    EmitLookupBranch(output, entries.first(size), offset + 1, indent + "    ",
++                     fold_case);
++    entries = entries.subspan(size);
++  }
++  output += indent + "}\n" + indent + "break;\n";
++}
++
++void EmitLookup(std::string& output,
++                std::span<const LookupEntry> entries,
++                bool fold_case) {
++  output += "  switch (chars.size()) {\n";
++  while (!entries.empty()) {
++    const size_t length = entries.front().name.size();
++    const auto end = std::ranges::find_if(
++        entries,
++        [&](const LookupEntry& entry) { return entry.name.size() != length; });
++    const auto size = static_cast<size_t>(end - entries.begin());
++    output += "    case " + std::to_string(length) + ":\n";
++    EmitLookupBranch(output, entries.first(size), 0, "      ", fold_case);
++    entries = entries.subspan(size);
++  }
++  output += "  }\n";
++}
++
++void WriteLookupTrie(const fs::path& output_dir,
++                     const fs::path& source,
++                     const Value& doc,
++                     BlinkTrieKind kind) {
++  const bool css = kind == BlinkTrieKind::kCssUnit;
++  const bool attribute = kind == BlinkTrieKind::kHtmlAttribute;
++  const auto* metadata = Member(doc, "metadata");
++  const auto name_space = metadata ? MetadataValue(*metadata, "namespace") : "";
++  if (!css && name_space != "HTML") {
++    throw std::invalid_argument("Expected the HTML namespace for Blink lookup");
++  }
++  const auto entries = LookupEntries(doc, kind, "html_names");
++  const std::string basename = css ? "css_primitive_value_unit_trie"
++                               : attribute
++                                   ? "html_element_attribute_name_lookup_trie"
++                                   : "html_element_lookup_trie";
++  const std::string template_path =
++      css         ? "core/css/templates/css_primitive_value_unit_trie"
++      : attribute ? "templates/element_attribute_name_lookup_trie"
++                  : "templates/element_lookup_trie";
++  const std::string core_path = "third_party/blink/renderer/core/";
++  const std::string result = css         ? "CSSPrimitiveValue::UnitType"
++                             : attribute ? "const QualifiedName&"
++                                         : "html_names::HTMLTag";
++  const std::string unknown = attribute ? "g_null_name" : result + "::kUnknown";
++  const std::string function = css ? "CSSPrimitiveValue::StringToUnitType"
++                               : attribute ? "LookupHTMLAttributeName"
++                                           : "LookupHtmlTag";
++  const std::string helper =
++      css ? "CssPrimitiveValueUnitFromTrie" : function + "FromTrie";
++
++  std::string header;
++  std::string implementation = Preamble(template_path + ".cc.tmpl", source);
++  const auto public_header = core_path + basename + ".h";
++  implementation +=
++      "#include " +
++      CppString(css ? core_path + "css/css_primitive_value.h" : public_header) +
++      "\n\n#include <algorithm>\n#include <string_view>\n\n"
++      "#include \"base/check.h\"\n"
++      "#include \"base/containers/span.h\"\n";
++  if (css) {
++    implementation +=
++        "#include "
++        "\"third_party/blink/renderer/platform/wtf/text/ascii_ctype.h\"\n";
++  } else {
++    implementation +=
++        "#include " + CppString(core_path + "html_names.h") + "\n";
++    if (attribute) {
++      implementation += "#include \"base/compiler_specific.h\"\n";
++    } else {
++      implementation +=
++          "#include "
++          "\"third_party/blink/renderer/platform/"
++          "runtime_enabled_features.h\"\n";
++    }
++    const auto guard = HeaderGuard(public_header);
++    header = Preamble(template_path + ".h.tmpl", source) + "#ifndef " + guard +
++             "\n#define " + guard + "\n\n";
++    if (!attribute) {
++      header += "#include \"base/containers/span.h\"\n";
++    }
++    header +=
++        "#include \"third_party/blink/renderer/core/core_export.h\"\n"
++        "#include "
++        "\"third_party/blink/renderer/platform/wtf/text/wtf_uchar.h\"\n"
++        "\nnamespace blink {\n\n";
++    header += attribute ? "class QualifiedName;\n\n"
++                        : "namespace html_names {\nenum class HTMLTag;\n"
++                          "}  // namespace html_names\n\n";
++  }
++
++  implementation +=
++      "\nnamespace blink {\nnamespace {\n\n"
++      "template <typename Char>\n" +
++      result + " " + helper +
++      "(base::span<const Char> chars) {\n"
++      "  DCHECK(chars.data());\n  DCHECK(!chars.empty());\n";
++  EmitLookup(implementation, entries, css);
++  implementation += "  return " + unknown + ";\n}\n\n}  // namespace\n\n";
++
++  for (const std::string_view width : {"LChar", "UChar"}) {
++    const std::string type(width);
++    const auto declaration =
++        result + " " + function + "(" +
++        (attribute ? "const " + type + "* data, unsigned length"
++                   : "base::span<const " + type + "> chars") +
++        ")";
++    if (!css) {
++      header += "CORE_EXPORT " + declaration + ";\n";
++    }
++    implementation +=
++        declaration + " {\n  return " + helper + "(" +
++        (attribute ? "UNSAFE_TODO(base::span<const " + type + ">(data, length))"
++                   : "chars") +
++        ");\n}\n\n";
++  }
++  const std::string close = "}  // namespace blink\n";
++  if (!css) {
++    header +=
++        "\n" + close + "\n#endif  // " + HeaderGuard(public_header) + "\n";
++    WriteGeneratedFile(output_dir / (basename + ".h"), header);
++  }
++  WriteGeneratedFile(output_dir / (basename + ".cc"), implementation + close);
++}
++
+ }  // namespace
+
+ void GenerateBlinkNames(const fs::path& output_dir,
+                         const fs::path& include_dir,
+@@ -816,5 +1076,19 @@ void GenerateBlinkAtRuleDescriptors(const fs::path& output_dir,
+     throw std::runtime_error(source.string() + ": " + error.what());
+   }
+ }
+
++void GenerateBlinkLookupTrie(const fs::path& output_dir,
++                             const fs::path& source,
++                             BlinkTrieKind kind) {
++  try {
++    if (source.extension() != ".json5") {
++      throw std::invalid_argument("Expected a Blink lookup trie JSON5 input");
++    }
++    WriteLookupTrie(output_dir, source,
++                    ParseBlinkJson5(ReadNormalizedText(source)), kind);
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index d3ac964f02170e94a9bc669822dba695101bf5cf..871d29b7517db5c41bc78b62b819d6a9da8d6ae8 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -19,7 +19,13 @@ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 bool generate_names);
+ void GenerateBlinkAtRuleDescriptors(const std::filesystem::path& output_dir,
+                                     const std::filesystem::path& source);
+
++enum class BlinkTrieKind { kCssUnit, kHtmlTag, kHtmlAttribute };
++
++void GenerateBlinkLookupTrie(const std::filesystem::path& output_dir,
++                             const std::filesystem::path& source,
++                             BlinkTrieKind kind);
++
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_BLINK_NAMES_H_
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 359e030d10aea9edfc423d13e444c1b3e7a8a015..959ce341010656e1018d30ea2755bdbe11f6c8c2 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1198,27 +1198,55 @@ action("make_core_generated_html_entity_table") {
+     deps = make_core_generated_deps
+   }
+ }
+
+-blink_python_runner("make_core_generated_css_primitive_value_unit_trie") {
+-  visibility = []  # Allow re-assignment of list.
+-  visibility = [ ":*" ]
+-  script = "../build/scripts/core/css/make_css_primitive_value_unit_trie.py"
++template("blink_lookup_trie") {
++  trie_outputs = invoker.outputs
++  output_dir = rebase_path(get_path_info(trie_outputs[0], "dir"), root_build_dir)
++  input_path = rebase_path(invoker.input_file, root_build_dir)
+
+-  input_file = "css/css_primitive_value_units.json5"
+-  inputs = make_trie_helpers_files + [
+-             input_file,
+-             "../build/scripts/core/css/templates/css_primitive_value_unit_trie.cc.tmpl",
+-           ]
+-  outputs = [ "$blink_core_output_dir/css/css_primitive_value_unit_trie.cc" ]
++  if (qt_filc_header_generators != "") {
++    not_needed(invoker, [ "python_script", "templates" ])
++    action(target_name) {
++      visibility = []  # Allow re-assignment of list.
++      visibility = [ ":*" ]
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs = [ invoker.input_file ]
++      outputs = trie_outputs
++      args = [
++        invoker.filc_command,
++        output_dir,
++        input_path,
++      ]
++    }
++  } else {
++    not_needed(invoker, [ "filc_command" ])
++    blink_python_runner(target_name) {
++      visibility = []  # Allow re-assignment of list.
++      visibility = [ ":*" ]
++      script = invoker.python_script
++      inputs = make_trie_helpers_files + [ invoker.input_file ] +
++               invoker.templates
++      outputs = trie_outputs
++      args = [
++        input_path,
++        "--output_dir",
++        output_dir,
++      ]
++      deps = make_core_generated_deps
++    }
++  }
++}
+
+-  args = [
+-    rebase_path(input_file, root_build_dir),
+-    "--output_dir",
+-    "$rel_blink_core_gen_dir/css",
++blink_lookup_trie("make_core_generated_css_primitive_value_unit_trie") {
++  filc_command = "blink-css-unit-trie"
++  python_script = "../build/scripts/core/css/make_css_primitive_value_unit_trie.py"
++  input_file = "css/css_primitive_value_units.json5"
++  templates = [
++    "../build/scripts/core/css/templates/css_primitive_value_unit_trie.cc.tmpl",
+   ]
+-
+-  deps = make_core_generated_deps
++  outputs = [ "$blink_core_output_dir/css/css_primitive_value_unit_trie.cc" ]
+ }
+
+ blink_python_runner("make_core_generated_permissions_policy_helper") {
+   script = "../build/scripts/make_policy_helper.py"
+@@ -1244,57 +1272,34 @@ blink_python_runner("make_core_generated_permissions_policy_helper") {
+     "$rel_blink_core_gen_dir/permissions_policy",
+   ]
+ }
+
+-blink_python_runner("make_core_generated_html_element_lookup_trie") {
+-  visibility = []  # Allow re-assignment of list.
+-  visibility = [ ":*" ]
+-  script = "../build/scripts/make_element_lookup_trie.py"
+-
++blink_lookup_trie("make_core_generated_html_element_lookup_trie") {
++  filc_command = "blink-html-tag-trie"
++  python_script = "../build/scripts/make_element_lookup_trie.py"
+   input_file = "html/html_tag_names.json5"
+-  inputs = make_trie_helpers_files + [
+-             input_file,
+-             "../build/scripts/templates/element_lookup_trie.cc.tmpl",
+-             "../build/scripts/templates/element_lookup_trie.h.tmpl",
+-           ]
++  templates = [
++    "../build/scripts/templates/element_lookup_trie.cc.tmpl",
++    "../build/scripts/templates/element_lookup_trie.h.tmpl",
++  ]
+   outputs = [
+     "$blink_core_output_dir/html_element_lookup_trie.cc",
+     "$blink_core_output_dir/html_element_lookup_trie.h",
+   ]
+-
+-  args = [
+-    rebase_path(input_file, root_build_dir),
+-    "--output_dir",
+-    rel_blink_core_gen_dir,
+-  ]
+-
+-  deps = make_core_generated_deps
+ }
+
+-blink_python_runner("make_core_generated_html_attribute_name_lookup_trie") {
+-  visibility = []  # Allow re-assignment of list.
+-  visibility = [ ":*" ]
+-  script = "../build/scripts/make_element_attribute_name_lookup_trie.py"
+-
++blink_lookup_trie("make_core_generated_html_attribute_name_lookup_trie") {
++  filc_command = "blink-html-attribute-trie"
++  python_script = "../build/scripts/make_element_attribute_name_lookup_trie.py"
+   input_file = "html/html_attribute_names.json5"
+-  inputs =
+-      make_trie_helpers_files + [
+-        input_file,
+-        "../build/scripts/templates/element_attribute_name_lookup_trie.cc.tmpl",
+-        "../build/scripts/templates/element_attribute_name_lookup_trie.h.tmpl",
+-      ]
++  templates = [
++    "../build/scripts/templates/element_attribute_name_lookup_trie.cc.tmpl",
++    "../build/scripts/templates/element_attribute_name_lookup_trie.h.tmpl",
++  ]
+   outputs = [
+     "$blink_core_output_dir/html_element_attribute_name_lookup_trie.cc",
+     "$blink_core_output_dir/html_element_attribute_name_lookup_trie.h",
+   ]
+-
+-  args = [
+-    rebase_path(input_file, root_build_dir),
+-    "--output_dir",
+-    rel_blink_core_gen_dir,
+-  ]
+-
+-  deps = make_core_generated_deps
+ }
+
+ blink_python_runner("make_core_generated_web_origin_trials") {
+   script = "../build/scripts/make_web_origin_trials.py"

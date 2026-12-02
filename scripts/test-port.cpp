@@ -2164,6 +2164,64 @@ void blinkAtRuleDescriptors(const TestRun &test, const fs::path &gn)
     std::cout << "Blink at-rule descriptors, canonical aliases and incremental outputs passed\n";
 }
 
+void blinkTries(const TestRun &test, const fs::path &gn)
+{
+    const std::string base = "gen/third_party/blink/renderer/core/";
+    const auto action = [&](std::string_view file, std::string_view verb) {
+        const auto args = splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", base + std::string(file)}, gn));
+        require(args.size() == 4 && fs::path(args[0]).filename() == "qt_filc_header_generators" &&
+                args[1] == verb, "Blink lookup tries must invoke Fil-C directly");
+        return args;
+    };
+    const auto units = action("css/css_primitive_value_unit_trie.cc", "blink-css-unit-trie");
+    const auto tags = action("html_element_lookup_trie.h", "blink-html-tag-trie");
+    const auto attrs = action("html_element_attribute_name_lookup_trie.h", "blink-html-attribute-trie");
+    const auto output = test.out / "generated tries";
+    const auto css = test.out / "units.json5";
+    const auto html = test.out / "tags.json5";
+    const auto attributes = test.out / "attrs.json5";
+    writeFile(css, "{data: [{name:'em',unit_type:'kEms'}, {name:'ex',unit_type:'kExs'}]}");
+    writeFile(html, R"({
+        metadata: {namespace: 'HTML'},
+        data: ['div', {name:'menuitem',runtimeEnabled:'MenuElements'},
+                 {name:'permission',runtimeEnabled:'PermissionElement',runtimeFlagHasOriginTrial:true}],
+    })");
+    writeFile(attributes, "{metadata:{namespace:'HTML'}, data:['class','aria-label','aria-live']}");
+    const Args generateUnits{units[0], units[1], output, css};
+    const Args generateTags{tags[0], tags[1], output, html};
+    const Args generateAttrs{attrs[0], attrs[1], output, attributes};
+    execute(generateUnits, gn);
+    execute(generateTags, gn);
+    execute(generateAttrs, gn);
+    const auto unitFile = output / "css_primitive_value_unit_trie.cc";
+    const auto tagFile = output / "html_element_lookup_trie.cc";
+    const auto attrFile = output / "html_element_attribute_name_lookup_trie.cc";
+    const auto unitData = readFile(unitFile);
+    const auto tagData = readFile(tagFile);
+    const auto attrData = readFile(attrFile);
+    require(unitData.contains("ToASCIILower") && unitData.contains("case 2:") &&
+            unitData.contains("UnitType::kEms") && unitData.contains("UnitType::kExs") &&
+            unitData.contains("UnitType::kUnknown"), "CSS unit branches must fold ASCII and retain values");
+    require(tagData.contains("chars.subspan(0u)") &&
+            tagData.contains("RuntimeEnabledFeatures::MenuElementsEnabled()") &&
+            tagData.contains("HTMLTag::kPermissionOrUnknown") &&
+            !tagData.contains("PermissionElementEnabled()") &&
+            readFile(output / "html_element_lookup_trie.h").contains("LookupHtmlTag"),
+            "HTML tags must preserve runtime gates and origin-trial tokens");
+    require(attrData.contains("html_names::kAriaLabelAttr") &&
+            attrData.contains("html_names::kAriaLiveAttr") && attrData.contains("return g_null_name;") &&
+            !attrData.contains("ToASCIILower"), "HTML attribute lookup must preserve case and the null result");
+    const auto stamp = fs::last_write_time(unitFile) - std::chrono::hours(24);
+    fs::last_write_time(unitFile, stamp);
+    execute(generateUnits, gn);
+    require(fs::last_write_time(unitFile) == stamp, "Unchanged Blink trie was rewritten");
+    writeFile(css, "{data: [{name:'em',unit_type:'not-an-identifier'}]}");
+    require(test.capture(generateUnits, gn, true).status != 0 && readFile(unitFile) == unitData,
+            "An invalid CSS unit identifier must leave the old trie intact");
+    std::cout << "Blink CSS units, HTML tag feature gates, attribute names and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2751,6 +2809,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
     "       build/qt-filc-test blink-atrule-descriptors GN_DIR\n"
+    "       build/qt-filc-test blink-tries GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2848,6 +2907,8 @@ int main(int argc, char *argv[])
             blinkMediaFeatures(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-atrule-descriptors") {
             blinkAtRuleDescriptors(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-tries") {
+            blinkTries(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
