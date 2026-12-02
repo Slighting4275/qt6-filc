@@ -2875,6 +2875,66 @@ void devToolsAcornBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools Acorn implementation entrypoint and indexed source maps passed\n";
 }
 
+void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
+{
+    const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                    directory + "i18nImpl.js"}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions" &&
+            command == splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                  directory + "time-utilities.js"}, gn)),
+            "The core i18n library must compile with the native declaration emitter");
+
+    const auto root = test.out / "locale sources";
+    const auto input = root / "Locale.ts";
+    const auto base = root / "tsconfig.base.json";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Locale.js";
+    const auto dts = config.parent_path() / "Locale.d.ts";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    const std::string source =
+            "import {type Options, format as render, type Locale as Config} from './format.js';\n"
+            "import {type Only} from './types.js';\n"
+            "import type * as Platform from './platform.js';\n"
+            "export function get(location = self.location.toString()): string { return location; }\n"
+            "export function show(location = self.location.toString(), options: Options): string {\n"
+            "  return render(location, options);\n"
+            "}\n"
+            "export function label(raw: string): Platform.UIString.LocalizedString {\n"
+            "  return raw as\n"
+            "      Platform.UIString.LocalizedString;\n"
+            "}\n"
+            "export function flag(value: Options): boolean {\n"
+            "  return (value as Platform.UIString.Proof.Nested).flag;\n"
+            "}\n";
+    writeFile(input, source);
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", input};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto declarations = readFile(dts);
+    require(script.contains("import {format as render} from './format.js';") &&
+            !script.contains("type Options") && !script.contains("./types.js") &&
+            script.contains("get(location = self.location.toString())") &&
+            script.contains("show(location = self.location.toString(), options)") &&
+            declarations.contains("type Options, format as render, type Locale as Config") &&
+            declarations.contains("import {type Only} from './types.js';") &&
+            declarations.contains("get(location?: string): string;") &&
+            declarations.contains("show(location: (string) | undefined, options: Options): string;"),
+            "The core i18n emitter changed the mixed import or inferred location default");
+    require(script.contains("return raw;") && script.contains("return (value).flag;") &&
+            !script.contains(".LocalizedString") &&
+            declarations.contains("label(raw: string): Platform.UIString.LocalizedString;"),
+            "Qualified assertions must erase the type while preserving parenthesized property access");
+    writeFile(input, source +
+            "export function unknown(location = custom.location.toString()): string { return location; }\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(js) == script &&
+            readFile(dts) == declarations, "An unknown default must preserve both emitted files");
+    std::cout << "DevTools core i18n mixed imports and location defaults passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -4253,6 +4313,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-web-vitals-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-acorn-declarations GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4397,6 +4458,8 @@ int main(int argc, char *argv[])
             devToolsAcornDeclarations(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-acorn-bundle") {
             devToolsAcornBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
+            devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

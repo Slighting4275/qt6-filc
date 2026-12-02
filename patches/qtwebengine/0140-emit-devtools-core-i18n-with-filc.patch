@@ -1,0 +1,183 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 732c530dc16e7f1ef10fd6219921dc094786606a..5c4d1ecb1c05d8bd55e4f4d16c044412ae689959 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -307,6 +307,28 @@ std::string RenderRuntimeEnum(const fs::path& path,
+   return output;
+ }
+
++TSNode UnparenthesizedQualifiedAssertionValue(TSNode node) {
++  while (Kind(node) == "member_expression" &&
++         Kind(Field(node, "property")) == "property_identifier" &&
++         !HasToken(node, "optional_chain")) {
++    node = Field(node, "object");
++  }
++  if (Kind(node) == "as_expression") {
++    // The pinned grammar can attach the final type qualifiers as member
++    // expressions outside an unparenthesized assertion.
++    for (auto i = ts_node_named_child_count(node); i > 1; --i) {
++      const auto type = Kind(ts_node_named_child(node, i - 1));
++      if (type != "comment") {
++        if (type == "nested_type_identifier") {
++          return ts_node_named_child(node, 0);
++        }
++        break;
++      }
++    }
++  }
++  return {};
++}
++
+ void CollectScriptEdits(const fs::path& path,
+                         std::string_view source,
+                         TSNode node,
+@@ -329,6 +351,12 @@ void CollectScriptEdits(const fs::path& path,
+     return;
+   }
+   if (kind == "member_expression") {
++    if (const auto value = UnparenthesizedQualifiedAssertionValue(node);
++        !ts_node_is_null(value)) {
++      CollectScriptEdits(path, source, value, enums, edits);
++      edits.push_back({ts_node_end_byte(value), ts_node_end_byte(node), {}});
++      return;
++    }
+     const auto object = Field(node, "object");
+     if (Kind(object) == "identifier") {
+       if (const auto known = enums.find(NodeText(source, object));
+@@ -408,6 +436,11 @@ std::string_view DefaultParameterType(std::string_view source, TSNode value) {
+   if (kind == "true" || kind == "false") {
+     return "boolean";
+   }
++  if (kind == "call_expression" &&
++      NodeText(source, Field(value, "function")) == "self.location.toString" &&
++      ts_node_named_child_count(Field(value, "arguments")) == 0) {
++    return "string";
++  }
+   return {};
+ }
+
+@@ -1021,7 +1054,9 @@ TSNode ModuleClause(const fs::path& path,
+   return clause;
+ }
+
+-TSNode CheckRuntimeImport(const fs::path& path, TSNode statement) {
++TSNode CheckRuntimeImport(const fs::path& path,
++                          TSNode statement,
++                          bool allow_type_specifiers = false) {
+   const auto clause = ModuleClause(path, statement, "import_clause");
+   if (Kind(Field(statement, "source")) != "string" ||
+       ts_node_named_child_count(clause) != 1) {
+@@ -1043,7 +1078,8 @@ TSNode CheckRuntimeImport(const fs::path& path, TSNode statement) {
+     }
+     const auto name = Field(specifier, "name");
+     const auto alias = Field(specifier, "alias");
+-    if (Kind(specifier) != "import_specifier" || HasToken(specifier, "type") ||
++    if (Kind(specifier) != "import_specifier" ||
++        (!allow_type_specifiers && HasToken(specifier, "type")) ||
+         Kind(name) != "identifier" ||
+         (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
+       Unsupported(path, specifier);
+@@ -1052,6 +1088,55 @@ TSNode CheckRuntimeImport(const fs::path& path, TSNode statement) {
+   return binding;
+ }
+
++void AppendNamedBinding(std::string& bindings,
++                        std::string_view source,
++                        TSNode name,
++                        TSNode alias) {
++  if (!bindings.empty()) {
++    bindings += ", ";
++  }
++  bindings += NodeText(source, name);
++  if (!ts_node_is_null(alias)) {
++    bindings += " as ";
++    bindings += NodeText(source, alias);
++  }
++}
++
++bool EraseTypeImports(const fs::path& path,
++                      std::string_view source,
++                      TSNode statement,
++                      std::vector<SourceEdit>& edits) {
++  const auto clause = CheckRuntimeImport(path, statement, true);
++  if (Kind(clause) != "named_imports") {
++    return true;
++  }
++  bool erased = false;
++  std::string bindings;
++  for (uint32_t i = 0; i < ts_node_named_child_count(clause); ++i) {
++    const auto specifier = ts_node_named_child(clause, i);
++    if (Kind(specifier) == "comment") {
++      continue;
++    }
++    if (HasToken(specifier, "type")) {
++      erased = true;
++      continue;
++    }
++    AppendNamedBinding(bindings, source, Field(specifier, "name"),
++                       Field(specifier, "alias"));
++  }
++  if (!erased) {
++    return true;
++  }
++  if (bindings.empty()) {
++    edits.push_back(RemoveNode(statement));
++    return false;
++  }
++  auto edit = RemoveNode(clause);
++  edit.replacement = '{' + bindings + '}';
++  edits.push_back(std::move(edit));
++  return true;
++}
++
+ std::string_view NamespaceImportName(std::string_view source,
+                                      TSNode statement) {
+   for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
+@@ -1106,14 +1191,7 @@ bool EraseTypeReexports(const fs::path& path,
+     if (ts_node_is_null(from)) {
+       Unsupported(path, specifier);
+     }
+-    if (!bindings.empty()) {
+-      bindings += ", ";
+-    }
+-    bindings += local;
+-    if (!ts_node_is_null(alias)) {
+-      bindings += " as ";
+-      bindings += NodeText(source, alias);
+-    }
++    AppendNamedBinding(bindings, source, name, alias);
+   }
+   if (!erased) {
+     return true;
+@@ -2341,10 +2419,9 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       result.declarations += '\n';
+       edits.push_back(RemoveNode(statement));
+     } else if (annotated && kind == "import_statement") {
+-      CheckRuntimeImport(path, statement);
++      runtime |= EraseTypeImports(path, source, statement, edits);
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+-      runtime = true;
+     } else if (annotated && exported && ts_node_is_null(declaration)) {
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
+index 35cb33f97a9a06a800b97b6ac2efb9e3a9ab91b5..a18978a800a12e5fafac3566ddff43dc4eb2c06b 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/i18n/BUILD.gn
+@@ -20,6 +20,7 @@ devtools_module("i18n") {
+     "i18nTypes.ts",
+     "time-utilities.ts",
+   ]
++  native_annotated_functions = true
+
+   deps = [
+     ":locales_js",
+@@ -32,6 +33,7 @@ devtools_module("i18n") {
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "i18n.ts"
++  native_module_entrypoint = true
+   deps = [ ":i18n" ]
+
+   visibility = [ "*" ]
