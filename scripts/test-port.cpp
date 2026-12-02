@@ -6195,6 +6195,71 @@ void blinkDocumentPolicy(const TestRun &test, const fs::path &gn)
     std::cout << "Verified six Blink document policies and ordered flag overrides\n";
 }
 
+void quickEffectMakerUi(const TestRun &test, const fs::path &build, const fs::path &prefix)
+{
+    const std::string target = "bin/qqem";
+    const std::string object = "tools/qqem/CMakeFiles/qqem.dir/main.cpp.o";
+    execute({"ninja", "-j4", target}, build);
+    auto compile = splitCommand(test.output({"ninja", "-t", "commands", "-s", object}, build));
+    require(!compile.empty() && fs::path(compile[0]).filename() == "fil++",
+            "The editor needs a Fil++ build");
+    const auto sourceArg = std::ranges::find(compile, "-c");
+    require(sourceArg != compile.end() && sourceArg + 1 != compile.end(),
+            "Cannot locate the editor main source");
+    const auto mainSource = (build / *(sourceArg + 1)).lexically_normal();
+    const std::string appVersion = "#define APP_VERSION_STR \"";
+    std::string version;
+    std::istringstream source(readFile(mainSource));
+    for (std::string line; std::getline(source, line);) {
+        if (line.starts_with(appVersion)) {
+            const auto end = line.find('"', appVersion.size());
+            if (end != line.npos)
+                version = line.substr(appVersion.size(), end - appVersion.size());
+            break;
+        }
+    }
+    require(!version.empty(), "Cannot read the editor's project format version");
+
+    const auto probeObject = test.out / "qqem-ui.o";
+    *(sourceArg + 1) = (test.root / "tests/qqem-ui.cpp").string();
+    std::ranges::replace(compile, object, probeObject.string());
+    std::ranges::replace(compile, object + ".d", probeObject.string() + ".d");
+    compile.push_back("-I" + mainSource.parent_path().string());
+    execute(compile, build);
+
+    auto link = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, build));
+    require(link.size() >= 7 && link[0] == ":" && link[1] == "&&"
+            && link[link.size() - 2] == "&&" && link.back() == ":",
+            "Cannot reuse the editor's Ninja link command");
+    link.erase(link.begin(), link.begin() + 2);
+    link.resize(link.size() - 2);
+    const auto output = std::ranges::find(link, "-o");
+    require(output != link.end() && output + 1 != link.end() && *(output + 1) == target
+            && std::ranges::find(link, object) != link.end(), "Cannot substitute the editor test entry point");
+    const auto probe = test.out / "qqem-ui";
+    *(output + 1) = probe.string();
+    std::ranges::replace(link, object, probeObject.string());
+    link.push_back((prefix / "lib/libQt6Test.so").string());
+    execute(link, build);
+
+    const auto projects = test.out / "effect projects";
+    const auto runtime = test.out / "runtime";
+    const auto config = test.out / "config";
+    const auto data = test.out / "data";
+    const auto cache = test.out / "cache";
+    const auto temporary = test.out / "tmp";
+    for (const auto &path : {projects, runtime, config, data, cache, temporary})
+        fs::create_directory(path);
+    fs::permissions(runtime, fs::perms::owner_all);
+    execute({"timeout", "45s", "xvfb-run", "-a", "env", "LANG=C", "QT_QPA_PLATFORM=xcb",
+             "QT_QUICK_BACKEND=software", "QT_PLUGIN_PATH=" + (prefix / "plugins").string(),
+             "QML_IMPORT_PATH=" + (prefix / "qml").string(),
+             "PATH=" + (prefix / "bin").string() + ':' + env("PATH", "/usr/bin"),
+             "XDG_CONFIG_HOME=" + config.string(), "XDG_DATA_HOME=" + data.string(),
+             "XDG_CACHE_HOME=" + cache.string(), "XDG_RUNTIME_DIR=" + runtime.string(),
+             "TMPDIR=" + temporary.string(), probe, projects, version});
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6845,6 +6910,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-internal-settings GN_DIR\n"
     "       build/qt-filc-test blink-settings-base GN_DIR\n"
     "       build/qt-filc-test blink-document-policy GN_DIR\n"
+    "       build/qt-filc-test quick-effect-maker-ui BUILD_DIR INSTALL_PREFIX\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -7072,6 +7138,8 @@ int main(int argc, char *argv[])
             blinkSettingsBase(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-document-policy") {
             blinkDocumentPolicy(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "quick-effect-maker-ui") {
+            quickEffectMakerUi(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

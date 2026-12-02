@@ -31,7 +31,7 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtpositioning` | Coordinate construction, distance, and geodesic projection |
 | `qtquick3d` | QML model and camera creation, scene position calculation, cube and background pixel readback through Mesa softpipe and Intel Iris, and view teardown |
 | `qtquick3dphysics` | A QML rigid body moved under simulated gravity |
-| `qtquickeffectmaker` | Editor startup under Xvfb, shader editing through the Fil-C effect manager, project save and reopen, and export of QML, GLSL, valid QSB packages, and a resource manifest |
+| `qtquickeffectmaker` | The editor under Xvfb created a project, added a BrightnessContrast node, saved and reopened the project, and exported QML, GLSL, valid vertex and fragment QSB packages, and a resource manifest. A separate effect-manager check exercised shader editing. |
 | `qtquicktimeline` | QML component registration, creation, and frame property updates |
 | `qtremoteobjects` | Dynamic replica initialization over a Unix socket and execution of the Fil-C `repc` generator |
 | `qtscxml` | Loading a state machine, submitting an event, and reaching the final state |
@@ -80,7 +80,7 @@ A linked probe reserved V8's configured 1 TiB sandbox span and both 64 GiB guard
 - Virtual Keyboard handwriting and additional keyboard layouts still need runtime checks.
 - Qt Declarative's Quick Test, Quick Widgets, Quick Layouts, Quick Shapes, Quick Vector Image, Quick Controls 2, QML Network, `Qt.labs.folderlistmodel`, and the `QtCore` QML module are staged. The Fil-C configuration disables native QV4 JIT.
 - Qt Speech's Speech Dispatcher backend still needs runtime verification.
-- Qt Quick Effect Maker's editor interactions still need UI-level testing. Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
+- Qt Tools was built with QDoc disabled. Build verification is pending for `qtdoc` and `qtwebview`.
 - Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
 - Qt WebEngine Core, Widgets, and Quick passed CMake configuration, and Fil-C GN generated the Core build with the staged NSS and NSPR libraries. PartitionAlloc and V8's base library compiled. The regular V8 heap object also builds under the opt-in Oilpan stack-root configuration. Full WebEngine linking and browser startup remain unverified. [PartitionAlloc toolchain patch](../patches/qtwebengine/0005-select-partition-alloc-stack-support-by-toolchain.patch) · [Stack-root experiment](#webengine-stack-root-experiment)
 - The V8 platform library built, and the standalone BigInt library passed all eight upstream test groups after selecting V8's portable digit division for Fil-C. [BigInt patch](../patches/qtwebengine/0007-use-portable-v8-bigint-division-on-filc.patch) · [Pinned BigInt tests](https://github.com/v8/v8/blob/b7ed978e41b4bac7802b206404d0e2f3d09f31ac/test/bigint/bigint-shell.cc)
@@ -98,7 +98,7 @@ The Qt gRPC and Protobuf smoke results are in `build/qt-addons/logs/resume-test-
 
 The generated Qt gRPC client completed calls against an independent loopback peer over cleartext and TLS. The custom TLS configuration advertised `h2` and trusted the temporary peer certificate explicitly. The default trust configuration rejected that certificate. Results are in `build/port-tests/grpc-loopback`. [Qt GRPC client guide](https://doc.qt.io/qt-6.12/qtgrpc-clientguide-example.html)
 
-The Quick Effect Maker edit, save, reopen, and export check is recorded in `build/port-tests/qqem-export/edit-export.log`.
+Run `build/qt-filc-test quick-effect-maker-ui build/qt-addons/qtquickeffectmaker-tools build/qt-addons-stage` to verify Quick Effect Maker's editor with the software Qt Quick backend under Xvfb. The effect-manager edit and export check is recorded in `build/port-tests/qqem-export/edit-export.log`.
 
 The `test-qt3d-render` and `test-quick3d-render` commands passed on Xvfb with Mesa softpipe and on X11 with Mesa 24.3.4 Iris on Intel Lunar Lake. The captures checked mesh and background pixels, and the tests checked the selected OpenGL renderer name. The logs are in `build/qt-addons/logs/continue-test-qt3d-render-*.log` and `build/qt-addons/logs/continue-test-quick3d-render-*.log`. [Quick 3D wrapper patch](../patches/qtquick3d/0002-preserve-js-wrapper-pointer.patch)
 
