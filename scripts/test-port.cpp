@@ -2105,14 +2105,12 @@ void devToolsModuleEntrypoint(const TestRun &test, const fs::path &gn, const std
     std::cout << "DevTools static module imports, re-exports, and source mappings passed\n";
 }
 
-void devToolsLeafBundle(const TestRun &test, const fs::path &gn)
+void devToolsLeafBundle(const TestRun &test, const fs::path &gn, const std::string &target)
 {
-    const std::string target = "gen/third_party/devtools-frontend/src/front_end/third_party/"
-                               "intl-messageformat/intl-messageformat.js";
     const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
     require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
             command[1] == "devtools-leaf-bundle" && command.back() == target,
-            "DevTools formatter bundle must invoke Fil-C directly");
+            "DevTools leaf bundle must invoke Fil-C directly");
 
     const auto root = test.out / "source files";
     const auto source = root / "entry.prebundle.js";
@@ -2157,7 +2155,19 @@ void devToolsLeafBundle(const TestRun &test, const fs::path &gn)
     writeFile(source, "import Formatter from './wrong.js'; export {Formatter};\n");
     require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
             readFile(map) == sourceMap, "An entrypoint importing another file must fail");
-    std::cout << "DevTools leaf bundle public export, licence, map, and failure handling passed\n";
+    writeFile(source, "import Formatter from './package/leaf module.js';\n"
+                      "export {Formatter as PublicFormatter};\n");
+    writeFile(module, "const makeFormatter = () => 42;\n"
+                      "const __qtFilcDefault = 'existing';\n"
+                      "export default makeFormatter()\n");
+    execute(generate, gn);
+    const auto callBundle = readFile(output);
+    require(callBundle.contains("const __qtFilcDefault = 'existing';") &&
+            callBundle.contains("const __qtFilcDefault_ = makeFormatter();") &&
+            callBundle.contains("export {__qtFilcDefault_ as PublicFormatter};") &&
+            !callBundle.contains("export default"),
+            "Default calls must run once and link to a fresh private binding");
+    std::cout << "DevTools leaf bundle exports, default calls, maps, and failure handling passed\n";
 }
 
 void devToolsPlatformBundle(const TestRun &test, const fs::path &gn)
@@ -3489,7 +3499,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-classes GN_DIR\n"
     "       build/qt-filc-test devtools-color-utils GN_DIR\n"
     "       build/qt-filc-test devtools-module-entrypoint GN_DIR GEN_FILE\n"
-    "       build/qt-filc-test devtools-leaf-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-leaf-bundle GN_DIR [GEN_FILE]\n"
     "       build/qt-filc-test devtools-platform-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-i18n GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
@@ -3601,8 +3611,9 @@ int main(int argc, char *argv[])
             devToolsColorUtils(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "devtools-module-entrypoint") {
             devToolsModuleEntrypoint(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
-        } else if (argc == 3 && command == "devtools-leaf-bundle") {
-            devToolsLeafBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if ((argc == 3 || argc == 4) && command == "devtools-leaf-bundle") {
+            devToolsLeafBundle(TestRun{}, fs::absolute(arguments[2]), argc == 4 ? arguments[3] :
+                    "gen/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/intl-messageformat.js");
         } else if (argc == 3 && command == "devtools-platform-bundle") {
             devToolsPlatformBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-i18n") {
