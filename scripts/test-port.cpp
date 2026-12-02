@@ -5643,6 +5643,182 @@ void blinkInternalRuntimeFlags(const TestRun &test, const fs::path &gn)
     std::cout << "Verified " << featureNames.size() << " Blink internal runtime getters\n";
 }
 
+void blinkInternalSettings(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/third_party/blink/renderer/core/testing";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", directory / "internal_settings_generated.h"}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators"
+            && command[1] == "blink-internal-settings" && fs::path(command[3]) == directory,
+            "Blink internal settings must invoke Fil-C directly");
+    const auto pinnedHeader = readFile(gn / directory / "internal_settings_generated.h");
+    const auto pinnedIdl = readFile(gn / directory / "internal_settings_generated.idl");
+    const auto pinnedSource = readFile(gn / directory / "internal_settings_generated.cc");
+    require(pinnedHeader.contains("void setDefaultTextEncodingName(const String& defaultTextEncodingName);")
+            && pinnedIdl.contains("void setDefaultTextEncodingName(DOMString defaultTextEncodingName);")
+            && pinnedSource.contains("backup_.SetDefaultTextEncodingName("),
+            "Blink must expose and restore its real default text encoding setting");
+    size_t backupOperations = 0;
+    std::istringstream generated(pinnedSource);
+    for (std::string line; std::getline(generated, line);) {
+        if (line.starts_with("  backup_.Set"))
+            ++backupOperations;
+    }
+    size_t definedSettings = 0;
+    std::istringstream input(readFile(gn / command[2]));
+    for (std::string line; std::getline(input, line);) {
+        if (line.starts_with("      name:"))
+            ++definedSettings;
+    }
+    require(definedSettings > 0 && definedSettings == backupOperations,
+            "Blink must back up every pinned setting");
+
+    const auto fixture = test.out / "settings fixture.json5";
+    const auto output = test.out / "generated settings";
+    const std::string data = R"json({
+      parameters: {type: {default: 'bool'}},
+      data: [
+        {name: 'zeta', type: 'float'},
+        {name: 'measure', type: 'double'},
+        {name: 'unsignedValue', type: 'unsigned'},
+        {name: 'description', type: 'String'},
+        'enabled',
+        {name: 'count', type: 'int'},
+        {name: 'sizeHint', type: 'size_t'},
+      ],
+    })json";
+    writeFile(fixture, data);
+    const Args generate{command[0], command[1], fixture, output};
+    execute(generate, gn);
+    const auto idl = output / "internal_settings_generated.idl";
+    const auto header = output / "internal_settings_generated.h";
+    const auto source = output / "internal_settings_generated.cc";
+    const auto expectedIdl = readFile(idl);
+    require(expectedIdl.contains(R"idl(interface InternalSettingsGenerated {
+    void setCount(long count);
+    void setDescription(DOMString description);
+    void setEnabled(boolean enabled);
+    void setMeasure(double measure);
+    void setSizeHint(unsigned long sizeHint);
+    void setUnsignedValue(unsigned long unsignedValue);
+};
+)idl"), "Blink must preserve all Web IDL type mappings and sort the supported setters");
+
+    const auto includes = test.out / "settings includes";
+    fs::create_directories(includes);
+    writeFile(includes / "fixture.hpp", R"cpp(
+        #pragma once
+        #include <cassert>
+        #include <cstddef>
+        #include <string>
+        #define DEFINE_WRAPPERTYPEINFO() static constexpr bool wrapper = true
+        #define CHECK(value) assert(value)
+        namespace blink {
+        using String = std::string;
+        struct Visitor {};
+        class ScriptWrappable {
+        public:
+            virtual ~ScriptWrappable() = default;
+            virtual void Trace(Visitor *) const {}
+        };
+        struct Settings {
+            int count = 3;
+            String description = "original";
+            bool enabled = true;
+            double measure = 2.0;
+            size_t size_hint = 6;
+            unsigned unsigned_value = 9;
+            float zeta = 1.0f;
+            int GetCount() const { return count; }
+            const String &GetDescription() const { return description; }
+            bool GetEnabled() const { return enabled; }
+            double GetMeasure() const { return measure; }
+            size_t GetSizeHint() const { return size_hint; }
+            unsigned GetUnsignedValue() const { return unsigned_value; }
+            float GetZeta() const { return zeta; }
+            void SetCount(int value) { count = value; }
+            void SetDescription(const String &value) { description = value; }
+            void SetEnabled(bool value) { enabled = value; }
+            void SetMeasure(double value) { measure = value; }
+            void SetSizeHint(size_t value) { size_hint = value; }
+            void SetUnsignedValue(unsigned value) { unsigned_value = value; }
+            void SetZeta(float value) { zeta = value; }
+        };
+        struct Page {
+            Settings settings;
+            Settings &GetSettings() { return settings; }
+        };
+        class InternalSettingsPageSupplementBase {
+        public:
+            explicit InternalSettingsPageSupplementBase(Page &page) : page_(&page) {}
+            Page *GetSupplementable() const { return page_; }
+            void Trace(Visitor *) const {}
+        private:
+            Page *page_;
+        };
+        }
+    )cpp");
+    for (const fs::path alias : {"base/memory/scoped_refptr.h",
+                               "third_party/blink/renderer/core/frame/settings.h",
+                               "third_party/blink/renderer/core/page/page.h",
+                               "third_party/blink/renderer/platform/bindings/script_wrappable.h",
+                               "third_party/blink/renderer/platform/heap/garbage_collected.h",
+                               "third_party/blink/renderer/platform/heap/member.h",
+                               "third_party/blink/renderer/platform/wtf/ref_counted.h",
+                               "third_party/blink/renderer/platform/wtf/text/wtf_string.h"}) {
+        const auto destination = includes / alias;
+        fs::create_directories(destination.parent_path());
+        writeFile(destination, "#include \"fixture.hpp\"\n");
+    }
+    const auto consumer = test.out / "check-internal-settings.cpp";
+    writeFile(consumer, R"cpp(
+        #include "internal_settings_generated.h"
+        struct TestSettings : blink::InternalSettingsGenerated {
+            using InternalSettingsGenerated::InternalSettingsGenerated;
+            using InternalSettingsGenerated::ResetToConsistentState;
+        };
+        int main() {
+            blink::Page page;
+            TestSettings flags(page);
+            flags.setCount(42);
+            flags.setDescription("changed");
+            flags.setEnabled(false);
+            flags.setMeasure(0.5);
+            flags.setSizeHint(0);
+            flags.setUnsignedValue(3);
+            page.settings.SetZeta(8.0f);
+            if (page.settings.count != 42 || page.settings.description != "changed" ||
+                page.settings.enabled || page.settings.measure != 0.5 || page.settings.size_hint ||
+                page.settings.unsigned_value != 3 || page.settings.zeta != 8.0f)
+                return 1;
+            flags.ResetToConsistentState();
+            return page.settings.count == 3 && page.settings.description == "original"
+                    && page.settings.enabled && page.settings.measure == 2.0
+                    && page.settings.size_hint == 6 && page.settings.unsigned_value == 9
+                    && page.settings.zeta == 1.0f ? 0 : 2;
+        }
+    )cpp");
+    const auto runtime = test.out / "check-internal-settings";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+             "-I" + includes.string(), "-I" + output.string(), source, consumer, "-o", runtime});
+    execute({runtime});
+
+    const std::array outputs{idl, header, source};
+    const std::array original{expectedIdl, readFile(header), readFile(source)};
+    const auto stamp = fs::last_write_time(idl) - std::chrono::hours(24);
+    for (const auto &file : outputs)
+        fs::last_write_time(file, stamp);
+    execute(generate, gn);
+    writeFile(fixture, replace(data, "'enabled'", "'enabled', 'Enabled'"));
+    require(test.capture(generate, gn, true).status != 0, "Duplicate Blink setters must fail");
+    for (size_t index = 0; index < outputs.size(); ++index) {
+        require(readFile(outputs[index]) == original[index]
+                && fs::last_write_time(outputs[index]) == stamp,
+                "Unchanged and invalid Blink settings must preserve generated outputs");
+    }
+    std::cout << "Verified backups for " << definedSettings << " Blink settings and reset behavior\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6290,6 +6466,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-feature-bindings RUNTIME_GN_DIR ORIGIN_GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test v8-build-config GN_DIR [TARGET]\n"
     "       build/qt-filc-test blink-internal-runtime-flags GN_DIR\n"
+    "       build/qt-filc-test blink-internal-settings GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6511,6 +6688,8 @@ int main(int argc, char *argv[])
                           argc == 4 ? fs::path(arguments[3]) : fs::path("v8_build_config.json"));
         } else if (argc == 3 && command == "blink-internal-runtime-flags") {
             blinkInternalRuntimeFlags(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-internal-settings") {
+            blinkInternalSettings(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
