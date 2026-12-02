@@ -4416,6 +4416,11 @@ void gritQtBrowserPack(const TestRun &test, const fs::path &gn)
     std::cout << "Qt WebEngine browser HTML, manifests, PNGs, and source dependencies passed\n";
 }
 
+constexpr std::string_view attributionMojomEnums[]{
+    "debug_types", "os_registration_error", "registration_eligibility", "source_registration_error",
+    "source_registration_time_config", "source_type", "trigger_data_matching", "trigger_registration_error",
+};
+
 void mojomEnumModules(const TestRun &test, const fs::path &gn)
 {
     constexpr std::string_view relative = "components/attribution_reporting";
@@ -4432,9 +4437,7 @@ void mojomEnumModules(const TestRun &test, const fs::path &gn)
     const auto verifier = test.out / "verify-mojom-enums";
     execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
              test.root / "tests/webengine/mojom-enum-module.cpp", "-o", verifier});
-    for (const auto *name : {"debug_types", "os_registration_error", "registration_eligibility",
-                            "source_registration_error", "source_registration_time_config",
-                            "source_type", "trigger_data_matching", "trigger_registration_error"}) {
+    for (const auto name : attributionMojomEnums) {
         const auto filename = std::string(name) + ".mojom";
         execute({verifier, source_dir / filename, generated / (filename + "-module"),
                  fs::path(relative) / filename, "/"});
@@ -4484,6 +4487,71 @@ void mojomEnumModules(const TestRun &test, const fs::path &gn)
     require(test.capture(build, gn, true).status != 0 && readFile(first_output) == original &&
             readFile(second_output) == other, "A reserved enum value must fail before changing outputs");
     std::cout << "Fil-C Mojom enums, serialized references, and incremental outputs passed\n";
+}
+
+void mojomEnumBindings(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const fs::path relative = "components/attribution_reporting";
+    const auto output_root = gn / "gen";
+    const auto directory = output_root / relative;
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", fs::path("gen") / relative / "source_type.mojom-shared.h"}, gn));
+    require(command.size() == 10 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+            command[1] == "generate-shared-enum-mojom" && command[2] == "--input-root",
+            "The attribution shared C++ bindings must use the Fil-C generator");
+    const auto chromium = (gn / command[3]).lexically_normal();
+    const auto support = flags / "gen";
+    require(fs::is_regular_file(support / "base/debug/debugging_buildflags.h") &&
+            fs::is_regular_file(support / "third_party/perfetto/build_config/perfetto_build_flags.h"),
+            "Expected generated Chromium and Perfetto build flags");
+
+    const auto fixture = test.out / "alias.mojom";
+    const auto fixture_output = test.out / "gen";
+    const auto list = test.out / "files.rsp";
+    const std::string source = R"MOJOM(module fixture.mojom;
+      enum Alias {
+        kFirst = -1,
+        kSame = -1,
+        kZero,
+        kLast = 8,
+      };
+    )MOJOM";
+    writeFile(fixture, source);
+    writeFile(list, fixture.string() + '\n');
+    const Args generate{command[0], command[1], "--input-root", test.out,
+                        "--output-root", fixture_output, "--mojom-file-list", list};
+    execute(generate, gn);
+    const auto header = fixture_output / "alias.mojom-data-view.h";
+    const auto previous = readFile(header);
+    const auto timestamp = fs::last_write_time(header);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == timestamp, "Identical enum headers must keep their timestamps");
+    writeFile(fixture, replace(source, "kLast", "kMaxValue"));
+    require(test.capture(generate, gn, true).status != 0 && readFile(header) == previous,
+            "A conflicting generated enum member must preserve the existing bindings");
+
+    const auto runtime = test.out / "mojo-enum-runtime";
+    Args compile{test.fil / "bin/fil++", "-std=c++23", "-DNDEBUG", "-O0", "-Wall", "-Wextra",
+                 "-Wno-unused-parameter", "-ffunction-sections", "-Wl,--gc-sections"};
+    const fs::path partition = "base/allocator/partition_allocator/src";
+    for (const auto &include : {output_root, fixture_output, chromium, support,
+                                chromium / partition, support / partition, chromium / "third_party/abseil-cpp",
+                                chromium / "third_party/perfetto/include",
+                                support / "third_party/perfetto/build_config", support / "third_party/perfetto"}) {
+        compile.push_back("-I" + include.string());
+    }
+    for (const auto name : attributionMojomEnums) {
+        const auto prefix = std::string(name) + ".mojom";
+        for (const auto *ext : {"-data-view.h", "-features.h", "-params-data.h", "-send-validation.h",
+                                "-shared-internal.h", "-shared.h", "-shared.cc"}) {
+            require(fs::is_regular_file(directory / (prefix + ext)), "Missing generated enum binding");
+        }
+        compile.push_back(directory / (prefix + "-shared.cc"));
+    }
+    compile.insert(compile.end(), {fixture_output / "alias.mojom-shared.cc",
+                   test.root / "tests/webengine/mojom-enum-bindings.cpp", "-o", runtime});
+    execute(compile);
+    execute({runtime});
 }
 
 void gritResourceIds(const TestRun &test, const fs::path &gn)
@@ -5602,6 +5670,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-components-locale-pack GN_DIR\n"
     "       build/qt-filc-test grit-qt-browser-pak GN_DIR\n"
     "       build/qt-filc-test mojom-enum-modules GN_DIR\n"
+    "       build/qt-filc-test mojom-enum-bindings GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5790,6 +5859,8 @@ int main(int argc, char *argv[])
             gritQtBrowserPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "mojom-enum-modules") {
             mojomEnumModules(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "mojom-enum-bindings") {
+            mojomEnumBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {

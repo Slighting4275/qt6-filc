@@ -1,0 +1,541 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 6040096989e4e51bc6652e8f2b21f2f158a6173c..3fe73b7fd2f9df705433a439a95d33fcd77d9d67 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -741,6 +741,7 @@ function(add_gn_command)
+         if(NOT TARGET ${filc_mojo_files_target})
+             add_executable(${filc_mojo_files_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc")
+             target_compile_features(${filc_mojo_files_target} PRIVATE cxx_std_23)
+             set_target_properties(${filc_mojo_files_target} PROPERTIES
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+index 0da6c079eda0bb724bc79a95a8f4e4240b085242..fed6cfb8afa6d374f1da29a1f9059943d08932ea 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -150,11 +150,13 @@ int main(int argc, char* argv[]) {
+     } else if (mode == "list-validation-data" && argc == 4) {
+       ListValidationData(argv[2], argv[3]);
+     } else if (mode == "parse-enum-mojom") {
+-      qt_filc::ParseMojomEnums(argc, argv);
++      qt_filc::GenerateMojomEnums(argc, argv, qt_filc::MojomEnumOutput::kModule);
++    } else if (mode == "generate-shared-enum-mojom") {
++      qt_filc::GenerateMojomEnums(argc, argv, qt_filc::MojomEnumOutput::kSharedCpp);
+     } else {
+       throw std::runtime_error(
+           "Expected concatenate, replace-closure-exports, "
+-          "list-validation-data, or parse-enum-mojom");
++          "list-validation-data, parse-enum-mojom, or generate-shared-enum-mojom");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_mojo_files: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..34c82c08ec9136d6ba27e26e539cc736949bbe84
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -0,0 +1,305 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_mojom_enum_bindings.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <sstream>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++constexpr std::string_view kGenerated =
++    "// Generated from Mojom. Do not edit.\n\n";
++
++constexpr std::string_view kDataView = "-data-view.h";
++constexpr std::string_view kFeatures = "-features.h";
++constexpr std::string_view kParams = "-params-data.h";
++constexpr std::string_view kSendValidation = "-send-validation.h";
++constexpr std::string_view kShared = "-shared.h";
++constexpr std::string_view kInternal = "-shared-internal.h";
++constexpr std::string_view kSource = "-shared.cc";
++
++std::string CppNamespace(std::string_view name) {
++  std::string result;
++  for (char letter : name) {
++    if (letter == '.') {
++      result += "::";
++    } else {
++      result += letter;
++    }
++  }
++  return result;
++}
++
++std::string Header(std::string_view path,
++                   std::string_view suffix,
++                   std::string_view contents) {
++  std::string guard = std::string(path) + std::string(suffix);
++  for (char& letter : guard) {
++    if (letter >= 'a' && letter <= 'z') {
++      letter = static_cast<char>(letter - 'a' + 'A');
++    } else if (letter == '.' || letter == '/' || letter == '-') {
++      letter = '_';
++    }
++  }
++  guard += '_';
++  std::string result(kGenerated);
++  result += "#ifndef " + guard + "\n#define " + guard + "\n\n";
++  result += contents;
++  result += "\n#endif  // " + guard + '\n';
++  return result;
++}
++
++using ValueGroups = std::map<int32_t, std::vector<std::string_view>>;
++
++ValueGroups GroupValues(const MojomEnum& declaration) {
++  ValueGroups result;
++  for (const auto& field : declaration.fields) {
++    result[field.numeric_value].push_back(field.name);
++  }
++  return result;
++}
++
++std::string InternalHeader(const EnumModule& module, std::string_view cpp_namespace) {
++  std::ostringstream out;
++  out << "#include <stdint.h>\n"
++         "\n"
++         "#include \"mojo/public/cpp/bindings/lib/validation_errors.h\"\n"
++         "\n"
++         "namespace " << cpp_namespace << "::internal {\n";
++  for (const auto& declaration : module.enums) {
++    const auto values = GroupValues(declaration);
++    out << "\nstruct " << declaration.name << "_Data {\n"
++           "  static constexpr bool kIsExtensible = false;\n"
++           "\n"
++           "  static bool IsKnownValue(int32_t value) {\n"
++           "    switch (value) {\n";
++    for (const auto& [value, _] : values) {
++      out << "      case " << value << ":\n";
++    }
++    if (!values.empty()) {
++      out << "        return true;\n";
++    }
++    out << "      default:\n"
++           "        return false;\n"
++           "    }\n"
++           "  }\n"
++           "\n"
++           "  static bool Validate(int32_t value,\n"
++           "                       mojo::internal::ValidationContext* context) {\n"
++           "    if (IsKnownValue(value))\n"
++           "      return true;\n"
++           "    mojo::internal::ReportValidationError(\n"
++           "        context, mojo::internal::VALIDATION_ERROR_UNKNOWN_ENUM_VALUE);\n"
++           "    return false;\n"
++           "  }\n"
++           "};\n";
++  }
++  out << "\n}  // namespace " << cpp_namespace << "::internal\n";
++  return std::move(out).str();
++}
++
++std::string DataViewHeader(const EnumModule& module,
++                           std::string_view path,
++                           std::string_view cpp_namespace) {
++  std::ostringstream out;
++  out << "#include <stdint.h>\n"
++         "\n"
++         "#include <iosfwd>\n"
++         "\n"
++         "#include \"" << path << kInternal << "\"\n"
++         "\n"
++         "namespace " << cpp_namespace << " {\n";
++  for (const auto& declaration : module.enums) {
++    out << "\nenum class " << declaration.name << " : int32_t {\n";
++    for (const auto& field : declaration.fields) {
++      if (field.name == "kMinValue" || field.name == "kMaxValue") {
++        throw std::runtime_error("An enum field conflicts with a Mojom C++ bound: " +
++                                 field.name);
++      }
++      out << "  " << field.name << " = " << field.numeric_value << ",\n";
++    }
++    if (!declaration.fields.empty()) {
++      const auto bounds = std::ranges::minmax_element(
++          declaration.fields, {}, &EnumField::numeric_value);
++      out << "  kMinValue = " << bounds.min->numeric_value << ",\n"
++             "  kMaxValue = " << bounds.max->numeric_value << ",\n";
++    }
++    out << "};\n"
++           "\n"
++           "std::ostream& operator<<(std::ostream& stream, " << declaration.name << " value);\n"
++           "\n"
++           "inline bool IsKnownEnumValue(" << declaration.name << " value) {\n"
++           "  return internal::" << declaration.name << "_Data::IsKnownValue(static_cast<int32_t>(value));\n"
++           "}\n";
++  }
++  out << "\n}  // namespace " << cpp_namespace << "\n";
++  return std::move(out).str();
++}
++
++std::string SharedHeader(const EnumModule& module,
++                         std::string_view path,
++                         std::string_view cpp_namespace) {
++  std::ostringstream out;
++  out << "#include <functional>\n"
++         "#include <type_traits>\n"
++         "\n"
++         "#include \"" << path << kDataView << "\"\n"
++         "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
++         "#include \"mojo/public/cpp/bindings/lib/serialization_forward.h\"\n"
++         "#include \"third_party/perfetto/include/perfetto/tracing/traced_value_forward.h\"\n";
++  for (const auto& declaration : module.enums) {
++    const auto type = "::" + std::string(cpp_namespace) + "::" + declaration.name;
++    out << "\nnamespace std {\n"
++           "template <>\n"
++           "struct hash<" << type << ">\n"
++           "    : public mojo::internal::EnumHashImpl<" << type << "> {};\n"
++           "}  // namespace std\n"
++           "\n"
++           "namespace mojo::internal {\n"
++           "template <typename MaybeConstUserType>\n"
++           "struct Serializer<" << type << ", MaybeConstUserType> {\n"
++           "  using UserType = std::remove_const_t<MaybeConstUserType>;\n"
++           "  using Traits = EnumTraits<" << type << ", UserType>;\n"
++           "\n"
++           "  static void Serialize(UserType input, int32_t* output) {\n"
++           "    *output = static_cast<int32_t>(Traits::ToMojom(input));\n"
++           "  }\n"
++           "\n"
++           "  static bool Deserialize(int32_t input, UserType* output) {\n"
++           "    return Traits::FromMojom(ToKnownEnumValueHelper(static_cast<" << type << ">(input)), output);\n"
++           "  }\n"
++           "};\n"
++           "}  // namespace mojo::internal\n"
++           "\n"
++           "namespace perfetto {\n"
++           "template <>\n"
++           "struct TraceFormatTraits<" << type << "> {\n"
++           "  static void WriteIntoTrace(TracedValue context, " << type << " value);\n"
++           "};\n"
++           "}  // namespace perfetto\n";
++  }
++  return std::move(out).str();
++}
++
++std::string SendValidationHeader(const EnumModule& module,
++                                 std::string_view path,
++                                 std::string_view cpp_namespace) {
++  std::ostringstream out;
++  out << "#include <type_traits>\n"
++         "\n"
++         "#include \"" << path << kDataView << "\"\n"
++         "#include \"mojo/public/cpp/bindings/lib/has_send_validation_helper.h\"\n"
++         "#include \"mojo/public/cpp/bindings/lib/send_validation.h\"\n"
++         "\n"
++         "namespace mojo::internal {\n";
++  for (const auto& declaration : module.enums) {
++    out << "\ntemplate <typename MaybeConstUserType>\n"
++           "struct HasSendValidationSerialize<::" << cpp_namespace << "::"
++        << declaration.name << ", MaybeConstUserType> : std::false_type {};\n";
++  }
++  out << "\n}  // namespace mojo::internal\n";
++  return std::move(out).str();
++}
++
++std::string SharedSource(const EnumModule& module,
++                         std::string_view path,
++                         std::string_view cpp_namespace) {
++  std::ostringstream out;
++  out << kGenerated
++      << "#include \"" << path << kShared << "\"\n"
++         "\n"
++         "#include <ostream>\n"
++         "#include <string>\n"
++         "#include <utility>\n"
++         "\n"
++         "#include \"base/compiler_specific.h\"\n"
++         "#include \"third_party/perfetto/include/perfetto/tracing/traced_value.h\"\n"
++         "\n"
++         "namespace " << cpp_namespace << " {\n";
++  for (const auto& declaration : module.enums) {
++    const auto& name = declaration.name;
++    out << "\nNOINLINE static const char* " << name << "ToStringHelper(" << name << " value) {\n"
++           "  switch (static_cast<int32_t>(value)) {\n";
++    for (const auto& [value, fields] : GroupValues(declaration)) {
++      out << "    case " << value << ":\n      return \"";
++      if (fields.size() > 1) {
++        out << '{';
++      }
++      for (size_t index = 0; index < fields.size(); ++index) {
++        if (index != 0) {
++          out << ", ";
++        }
++        out << fields[index];
++      }
++      if (fields.size() > 1) {
++        out << '}';
++      }
++      out << "\";\n";
++    }
++    out << "    default:\n"
++           "      return nullptr;\n"
++           "  }\n"
++           "}\n"
++           "\n"
++           "std::string " << name << "ToString(" << name << " value) {\n"
++           "  if (const char* name = " << name << "ToStringHelper(value))\n"
++           "    return name;\n"
++           "  return \"Unknown " << name << " value: \" + std::to_string(static_cast<int32_t>(value));\n"
++           "}\n"
++           "\n"
++           "std::ostream& operator<<(std::ostream& stream, " << name << " value) {\n"
++           "  return stream << " << name << "ToString(value);\n"
++           "}\n";
++  }
++  out << "\n}  // namespace " << cpp_namespace << "\n"
++         "\n"
++         "namespace perfetto {\n";
++  for (const auto& declaration : module.enums) {
++    const auto type = "::" + std::string(cpp_namespace) + "::" + declaration.name;
++    out << "\nvoid TraceFormatTraits<" << type << ">::WriteIntoTrace(\n"
++           "    TracedValue context, " << type << " value) {\n"
++           "  std::move(context).WriteString(" << type << "ToString(value));\n"
++           "}\n";
++  }
++  out << "\n}  // namespace perfetto\n";
++  return std::move(out).str();
++}
++
++}  // namespace
++
++std::map<std::string, std::string> WriteSharedEnumBindings(
++    const EnumModule& module,
++    std::string_view path) {
++  constexpr std::string_view valid =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_/.";
++  if (path.empty() || !std::ranges::all_of(path, [&](char c) { return valid.contains(c); })) {
++    throw std::runtime_error("Invalid path for Mojom C++ bindings: " + std::string(path));
++  }
++  const auto cpp_namespace = CppNamespace(module.namespace_name);
++  return {
++      {std::string(kDataView), Header(path, kDataView, DataViewHeader(module, path, cpp_namespace))},
++      {std::string(kFeatures), Header(path, kFeatures, {})},
++      {std::string(kParams),
++       Header(path, kParams,
++              "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
++              "#include \"mojo/public/cpp/bindings/lib/buffer.h\"\n")},
++      {std::string(kSendValidation),
++       Header(path, kSendValidation, SendValidationHeader(module, path, cpp_namespace))},
++      {std::string(kInternal), Header(path, kInternal, InternalHeader(module, cpp_namespace))},
++      {std::string(kShared), Header(path, kShared, SharedHeader(module, path, cpp_namespace))},
++      {std::string(kSource), SharedSource(module, path, cpp_namespace)},
++  };
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d54136471c97d7a918d8a1f9fa98d2a8173cc6c3
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_BINDINGS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_BINDINGS_H_
++
++#include <map>
++#include <string>
++#include <string_view>
++
++#include "qt_filc_mojom_enum_parser.h"
++
++namespace qt_filc {
++
++std::map<std::string, std::string> WriteSharedEnumBindings(
++    const EnumModule& module,
++    std::string_view path);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_BINDINGS_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+index b8bc82b4bcab839638f0d22e72a5d3dee453d0ca..f96a648908c21e1c43aef759e61e6b9d60982de4 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -20,6 +20,7 @@
+ #include <utility>
+ #include <vector>
+
++#include "qt_filc_mojom_enum_bindings.h"
+ #include "qt_filc_write_generated_file.h"
+
+ #ifndef __FILC__
+@@ -31,22 +32,6 @@ namespace {
+
+ namespace fs = std::filesystem;
+
+-struct EnumField {
+-  std::string name;
+-  std::optional<std::string> initializer;
+-  int32_t numeric_value;
+-};
+-
+-struct MojomEnum {
+-  std::string name;
+-  std::vector<EnumField> fields;
+-};
+-
+-struct EnumModule {
+-  std::string namespace_name;
+-  std::vector<MojomEnum> enums;
+-};
+-
+ bool IsDigit(char c) {
+   return c >= '0' && c <= '9';
+ }
+@@ -544,7 +529,7 @@ std::string ReadSource(const fs::path& filename) {
+
+ }  // namespace
+
+-void ParseMojomEnums(int argc, char* argv[]) {
++void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
+   std::ifstream inputs(options.file_list);
+   if (!inputs) {
+@@ -565,13 +550,22 @@ void ParseMojomEnums(int argc, char* argv[]) {
+       throw std::runtime_error("Expected a .mojom source: " + filename);
+     }
+     const auto module_path = ModulePath(input, options.input_roots);
+-    auto output = options.output_root / module_path;
+-    output += "-module";
+     const auto source = ReadSource(input);
+-    auto module = Parser(input, source).Parse();
+-    if (!modules.emplace(output, WriteModule(module, module_path.generic_string(),
+-                                             options.metadata)).second) {
+-      throw std::runtime_error("Repeated Mojom output " + output.string());
++    const auto module = Parser(input, source).Parse();
++    const auto relative = module_path.generic_string();
++    const auto append = [&](std::string_view suffix, std::string contents) {
++      auto output = options.output_root / module_path;
++      output += suffix;
++      if (!modules.emplace(output, std::move(contents)).second) {
++        throw std::runtime_error("Repeated Mojom output " + output.string());
++      }
++    };
++    if (output_kind == MojomEnumOutput::kModule) {
++      append("-module", WriteModule(module, relative, options.metadata));
++    } else {
++      for (auto& [suffix, contents] : WriteSharedEnumBindings(module, relative)) {
++        append(suffix, std::move(contents));
++      }
+     }
+   }
+   if (modules.empty()) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+index cba65197ab9e3af73ad6613b025c102125d5f902..127f7338fc64294f3fff84a77afdcb831b9f2190 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -5,9 +5,32 @@
+ #ifndef BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
+ #define BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
+
++#include <cstdint>
++#include <optional>
++#include <string>
++#include <vector>
++
+ namespace qt_filc {
+
+-void ParseMojomEnums(int argc, char* argv[]);
++struct EnumField {
++  std::string name;
++  std::optional<std::string> initializer;
++  int32_t numeric_value;
++};
++
++struct MojomEnum {
++  std::string name;
++  std::vector<EnumField> fields;
++};
++
++struct EnumModule {
++  std::string namespace_name;
++  std::vector<MojomEnum> enums;
++};
++
++enum class MojomEnumOutput { kModule, kSharedCpp };
++
++void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output);
+
+ }  // namespace qt_filc
+
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index 78d55adf2d1dff6bf938782c95c5d7096967e338..29f8ebfadf56c7284ed5083c439f8d2d6d62b724 100644
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -995,14 +995,24 @@ template("mojom") {
+
+     action(generator_shared_target_name) {
+       visibility = [ ":*" ]
+-      script = mojom_generator_script
+-      inputs = mojom_generator_sources + jinja2_sources
+-      sources = sources_list +
+-                [ "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip" ]
+-      deps = [
+-        ":$parser_target_name",
+-        "//mojo/public/tools/bindings:precompile_templates",
+-      ]
++      _filc_enum_generator = defined(invoker.filc_enum_parser) &&
++                             invoker.filc_enum_parser &&
++                             qt_filc_mojo_files != "" &&
++                             !defined(shared_component_export_macro) &&
++                             !defined(invoker.input_root_override) &&
++                             !enable_kythe_annotations
++      sources = sources_list
++      deps = [ ":$parser_target_name" ]
++      if (_filc_enum_generator) {
++        script = qt_filc_mojo_files
++        run_script_directly = true
++        inputs = []
++      } else {
++        script = mojom_generator_script
++        inputs = mojom_generator_sources + jinja2_sources
++        sources += [ "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip" ]
++        deps += [ "//mojo/public/tools/bindings:precompile_templates" ]
++      }
+       if (defined(invoker.parser_deps)) {
+         deps += invoker.parser_deps
+       }
+@@ -1056,6 +1066,21 @@ template("mojom") {
+       if (enable_kythe_annotations) {
+         args += [ "--enable_kythe_annotations" ]
+       }
++
++      if (_filc_enum_generator) {
++        args = []
++        args = [
++          "generate-shared-enum-mojom",
++          "--input-root",
++          rebase_path("//.", root_build_dir),
++          "--input-root",
++          rebase_path(root_gen_dir, root_build_dir),
++          "--output-root",
++          rebase_path(root_gen_dir, root_build_dir),
++          "--mojom-file-list",
++          rebase_path(rsp_file, root_build_dir),
++        ]
++      }
+     }
+   } else {
+     group(generator_cpp_message_ids_target_name) {
