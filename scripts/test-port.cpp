@@ -2497,6 +2497,53 @@ void devToolsStandaloneBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools standalone module bytes and source-map relocation passed\n";
 }
 
+void devToolsRenderCoordinator(const TestRun &test, const fs::path &gn)
+{
+    const std::string stem = "gen/third_party/devtools-frontend/src/front_end/ui/components/"
+                             "render_coordinator/render_coordinator";
+    const auto action = [&](std::string_view suffix) {
+        return splitCommand(test.output({"ninja", "-t", "commands", "-s", stem + std::string(suffix)}, gn));
+    };
+    const auto command = action(".prebundle.js");
+    const auto bundle = action(".js");
+    require(command.size() >= 3 && bundle.size() == 4 && bundle[0] == command[0] &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions" && bundle[1] == "devtools-standalone-bundle",
+            "DevTools render coordinator must compile and package directly with Fil-C");
+    const auto root = test.out / "source";
+    const auto base = root / "tsconfig.base.json";
+    const auto source = root / "Render.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Render.js";
+    const auto declarations = config.parent_path() / "Render.d.ts";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "let pending: number = 0;\n"
+                      "export class Frame extends Event { static readonly eventName = 'frame'; }\n"
+                      "export async function schedule(value: string): Promise<string>;\n"
+                      "export async function schedule(value: number): Promise<string>;\n"
+                      "export async function schedule(value: string | number): Promise<string> {\n"
+                      "  pending++;\n  return await Promise.resolve(String(value));\n}\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("let pending = 0;") &&
+            script.contains("export async function schedule(value)") &&
+            script.contains("await Promise.resolve(String(value))") &&
+            script.contains("eventName = 'frame';") && !script.contains("readonly") &&
+            dts.contains("static readonly eventName = 'frame';") &&
+            dts.contains("export declare function schedule(value: string): Promise<string>;") &&
+            dts.contains("export declare function schedule(value: number): Promise<string>;") &&
+            !dts.contains("async") && !dts.contains("pending"),
+            "Render coordinator fields, local mutable state or async overloads changed");
+    writeFile(source, "export class Unknown { static readonly eventName = discover(); }\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(js) == script &&
+            readFile(declarations) == dts, "An unsupported field initializer must preserve both outputs");
+    std::cout << "DevTools render coordinator static literals, mutable state and async overloads passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3733,6 +3780,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-stylesheet-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-standalone-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-render-coordinator GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3859,6 +3907,8 @@ int main(int argc, char *argv[])
             devToolsI18nBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-standalone-bundle") {
             devToolsStandaloneBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-render-coordinator") {
+            devToolsRenderCoordinator(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
