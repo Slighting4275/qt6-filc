@@ -2155,6 +2155,62 @@ void devToolsLeafBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools leaf bundle public export, licence, map, and failure handling passed\n";
 }
 
+void devToolsPlatformBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/core/platform/platform.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 20 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[3] == target,
+            "DevTools platform bundle must invoke Fil-C with all 16 modules");
+
+    const auto root = test.out / "platform sources";
+    const auto source = root / "entry.prebundle.js";
+    const auto first = root / "first.js";
+    const auto second = root / "second.js";
+    const auto output = root / "entry.js";
+    const auto map = root / "entry.js.map";
+    fs::create_directories(root);
+    writeFile(source, "import * as First from './first.js';\n"
+                      "import * as Second from './second.js';\n"
+                      "export {step as advance} from './first.js';\n"
+                      "export {First, Second as Empty};\n");
+    const std::string module = "let value = 0;\nexport function step() { return ++value; }\n"
+                               "export const marker = 42;\n//# sourceMappingURL=first.js.map\n";
+    writeFile(first, module);
+    writeFile(second, "export {};\n");
+    writeFile(root / "first.js.map", R"({"version":3,"sources":["first.ts"],"names":[],"mappings":"AAAA;AACA"})");
+    writeFile(root / "second.js.map", R"({"version":3,"sources":["second.ts"],"names":[],"mappings":"AAAA"})");
+    const Args generate{command[0], command[1], source, output, second, first};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto sourceMap = readFile(map);
+    require(script.contains("       function step()") && script.contains("       const marker") &&
+            script.contains(" as First") && script.contains(" as Empty") &&
+            script.contains(" as advance") && !script.contains("first.js.map") &&
+            script.ends_with("//# sourceMappingURL=entry.js.map\n") &&
+            sourceMap.contains(R"("sections":[)") &&
+            sourceMap.contains(R"("mappings":"AAAA;AACA")") &&
+            sourceMap.find("first.ts") < sourceMap.find("second.ts"),
+            "Platform namespace linking, source-map order, or mapped columns changed");
+    const auto timestamp = fs::last_write_time(output);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == timestamp, "A repeat bundle changed its timestamp");
+    for (const std::string_view invalid : {
+            "let value = 0; export function wrong() { return value; }\n",
+            "import './second.js'; export function step() { return 1; }\n",
+            "export function step() { return 1; } step = () => 2;\n"}) {
+        writeFile(first, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+                readFile(map) == sourceMap,
+                "A bad direct export or dependent module must preserve bundle outputs");
+    }
+    writeFile(first, module);
+    writeFile(root / "first.js.map", R"({"version":2})");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(map) == sourceMap, "An invalid input source map must preserve both bundle artifacts");
+    std::cout << "DevTools platform namespaces, aliases, indexed source maps, and failure handling passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3384,6 +3440,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-color-utils GN_DIR\n"
     "       build/qt-filc-test devtools-module-entrypoint GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-leaf-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-platform-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3495,6 +3552,8 @@ int main(int argc, char *argv[])
             devToolsModuleEntrypoint(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-leaf-bundle") {
             devToolsLeafBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-platform-bundle") {
+            devToolsPlatformBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
