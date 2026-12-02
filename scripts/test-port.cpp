@@ -2593,6 +2593,47 @@ void devToolsDomExtension(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools DOM extension side-effect imports evaluate once with their namespace\n";
 }
 
+void devToolsPrebuiltPackage(const TestRun &test, const fs::path &gn, const std::string &target)
+{
+    const auto name = fs::path(target).filename();
+    const bool generateMap = name == "legacy-javascript.js" || name == "client-variations.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    const std::size_t outputArgument = generateMap ? 4 : 3;
+    require(command.size() == outputArgument + 2 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[outputArgument] == target &&
+            (!generateMap || command[2] == "--generate-source-maps"),
+            "The DevTools package must invoke the native namespace bundler");
+    const auto root = test.out / "package source";
+    const auto entry = root / "entry.prebundle.js";
+    const auto module = root / "lib/package.js";
+    const auto inputMap = root / "lib/package.js.map";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(module.parent_path());
+    writeFile(entry, "import * as Package from './lib/package.js';\nexport {Package};\n");
+    writeFile(module, "/* Package licence */\nconst item = 42;\nexport {item as value};\n");
+    if (!generateMap) {
+        writeFile(inputMap, R"({"version":3,"file":"package.js","sources":["../package.ts"],"sourcesContent":["original input"],"mappings":"AAAA"})");
+    }
+    Args produce{command[0], command[1]};
+    if (generateMap)
+        produce.emplace_back("--generate-source-maps");
+    produce.insert(produce.end(), {entry, output, module});
+    execute(produce, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains("/* Package licence */") && script.contains("\"value\", () => item") &&
+            script.contains(" as Package,") &&
+            map.contains(generateMap ? R"("sources":["lib/package.js"])" : R"("sources":["package.ts"])") &&
+            map.contains(generateMap ? "Package licence" : "original input"),
+            "The packaged namespace or its mapped source was lost");
+    writeFile(module, "import './missing.js';\nexport {};\n");
+    require(test.capture(produce, gn, true).status != 0 && readFile(output) == script &&
+            readFile(outputMap) == map, "An unresolved prebuilt package must preserve its previous outputs");
+    std::cout << "DevTools prebuilt namespace and source map passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3831,6 +3872,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-standalone-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-render-coordinator GN_DIR\n"
     "       build/qt-filc-test devtools-dom-extension GN_DIR\n"
+    "       build/qt-filc-test devtools-prebuilt-package GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3961,6 +4003,8 @@ int main(int argc, char *argv[])
             devToolsRenderCoordinator(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-dom-extension") {
             devToolsDomExtension(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "devtools-prebuilt-package") {
+            devToolsPrebuiltPackage(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

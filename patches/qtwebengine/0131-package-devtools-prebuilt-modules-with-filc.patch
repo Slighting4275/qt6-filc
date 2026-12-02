@@ -1,0 +1,170 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index b10486dd09bc6d83d1163b377fd34cf4b1c82871..a1793e9f7d6a4a0df22954991d21f93c9f955aa6 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1207,5 +1207,16 @@ int main(int argc, char* argv[]) {
+                 command == "devtools-stylesheet-bundle") && argc >= 5) {
+-      qt_filc::GenerateDevToolsNamespaceBundle(argv[2], argv[3],
+-                                              std::span(argv + 4, argc - 4),
+-                                              command == "devtools-stylesheet-bundle");
++      const bool stylesheets = command == "devtools-stylesheet-bundle";
++      const bool generate_maps =
++          std::string_view(argv[2]) == "--generate-source-maps";
++      const int first = generate_maps ? 3 : 2;
++      if (argc < first + 3 || (stylesheets && generate_maps)) {
++        throw std::invalid_argument("Expected DevTools entrypoint, output and input modules");
++      }
++      const auto mode = stylesheets
++                            ? qt_filc::DevToolsBundleMode::kStylesheets
++                            : generate_maps ? qt_filc::DevToolsBundleMode::kGenerateMaps
++                                            : qt_filc::DevToolsBundleMode::kExistingMaps;
++      qt_filc::GenerateDevToolsNamespaceBundle(
++          argv[first], argv[first + 1], std::span(argv + first + 2, argc - first - 2),
++          mode);
+     } else if (command == "devtools-standalone-bundle" && argc == 4) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 16a5e990d5798c7f741eab840bcc6b52da1aa569..05f5c4f515ab73d053a0732d018ed8d2c9e597f3 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -649,4 +649,6 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                                      std::span<char* const> modules,
+-                                     bool stylesheets) {
++                                     DevToolsBundleMode mode) {
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++  const bool stylesheets = mode == DevToolsBundleMode::kStylesheets;
++  const bool generate_maps = mode != DevToolsBundleMode::kExistingMaps;
+   const auto entry_path = fs::absolute(entrypoint).lexically_normal();
+@@ -679,3 +681,4 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                     ? EmitDevToolsStylesheetBundle(entry_path, entrypoint_source, sources)
+-                    : EmitDevToolsNamespaceBundle(entry_path, entrypoint_source, sources);
++                    : EmitDevToolsNamespaceBundle(entry_path, entrypoint_source,
++                                                 sources, generate_maps);
+   auto map = output_path;
+@@ -695,3 +698,3 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+     std::string original;
+-    if (stylesheets) {
++    if (generate_maps) {
+       original = RenderTypeScriptSourceMap(output_path, input.path, input.source,
+@@ -703,3 +706,3 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+     auto document = ParseBundleMap(original, path);
+-    if (!stylesheets) {
++    if (!generate_maps) {
+       RebaseBundleMap(document, path, output_dir);
+@@ -728,3 +731,3 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   (void)modules;
+-  (void)stylesheets;
++  (void)mode;
+   throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index 81edc294a971cd3e061412162b5592bdb3d114af..7c3b59cf0c9d52dc6a681fd5497dac9490eefb68 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -33,2 +33,3 @@ void GenerateDevToolsLeafBundle(const std::filesystem::path& entrypoint,
+                                 const std::filesystem::path& output);
++enum class DevToolsBundleMode { kExistingMaps, kGenerateMaps, kStylesheets };
+ void GenerateDevToolsNamespaceBundle(const std::filesystem::path& entrypoint,
+@@ -36,3 +37,3 @@ void GenerateDevToolsNamespaceBundle(const std::filesystem::path& entrypoint,
+                                      std::span<char* const> modules,
+-                                     bool stylesheets);
++                                     DevToolsBundleMode mode);
+ void GenerateDevToolsStandaloneBundle(const std::filesystem::path& entrypoint,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 7da1df339972175a3bc69f524b669d4db8cda351..9e52ec76fed099f9439ec3eb54da9f5f641cfbf4 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1605,3 +1605,4 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     std::string_view entrypoint_source,
+-    std::span<const DevToolsBundleModule> sources) {
++    std::span<const DevToolsBundleModule> sources,
++    bool generate_maps) {
+   const auto tree = ParseSource(entrypoint, entrypoint_source);
+@@ -1717,2 +1718,8 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     result.sections.push_back({index, line});
++    if (generate_maps) {
++      std::vector<SourceEdit> edits;
++      DevToolsTypeScriptOutput original;
++      RenderErasedSource(sources[index].source, edits, original);
++      result.sections.back().mappings = std::move(original.mappings);
++    }
+     const auto start = script.size();
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index 570af36782f430c2bff828dd009aebf0327b6d4f..402798ca8ff944c765f882067076f2f1dc9b8d6e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -57,3 +57,4 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     std::string_view entrypoint_source,
+-    std::span<const DevToolsBundleModule> sources);
++    std::span<const DevToolsBundleModule> sources,
++    bool generate_maps = false);
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/chromium/client-variations/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/chromium/client-variations/BUILD.gn
+index b3529d875a16c4b9a8e728b4c9d103ea970e72ca..0a1685086fa2efb8ccb047cffbe16b493d6bfddd 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/chromium/client-variations/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/chromium/client-variations/BUILD.gn
+@@ -21,2 +21,5 @@ devtools_entrypoint("bundle") {
+   entrypoint = "client-variations.ts"
++  native_module_entrypoint = true
++  namespace_modules = [ "$target_gen_dir/ClientVariations.js" ]
++  generate_source_maps = true
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/legacy-javascript/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/legacy-javascript/BUILD.gn
+index e3e4c85b3db091a977726e7f67f76398ba931cad..b2889643b1f8cd8bf8cadafb2f25400fd093f47b 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/legacy-javascript/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/legacy-javascript/BUILD.gn
+@@ -20,2 +20,5 @@ devtools_entrypoint("bundle") {
+   entrypoint = "legacy-javascript.ts"
++  native_module_entrypoint = true
++  namespace_modules = [ "$target_gen_dir/lib/legacy-javascript.js" ]
++  generate_source_maps = true
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/marked/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/marked/BUILD.gn
+index d189451fb9f742497ecb4023d105e37bff49ebb4..2f950f6f2b5de227929815dfe760f473a19ddb96 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/marked/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/marked/BUILD.gn
+@@ -21,2 +21,4 @@ devtools_entrypoint("bundle") {
+   entrypoint = "marked.ts"
++  native_module_entrypoint = true
++  namespace_modules = [ "$target_gen_dir/package/lib/marked.esm.js" ]
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+index 8495c7c777adf407c8a5b0dcd9f6abc1492f22ea..826d09cc96c1ce1fcd238b04eba564d32d189bec 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+@@ -39,2 +39,4 @@ template("bundle") {
+       defined(invoker.standalone_module) && invoker.standalone_module
++  _generate_source_maps =
++      defined(invoker.generate_source_maps) && invoker.generate_source_maps
+   not_needed([
+@@ -44,2 +46,3 @@ template("bundle") {
+                "_standalone_module",
++               "_generate_source_maps",
+              ])
+@@ -72,3 +75,3 @@ template("bundle") {
+           _command = "devtools-stylesheet-bundle"
+-        } else {
++        } else if (!_generate_source_maps) {
+           foreach(module, _linked_modules) {
+@@ -77,5 +80,8 @@ template("bundle") {
+         }
+-        args = [ _command ] +
+-               rebase_path([ invoker.entrypoint, invoker.output_file_location ] +
+-                           _linked_modules, root_build_dir)
++        args = [ _command ]
++        if (_generate_source_maps && !_stylesheets) {
++          args += [ "--generate-source-maps" ]
++        }
++        args += rebase_path([ invoker.entrypoint, invoker.output_file_location ] +
++                            _linked_modules, root_build_dir)
+       } else {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 77c174ec4cde73c0b14f0472ccac59083b107a5e..868a2ec9765529b5effe98ba3da773d427918f81 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -53,2 +53,3 @@ template("devtools_entrypoint") {
+                  "standalone_module",
++                 "generate_source_maps",
+                ])
+@@ -155,2 +156,3 @@ template("devtools_entrypoint") {
+                                "standalone_module",
++                               "generate_source_maps",
+                              ])
