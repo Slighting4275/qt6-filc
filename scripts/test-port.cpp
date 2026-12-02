@@ -2902,6 +2902,42 @@ void devToolsSourceMapScopes(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools source-map scopes compilation, enum imports, and declarations passed\n";
 }
 
+void devToolsCodeHighlighter(const TestRun &test, const fs::path &gn)
+{
+    const fs::path base = "gen/third_party/devtools-frontend/src/front_end/ui/components/code_highlighter";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                    base / "CodeHighlighter.js"}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions",
+            "The DevTools code highlighter must compile with the Fil-C TypeScript emitter");
+    const auto highlighter = readFile(gn / base / "CodeHighlighter.js");
+    const auto declarations = readFile(gn / base / "CodeHighlighter.d.ts");
+    require(highlighter.contains("this.code = code; this.tree = tree;") &&
+            !highlighter.contains("readonly code") && !highlighter.contains("readonly tree") &&
+            declarations.contains("readonly code: string;") &&
+            declarations.contains("readonly tree: CodeMirror.Tree;") &&
+            declarations.contains("constructor(code: string, tree: CodeMirror.Tree);"),
+            "The highlighter must initialize public readonly fields and declare their types");
+
+    const auto source = test.out / "Properties.ts";
+    const auto baseConfig = test.out / "tsconfig.base.json";
+    const auto config = test.out / "gen/props-tsconfig.json";
+    writeFile(baseConfig, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "export class Properties {\n"
+                      "  constructor(readonly publicValue: number, protected readonly count: number,\n"
+                      "              private secret: string) {}\n"
+                      "}\n");
+    execute({command[0], command[1], baseConfig, "--tsconfig_output_location", config,
+             "--front_end_directory", source.parent_path(), "--sources", source}, gn);
+    const auto fixture = readFile(config.parent_path() / "Properties.d.ts");
+    require(fixture.contains("readonly publicValue: number;") &&
+            fixture.contains("protected readonly count: number;") &&
+            fixture.contains("private secret;") &&
+            fixture.contains("constructor(publicValue: number, count: number, secret: string);"),
+            "Constructor properties must preserve their public, protected, and private declarations");
+    std::cout << "DevTools code highlighter and readonly constructor properties passed\n";
+}
+
 void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
 {
     const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
@@ -4459,6 +4495,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-acorn-declarations GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-source-map-scopes GN_DIR\n"
+    "       build/qt-filc-test devtools-code-highlighter GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-collect-strings GN_DIR\n"
@@ -4608,6 +4645,8 @@ int main(int argc, char *argv[])
             devToolsAcornBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-source-map-scopes") {
             devToolsSourceMapScopes(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-code-highlighter") {
+            devToolsCodeHighlighter(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-bundle") {

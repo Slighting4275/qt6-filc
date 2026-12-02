@@ -1,0 +1,115 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 8a31844a44a621dd2fe442a169793c4796fcb37f..9efc38068083e24a7a9b9294b512351f19ed10c2 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -89,6 +89,10 @@ std::string_view Visibility(std::string_view source, TSNode member) {
+   return {};
+ }
+
++bool IsParameterProperty(std::string_view source, TSNode param) {
++  return !Visibility(source, param).empty() || HasToken(param, "readonly");
++}
++
+ bool IsClassConstructor(std::string_view source, TSNode node) {
+   const auto name = Field(node, "name");
+   return Kind(node) == "method_definition" &&
+@@ -111,9 +115,9 @@ TSNode ClassConstructor(std::string_view source, TSNode body) {
+   return {};
+ }
+
+-std::vector<TSNode> PrivateConstructorProperties(const fs::path& path,
+-                                                 std::string_view source,
+-                                                 TSNode constructor) {
++std::vector<TSNode> ConstructorProperties(const fs::path& path,
++                                          std::string_view source,
++                                          TSNode constructor) {
+   std::vector<TSNode> properties;
+   const auto parameters = Field(constructor, "parameters");
+   if (Kind(parameters) != "formal_parameters") {
+@@ -121,11 +125,10 @@ std::vector<TSNode> PrivateConstructorProperties(const fs::path& path,
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(parameters); ++i) {
+     const auto param = ts_node_named_child(parameters, i);
+-    const auto visibility = Visibility(source, param);
+-    if (visibility.empty() && !HasToken(param, "readonly")) {
++    if (!IsParameterProperty(source, param)) {
+       continue;
+     }
+-    if (visibility != "private" || Kind(param) != "required_parameter" ||
++    if (Kind(param) != "required_parameter" ||
+         Kind(Field(param, "pattern")) != "identifier" ||
+         Kind(Field(param, "type")) != "type_annotation" ||
+         !ts_node_is_null(Field(param, "value"))) {
+@@ -142,8 +145,7 @@ void InsertConstructorProperties(const fs::path& path,
+                                  std::vector<SourceEdit>& edits) {
+   const auto body = Field(declaration, "body");
+   const auto constructor = ClassConstructor(source, body);
+-  const auto properties =
+-      PrivateConstructorProperties(path, source, constructor);
++  const auto properties = ConstructorProperties(path, source, constructor);
+   if (properties.empty()) {
+     return;
+   }
+@@ -416,7 +418,7 @@ void CollectScriptEdits(const fs::path& path,
+   const bool class_member =
+       kind == "public_field_definition" || kind == "method_definition";
+   const bool constructor_property =
+-      kind == "required_parameter" && Visibility(source, node) == "private" &&
++      kind == "required_parameter" && IsParameterProperty(source, node) &&
+       IsClassConstructor(source, ts_node_parent(ts_node_parent(node)));
+   if (kind == "optional_parameter" || class_member || constructor_property) {
+     for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+@@ -538,7 +540,7 @@ void AppendDeclarationParameters(const fs::path& path,
+     }
+     first = false;
+     if (!has_default) {
+-      if (constructor && Visibility(source, param) == "private") {
++      if (constructor && IsParameterProperty(source, param)) {
+         const auto start = ts_node_start_byte(pattern);
+         declarations += source.substr(start, ts_node_end_byte(param) - start);
+       } else {
+@@ -838,10 +840,20 @@ void AppendClassDeclaration(const fs::path& path,
+   }
+   declarations += " {\n";
+   const auto class_constructor = ClassConstructor(source, body);
+-  for (const auto param :
+-       PrivateConstructorProperties(path, source, class_constructor)) {
+-    declarations += "  private ";
++  for (const auto param : ConstructorProperties(path, source, class_constructor)) {
++    const auto visibility = Visibility(source, param);
++    declarations += "  ";
++    if (!visibility.empty()) {
++      declarations += visibility;
++      declarations += ' ';
++    }
++    if (HasToken(param, "readonly")) {
++      declarations += "readonly ";
++    }
+     declarations += NodeText(source, Field(param, "pattern"));
++    if (visibility != "private") {
++      declarations += NodeText(source, Field(param, "type"));
++    }
+     declarations += ";\n";
+   }
+   bool private_brand_emitted = false;
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/code_highlighter/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/code_highlighter/BUILD.gn
+index b7f55a23705df548d2458eb40f39800de7f09a05..0dbf982b1d9236ff70d4f447f3a88ffe94a5a811 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/code_highlighter/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/code_highlighter/BUILD.gn
+@@ -13,6 +13,8 @@ generate_css("css_files") {
+ }
+
+ devtools_module("code_highlighter") {
++  native_annotated_functions = true
++
+   sources = [ "CodeHighlighter.ts" ]
+
+   deps = [ "../../../third_party/codemirror.next:bundle" ]
+@@ -20,6 +22,7 @@ devtools_module("code_highlighter") {
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "code_highlighter.ts"
++  native_module_entrypoint = true
+
+   deps = [
+     ":code_highlighter",
