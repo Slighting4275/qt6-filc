@@ -1,0 +1,109 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 05f5c4f515ab73d053a0732d018ed8d2c9e597f3..85c2fa844245b51535c4d784f21838288e8f2ea0 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -680,6 +680,7 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   auto bundle = stylesheets
+                     ? EmitDevToolsStylesheetBundle(entry_path, entrypoint_source, sources)
+-                    : EmitDevToolsNamespaceBundle(entry_path, entrypoint_source,
+-                                                 sources, generate_maps);
++                    : EmitDevToolsNamespaceBundle(entry_path, output_dir,
++                                                 entrypoint_source, sources,
++                                                 generate_maps);
+   auto map = output_path;
+   map += ".map";
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 7ec84fd2632df5fd56b3292f1681c0f5f26fae10..44f45899295ac16bf2c43b994d9e986ccab4251e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1165,6 +1165,17 @@ std::string_view ReadLeafEntrypoint(const fs::path& path,
+ }
+
+-void CheckLeafDependencies(const fs::path& path, TSNode node) {
++void CheckLeafDependencies(const fs::path& path,
++                           TSNode node,
++                           bool allow_computed_import = false) {
+   const auto kind = Kind(node);
++  if (allow_computed_import && kind == "call_expression" &&
++      Kind(Field(node, "function")) == "import") {
++    const auto arguments = Field(node, "arguments");
++    // A local specifier is resolved at runtime. The bundle keeps its directory.
++    if (ts_node_named_child_count(arguments) == 1 &&
++        Kind(ts_node_named_child(arguments, 0)) == "identifier") {
++      return;
++    }
++  }
+   if (kind == "import_statement" || kind == "import" ||
+       kind == "meta_property") {
+@@ -1172,5 +1183,6 @@ void CheckLeafDependencies(const fs::path& path, TSNode node) {
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+-    CheckLeafDependencies(path, ts_node_named_child(node, i));
++    CheckLeafDependencies(path, ts_node_named_child(node, i),
++                          allow_computed_import);
+   }
+ }
+@@ -1484,5 +1496,6 @@ struct NamespaceModule {
+ };
+
+-NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
++NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
++                                    const fs::path& output_directory) {
+   const auto& path = input.path;
+   const std::string_view source = input.source;
+@@ -1492,4 +1505,5 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
+   result.script = source;
+   CheckNamespaceModule(path, source, root, result.assigned);
++  const bool allow_computed_import = path.parent_path() == output_directory;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     const auto statement = ts_node_named_child(root, i);
+@@ -1525,5 +1539,5 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
+       continue;
+     }
+-    CheckLeafDependencies(path, statement);
++    CheckLeafDependencies(path, statement, allow_computed_import);
+     if (kind == "comment" &&
+         NodeText(source, statement).starts_with("//# sourceMappingURL=")) {
+@@ -1572,6 +1586,7 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
+         declaration_kind == "class_declaration") {
+       add_export(Field(declaration, "name"));
+-    } else if (declaration_kind == "lexical_declaration" &&
+-               HasToken(declaration, "const")) {
++    } else if (declaration_kind == "variable_declaration" ||
++               (declaration_kind == "lexical_declaration" &&
++                HasToken(declaration, "const"))) {
+       for (uint32_t j = 0; j < ts_node_named_child_count(declaration); ++j) {
+         const auto item = ts_node_named_child(declaration, j);
+@@ -1735,4 +1750,5 @@ DevToolsTypeScriptOutput EmitDevToolsLeafBundle(
+ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     const fs::path& entrypoint,
++    const fs::path& output_directory,
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+@@ -1758,5 +1774,5 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+   for (const auto& source : sources) {
+     module_paths.emplace(source.path, modules.size());
+-    modules.push_back(ReadNamespaceModule(source));
++    modules.push_back(ReadNamespaceModule(source, output_directory));
+   }
+   const auto root = entrypoint.parent_path();
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index 402798ca8ff944c765f882067076f2f1dc9b8d6e..2b8b76003a0fc3d80749257504c01181f9f3f15c 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -55,4 +55,5 @@ struct DevToolsNamespaceBundle {
+ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     const std::filesystem::path& entrypoint,
++    const std::filesystem::path& output_directory,
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn
+index 78d24ff9f8841291480b765d637e58c3459703d6..3725390bd5c9b22b8c7afac9b841fa758243bb5c 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn
+@@ -17,4 +17,5 @@ devtools_entrypoint("bundle") {
+   entrypoint = "root.ts"
+   native_module_entrypoint = true
++  namespace_modules = filter_include(get_target_outputs(":root"), [ "*.js" ])
+
+   deps = [ ":root" ]

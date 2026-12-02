@@ -2678,6 +2678,61 @@ void devToolsRuntimeEnums(const TestRun &test, const fs::path &gn, const std::st
     std::cout << "DevTools numeric and string enums, constructor types, and object declarations passed\n";
 }
 
+void devToolsRuntimeBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/core/root/root.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[3] == target,
+            "The DevTools root release bundle must invoke Fil-C directly");
+
+    const auto root = test.out / "front_end/core/root";
+    const auto entry = root / "entry.prebundle.js";
+    const auto module = root / "runtime.js";
+    const auto nested = root / "lib/runtime.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(nested.parent_path());
+    const std::string source = "export var Mode;\n"
+                               "(function (Mode) { Mode[Mode['On'] = 1] = 'On'; })(Mode || (Mode = {}));\n"
+                               "export function load(path) { return import(path); }\n";
+    const std::string sourceMap = R"({"version":3,"sources":["runtime.ts"],"mappings":"AAAA;AACA;AACA"})";
+    const std::string wrapper = "import * as Runtime from './runtime.js';\nexport {Runtime};\n";
+    writeFile(entry, wrapper);
+    writeFile(module, source);
+    writeFile(root / "runtime.js.map", sourceMap);
+    const Args generate{command[0], command[1], entry, output, module};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains("       var Mode;") && script.contains(R"(["Mode", () => Mode])") &&
+            script.contains("return import(path);") && script.contains(" as Runtime,") &&
+            map.contains(R"("mappings":"AAAA;AACA;AACA")"),
+            "The namespace must expose the runtime enum and keep the mapped import expression");
+    const auto unchanged = [&] { return readFile(output) == script && readFile(outputMap) == map; };
+    for (const std::string_view invalid : {
+            "export function load() { return import('./fixed.js'); }\n",
+            "export const url = import.meta.url;\n"}) {
+        writeFile(module, invalid);
+        require(test.capture(generate, gn, true).status != 0 && unchanged(),
+                "A statically specified import or module URL must preserve both bundle outputs");
+    }
+    writeFile(entry, "import * as Runtime from './lib/runtime.js';\nexport {Runtime};\n");
+    writeFile(nested, source);
+    writeFile(nested.parent_path() / "runtime.js.map", sourceMap);
+    require(test.capture({command[0], command[1], entry, output, nested}, gn, true).status != 0 && unchanged(),
+            "Moving a computed import to a different directory must fail");
+    const auto nestedEntry = nested.parent_path() / entry.filename();
+    writeFile(nestedEntry, wrapper);
+    require(test.capture({command[0], command[1], nestedEntry, output, nested}, gn, true).status != 0 && unchanged(),
+            "A nested entrypoint must use the output directory to check module relocation");
+    writeFile(entry, "export {Mode} from './runtime.js';\n");
+    writeFile(module, source);
+    require(test.capture(generate, gn, true).status != 0 && unchanged(),
+            "A reassigned variable must fail as a direct snapshot re-export");
+    std::cout << "DevTools runtime bundle exports, computed imports and source maps passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3918,6 +3973,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-dom-extension GN_DIR\n"
     "       build/qt-filc-test devtools-prebuilt-package GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-runtime-enums GN_DIR GEN_FILE\n"
+    "       build/qt-filc-test devtools-runtime-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4052,6 +4108,8 @@ int main(int argc, char *argv[])
             devToolsPrebuiltPackage(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 4 && command == "devtools-runtime-enums") {
             devToolsRuntimeEnums(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
+        } else if (argc == 3 && command == "devtools-runtime-bundle") {
+            devToolsRuntimeBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
