@@ -1471,6 +1471,68 @@ void inspectorCompatibility(const TestRun &test, const fs::path &gn)
     std::cout << "Inspector compatibility, stable API rules, and baseline dependency tracking passed\n";
 }
 
+void browserProtocol(const TestRun &test, const fs::path &gn, std::string_view route)
+{
+    const std::string blink = "gen/third_party/blink/public/devtools_protocol/protocol.json";
+    require(route.empty() || route == "content" || route == "chrome", "Expected a content or chrome route");
+    Args outputs;
+    if (route != "chrome")
+        outputs.emplace_back("gen/content/browser/devtools/protocol.json");
+    if (route != "content")
+        outputs.emplace_back("gen/chrome/browser/devtools/protocol.json");
+    const auto commandFor = [&](const std::string &output) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
+        require(command.size() >= 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == "inspector-protocol" && command[2] == output && command[4] == blink,
+                "The browser protocol merge must invoke Fil-C directly with the Blink schema");
+        return command;
+    };
+    std::vector<Args> commands;
+    for (const auto &output : outputs)
+        commands.push_back(commandFor(output));
+
+    Args planned{"ninja", "-t", "commands"};
+    planned.insert(planned.end(), outputs.begin(), outputs.end());
+    std::istringstream plan(test.output(planned, gn));
+    for (std::string line; std::getline(plan, line);) {
+        const auto command = splitCommand(line);
+        require(command.size() >= 2 && command[0] == commands.front()[0] &&
+                (command[1] == "inspector-protocol" || command[1] == "inspector-compat"),
+                "The browser protocol targets must reach Blink through compiled actions");
+    }
+    Args build{"ninja"};
+    build.insert(build.end(), outputs.begin(), outputs.end());
+    execute(build, gn);
+    const auto base = readFile(gn / blink);
+    const auto start = base.find("\"domains\": [");
+    const auto end = base.rfind("\n    ]");
+    require(start != base.npos && end != base.npos && start < end, "Expected the Blink domain array");
+    for (const auto &command : commands) {
+        const auto merged = readFile(gn / command[2]);
+        const auto deps = readFile(gn / command[3]);
+        require(deps.contains(blink), "The merge must track the generated Blink protocol input");
+        if (command.size() == 5) {
+            require(merged == base, "An unextended browser protocol must preserve the Blink JSON");
+            continue;
+        }
+        const auto prefix = merged.find(base.substr(start, end - start));
+        require(prefix != merged.npos && merged.substr(0, prefix).contains("\"minor\": \"0\""),
+                "An extended protocol must retain the Blink domains and adopt the final schema version");
+        auto previous = prefix + end - start;
+        for (size_t i = 5; i < command.size(); ++i) {
+            const auto input = fs::path(command[i]).filename();
+            const std::string_view domain = input == "viz_debugger.pdl" ? "VisualDebugger" :
+                    input == "native_profiling.pdl" ? "NativeProfiling" :
+                    input == "cros_protocol.pdl" ? "WindowManager" : "";
+            require(!domain.empty() && deps.contains(command[i]), "Expected a tracked protocol extension");
+            const auto position = merged.find("\"domain\": \"" + std::string(domain) + "\"", previous);
+            require(position != merged.npos, "Missing or out-of-order browser protocol extension");
+            previous = position + 1;
+        }
+    }
+    std::cout << "Browser protocol merges, Blink prerequisites, and depfiles passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2045,6 +2107,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-validation GN_DIR\n"
     "       build/qt-filc-test inspector-protocol GN_DIR\n"
     "       build/qt-filc-test inspector-compat GN_DIR\n"
+    "       build/qt-filc-test browser-protocol GN_DIR [content|chrome]\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2116,6 +2179,8 @@ int main(int argc, char *argv[])
             inspectorProtocol(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "inspector-compat") {
             inspectorCompatibility(TestRun{}, fs::absolute(arguments[2]));
+        } else if ((argc == 3 || argc == 4) && command == "browser-protocol") {
+            browserProtocol(TestRun{}, fs::absolute(arguments[2]), argc == 4 ? arguments[3] : "");
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
