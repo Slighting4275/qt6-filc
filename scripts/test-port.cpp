@@ -2455,6 +2455,48 @@ void devToolsI18nBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools i18n local links, external imports, module order and invalid graphs passed\n";
 }
 
+void devToolsStandaloneBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/"
+                               "entrypoints/formatter_worker/FormatterActions.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-standalone-bundle" && command[3] == target,
+            "DevTools formatter actions must be packaged directly by Fil-C");
+    const auto root = test.out / "source files";
+    const auto source = root / "entry.prebundle.js";
+    const auto sourceMap = root / "entry.prebundle.js.map";
+    const auto output = root / "result file.js";
+    const auto outputMap = root / "result file.js.map";
+    fs::create_directories(root);
+    const std::string code = "// Entry point licence\nexport const value = 42;\n";
+    const std::string link = "//# sourceMappingURL=entry.prebundle.js.map\n";
+    const std::string map =
+            R"({"version":3,"file":"entry.prebundle.js","sources":["entry.ts"],"sourcesContent":["const value: number = 42"],"mappings":"AAAA;AACA"})";
+    writeFile(source, code + link);
+    writeFile(sourceMap, map);
+    const Args generate{command[0], command[1], source, output};
+    execute(generate, gn);
+    const auto oldScript = readFile(output);
+    const auto oldMap = readFile(outputMap);
+    require(oldScript == code + "//# sourceMappingURL=result%20file.js.map\n" &&
+            oldMap == replace(map, "entry.prebundle.js", "result file.js"),
+            "The standalone bundle changed emitted code or source positions");
+    for (const std::string_view invalid : {
+            "import './relative.js';\nexport const value = 42;\n",
+            "export {value} from './relative.js';\n",
+            "export const value = import.meta.url;\n"}) {
+        writeFile(source, std::string(invalid) + link);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == oldScript &&
+                readFile(outputMap) == oldMap, "A dependent entrypoint must preserve previous outputs");
+    }
+    writeFile(source, code + link);
+    writeFile(sourceMap, R"({"version":2})");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == oldScript &&
+            readFile(outputMap) == oldMap, "An invalid standalone map must preserve previous outputs");
+    std::cout << "DevTools standalone module bytes and source-map relocation passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3690,6 +3732,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-lit-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-stylesheet-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-i18n-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-standalone-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3814,6 +3857,8 @@ int main(int argc, char *argv[])
             devToolsStylesheetBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-i18n-bundle") {
             devToolsI18nBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-standalone-bundle") {
+            devToolsStandaloneBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

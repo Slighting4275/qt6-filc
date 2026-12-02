@@ -1,0 +1,199 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index b76fc8e8a42a320cfa2071c01d5d419ff18413da..b10486dd09bc6d83d1163b377fd34cf4b1c82871 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1210,2 +1210,4 @@ int main(int argc, char* argv[]) {
+                                               command == "devtools-stylesheet-bundle");
++    } else if (command == "devtools-standalone-bundle" && argc == 4) {
++      qt_filc::GenerateDevToolsStandaloneBundle(argv[2], argv[3]);
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+@@ -1306,2 +1308,3 @@ int main(int argc, char* argv[]) {
+           "devtools-image-bundle, devtools-stylesheet-bundle, "
++          "devtools-standalone-bundle, "
+           "devtools-minify-json, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 803c1ebd2596de6193fbad7f4ad2e81878b5ae6a..16a5e990d5798c7f741eab840bcc6b52da1aa569 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -582,2 +582,18 @@ namespace {
+
++rapidjson::Document ParseBundleMap(std::string_view contents,
++                                    const fs::path& path) {
++  rapidjson::Document document;
++  document.Parse<rapidjson::kParseValidateEncodingFlag>(contents.data(),
++                                                       contents.size());
++  if (document.HasParseError() || !document.IsObject() ||
++      !document.HasMember("version") || !document["version"].IsInt() ||
++      document["version"].GetInt() != 3 || !document.HasMember("sources") ||
++      !document["sources"].IsArray() || !document.HasMember("mappings") ||
++      !document["mappings"].IsString()) {
++    throw std::invalid_argument("Invalid DevTools bundle source map: " +
++                                path.string());
++  }
++  return document;
++}
++
+ bool IsAbsoluteMapPath(std::string_view path) {
+@@ -686,12 +702,3 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+     }
+-    rapidjson::Document document;
+-    document.Parse<rapidjson::kParseValidateEncodingFlag>(original.data(), original.size());
+-    if (document.HasParseError() || !document.IsObject() ||
+-        !document.HasMember("version") ||
+-        !document["version"].IsInt() || document["version"].GetInt() != 3 ||
+-        !document.HasMember("sources") || !document["sources"].IsArray() ||
+-        !document.HasMember("mappings") || !document["mappings"].IsString()) {
+-      throw std::invalid_argument("Invalid DevTools bundle source map: " +
+-                                  path.string());
+-    }
++    auto document = ParseBundleMap(original, path);
+     if (!stylesheets) {
+@@ -726,2 +733,51 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+
++void GenerateDevToolsStandaloneBundle(const fs::path& entrypoint,
++                                      const fs::path& output) {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++  const auto source = fs::absolute(entrypoint).lexically_normal();
++  const auto target = fs::absolute(output).lexically_normal();
++  if (source == target || source.parent_path() != target.parent_path() ||
++      source.extension() != ".js" || target.extension() != ".js") {
++    throw std::invalid_argument("Expected a standalone DevTools output beside " +
++                                source.string());
++  }
++  auto input_map = source;
++  input_map += ".map";
++  auto output_map = target;
++  output_map += ".map";
++  auto script = ReadBinaryFile(source);
++  VerifyDevToolsStandaloneModule(source, script);
++  const auto source_map_link = [](const fs::path& map) {
++    return "//# sourceMappingURL=" +
++           SourceMapUrl(map.filename().generic_string()) + '\n';
++  };
++  const auto old_link = source_map_link(input_map);
++  if (!script.ends_with(old_link)) {
++    throw std::invalid_argument("Missing DevTools module source-map link: " +
++                                source.string());
++  }
++  script.replace(script.size() - old_link.size(), old_link.size(),
++                 source_map_link(output_map));
++  auto document = ParseBundleMap(ReadBinaryFile(input_map), input_map);
++  const auto file = document.FindMember("file");
++  if (file == document.MemberEnd() || !file->value.IsString() ||
++      std::string_view(file->value.GetString(), file->value.GetStringLength()) !=
++          source.filename().generic_string()) {
++    throw std::invalid_argument("Incorrect DevTools source-map input file: " +
++                                input_map.string());
++  }
++  const auto filename = target.filename().generic_string();
++  file->value.SetString(filename.data(), filename.size(), document.GetAllocator());
++  rapidjson::StringBuffer buffer;
++  rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++  document.Accept(writer);
++  WriteGeneratedFile(output_map, std::string(buffer.GetString(), buffer.GetSize()));
++  WriteGeneratedFile(target, script);
++#else
++  (void)entrypoint;
++  (void)output;
++  throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
++#endif
++}
++
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index b21c14cacec1d18841fe325f30f2f9cf712a42fb..81edc294a971cd3e061412162b5592bdb3d114af 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -37,2 +37,4 @@ void GenerateDevToolsNamespaceBundle(const std::filesystem::path& entrypoint,
+                                      bool stylesheets);
++void GenerateDevToolsStandaloneBundle(const std::filesystem::path& entrypoint,
++                                      const std::filesystem::path& output);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index b4a9c76b89ad166859df87ed768fe7dae0c5472a..cc770eceda396b6ae96c483a22c6f9c4e9844431 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1785,2 +1785,16 @@ DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
+
++void VerifyDevToolsStandaloneModule(const fs::path& path,
++                                    std::string_view source) {
++  const auto tree = ParseSource(path, source);
++  const auto root = ts_tree_root_node(tree.get());
++  CheckLeafDependencies(path, root);
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) == "export_statement" &&
++        !ts_node_is_null(Field(statement, "source"))) {
++      Unsupported(path, statement);
++    }
++  }
++}
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index 09dca64efd19b904bef5f49337920da51d14d8ea..570af36782f430c2bff828dd009aebf0327b6d4f 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -64,2 +64,5 @@ DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
+
++void VerifyDevToolsStandaloneModule(const std::filesystem::path& path,
++                                    std::string_view source);
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/entrypoints/formatter_worker/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/entrypoints/formatter_worker/BUILD.gn
+index b7943b0e6f2a2ae7503fc105886f35fa533a9511..7417d043c932ee85137a86829734ee977f6729ff 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/entrypoints/formatter_worker/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/entrypoints/formatter_worker/BUILD.gn
+@@ -49,2 +49,4 @@ devtools_entrypoint("formatter_actions") {
+   entrypoint = "FormatterActions.ts"
++  native_annotated_functions = true
++  standalone_module = true
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+index c5e61b5b0d59b730fd7ac1bc773837ea0821e4cc..8495c7c777adf407c8a5b0dcd9f6abc1492f22ea 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+@@ -37,2 +37,4 @@ template("bundle") {
+   }
++  _standalone_module =
++      defined(invoker.standalone_module) && invoker.standalone_module
+   not_needed([
+@@ -41,5 +43,6 @@ template("bundle") {
+                "_stylesheets",
++               "_standalone_module",
+              ])
+   if (_filc_bundle_tool != "" &&
+-      (_leaf_es_module != "" || _linked_modules != [])) {
++      (_leaf_es_module != "" || _linked_modules != [] || _standalone_module)) {
+     action(target_name) {
+@@ -57,3 +60,9 @@ template("bundle") {
+       ]
+-      if (_linked_modules != []) {
++      if (_standalone_module) {
++        sources = [ invoker.entrypoint ]
++        inputs = [ invoker.entrypoint + ".map" ]
++        args = [ "devtools-standalone-bundle" ] +
++               rebase_path(sources + [ invoker.output_file_location ],
++                           root_build_dir)
++      } else if (_linked_modules != []) {
+         sources = [ invoker.entrypoint ] + _linked_modules
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 338da3660bbba73d6b119f6e45375de58d78211c..77c174ec4cde73c0b14f0472ccac59083b107a5e 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -52,2 +52,3 @@ template("devtools_entrypoint") {
+                  "stylesheet_modules",
++                 "standalone_module",
+                ])
+@@ -63,2 +64,3 @@ template("devtools_entrypoint") {
+       native_module_entrypoint = _native_module_entrypoint
++      forward_variables_from(invoker, [ "native_annotated_functions" ])
+     }
+@@ -140,2 +142,3 @@ template("devtools_entrypoint") {
+       native_module_entrypoint = _native_module_entrypoint
++      forward_variables_from(invoker, [ "native_annotated_functions" ])
+     }
+@@ -151,2 +154,3 @@ template("devtools_entrypoint") {
+                                "stylesheet_modules",
++                               "standalone_module",
+                              ])
