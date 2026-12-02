@@ -2958,6 +2958,33 @@ void devToolsCodeHighlighterBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools CodeHighlighter release code, stylesheet, and source maps passed\n";
 }
 
+void devToolsUiLit(const TestRun &test, const fs::path &gn)
+{
+    const fs::path base = "gen/third_party/devtools-frontend/src/front_end/ui/lit";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                    base / "i18n-template.js"}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions" &&
+            command == splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                  base / "strip-whitespace.js"}, gn)),
+            "The DevTools Lit UI helpers must compile with the Fil-C TypeScript emitter");
+    const auto prebundle = base / "lit.prebundle.js";
+    const auto entry = fs::exists(gn / prebundle) ? prebundle : base / "lit.js";
+    const auto entryCommand = splitCommand(test.output({"ninja", "-t", "commands", "-s", entry}, gn));
+    require(entryCommand.size() >= 3 && entryCommand[0] == command[0] && entryCommand[1] == command[1],
+            "The Lit UI entrypoint must use the Fil-C emitter for mixed runtime and type exports");
+    const auto exports = readFile(gn / entry);
+    const auto declarations = readFile(gn / entry.parent_path() / (entry.stem().string() + ".d.ts"));
+    const auto strip = readFile(gn / base / "strip-whitespace.js");
+    require(exports.contains("from '../../third_party/lit/lit.js'") && exports.contains("i18nTemplate,") &&
+            !exports.contains("type PropertyValues") && !strip.contains(" as string[]") &&
+            declarations.contains("type PropertyValues") && declarations.contains("type LitTemplate") &&
+            strip.contains("const templates = new WeakMap();") &&
+            readFile(gn / base / "i18n-template.js.map").contains("i18n-template.ts"),
+            "Lit type exports must remain in declarations and both helpers must emit runtime code");
+    std::cout << "DevTools Lit UI helpers, mixed exports, and source maps passed\n";
+}
+
 void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
 {
     const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
@@ -4517,6 +4544,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-source-map-scopes GN_DIR\n"
     "       build/qt-filc-test devtools-code-highlighter GN_DIR\n"
     "       build/qt-filc-test devtools-code-highlighter-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-ui-lit GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-collect-strings GN_DIR\n"
@@ -4670,6 +4698,8 @@ int main(int argc, char *argv[])
             devToolsCodeHighlighter(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-code-highlighter-bundle") {
             devToolsCodeHighlighterBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-ui-lit") {
+            devToolsUiLit(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-bundle") {
