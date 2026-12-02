@@ -3433,6 +3433,60 @@ styleMod.register('foo-style');)web", "The Polymer wrapper must reuse the paired
     std::cout << "WebUI Polymer and Lit stylesheet wrapping, minification and incremental outputs passed\n";
 }
 
+void permissionsPolicyFeatures(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/services/network/public/cpp/permissions_policy/permissions_policy_features_generated.cc";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "permissions-policy-features" && command[3] == target,
+            "The permissions policy table must be generated with Fil-C");
+    const auto source = test.out / "policy features.json5";
+    const auto output = test.out / "generated/policy.cc";
+    const Args generate{command[0], command[1], source, output};
+    const std::string fixture = R"JSON5({
+      parameters: {
+        feature_default: {default: 'EnableForSelf', valid_values: ['EnableForSelf', 'EnableForAll']},
+        default_value_behind_flag: {default: []},
+      },
+      data: [
+        {name: 'Alpha', default_value_behind_flag: [
+          ['First', 'EnableForAll'], ['Second', 'EnableForNone'],
+        ]},
+        {name: 'Unload', feature_default: 'EnableForAll'},
+        'Beta',
+      ],
+    })JSON5";
+    writeFile(source, fixture);
+    execute(generate, gn);
+    const auto generated = readFile(output);
+    const auto first = generated.find("IsEnabled(network::features::kFirst)");
+    const auto second = generated.find("} else if (base::FeatureList::IsEnabled(network::features::kSecond)");
+    require(first < second && second != generated.npos &&
+            generated.contains("kAlpha,\n       PermissionsPolicyFeatureDefault::EnableForSelf") &&
+            generated.contains("kBeta,\n       PermissionsPolicyFeatureDefault::EnableForSelf") &&
+            generated.contains("kUnload,\n       PermissionsPolicyFeatureDefault::EnableForAll") &&
+            generated.contains("GetPermissionsPolicyFeatureListUnloadNone()") &&
+            generated.contains("GetPermissionsPolicyFeatureListUnloadAll()"),
+            "The native table must preserve base defaults, first-enabled flag order, and unload variants");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == stamp, "The unchanged permission table was rewritten");
+    auto invalid = fixture;
+    invalid.replace(invalid.find("EnableForNone"), std::string_view("EnableForNone").size(), "UnknownDefault");
+    writeFile(source, invalid);
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == generated,
+            "An unknown policy default must preserve the existing generated source");
+    writeFile(source, "{parameters: {feature_default: {default: 'EnableForSelf'}},"
+                      "data: {Zebra: {}, Alpha: {}}}");
+    execute(generate, gn);
+    const auto named = readFile(output);
+    require(named.find("kAlpha,") < named.find("kZebra,") && !named.contains("kUnload"),
+            "Named policy entries must sort by name and omit the unload override when absent");
+    std::cout << "Permissions policy defaults, flag priority, and unload variants passed\n";
+}
+
 void angleCommitId(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/angle/angle_commit.h";
@@ -4668,6 +4722,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-resource-ids GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
+    "       build/qt-filc-test permissions-policy-features GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
@@ -4837,6 +4892,8 @@ int main(int argc, char *argv[])
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
             angleCommitId(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "permissions-policy-features") {
+            permissionsPolicyFeatures(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {

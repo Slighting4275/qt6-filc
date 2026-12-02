@@ -326,6 +326,8 @@ Fil-C C++ packages the DevTools Lit UI release with a two-section source map and
 
 Fil-C C++ generates ANGLE's revision header and tracks Git metadata for working trees, packed references, and reftable repositories. The source archive retains ANGLE's default revision values. Both Qt profiles compiled ANGLE's version library with Python disabled, and linked Fil++ probes read those values back. Ninja rebuilt the header after a new commit in both packed-reference and reftable fixtures. Run `build/qt-filc-test angle-commit-id GN_DIR` for the checkout and archive regression. Logs are in `build/port-tests/webengine-filc-angle-commit`. [ANGLE revision header patch](../patches/qtwebengine/0148-generate-angle-commit-header-with-filc.patch)
 
+Fil-C C++ generates the Chromium network permissions-policy table from the pinned JSON5. Both Qt profiles produced identical sources with Python disabled. A focused Fil++ consumer checked all 105 base defaults, the restricted-policy flag, both unload variants, and first-enabled precedence. It used the pinned Mojo enum values and a fixture for the feature-flag API. Run `build/qt-filc-test permissions-policy-features GN_DIR` for the regeneration and validation regression. Logs are in `build/port-tests/webengine-filc-permissions-policy`. [Network permissions-policy patch](../patches/qtwebengine/0149-generate-permissions-policy-tables-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

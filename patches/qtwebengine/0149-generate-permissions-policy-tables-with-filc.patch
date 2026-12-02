@@ -1,0 +1,289 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 6ab985253f2df905fb58b334d72f28762087218d..21b9b5fd235eec0bf2618502e8a8f49c6ba463a8 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1379,6 +1379,8 @@ int main(int argc, char* argv[]) {
+                                      qt_filc::BlinkTrieKind::kHtmlAttribute);
+     } else if (command == "blink-color-data" && argc == 4) {
+       qt_filc::GenerateBlinkColorData(argv[2], argv[3]);
++    } else if (command == "permissions-policy-features" && argc == 4) {
++      qt_filc::GeneratePermissionsPolicyFeatures(argv[2], argv[3]);
+     } else if (command == "blink-deprecation-info" && argc == 4) {
+       qt_filc::GenerateBlinkDeprecationInfo(argv[2], argv[3]);
+     } else if (command == "webrtc-field-trials" && argc == 4) {
+@@ -1447,6 +1449,7 @@ int main(int argc, char* argv[]) {
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
++          "permissions-policy-features, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 001fa4027c6cd14a74d00798f79af8b388ad0f60..e8f888305e739fbe8443d544550e8c261b9c40c1 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -1097,6 +1097,172 @@ const DeprecationInfo GetDeprecationInfo(WebFeature feature) {
+   return output;
+ }
+
++struct PolicyFeature {
++  std::string name;
++  std::string default_value;
++  std::vector<std::pair<std::string, std::string>> flag_defaults;
++};
++
++std::string PolicyDefault(const Value& field) {
++  const auto value = AsString(field, "permissions policy default");
++  if (value != "EnableForAll" && value != "EnableForSelf" &&
++      value != "EnableForNone") {
++    throw std::invalid_argument("Unknown permissions policy default: " +
++                                std::string(value));
++  }
++  return std::string(value);
++}
++
++std::vector<PolicyFeature> ReadPolicyFeatures(const Value& doc) {
++  const auto* data = Member(doc, "data");
++  if (!data || (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected permissions policy feature entries");
++  }
++  const auto* parameters = Member(doc, "parameters");
++  const auto* defaults =
++      parameters ? Member(*parameters, "feature_default") : nullptr;
++  const auto* values = defaults ? Member(*defaults, "valid_values") : nullptr;
++  if (values && !values->IsArray()) {
++    throw std::invalid_argument("Expected an array of allowed policy defaults");
++  }
++  const auto* flag_parameter =
++      parameters ? Member(*parameters, "default_value_behind_flag") : nullptr;
++  const auto* default_flags =
++      flag_parameter ? Member(*flag_parameter, "default") : nullptr;
++  const auto* default_value = defaults ? Member(*defaults, "default") : nullptr;
++
++  std::vector<PolicyFeature> features;
++  std::set<std::string> names;
++  const auto add = [&](std::string name, const Value& entry) {
++    if (!IsIdentifier(name) || !names.insert(name).second) {
++      throw std::invalid_argument("Invalid or duplicate policy feature: " + name);
++    }
++    const auto* value = Member(entry, "feature_default");
++    if (!value) {
++      value = default_value;
++    }
++    if (!value) {
++      throw std::invalid_argument("Missing permissions policy default for " + name);
++    }
++    PolicyFeature feature{std::move(name), PolicyDefault(*value), {}};
++    if (values &&
++        std::ranges::none_of(values->GetArray(), [&](const Value& allowed) {
++          return AsString(allowed, "allowed policy default") == feature.default_value;
++        })) {
++      throw std::invalid_argument("Disallowed policy default for " + feature.name);
++    }
++
++    const auto* flags = Member(entry, "default_value_behind_flag");
++    if (!flags) {
++      flags = default_flags;
++    }
++    if (flags) {
++      if (!flags->IsArray()) {
++        throw std::invalid_argument("Expected ordered policy flags for " + feature.name);
++      }
++      for (const auto& item : flags->GetArray()) {
++        if (!item.IsArray() || item.Size() != 2) {
++          throw std::invalid_argument("Expected a flag and default for " + feature.name);
++        }
++        const auto fields = item.GetArray();
++        const auto flag = AsString(fields[0], "permissions policy flag");
++        if (!IsIdentifier(flag)) {
++          throw std::invalid_argument("Invalid permissions policy flag: " +
++                                      std::string(flag));
++        }
++        feature.flag_defaults.emplace_back(flag, PolicyDefault(fields[1]));
++      }
++    }
++    features.push_back(std::move(feature));
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(entry.IsObject() ? StringMember(entry, "name")
++                           : std::string(AsString(entry, "policy feature name")),
++          entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      if (!entry.value.IsObject()) {
++        throw std::invalid_argument("Expected an object for a named policy feature");
++      }
++      add(std::string(AsString(entry.name, "policy feature name")), entry.value);
++    }
++    std::ranges::sort(features, {}, &PolicyFeature::name);
++  }
++  return features;
++}
++
++std::string RenderPolicyFeatures(std::span<const PolicyFeature> features) {
++  std::string text = R"CPP(// Copyright 2020 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "services/network/public/cpp/permissions_policy/permissions_policy_features_generated.h"
++
++#include "base/feature_list.h"
++#include "base/no_destructor.h"
++#include "services/network/public/cpp/features.h"
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
++
++namespace network {
++
++void UpdatePermissionsPolicyFeatureListFlagDefaults(
++    PermissionsPolicyFeatureList& mutable_feature_list) {
++)CPP";
++  constexpr std::string_view key_prefix = "network::mojom::PermissionsPolicyFeature::k";
++  constexpr std::string_view value_prefix = "PermissionsPolicyFeatureDefault::";
++  for (const auto& feature : features) {
++    if (feature.flag_defaults.empty()) {
++      continue;
++    }
++    const auto assignment = "    mutable_feature_list.find(" +
++        std::string(key_prefix) + feature.name + ")->second =\n        " +
++        std::string(value_prefix);
++    text += "  ";
++    for (const auto& [flag, value] : feature.flag_defaults) {
++      text += "if (base::FeatureList::IsEnabled(network::features::k" + flag +
++              ")) {\n" + assignment + value + ";\n  } else ";
++    }
++    text += "{\n" + assignment + feature.default_value + ";\n  }\n";
++  }
++  text += R"CPP(}
++
++PermissionsPolicyFeatureList GetBasePermissionsPolicyFeatureList() {
++  static const base::NoDestructor<PermissionsPolicyFeatureList> feature_list({
++)CPP";
++  bool has_unload = false;
++  for (const auto& feature : features) {
++    text += "      {";
++    text += key_prefix;
++    text += feature.name + ",\n       ";
++    text += value_prefix;
++    text += feature.default_value + "},\n";
++    has_unload |= feature.name == "Unload";
++  }
++  text += "  });\n  return *feature_list;\n}\n\n";
++  const auto emit_unload = [&](std::string_view scope) {
++    text += "PermissionsPolicyFeatureList& GetPermissionsPolicyFeatureListUnload";
++    text += scope;
++    text += R"CPP(() {
++  static base::NoDestructor<PermissionsPolicyFeatureList> feature_list([] {
++    PermissionsPolicyFeatureList map = GetBasePermissionsPolicyFeatureList();
++    UpdatePermissionsPolicyFeatureListFlagDefaults(map);
++)CPP";
++    if (has_unload) {
++      text += "    map.find(network::mojom::PermissionsPolicyFeature::kUnload)->second =\n"
++              "        PermissionsPolicyFeatureDefault::EnableFor";
++      text += scope;
++      text += ";\n";
++    }
++    text += "    return map;\n  }());\n  return *feature_list;\n}\n\n";
++  };
++  emit_unload("None");
++  emit_unload("All");
++  text += "}  // namespace network\n";
++  return text;
++}
++
+ }  // namespace
+
+ void GenerateBlinkNames(const fs::path& output_dir,
+@@ -1205,6 +1371,16 @@ void GenerateBlinkDeprecationInfo(const fs::path& source,
+   }
+ }
+
++void GeneratePermissionsPolicyFeatures(const fs::path& source,
++                                       const fs::path& output) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    WriteGeneratedFile(output, RenderPolicyFeatures(ReadPolicyFeatures(doc)));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ void GenerateBlinkLookupTrie(const fs::path& output_dir,
+                              const fs::path& source,
+                              BlinkTrieKind kind) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index 9976ca1777cf894543b0b267fe988b8bf787673b..27ee57e5034901082ba4bb8c50731a20c0857921 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -21,6 +21,8 @@ void GenerateBlinkAtRuleDescriptors(const std::filesystem::path& output_dir,
+                                     const std::filesystem::path& source);
+ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+                                   const std::filesystem::path& output);
++void GeneratePermissionsPolicyFeatures(const std::filesystem::path& source,
++                                       const std::filesystem::path& output);
+
+ enum class BlinkTrieKind { kCssUnit, kHtmlTag, kHtmlAttribute };
+
+diff --git a/src/3rdparty/chromium/services/network/public/cpp/BUILD.gn b/src/3rdparty/chromium/services/network/public/cpp/BUILD.gn
+index fe9023744bfbab082ec953c422ab37b2d606e1af..20a28f4317b17c0548a0e92e6aa265110887b37b 100644
+--- a/src/3rdparty/chromium/services/network/public/cpp/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/cpp/BUILD.gn
+@@ -23,25 +23,41 @@ buildflag_header("buildflags") {
+
+ # TODO(crbug.com/397934758): Move `blink_python_runner` out of Blink and update
+ # this action.
+-blink_python_runner("make_generated_permissions_policy_features") {
+-  script =
+-      "//services/network/build/scripts/make_permissions_policy_features.py"
++_permissions_policy_action = "blink_python_runner"
++_permissions_policy_generator = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _permissions_policy_generator = qt_filc_header_generators
++  if (_permissions_policy_generator != "") {
++    _permissions_policy_action = "action"
++  }
++}
+
+-  inputs = scripts_for_json5_files + [
++target(_permissions_policy_action, "make_generated_permissions_policy_features") {
++  _source =
++      "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5"
++  outputs = [ "$root_gen_dir/services/network/public/cpp/permissions_policy/permissions_policy_features_generated.cc" ]
++  if (_permissions_policy_generator != "") {
++    script = _permissions_policy_generator
++    run_script_directly = true
++    inputs = [ _source ]
++    args = [ "permissions-policy-features" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  } else {
++    script =
++        "//services/network/build/scripts/make_permissions_policy_features.py"
++    inputs = scripts_for_json5_files + [
+              "//services/network/build/scripts/make_permissions_policy_features.py",
+-             "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5",
++             _source,
+              "//services/network/build/scripts/templates/permissions_policy_features_generated.cc.tmpl",
+            ]
+-  outputs = [ "$root_gen_dir/services/network/public/cpp/permissions_policy/permissions_policy_features_generated.cc" ]
+-
+-  args = [
+-    rebase_path(
+-        "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5",
+-        root_build_dir),
+-    "--output_dir",
+-    rebase_path("$root_gen_dir/services/network/public/cpp/permissions_policy",
+-                root_build_dir),
+-  ]
++    args = [
++      rebase_path(_source, root_build_dir),
++      "--output_dir",
++      rebase_path("$root_gen_dir/services/network/public/cpp/permissions_policy",
++                  root_build_dir),
++    ]
++  }
+ }
+
+ jumbo_component("crash_keys") {
