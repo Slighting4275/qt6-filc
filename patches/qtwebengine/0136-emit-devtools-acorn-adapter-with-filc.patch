@@ -1,0 +1,228 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index a4fd198d33d5dbce85ef492f857de6d9564d55ae..ac5c47fae323e276f08fcd0b1d674364408f186a 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -573,7 +573,66 @@ std::string ObjectConstantType(const fs::path& path,
+ }
+
++std::string ImportedQualifiedName(
++    std::string_view source,
++    TSNode value,
++    const std::set<std::string_view>& namespaces) {
++  std::vector<std::string_view> members;
++  while (Kind(value) == "member_expression") {
++    const auto property = Field(value, "property");
++    if (Kind(property) != "property_identifier" ||
++        HasToken(value, "optional_chain")) {
++      return {};
++    }
++    members.push_back(NodeText(source, property));
++    value = Field(value, "object");
++  }
++  if (members.empty() || Kind(value) != "identifier") {
++    return {};
++  }
++  const auto root = NodeText(source, value);
++  if (!namespaces.contains(root)) {
++    return {};
++  }
++  std::string name(root);
++  for (auto i = members.rbegin(); i != members.rend(); ++i) {
++    name += '.';
++    name += *i;
++  }
++  return name;
++}
++
++std::string ImportedValueType(std::string_view source,
++                              TSNode value,
++                              const std::set<std::string_view>& namespaces) {
++  if (Kind(value) == "member_expression") {
++    const auto member = ImportedQualifiedName(source, value, namespaces);
++    return member.empty() ? std::string{} : "typeof " + member;
++  }
++  const auto function = Field(value, "function");
++  const auto method = Field(function, "object");
++  const auto arguments = Field(value, "arguments");
++  if (Kind(function) != "member_expression" ||
++      Kind(method) != "member_expression" ||
++      HasToken(value, "optional_chain") ||
++      HasToken(function, "optional_chain") ||
++      NodeText(source, Field(function, "property")) != "bind" ||
++      ts_node_named_child_count(arguments) != 1) {
++    return {};
++  }
++  const auto receiver =
++      ImportedQualifiedName(source, Field(method, "object"), namespaces);
++  const auto member = ImportedQualifiedName(source, method, namespaces);
++  if (receiver.empty() || member.empty() ||
++      receiver != ImportedQualifiedName(
++                      source, ts_node_named_child(arguments, 0), namespaces)) {
++    return {};
++  }
++  return "OmitThisParameter<typeof " + member + ">";
++}
++
+ void AppendConstantDeclaration(const fs::path& path,
+                                std::string_view source,
+                                TSNode variable,
++                               const std::set<std::string_view>& namespaces,
+                                std::string& declarations) {
+   const auto name = Field(variable, "name");
+@@ -592,4 +651,8 @@ void AppendConstantDeclaration(const fs::path& path,
+       IsTypeAnnotation(Kind(annotation))) {
+     type = TypeText(source, annotation);
++  } else if (Kind(value) == "member_expression" ||
++             Kind(value) == "call_expression") {
++    constructed_type = ImportedValueType(source, value, namespaces);
++    type = constructed_type;
+   } else if (Kind(value) == "new_expression") {
+     const auto constructor = Field(value, "constructor");
+@@ -795,4 +858,5 @@ void AppendExportDeclaration(const fs::path& path,
+                              std::string_view source,
+                              TSNode statement,
++                             const std::set<std::string_view>& namespaces,
+                              std::string& declarations) {
+   if (HasToken(statement, "default")) {
+@@ -815,5 +879,6 @@ void AppendExportDeclaration(const fs::path& path,
+     if (Kind(function) != "arrow_function" &&
+         Kind(function) != "function_expression") {
+-      AppendConstantDeclaration(path, source, variable, declarations);
++      AppendConstantDeclaration(path, source, variable, namespaces,
++                                declarations);
+       return;
+     }
+@@ -988,4 +1053,80 @@ TSNode CheckRuntimeImport(const fs::path& path, TSNode statement) {
+ }
+
++std::string_view NamespaceImportName(std::string_view source,
++                                     TSNode statement) {
++  for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++    const auto clause = ts_node_named_child(statement, i);
++    if (Kind(clause) == "import_clause" &&
++        ts_node_named_child_count(clause) == 1) {
++      const auto binding = ts_node_named_child(clause, 0);
++      if (Kind(binding) == "namespace_import") {
++        const auto name = ts_node_named_child(binding, 0);
++        if (Kind(name) == "identifier") {
++          return NodeText(source, name);
++        }
++      }
++    }
++  }
++  return {};
++}
++
++bool EraseTypeReexports(const fs::path& path,
++                        std::string_view source,
++                        TSNode statement,
++                        const std::set<std::string_view>& type_namespaces,
++                        std::vector<SourceEdit>& edits) {
++  if (HasToken(statement, "type")) {
++    edits.push_back(RemoveNode(statement));
++    return false;
++  }
++  const auto clause = ModuleClause(path, statement, "export_clause");
++  const auto from = Field(statement, "source");
++  if (!ts_node_is_null(from) && Kind(from) != "string") {
++    Unsupported(path, statement);
++  }
++  bool erased = false;
++  std::string bindings;
++  for (uint32_t i = 0; i < ts_node_named_child_count(clause); ++i) {
++    const auto specifier = ts_node_named_child(clause, i);
++    if (Kind(specifier) == "comment") {
++      continue;
++    }
++    const auto name = Field(specifier, "name");
++    const auto alias = Field(specifier, "alias");
++    if (Kind(specifier) != "export_specifier" || Kind(name) != "identifier" ||
++        (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
++      Unsupported(path, specifier);
++    }
++    const auto local = NodeText(source, name);
++    if (HasToken(specifier, "type") ||
++        (ts_node_is_null(from) && type_namespaces.contains(local))) {
++      erased = true;
++      continue;
++    }
++    if (ts_node_is_null(from)) {
++      Unsupported(path, specifier);
++    }
++    if (!bindings.empty()) {
++      bindings += ", ";
++    }
++    bindings += local;
++    if (!ts_node_is_null(alias)) {
++      bindings += " as ";
++      bindings += NodeText(source, alias);
++    }
++  }
++  if (!erased) {
++    return true;
++  }
++  if (bindings.empty()) {
++    edits.push_back(RemoveNode(statement));
++    return false;
++  }
++  auto edit = RemoveNode(clause);
++  edit.replacement = '{' + bindings + '}';
++  edits.push_back(std::move(edit));
++  return true;
++}
++
+ DevToolsTypeScriptOutput EmitModuleEntrypoint(const fs::path& path,
+                                               std::string_view source,
+@@ -2130,7 +2271,17 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+   const bool annotated = mode == DevToolsTypeScriptMode::kAnnotatedFunctions;
+   ConstEnums enums;
++  std::set<std::string_view> namespaces;
++  std::set<std::string_view> type_namespaces;
+   if (annotated) {
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       auto declaration = ts_node_named_child(root, i);
++      if (Kind(declaration) == "import_statement") {
++        const auto name = NamespaceImportName(source, declaration);
++        if (!name.empty()) {
++          auto& names =
++              HasToken(declaration, "type") ? type_namespaces : namespaces;
++          names.insert(name);
++        }
++      }
+       if (Kind(declaration) == "export_statement") {
+         declaration = Field(declaration, "declaration");
+@@ -2183,4 +2334,9 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       result.declarations += '\n';
+       runtime = true;
++    } else if (annotated && exported && ts_node_is_null(declaration)) {
++      result.declarations += NodeText(source, statement);
++      result.declarations += '\n';
++      runtime |=
++          EraseTypeReexports(path, source, statement, type_namespaces, edits);
+     } else if (annotated && declaration_kind == "enum_declaration") {
+       result.declarations += exported ? "export declare " : "declare ";
+@@ -2203,10 +2359,12 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+     } else if (annotated && exported &&
+                declaration_kind == "function_signature") {
+-      AppendExportDeclaration(path, source, statement, result.declarations);
++      AppendExportDeclaration(path, source, statement, namespaces,
++                              result.declarations);
+       overload = NodeText(source, Field(declaration, "name"));
+       edits.push_back(RemoveNode(statement));
+     } else if (annotated && exported) {
+       if (overload.empty()) {
+-        AppendExportDeclaration(path, source, statement, result.declarations);
++        AppendExportDeclaration(path, source, statement, namespaces,
++                                result.declarations);
+       }
+       overload = {};
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn
+index c67cce50b5d92ddebbd6a1a79dd2855f3c6fbc11..af926bd1b8ebdeed647cbcd9a94df995dc7203f5 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/acorn/BUILD.gn
+@@ -30,4 +30,5 @@ copy_to_gen("estree") {
+ devtools_entrypoint("bundle") {
+   entrypoint = "acorn.ts"
++  native_annotated_functions = true
+
+   inputs =

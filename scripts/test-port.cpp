@@ -2786,6 +2786,52 @@ void devToolsWebVitalsBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools Web Vitals re-export resolution, ordering and source maps passed\n";
 }
 
+void devToolsAcornDeclarations(const TestRun &test, const fs::path &gn, const std::string &target)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions",
+            "The Acorn entrypoint must compile with the native declaration emitter");
+
+    const auto root = test.out / "source";
+    const auto input = root / "Adapter.ts";
+    const auto base = root / "tsconfig.base.json";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Adapter.js";
+    const auto dts = config.parent_path() / "Adapter.d.ts";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    const std::string source =
+            "import * as Library from './lib.mjs';\n"
+            "import type * as Types from './types.js';\n"
+            "export {Types as API};\n"
+            "export {type Input, Token as RuntimeToken, type Position, Parser} from './lib.mjs';\n"
+            "export {type Entry} from './types.js';\n"
+            "export const Imported = Library.Parser;\n"
+            "export const parse = Library.Parser.parse.bind(Library.Parser);\n";
+    writeFile(input, source);
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", input};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto declarations = readFile(dts);
+    require(script.contains("import * as Library from './lib.mjs';") &&
+            script.contains("export {Token as RuntimeToken, Parser} from './lib.mjs';") &&
+            script.contains("Library.Parser.parse.bind(Library.Parser)") &&
+            !script.contains("./types.js") && !script.contains("type Input") && !script.contains("type Position") &&
+            declarations.contains("import type * as Types from './types.js';") &&
+            declarations.contains("export {Types as API};") &&
+            declarations.contains("type Input, Token as RuntimeToken, type Position, Parser") &&
+            declarations.contains("export {type Entry} from './types.js';") &&
+            declarations.contains("Imported: typeof Library.Parser;") &&
+            declarations.contains("parse: OmitThisParameter<typeof Library.Parser.parse>;"),
+            "The declaration emitter changed the runtime exports or lost an Acorn type");
+    writeFile(input, source + "export const invalid = Library.Parser.parse.bind(Library.Other);\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(js) == script &&
+            readFile(dts) == declarations, "An unrecognized bound receiver must preserve both outputs");
+    std::cout << "DevTools Acorn type and runtime re-exports, namespace types and bound methods passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -4028,6 +4074,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-runtime-enums GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-runtime-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-web-vitals-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-acorn-declarations GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4166,6 +4213,8 @@ int main(int argc, char *argv[])
             devToolsRuntimeBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-web-vitals-bundle") {
             devToolsWebVitalsBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "devtools-acorn-declarations") {
+            devToolsAcornDeclarations(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
