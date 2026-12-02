@@ -1407,6 +1407,70 @@ void inspectorProtocol(const TestRun &test, const fs::path &gn)
     std::cout << "Inspector protocol order, types, include dependencies, and output preservation passed\n";
 }
 
+void inspectorCompatibility(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/blink/public/devtools_protocol/browser_protocol.stamp";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "inspector-compat" && command[2] == target,
+            "The Blink compatibility rule must invoke Fil-C directly");
+
+    const auto source = test.out / "test protocol.pdl";
+    const auto baseline = test.out / "test protocol-1.3.json";
+    const auto include = test.out / "shared definition.pdl";
+    const auto stamp = test.out / "gen/compat.stamp";
+    const auto depfile = test.out / "gen/compat.d";
+    const Args check{command[0], command[1], stamp, depfile, source};
+    const std::string schema =
+            "version\n  major 1\n  minor 3\ninclude shared definition.pdl\n"
+            "domain Test\n  command request\n    returns\n      array of Shared.Data result\n"
+            "      boolean available\n  event changed\n    parameters\n      Shared.Data data\n";
+    const std::string sharedSchema = "domain Shared\n  type Data extends object\n    properties\n      binary content\n";
+    writeFile(baseline, R"({
+        "version":{"major":"1","minor":"3"},
+        "domains":[
+          {"domain":"Test","commands":[{"name":"request",
+            "parameters":[{"name":"obsolete","type":"string"}],
+            "returns":[{"name":"result","type":"array","items":{"$ref":"Shared.Data"}}]}],
+            "events":[{"name":"changed","parameters":[{"name":"data","$ref":"Shared.Data"}]},
+                      {"name":"experimental","experimental":true}]},
+          {"domain":"Shared","types":[{"id":"Data","type":"object","properties":[
+            {"name":"content","type":"string"},{"name":"temporary","hidden":true,"type":"integer"}
+          ]}]}
+        ]})");
+    writeFile(source, schema);
+    writeFile(include, sharedSchema);
+    execute(check, gn);
+    const auto originalDepfile = readFile(depfile);
+    require(readFile(stamp).empty() &&
+            originalDepfile.contains("test\\ protocol-1.3.json") &&
+            originalDepfile.contains("shared\\ definition.pdl"),
+            "A compatible protocol must track its baseline and transitive includes");
+
+    const auto time = fs::last_write_time(stamp) - std::chrono::hours(24);
+    fs::last_write_time(stamp, time);
+    execute(check, gn);
+    writeFile(source, replace(schema, "    returns\n", "    parameters\n      integer mandatory\n    returns\n"));
+    writeFile(include, "domain Shared\n  type Data extends object\n    properties\n      optional binary content\n");
+    const auto rejected = test.capture(check, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("Test.request.mandatory: required parameter has been added") &&
+            rejected.text.contains("required property is now optional") &&
+            rejected.text.contains("Shared.Data"), "Report an incompatible request and nested response together");
+    writeFile(include, sharedSchema);
+    writeFile(source, replace(schema, "array of Shared.Data result", "array of Shared.Missing result"));
+    const auto unresolved = test.capture(check, gn, true);
+    require(unresolved.status != 0 && unresolved.text.contains("Cannot resolve type Shared.Missing"),
+            "An unresolved reference inside an array must fail validation");
+    writeFile(source, "version\n  major 1\n  minor 3\ninclude shared definition.pdl\ndomain Test\n");
+    const auto removed = test.capture(check, gn, true);
+    require(removed.status != 0 && removed.text.contains("Test.request: command has been removed") &&
+            removed.text.contains("Test.changed: event has been removed"),
+            "Removed stable commands and events must fail validation");
+    require(readFile(stamp).empty() && fs::last_write_time(stamp) == time &&
+            readFile(depfile) == originalDepfile, "Failed or unchanged checks must preserve prior outputs");
+    std::cout << "Inspector compatibility, stable API rules, and baseline dependency tracking passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1980,6 +2044,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-copy GN_DIR\n"
     "       build/qt-filc-test devtools-validation GN_DIR\n"
     "       build/qt-filc-test inspector-protocol GN_DIR\n"
+    "       build/qt-filc-test inspector-compat GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2049,6 +2114,8 @@ int main(int argc, char *argv[])
             devToolsValidation(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "inspector-protocol") {
             inspectorProtocol(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "inspector-compat") {
+            inspectorCompatibility(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
