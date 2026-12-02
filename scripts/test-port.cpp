@@ -2406,6 +2406,55 @@ void devToolsStylesheetBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools stylesheet import aliases, CSS URLs and generated maps passed\n";
 }
 
+void devToolsI18nBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/third_party/i18n/i18n.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[3] == target,
+            "DevTools i18n release bundle must invoke Fil-C");
+    const auto root = test.out / "modules/i18n";
+    const auto source = root / "entry.prebundle.js";
+    const auto first = root / "first.js";
+    const auto second = root / "second.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(root);
+    writeFile(source, "import * as First from './first.js';\n"
+                      "import * as Second from './second.js';\n"
+                      "export {First, Second};\n");
+    writeFile(first, "import {lookup as message} from './second.js';\n"
+                     "export const translation = message();\n");
+    const std::string secondSource = "import * as Intl from '../formatter/formatter.js';\n"
+                                     "export function lookup() { return Intl.get(); }\n";
+    writeFile(second, secondSource);
+    for (const auto &module : {first, second}) {
+        auto map = module;
+        map += ".map";
+        const auto original = module.stem().string() + ".ts";
+        writeFile(map, "{\"version\":3,\"sources\":[\"" + original + "\"],\"mappings\":\"AAAA\"}");
+    }
+    const Args generate{command[0], command[1], source, output, first, second};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.starts_with("import * as ") && script.contains("../formatter/formatter.js") &&
+            script.contains("const message = ") && script.contains("[\"lookup\"];") &&
+            script.contains("const Intl = ") && !script.contains("from './second.js'") &&
+            script.find("function lookup(") < script.find("const translation = message()") &&
+            map.find("second.ts") < map.find("first.ts"),
+            "The i18n bundle lost a link, module evaluation order or matching source-map order");
+    for (const std::string_view invalid : {
+            "import * as Cycle from './first.js';\nexport function lookup() { return Cycle; }\n",
+            "export function lookup() {}\nlookup = () => 3;\n",
+            "import * as Missing from './missing.js';\nexport function lookup() { return Missing; }\n"}) {
+        writeFile(second, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+                readFile(outputMap) == map, "An invalid i18n dependency must preserve both outputs");
+    }
+    std::cout << "DevTools i18n local links, external imports, module order and invalid graphs passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3640,6 +3689,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-image-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-lit-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-stylesheet-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3762,6 +3812,8 @@ int main(int argc, char *argv[])
             devToolsLitBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-stylesheet-bundle") {
             devToolsStylesheetBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-i18n-bundle") {
+            devToolsI18nBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
