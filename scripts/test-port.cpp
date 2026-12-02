@@ -5408,6 +5408,61 @@ void blinkFeatureMojom(const TestRun &test, const fs::path &runtimeGn, const fs:
               << expectedOrigin.size() - 1 << " origin-trial features in Mojom order\n";
 }
 
+void blinkFeatureBindings(const TestRun &test, const fs::path &runtimeGn,
+                          const fs::path &originGn, const fs::path &flags)
+{
+    const std::pair<fs::path, std::string> sources[]{
+        {runtimeGn, "third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom"},
+        {originGn, "third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom"},
+    };
+    fs::path chromium;
+    for (const auto &[gn, relative] : sources) {
+        const auto target = fs::path("gen") / relative;
+        const auto getCommand = [&](std::string_view suffix, std::string_view mode) {
+            const auto command = splitCommand(test.output(
+                    {"ninja", "-t", "commands", "-s", target.string() + std::string(suffix)}, gn));
+            require(command.size() >= 10 && fs::path(command[0]).filename() == "qt_filc_mojo_files"
+                    && command[1] == mode && command[2] == "--input-root",
+                    "Generated Blink feature bindings must invoke the Fil-C Mojo tool");
+            return command;
+        };
+        const auto module = getCommand("-module", "parse-enum-mojom");
+        chromium = (gn / module[3]).lexically_normal();
+        const auto regular = getCommand(".h", "generate-variant-enum-mojom");
+        const auto blink = getCommand("-blink.h", "generate-variant-enum-mojom");
+        const auto shared = getCommand("-shared.h", "generate-shared-enum-mojom");
+        getCommand("-shared-message-ids.h", "generate-enum-message-ids");
+        require(std::ranges::find(regular, "BLINK_COMMON_EXPORT") != regular.end()
+                && std::ranges::find(blink, "PLATFORM_EXPORT") != blink.end()
+                && std::ranges::find(shared, "COMPONENT_EXPORT(MOJOM_SHARED_BLINK_COMMON_EXPORT)")
+                        != shared.end(),
+                "Generated Blink feature bindings must preserve the variant exports");
+    }
+    blinkFeatureMojom(test, runtimeGn, originGn);
+    const auto verifier = test.out / "verify-blink-feature-modules";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+             test.root / "tests/webengine/mojom-enum-module.cpp", "-o", verifier});
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {runtimeGn / "gen", originGn / "gen"});
+    auto compileObjects = compile;
+    std::erase(compileObjects, std::string("-Wl,--gc-sections"));
+    compileObjects.push_back("-c");
+    for (const auto &[gn, relative] : sources) {
+        const auto generated = gn / "gen" / relative;
+        execute({verifier, generated, generated.string() + "-module", relative, ""});
+        for (const std::string_view suffix : {".cc", "-blink.cc", "-shared.cc"}) {
+            auto args = compileObjects;
+            args.insert(args.end(), {generated.string() + std::string(suffix), "-o",
+                    test.out / (generated.filename().string() + std::string(suffix) + ".o")});
+            execute(args);
+        }
+    }
+    const auto runtime = test.out / "blink-feature-bindings";
+    compile.insert(compile.end(), {test.root / "tests/webengine/mojom-blink-feature-bindings.cpp",
+                                   "-o", runtime});
+    execute(compile);
+    execute({runtime});
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6052,6 +6107,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-colors GN_DIR\n"
     "       build/qt-filc-test blink-deprecations GN_DIR\n"
     "       build/qt-filc-test blink-feature-mojom RUNTIME_GN_DIR ORIGIN_GN_DIR\n"
+    "       build/qt-filc-test blink-feature-bindings RUNTIME_GN_DIR ORIGIN_GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6265,6 +6321,9 @@ int main(int argc, char *argv[])
             blinkDeprecations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "blink-feature-mojom") {
             blinkFeatureMojom(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 5 && command == "blink-feature-bindings") {
+            blinkFeatureBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                 fs::absolute(arguments[4]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
