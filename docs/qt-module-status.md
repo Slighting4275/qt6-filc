@@ -306,6 +306,8 @@ Fil-C C++ packages the Acorn release by linking the compiled adapter and the pin
 
 With Fil-C's libxml2 available, GN generates Chromium's default GRIT resource IDs with Fil-C C++. The Core, PDF, and GN analyze profiles produced identical ID files, and GN and Ninja each reported 173 XML inputs. The regression checks the allocation across overlapping branches, explicit quotas, and ID changes after growing a nested GRIT part. It also checks that invalid XML preserves both generated files. Run `build/qt-filc-test grit-resource-ids GN_DIR` for the regression. Logs are in `build/port-tests/webengine-filc-grit-resource-ids`. [GRIT resource ID patch](../patches/qtwebengine/0138-generate-grit-resource-ids-with-filc.patch)
 
+Fil-C C++ generates WebRTC's registered field-trial header and validates the active trial policy and the exemption-list digest. Both Qt profiles generated all 283 pinned keys in identical order with Python disabled. A Fil-C C++ consumer checked the generated array, and the regression covers legacy exempt bug IDs, invalid active trials, and changes to the approved exemptions. Run `build/qt-filc-test webrtc-field-trials GN_DIR` for the regression. Logs are in `build/port-tests/webengine-filc-webrtc-field-trials`. [WebRTC field-trial patch](../patches/qtwebengine/0139-generate-webrtc-field-trials-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

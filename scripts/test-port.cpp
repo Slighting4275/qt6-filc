@@ -3102,6 +3102,64 @@ styleMod.register('foo-style');)web", "The Polymer wrapper must reuse the paired
     std::cout << "WebUI Polymer and Lit stylesheet wrapping, minification and incremental outputs passed\n";
 }
 
+void webRtcFieldTrials(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/webrtc/experiments/registered_field_trials.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "webrtc-field-trials" && command[3] == target,
+            "The WebRTC field trial registry must invoke Fil-C directly");
+
+    const auto input = test.out / "field trial input.data";
+    const auto output = test.out / "generated/registered_field_trials.h";
+    const std::string fixture = R"TRIALS(
+ACTIVE_FIELD_TRIALS: FrozenSet[FieldTrial] = frozenset([
+    FieldTrial('WebRTC-Zed', 4321, date(2028, 2, 29)),
+    FieldTrial(
+        'WebRTC-Alpha', 1234, date(2029, 1, 1)),  # First in generated order.
+])
+POLICY_EXEMPT_FIELD_TRIALS: FrozenSet[FieldTrial] = frozenset([
+    FieldTrial('Legacy', NO_BUG, INDEFINITE),
+    FieldTrial('Legacy', NO_BUG, INDEFINITE),
+    FieldTrial('LegacyString', 'webrtc:8415', INDEFINITE),
+])
+POLICY_EXEMPT_FIELD_TRIALS_DIGEST: str = \
+    'f61c16c2fcc9b4aacb7366821e87cdbe48954d32'
+REGISTERED_FIELD_TRIALS: FrozenSet[FieldTrial] = ACTIVE_FIELD_TRIALS.union(
+    POLICY_EXEMPT_FIELD_TRIALS)
+)TRIALS";
+    writeFile(input, fixture);
+    const Args generate{command[0], command[1], input, output};
+    execute(generate, gn);
+    const auto header = readFile(output);
+    require(header.starts_with("// This file was automatically generated. Do not edit.\n") &&
+            header.contains("kRegisteredFieldTrials[] = {\n"
+                            "    \"Legacy\",\n    \"LegacyString\",\n"
+                            "    \"WebRTC-Alpha\",\n    \"WebRTC-Zed\",\n};") &&
+            header.ends_with("#endif  // GEN_REGISTERED_FIELD_TRIALS_H_\n"),
+            "The registry must preserve the header format and sort unique trial keys");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == stamp, "Unchanged WebRTC field trials were rewritten");
+    for (const auto &[original, invalid] :
+         std::vector<std::pair<std::string_view, std::string_view>>{
+             {"'Legacy'", "'Unapproved'"},
+             {"'WebRTC-Zed'", "'Zed'"},
+             {"4321", "NO_BUG"},
+             {"4321", "'webrtc:4321'"},
+             {"date(2028, 2, 29)", "date(2027, 2, 29)"},
+             {"date(2028, 2, 29)", "INDEFINITE"}}) {
+        auto changed = fixture;
+        changed.replace(changed.find(original), original.size(), invalid);
+        writeFile(input, changed);
+        require(test.capture(generate, gn, true).status != 0 &&
+                readFile(output) == header && fs::last_write_time(output) == stamp,
+                "Invalid registry data must leave the previous header intact");
+    }
+    std::cout << "WebRTC field trial formatting, validation and incremental outputs passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -4201,6 +4259,7 @@ constexpr auto usage =
     "       build/qt-filc-test webui-css GN_DIR\n"
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test grit-resource-ids GN_DIR\n"
+    "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
@@ -4350,6 +4409,8 @@ int main(int argc, char *argv[])
             gritPreprocess(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-resource-ids") {
             gritResourceIds(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "webrtc-field-trials") {
+            webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {
