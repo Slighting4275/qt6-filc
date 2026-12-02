@@ -2072,6 +2072,8 @@ void devToolsModuleEntrypoint(const TestRun &test, const fs::path &gn, const std
     fs::create_directories(root);
     writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
     const std::string entry = "// Modules in their original evaluation order\n"
+                              "export * from './constants.js';\n"
+                              "export * as Values from './values.js';\n"
                               "import Default from './default.js';\n"
                               "import * as Namespace from './namespace.js';\n"
                               "export {Default, Namespace as Module};\n"
@@ -2091,6 +2093,8 @@ void devToolsModuleEntrypoint(const TestRun &test, const fs::path &gn, const std
             "import type {OnlyType} from './types.js';\nexport {OnlyType};\n",
             "import * as Namespace from './namespace.js';\nexport {Missing};\n",
             "export {type OnlyType} from './types.js';\n",
+            "export type * from './types.js';\n",
+            "export * as Duplicate from './one.js';\nexport * as Duplicate from './two.js';\n",
             "export default 1;\n"}) {
         writeFile(source, invalid);
         require(test.capture(generate, gn, true).status != 0 &&
