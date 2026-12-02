@@ -2060,6 +2060,62 @@ void blinkNames(const TestRun &test, const fs::path &gn)
     std::cout << "Blink name casing, exports, duplicate validation and incremental writes passed\n";
 }
 
+void blinkMediaFeatures(const TestRun &test, const fs::path &gn)
+{
+    const std::string dir = "gen/third_party/blink/renderer/core/css/";
+    const auto names = splitCommand(test.output({"ninja", "-t", "commands", "-s", dir + "media_feature_names.h"}, gn));
+    const auto features = splitCommand(test.output({"ninja", "-t", "commands", "-s", dir + "media_features.h"}, gn));
+    require(names.size() == 5 && features.size() == 5 &&
+            fs::path(names[0]).filename() == "qt_filc_header_generators" &&
+            names[0] == features[0] && names[1] == "blink-media-feature-names" &&
+            features[1] == "blink-media-features" && names[4] == features[4],
+            "Blink media feature rules must use Fil-C with the same JSON5 input");
+
+    const auto source = test.out / "media_feature_names.json5";
+    const auto output = test.out / "media generator";
+    const auto nameHeader = output / "media_feature_names.h";
+    const auto featureHeader = output / "media_features.h";
+    const Args generateNames{names[0], names[1], output, "third_party/blink/renderer/core/css", source};
+    const Args generateFeatures{features[0], features[1], output, "third_party/blink/renderer/core/css", source};
+    writeFile(source, R"({
+        metadata: {namespace: 'media_feature_names', export: 'CORE_EXPORT'},
+        data: ['width', '-webkit-transform-3d', '-webkit-min-device-pixel-ratio', 'any-hover'],
+    })");
+    execute(generateNames, gn);
+    execute(generateFeatures, gn);
+    const auto generatedNames = readFile(nameHeader);
+    const auto generatedFeatures = readFile(featureHeader);
+    const auto data = readFile(output / "media_feature_names.cc");
+    require(generatedNames.contains("CORE_EXPORT extern const AtomicString& kTransform3dMediaFeature;") &&
+            generatedNames.contains("CORE_EXPORT extern const AtomicString& kMinDevicePixelRatioMediaFeature;") &&
+            generatedNames.contains("constexpr unsigned kNamesCount = 4;") &&
+            data.contains("{ \"-webkit-transform-3d\", 20 }") &&
+            data.contains("{ \"-webkit-min-device-pixel-ratio\", 30 }"),
+            "Legacy media features must omit the vendor prefix from symbols and retain it in the CSS name");
+    const auto first = generatedFeatures.find("macro(media_feature_names::kWidth, Width)");
+    const auto second = generatedFeatures.find("macro(media_feature_names::kTransform3d, Transform3d)");
+    const auto third = generatedFeatures.find("macro(media_feature_names::kMinDevicePixelRatio, MinDevicePixelRatio)");
+    const auto fourth = generatedFeatures.find("macro(media_feature_names::kAnyHover, AnyHover)");
+    require(first != generatedFeatures.npos && first < second && second < third && third < fourth &&
+            fourth != generatedFeatures.npos &&
+            generatedFeatures.contains("CSS_MEDIAQUERY_NAMES_FOR_EACH_MEDIAFEATURE(macro)"),
+            "The evaluator macro must retain JSON5 order and match the atom names");
+    const auto stamp = fs::last_write_time(nameHeader) - std::chrono::hours(24);
+    fs::last_write_time(nameHeader, stamp);
+    fs::last_write_time(featureHeader, stamp);
+    execute(generateNames, gn);
+    execute(generateFeatures, gn);
+    require(fs::last_write_time(nameHeader) == stamp && fs::last_write_time(featureHeader) == stamp,
+            "Unchanged Blink media features were rewritten");
+
+    writeFile(source, "{metadata:{namespace:'media_feature_names'}, data:['width','-webkit-width']}");
+    require(test.capture(generateNames, gn, true).status != 0 &&
+            test.capture(generateFeatures, gn, true).status != 0 &&
+            readFile(nameHeader) == generatedNames && readFile(featureHeader) == generatedFeatures,
+            "Ambiguous vendor aliases must fail before replacing a name table or evaluator macro");
+    std::cout << "Blink media feature symbols, source order and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2645,6 +2701,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
+    "       build/qt-filc-test blink-media-features GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2738,6 +2795,8 @@ int main(int argc, char *argv[])
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {
             blinkNames(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-media-features") {
+            blinkMediaFeatures(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

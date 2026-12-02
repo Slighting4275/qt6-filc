@@ -1,0 +1,256 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index e643dcad2f886b8e16d3c0d22490c20074cbd341..ee9fbc075900c26274aa5051be9b67228c1ea9d5 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1206,8 +1206,12 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateWebUiHtmlWrappers(std::span(argv + 2, argc - 2));
+     } else if (command == "blink-make-names" && argc >= 5) {
+       qt_filc::GenerateBlinkNames(argv[2], argv[3],
+                                   std::span(argv + 4, argc - 4));
++    } else if ((command == "blink-media-feature-names" ||
++                command == "blink-media-features") && argc == 5) {
++      qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
++                                          command == "blink-media-feature-names");
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+@@ -1259,8 +1263,9 @@ int main(int argc, char* argv[]) {
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
++          "blink-media-feature-names, blink-media-features, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index c4aa44a1b91c7650757334aed8cb17e368fc2600..5466eb2f1194a7bf87f1fb9e70b47ebd46c272fb 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -372,15 +372,15 @@ std::string CppString(std::string_view text) {
+   }
+   return literal + '"';
+ }
+
+-std::string Preamble(std::string_view type, const fs::path& source) {
++std::string Preamble(std::string_view template_file, const fs::path& source) {
+   return "// Copyright 2014 The Chromium Authors\n"
+          "// Use of this source code is governed by a BSD-style license that "
+          "can be\n"
+          "// found in the LICENSE file.\n\n"
+-         "// Generated from template:\n//   templates/make_names." +
+-         std::string(type) + ".tmpl\n// and input files:\n//   " +
++         "// Generated from template:\n//   " +
++         std::string(template_file) + "\n// and input files:\n//   " +
+          source.generic_string() + "\n\n";
+ }
+
+ std::string_view ExportHeader(std::string_view name) {
+@@ -399,18 +399,18 @@ std::string_view ExportHeader(std::string_view name) {
+   }
+   return "third_party/blink/renderer/platform/platform_export.h";
+ }
+
+-std::string NamesHeader(NameTable& table,
++std::string NamesHeader(const NameTable& table,
+                         const fs::path& source,
+                         const std::string& header) {
+   const auto guard = HeaderGuard(header);
+   const auto count = "k" + table.suffix + "NamesCount";
+   const auto export_prefix =
+       table.export_macro.empty() ? "" : table.export_macro + " ";
+-  std::ranges::sort(table.entries, {}, &Name::symbol);
+   std::string output =
+-      Preamble("h", source) + "#ifndef " + guard + "\n#define " + guard +
++      Preamble("templates/make_names.h.tmpl", source) + "#ifndef " + guard +
++      "\n#define " + guard +
+       "\n\n"
+       "#include "
+       "\"third_party/blink/renderer/platform/wtf/text/atomic_string.h\"\n"
+       "#include \"" +
+@@ -435,10 +435,10 @@ std::string NamesImplementation(NameTable& table,
+                                 const std::string& header) {
+   const auto count = "k" + table.suffix + "NamesCount";
+   const auto storage = Lower(table.suffix) + "names_storage";
+   std::ranges::sort(table.entries, {}, &Name::original);
+-  std::string output = Preamble("cc", source) + "#include " +
+-                       CppString(header) +
++  std::string output = Preamble("templates/make_names.cc.tmpl", source) +
++                       "#include " + CppString(header) +
+                        R"(
+
+ #include <iterator>
+
+@@ -490,8 +490,25 @@ namespace )" + table.name_space +
+   return output + "}\n\n}  // namespace " + table.name_space +
+          "\n}  // namespace blink\n";
+ }
+
++std::string MediaFeatureHeader(const NameTable& table,
++                               const fs::path& source,
++                               const std::string& header) {
++  const auto guard = HeaderGuard(header);
++  std::string output =
++      Preamble("core/css/templates/media_features.h.tmpl", source) +
++      "#ifndef " + guard + "\n#define " + guard +
++      "\n\n"
++      "#define CSS_MEDIAQUERY_NAMES_FOR_EACH_MEDIAFEATURE(macro)";
++  for (const auto& entry : table.entries) {
++    const auto method = SymbolFor(entry.symbol.substr(1)).substr(1);
++    output += " \\\n    macro(media_feature_names::" + entry.symbol + ", " +
++              method + ")";
++  }
++  return output + "\n\n#endif  // " + guard + "\n";
++}
++
+ }  // namespace
+
+ void GenerateBlinkNames(const fs::path& output_dir,
+                         const fs::path& include_dir,
+@@ -509,8 +526,9 @@ void GenerateBlinkNames(const fs::path& output_dir,
+       if (!output_names.insert(source.stem()).second) {
+         throw std::invalid_argument("Duplicate Blink output basename");
+       }
+       auto table = ParseTable(ReadNormalizedText(source));
++      std::ranges::sort(table.entries, {}, &Name::symbol);
+       outputs.emplace_back(basename + ".h", NamesHeader(table, source, header));
+       outputs.emplace_back(basename + ".cc",
+                            NamesImplementation(table, source, header));
+     } catch (const std::exception& error) {
+@@ -521,5 +539,53 @@ void GenerateBlinkNames(const fs::path& output_dir,
+     WriteGeneratedFile(output_dir / name, text);
+   }
+ }
+
++void GenerateBlinkMediaFeatures(const fs::path& output_dir,
++                                const fs::path& include_dir,
++                                const fs::path& source,
++                                bool generate_names) {
++  try {
++    if (source.extension() != ".json5") {
++      throw std::invalid_argument("Expected a Blink media feature JSON5 input");
++    }
++    auto table = ParseTable(ReadNormalizedText(source));
++    if (generate_names) {
++      // The Blink name template orders declarations before applying its symbol
++      // filter.
++      std::ranges::sort(table.entries, {}, &Name::symbol);
++    }
++    std::set<std::string> symbols;
++    constexpr std::string_view kVendorPrefix = "-webkit-";
++    for (auto& entry : table.entries) {
++      auto symbol_name = std::string_view(entry.original);
++      if (symbol_name.starts_with(kVendorPrefix)) {
++        symbol_name.remove_prefix(kVendorPrefix.size());
++      }
++      entry.symbol = SymbolFor(std::string(symbol_name));
++      if (!symbols.insert(entry.symbol).second) {
++        throw std::invalid_argument("Duplicate Blink media feature symbol: " +
++                                    entry.symbol);
++      }
++      if (generate_names) {
++        entry.symbol += "MediaFeature";
++      }
++    }
++    const auto basename =
++        generate_names ? source.stem().string() : "media_features";
++    const auto header =
++        (include_dir / (basename + ".h")).lexically_normal().generic_string();
++    if (generate_names) {
++      const auto declaration = NamesHeader(table, source, header);
++      const auto implementation = NamesImplementation(table, source, header);
++      WriteGeneratedFile(output_dir / (basename + ".h"), declaration);
++      WriteGeneratedFile(output_dir / (basename + ".cc"), implementation);
++    } else {
++      WriteGeneratedFile(output_dir / (basename + ".h"),
++                         MediaFeatureHeader(table, source, header));
++    }
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index 7e337349879e4ba499a9d60a1c2adeebbe99b24b..f551f8df51a800a793ee7213ed741d2a04238fc6 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -12,8 +12,12 @@ namespace qt_filc {
+
+ void GenerateBlinkNames(const std::filesystem::path& output_dir,
+                         const std::filesystem::path& include_dir,
+                         std::span<char* const> sources);
++void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
++                                const std::filesystem::path& include_dir,
++                                const std::filesystem::path& source,
++                                bool generate_names);
+
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_BLINK_NAMES_H_
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 2e63bb9629c09ed33652632bb19343bce02d1725..a596d346ff75624b6801ca45388973b3b0de7abe 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -864,11 +864,43 @@ code_generator("make_core_generated_atrule_names") {
+     gperf_exe,
+   ]
+ }
+
+-code_generator("make_core_generated_media_features") {
++template("media_feature_generator") {
++  _source = "css/media_feature_names.json5"
++  if (qt_filc_header_generators != "") {
++    not_needed(invoker, [ "script", "other_inputs", "templates" ])
++    action(target_name) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs = [ _source ]
++      outputs = invoker.outputs
++      _output_dir = get_path_info(outputs[0], "dir")
++      args = [
++        invoker.filc_command,
++        rebase_path(_output_dir, root_build_dir),
++        rebase_path(_output_dir, root_gen_dir),
++        rebase_path(_source, root_build_dir),
++      ]
++    }
++  } else {
++    not_needed(invoker, [ "filc_command" ])
++    code_generator(target_name) {
++      json_inputs = [ _source ]
++      forward_variables_from(invoker,
++                             [
++                               "script",
++                               "other_inputs",
++                               "templates",
++                               "outputs",
++                             ])
++    }
++  }
++}
++
++media_feature_generator("make_core_generated_media_features") {
+   script = "../build/scripts/core/css/make_media_features.py"
+-  json_inputs = [ "css/media_feature_names.json5" ]
++  filc_command = "blink-media-features"
+   other_inputs =
+       scripts_for_json5_files + [ "../build/scripts/media_feature_symbol.py" ]
+   templates = [ "../build/scripts/core/css/templates/media_features.h.tmpl" ]
+   outputs = [ "$blink_core_output_dir/css/media_features.h" ]
+@@ -1015,11 +1047,11 @@ make_event_factory("make_core_generated_event_factory") {
+ }
+
+ # make_names -------------------------------------------------------------------
+
+-code_generator("make_core_generated_media_feature_names") {
++media_feature_generator("make_core_generated_media_feature_names") {
+   script = "../build/scripts/core/css/make_media_feature_names.py"
+-  json_inputs = [ "css/media_feature_names.json5" ]
++  filc_command = "blink-media-feature-names"
+   templates = [
+     "../build/scripts/templates/make_names.cc.tmpl",
+     "../build/scripts/templates/make_names.h.tmpl",
+   ]
