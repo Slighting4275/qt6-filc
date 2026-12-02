@@ -2,6 +2,7 @@
 #include "../tests/sarcasm/inputs.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <csignal>
@@ -4725,6 +4726,75 @@ void mojomAxEnums(const TestRun &test, const fs::path &gn)
     std::cout << "Accessibility enum UUIDs, alias identity, implicit values, and message IDs passed\n";
 }
 
+void mojomAxBindings(const TestRun &test, const fs::path &sharedGn, const fs::path &ordinaryGn,
+                     const fs::path &blinkGn, const fs::path &flags)
+{
+    const fs::path relative = "ui/accessibility/ax_enums.mojom";
+    const auto action = [&](const fs::path &gn, std::string_view suffix, std::string_view mode,
+                            std::string_view exportAttribute) {
+        const auto target = fs::path("gen") / (relative.string() + std::string(suffix));
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(command.size() >= 14 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+                command[1] == mode && command[2] == "--input-root" &&
+                std::ranges::search(command, std::array<std::string_view, 4>{
+                    "--export_attribute", exportAttribute, "--export_header", "base/component_export.h"
+                }).begin() != command.end(),
+                "Accessibility C++ bindings must use Fil-C and retain the component export options");
+        return command;
+    };
+    const auto shared = action(sharedGn, "-shared.h", "generate-shared-enum-mojom",
+                               "COMPONENT_EXPORT(UI_ACCESSIBILITY_AX_MOJOM_SHARED)");
+    action(ordinaryGn, ".h", "generate-variant-enum-mojom",
+           "COMPONENT_EXPORT(UI_ACCESSIBILITY_AX_MOJOM)");
+    action(blinkGn, "-blink.h", "generate-variant-enum-mojom",
+           "COMPONENT_EXPORT(UI_ACCESSIBILITY_AX_MOJOM_BLINK)");
+    const auto chromium = (sharedGn / shared[3]).lexically_normal();
+    const auto compile = mojomBindingsCompiler(
+            test, chromium, flags, {sharedGn / "gen", ordinaryGn / "gen", blinkGn / "gen"});
+    const auto fixture = test.root / "tests/webengine/mojom-ax-bindings.cpp";
+    const auto library = test.out / "libaccessibility-enums.so";
+    const auto source = sharedGn / "gen" / (relative.string() + "-shared.cc");
+    auto component = compile;
+    component.insert(component.end(), {"-fPIC", "-fvisibility=hidden", "-shared",
+            "-DCOMPONENT_BUILD", "-DIS_UI_ACCESSIBILITY_AX_MOJOM_SHARED_IMPL=1",
+            "-DQT_FILC_AX_TRACE_FIXTURE", source, fixture, "-o", library});
+    execute(component);
+
+    const auto exports = test.output({"nm", "-D", "--defined-only", library});
+    size_t streamOperators = 0;
+    size_t traceAdapters = 0;
+    std::istringstream symbols(exports);
+    for (std::string symbol; std::getline(symbols, symbol);) {
+        // The pizlonated_ entries are the Fil-C dynamic call entry points.
+        if (symbol.contains(" pizlonated__ZN2ax5mojomlsE"))
+            ++streamOperators;
+        if (symbol.contains(" pizlonated__ZN8perfetto17TraceFormatTraitsIN2ax5mojom") &&
+            symbol.contains("14WriteIntoTrace"))
+            ++traceAdapters;
+    }
+    require(streamOperators == 45 && traceAdapters == 45,
+            "All 45 accessibility enums must export both streaming and tracing");
+    require(!exports.contains(" pizlonated__ZN2ax5mojom12RoleToString"),
+            "Internal accessibility string helpers must have no public call entry point");
+
+    auto variantCompile = compile;
+    std::erase(variantCompile, std::string("-Wl,--gc-sections"));
+    variantCompile.insert(variantCompile.end(), {"-DCOMPONENT_BUILD", "-c"});
+    auto blinkCompile = variantCompile;
+    variantCompile.insert(variantCompile.end(), {ordinaryGn / "gen" / (relative.string() + ".cc"),
+                                                "-o", test.out / "ordinary.o"});
+    blinkCompile.insert(blinkCompile.end(), {blinkGn / "gen" / (relative.string() + "-blink.cc"),
+                                            "-o", test.out / "blink.o"});
+    execute(variantCompile);
+    execute(blinkCompile);
+    auto consumer = compile;
+    const auto runtime = test.out / "accessibility-enum-component";
+    consumer.insert(consumer.end(), {"-DCOMPONENT_BUILD", fixture, library,
+                                     test.out / "ordinary.o", test.out / "blink.o", "-o", runtime});
+    execute(consumer);
+    execute({runtime});
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5968,6 +6038,7 @@ constexpr auto usage =
     "       build/qt-filc-test mojom-enum-variants GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-ui-enums GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-ax-enums GN_DIR\n"
+    "       build/qt-filc-test mojom-ax-bindings SHARED_GN_DIR ORDINARY_GN_DIR BLINK_GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -6165,6 +6236,9 @@ int main(int argc, char *argv[])
             mojomUiEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "mojom-ax-enums") {
             mojomAxEnums(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 6 && command == "mojom-ax-bindings") {
+            mojomAxBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                            fs::absolute(arguments[4]), fs::absolute(arguments[5]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {

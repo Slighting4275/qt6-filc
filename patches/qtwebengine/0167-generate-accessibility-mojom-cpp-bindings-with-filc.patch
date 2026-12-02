@@ -1,0 +1,319 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+index f34b9f5d6600080f069771906a17072892845a41..b59c72986f40109b61a3ef2b83d1ae19b799c748 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -80,14 +80,27 @@ ValueGroups GroupValues(const MojomEnum& declaration) {
+   }
+   return result;
+ }
+
+-std::string InternalHeader(const EnumModule& module, std::string_view cpp_namespace) {
++void IncludeExportHeader(std::ostream& out, const MojomCppExport& exports) {
++  if (!exports.header.empty()) {
++    out << "#include \"" << exports.header << "\"\n";
++  }
++}
++
++std::string ExportAttribute(const MojomCppExport& exports) {
++  return exports.attribute.empty() ? std::string{} : exports.attribute + ' ';
++}
++
++std::string InternalHeader(const EnumModule& module,
++                            std::string_view cpp_namespace,
++                            const MojomCppExport& exports) {
+   std::ostringstream out;
+   out << "#include <stdint.h>\n"
+          "\n"
+-         "#include \"mojo/public/cpp/bindings/lib/validation_errors.h\"\n"
+-         "\n"
++         "#include \"mojo/public/cpp/bindings/lib/validation_errors.h\"\n";
++  IncludeExportHeader(out, exports);
++  out << "\n"
+          "namespace " << cpp_namespace << "::internal {\n";
+   for (const auto& declaration : module.enums) {
+     const auto values = GroupValues(declaration);
+     out << "\nstruct " << declaration.name << "_Data {\n"
+@@ -122,9 +135,11 @@ std::string InternalHeader(const EnumModule& module, std::string_view cpp_namesp
+ }
+
+ std::string DataViewHeader(const EnumModule& module,
+                            std::string_view path,
+-                           std::string_view cpp_namespace) {
++                           std::string_view cpp_namespace,
++                           const MojomCppExport& exports) {
++  const auto attribute = ExportAttribute(exports);
+   std::ostringstream out;
+   out << "#include <stdint.h>\n"
+          "\n"
+          "#include <iosfwd>\n"
+@@ -152,11 +167,11 @@ std::string DataViewHeader(const EnumModule& module,
+       out << "  kDefaultValue = "
+           << declaration.fields[*declaration.default_field].numeric_value
+           << ",\n";
+     }
+-    out << "};\n"
+-           "\n"
+-           "std::ostream& operator<<(std::ostream& stream, " << declaration.name << " value);\n"
++    out << "};\n\n" << attribute
++        << "std::ostream& operator<<(std::ostream& stream, "
++        << declaration.name << " value);\n"
+            "\n"
+            "inline bool IsKnownEnumValue(" << declaration.name << " value) {\n"
+            "  return internal::" << declaration.name << "_Data::IsKnownValue(static_cast<int32_t>(value));\n"
+            "}\n";
+@@ -173,17 +188,20 @@ std::string DataViewHeader(const EnumModule& module,
+ }
+
+ std::string SharedHeader(const EnumModule& module,
+                          std::string_view path,
+-                         std::string_view cpp_namespace) {
++                         std::string_view cpp_namespace,
++                         const MojomCppExport& exports) {
++  const auto attribute = ExportAttribute(exports);
+   std::ostringstream out;
+   out << "#include <functional>\n"
+          "#include <type_traits>\n"
+          "\n"
+          "#include \"" << path << kDataView << "\"\n"
+          "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+          "#include \"mojo/public/cpp/bindings/lib/serialization_forward.h\"\n"
+          "#include \"third_party/perfetto/include/perfetto/tracing/traced_value_forward.h\"\n";
++  IncludeExportHeader(out, exports);
+   for (const auto& declaration : module.enums) {
+     const auto type = "::" + std::string(cpp_namespace) + "::" + declaration.name;
+     out << "\nnamespace std {\n"
+            "template <>\n"
+@@ -208,9 +226,9 @@ std::string SharedHeader(const EnumModule& module,
+            "}  // namespace mojo::internal\n"
+            "\n"
+            "namespace perfetto {\n"
+            "template <>\n"
+-           "struct TraceFormatTraits<" << type << "> {\n"
++           "struct " << attribute << "TraceFormatTraits<" << type << "> {\n"
+            "  static void WriteIntoTrace(TracedValue context, " << type << " value);\n"
+            "};\n"
+            "}  // namespace perfetto\n";
+   }
+@@ -304,31 +322,42 @@ std::string SharedSource(const EnumModule& module,
+ }  // namespace
+
+ std::map<std::string, std::string> WriteSharedEnumBindings(
+     const EnumModule& module,
+-    std::string_view path) {
++    std::string_view path,
++    const MojomCppExport& exports) {
+   CheckBindingPath(path);
++  if (!exports.header.empty()) {
++    CheckBindingPath(exports.header);
++  }
+   const auto cpp_namespace = CppNamespace(module.namespace_name);
+   return {
+-      {std::string(kDataView), Header(path, kDataView, DataViewHeader(module, path, cpp_namespace))},
++      {std::string(kDataView), Header(path, kDataView,
++           DataViewHeader(module, path, cpp_namespace, exports))},
+       {std::string(kFeatures), Header(path, kFeatures, {})},
+       {std::string(kParams),
+        Header(path, kParams,
+               "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/buffer.h\"\n")},
+       {std::string(kSendValidation),
+        Header(path, kSendValidation, SendValidationHeader(module, path, cpp_namespace))},
+-      {std::string(kInternal), Header(path, kInternal, InternalHeader(module, cpp_namespace))},
+-      {std::string(kShared), Header(path, kShared, SharedHeader(module, path, cpp_namespace))},
++      {std::string(kInternal), Header(path, kInternal,
++           InternalHeader(module, cpp_namespace, exports))},
++      {std::string(kShared), Header(path, kShared,
++           SharedHeader(module, path, cpp_namespace, exports))},
+       {std::string(kSource), SharedSource(module, path, cpp_namespace)},
+   };
+ }
+
+ std::map<std::string, std::string> WriteEnumVariantBindings(
+     const EnumModule& module,
+     std::string_view path,
+-    bool blink) {
++    bool blink,
++    const MojomCppExport& exports) {
+   CheckBindingPath(path);
++  if (!exports.header.empty()) {
++    CheckBindingPath(exports.header);
++  }
+   const std::string variant = blink ? "-blink" : "";
+   const std::string filename = std::string(path) + variant;
+   const auto cpp_namespace = CppNamespace(module.namespace_name);
+
+@@ -358,10 +387,11 @@ std::map<std::string, std::string> WriteEnumVariantBindings(
+   if (!blink) {
+     public_header << "#include <string>\n#include <vector>\n";
+   }
+   public_header << "\n"
+-                   "#include \"mojo/public/cpp/bindings/type_converter.h\"\n"
+-                   "#include \"" << path << kFeatures << "\"  // IWYU pragma: export\n"
++                   "#include \"mojo/public/cpp/bindings/type_converter.h\"\n";
++  IncludeExportHeader(public_header, exports);
++  public_header << "#include \"" << path << kFeatures << "\"  // IWYU pragma: export\n"
+                    "#include \"" << path << kShared << "\"  // IWYU pragma: export\n"
+                    "#include \"" << filename << "-forward.h\"  // IWYU pragma: export\n";
+
+   const std::string include = "#include \"" + filename + ".h\"\n";
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+index e1cf83a87068937f503a10a6569308a27fbef13d..c5b1d6df11b239b1d0be83b9d03693863398bd74 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+@@ -12,16 +12,23 @@
+ #include "qt_filc_mojom_enum_parser.h"
+
+ namespace qt_filc {
+
++struct MojomCppExport {
++  std::string attribute;
++  std::string header;
++};
++
+ std::map<std::string, std::string> WriteSharedEnumBindings(
+     const EnumModule& module,
+-    std::string_view path);
++    std::string_view path,
++    const MojomCppExport& exports);
+
+ std::map<std::string, std::string> WriteEnumVariantBindings(
+     const EnumModule& module,
+     std::string_view path,
+-    bool blink);
++    bool blink,
++    const MojomCppExport& exports);
+
+ std::string WriteEnumMessageIds(const EnumModule& module,
+                                 std::string_view path);
+
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+index 162afcf7961642311448116156e382c4460dbc59..d6ddbb55325af1946e64ccb4ab65cded3290ebba 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -610,11 +610,22 @@ struct Options {
+   std::vector<fs::path> input_roots;
+   fs::path output_root;
+   fs::path file_list;
+   Metadata metadata;
++  MojomCppExport exports;
+   bool blink = false;
+ };
+
++bool ValidExportAttribute(std::string_view attribute) {
++  constexpr std::string_view component = "COMPONENT_EXPORT(";
++  if (attribute.starts_with(component) && attribute.ends_with(')')) {
++    attribute.remove_prefix(component.size());
++    attribute.remove_suffix(1);
++  }
++  return !attribute.empty() && IsIdentifierStart(attribute.front()) &&
++         std::ranges::all_of(attribute, IsIdentifierCharacter);
++}
++
+ Options ReadOptions(int argc, char* argv[]) {
+   Options options;
+   for (int index = 2; index < argc; ++index) {
+     const std::string_view flag(argv[index]);
+@@ -629,8 +640,12 @@ Options ReadOptions(int argc, char* argv[]) {
+     } else if (flag == "--mojom-file-list" && options.file_list.empty()) {
+       options.file_list = value;
+     } else if (flag == "--variant" && value == "blink" && !options.blink) {
+       options.blink = true;
++    } else if (flag == "--export_attribute" && options.exports.attribute.empty()) {
++      options.exports.attribute = value;
++    } else if (flag == "--export_header" && options.exports.header.empty()) {
++      options.exports.header = value;
+     } else if (flag == "--add-module-metadata") {
+       const auto equal = value.find('=');
+       if (equal == 0 || equal == value.npos ||
+           !options.metadata.emplace(value.substr(0, equal),
+@@ -678,8 +693,18 @@ void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
+   if (options.blink && output_kind != MojomEnumOutput::kVariantCpp) {
+     throw std::runtime_error("Only variant bindings accept the Blink option");
+   }
++  const auto& exports = options.exports;
++  if (!exports.attribute.empty() || !exports.header.empty()) {
++    if (exports.header.empty() || !ValidExportAttribute(exports.attribute)) {
++      throw std::runtime_error("Expected a Mojom C++ export macro and header");
++    }
++    if (output_kind != MojomEnumOutput::kSharedCpp &&
++        output_kind != MojomEnumOutput::kVariantCpp) {
++      throw std::runtime_error("Only C++ bindings accept Mojom exports");
++    }
++  }
+   std::ifstream inputs(options.file_list);
+   if (!inputs) {
+     throw std::runtime_error("Cannot read Mojom file list " +
+                              options.file_list.string());
+@@ -712,15 +737,16 @@ void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output_kind) {
+       case MojomEnumOutput::kModule:
+         append("-module", WriteModule(module, relative, options.metadata));
+         break;
+       case MojomEnumOutput::kSharedCpp:
+-        for (auto& [suffix, contents] : WriteSharedEnumBindings(module, relative)) {
++        for (auto& [suffix, contents] :
++             WriteSharedEnumBindings(module, relative, exports)) {
+           append(suffix, std::move(contents));
+         }
+         break;
+       case MojomEnumOutput::kVariantCpp:
+         for (auto& [suffix, contents] :
+-             WriteEnumVariantBindings(module, relative, options.blink)) {
++             WriteEnumVariantBindings(module, relative, options.blink, exports)) {
+           append(suffix, std::move(contents));
+         }
+         break;
+       case MojomEnumOutput::kMessageIds:
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index 227989e041e0b709b563a7c7375b3a35a872740c..00f1f4169351006d4525c1681d97c2abfe4d1532 100644
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -1017,9 +1017,8 @@ template("mojom") {
+       visibility = [ ":*" ]
+       _filc_enum_generator = defined(invoker.filc_enum_parser) &&
+                              invoker.filc_enum_parser &&
+                              qt_filc_mojo_files != "" &&
+-                             !defined(shared_component_export_macro) &&
+                              !defined(invoker.input_root_override) &&
+                              !enable_kythe_annotations
+       sources = sources_list
+       deps = [ ":$parser_target_name" ]
+@@ -1099,8 +1098,16 @@ template("mojom") {
+           rebase_path(root_gen_dir, root_build_dir),
+           "--mojom-file-list",
+           rebase_path(rsp_file, root_build_dir),
+         ]
++        if (defined(shared_component_export_macro)) {
++          args += [
++            "--export_attribute",
++            shared_component_export_macro,
++            "--export_header",
++            "base/component_export.h",
++          ]
++        }
+       }
+     }
+   } else {
+     group(generator_cpp_message_ids_target_name) {
+@@ -1461,9 +1468,9 @@ template("mojom") {
+       action(generator_target_name) {
+         visibility = [ ":*" ]
+         _filc_enum_variant =
+             defined(invoker.filc_enum_parser) && invoker.filc_enum_parser &&
+-            qt_filc_mojo_files != "" && export_args == [] &&
++            qt_filc_mojo_files != "" &&
+             !enable_kythe_annotations && !defined(invoker.input_root_override) &&
+             !defined(invoker.extra_cpp_template_paths) &&
+             !defined(invoker.cpp_typemaps) && !defined(invoker.blink_cpp_typemaps) &&
+             (!defined(bindings_configuration.variant) ||
+@@ -1595,9 +1602,9 @@ template("mojom") {
+             "--output-root",
+             rebase_path(root_gen_dir, root_build_dir),
+             "--mojom-file-list",
+             rebase_path(rsp_file, root_build_dir),
+-          ]
++          ] + export_args
+           if (defined(bindings_configuration.variant)) {
+             args += [
+               "--variant",
+               bindings_configuration.variant,
