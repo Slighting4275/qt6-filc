@@ -1,0 +1,363 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 87b358697bb04816c5e6fe837ffc522d6a39307a..4713803c1dd8a3cdba39dffd2ddf92317a0d4d02 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1430,8 +1430,10 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateBlinkLookupTrie(argv[2], argv[3],
+                                      qt_filc::BlinkTrieKind::kHtmlAttribute);
+     } else if (command == "blink-color-data" && argc == 4) {
+       qt_filc::GenerateBlinkColorData(argv[2], argv[3]);
++    } else if (command == "blink-document-policy-features" && argc == 4) {
++      qt_filc::GenerateDocumentPolicyFeatures(argv[2], argv[3]);
+     } else if (command == "permissions-policy-features" && argc == 4) {
+       qt_filc::GeneratePermissionsPolicyFeatures(argv[2], argv[3]);
+     } else if (command == "permissions-policy-public-names" && argc == 4) {
+       qt_filc::GeneratePublicPermissionsPolicyNames(argv[2], argv[3]);
+@@ -1516,9 +1518,10 @@ int main(int argc, char* argv[]) {
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+           "blink-internal-runtime-flags, blink-internal-settings, blink-settings-base, "
+-          "permissions-policy-features, permissions-policy-public-names, "
++          "blink-document-policy-features, permissions-policy-features, "
++          "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 5dd0d04e811267da125f0cb0eca536c71dbd01ed..177684b183a8cd8f5520153ef054f34340d71c0a 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -906,14 +906,14 @@ std::string SettingsVariableName(const std::string& name) {
+   }
+   return result;
+ }
+
+-std::string SettingsInitialValue(const Value& value) {
++std::string CppScalarExpression(const Value& value) {
+   if (value.IsString()) {
+     auto expression = std::string(AsString(value, "initial"));
+     if (expression.empty() || expression.find_first_of("\r\n") != expression.npos ||
+         expression.contains('\0')) {
+-      throw std::invalid_argument("Invalid Blink setting initial expression");
++      throw std::invalid_argument("Invalid Blink C++ expression");
+     }
+     return expression;
+   }
+   if (value.IsBool()) {
+@@ -928,17 +928,17 @@ std::string SettingsInitialValue(const Value& value) {
+   if (value.IsDouble()) {
+     char buffer[64];
+     const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), value.GetDouble());
+     if (formatted.ec != std::errc{}) {
+-      throw std::invalid_argument("Cannot format a numeric Blink setting");
++      throw std::invalid_argument("Cannot format a numeric Blink value");
+     }
+     std::string result(buffer, formatted.ptr);
+     if (result.find_first_of(".eE") == result.npos) {
+       result += ".0";
+     }
+     return result;
+   }
+-  throw std::invalid_argument("Expected a C++ expression, number, or boolean for a Blink setting");
++  throw std::invalid_argument("Expected a Blink C++ expression, number, or boolean");
+ }
+
+ struct BlinkSettingBase {
+   const BlinkSetting* setting;
+@@ -1012,22 +1012,22 @@ void WriteSettingsBase(const fs::path& source,
+         const auto* default_value = Member(*initial, "default");
+         if (!default_value) {
+           throw std::invalid_argument(setting.name + ": missing default initial value");
+         }
+-        field.initial = SettingsInitialValue(*default_value);
++        field.initial = CppScalarExpression(*default_value);
+         for (const auto& entry : initial->GetObject()) {
+           const auto platform = AsString(entry.name, "platform");
+           if (platform == "default") {
+             continue;
+           }
+           if (!platforms.contains(platform) ||
+-              !field.platform_initials.emplace(platform, SettingsInitialValue(entry.value)).second) {
++              !field.platform_initials.emplace(platform, CppScalarExpression(entry.value)).second) {
+             throw std::invalid_argument(setting.name + ": invalid or repeated Blink platform " +
+                                         std::string(platform));
+           }
+         }
+       } else {
+-        field.initial = SettingsInitialValue(*initial);
++        field.initial = CppScalarExpression(*initial);
+       }
+     }
+     fields.push_back(std::move(field));
+   }
+@@ -1959,8 +1959,155 @@ std::vector<PolicyFeature> ReadPolicyFeatures(const Value& doc) {
+   }
+   return features;
+ }
+
++struct DocumentPolicyFeature {
++  std::string name;
++  std::string policy_name;
++  std::string default_value;
++  std::vector<std::pair<std::string, std::string>> flagged_defaults;
++};
++
++std::string DocumentPolicyValue(std::string_view type, const Value& value) {
++  const auto expression = CppScalarExpression(value);
++  if (expression == "max" || expression == "min") {
++    const std::string_view limit = expression == "max" ? "Max" : "Min";
++    return "PolicyValue::Create" + std::string(limit) +
++           "PolicyValue(mojom::PolicyValueType::k" + std::string(type) + ')';
++  }
++  return "PolicyValue::Create" + std::string(type) + '(' + expression + ')';
++}
++
++std::vector<DocumentPolicyFeature> ReadDocumentPolicyFeatures(const Value& doc) {
++  const auto* data = Member(doc, "data");
++  if (!data || (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected document policy feature data");
++  }
++  const auto* parameters = Member(doc, "parameters");
++  std::vector<DocumentPolicyFeature> features;
++  std::set<std::string> names;
++  std::set<std::string> policies;
++  const auto add = [&](std::string name, const Value& entry) {
++    const auto property = [&](const char* key) -> const Value* {
++      if (const auto* value = Member(entry, key)) {
++        return value;
++      }
++      const auto* parameter = parameters ? Member(*parameters, key) : nullptr;
++      return parameter ? Member(*parameter, "default") : nullptr;
++    };
++    const auto* key = property("document_policy_name");
++    const auto* type_value = property("value_type");
++    const auto* default_value = property("default_value");
++    if (!IsIdentifier(name) || !names.insert(name).second || !key || !type_value ||
++        !default_value) {
++      throw std::invalid_argument("Invalid or incomplete document policy feature " + name);
++    }
++    const auto policy_name = AsString(*key, "document_policy_name");
++    const auto type = AsString(*type_value, "value_type");
++    if (policy_name.empty() || policy_name.contains('\0') ||
++        !policies.emplace(policy_name).second) {
++      throw std::invalid_argument(name + ": invalid or repeated document policy name");
++    }
++    if (type != "Bool" && type != "DecDouble") {
++      throw std::invalid_argument(name + ": unsupported document policy value type");
++    }
++    DocumentPolicyFeature feature{std::move(name), std::string(policy_name),
++                                  DocumentPolicyValue(type, *default_value), {}};
++    if (const auto* overrides = property("default_value_behind_flag");
++        overrides && !overrides->IsNull()) {
++      if (!overrides->IsArray()) {
++        throw std::invalid_argument(feature.name + ": expected a list of policy overrides");
++      }
++      for (const auto& override : overrides->GetArray()) {
++        if (!override.IsArray() || override.Size() != 2) {
++          throw std::invalid_argument(feature.name + ": expected a flag and policy default");
++        }
++        const auto flag = AsString(override[0], "feature flag");
++        if (!IsIdentifier(flag)) {
++          throw std::invalid_argument(feature.name + ": invalid policy flag");
++        }
++        feature.flagged_defaults.emplace_back(
++            flag, DocumentPolicyValue(type, override[1]));
++      }
++    }
++    features.push_back(std::move(feature));
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(StringMember(entry, "name"), entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      if (!entry.value.IsObject()) {
++        throw std::invalid_argument("Expected an object for a document policy feature");
++      }
++      add(std::string(AsString(entry.name, "name")), entry.value);
++    }
++    std::ranges::sort(features, {}, &DocumentPolicyFeature::name);
++  }
++  return features;
++}
++
++std::string RenderDocumentPolicyFeatures(
++    std::span<const DocumentPolicyFeature> features) {
++  std::ostringstream out;
++  out << R"cpp(// Copyright 2020 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "base/no_destructor.h"
++#include "base/feature_list.h"
++#include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/common/permissions_policy/document_policy_features.h"
++#include "third_party/blink/public/common/permissions_policy/policy_value.h"
++#include "third_party/blink/public/mojom/permissions_policy/policy_value.mojom.h"
++#include "third_party/blink/public/mojom/permissions_policy/document_policy_feature.mojom.h"
++
++namespace blink {
++
++const DocumentPolicyFeatureInfoMap& GetDocumentPolicyFeatureInfoMap() {
++  static const base::NoDestructor<DocumentPolicyFeatureInfoMap> feature_info_map([] {
++    DocumentPolicyFeatureInfoMap map({
++)cpp";
++  for (const auto& feature : features) {
++    out << "        {mojom::DocumentPolicyFeature::k" << feature.name
++        << ", {" << CppString(feature.policy_name) << ", "
++        << feature.default_value << "}},\n";
++  }
++  out << "    });\n";
++  for (const auto& feature : features) {
++    std::string_view condition = "    if";
++    for (const auto& [flag, value] : feature.flagged_defaults) {
++      out << condition << " (base::FeatureList::IsEnabled(features::k" << flag
++          << ")) {\n"
++          << "      map.find(mojom::DocumentPolicyFeature::k" << feature.name
++          << ")->second.default_value =\n      " << value << ";\n    }";
++      condition = " else if";
++    }
++    if (!feature.flagged_defaults.empty()) {
++      out << '\n';
++    }
++  }
++  out << R"cpp(    return map;
++  }());
++  return *feature_info_map;
++}
++
++const DocumentPolicyNameFeatureMap& GetDocumentPolicyNameFeatureMap() {
++  static const base::NoDestructor<DocumentPolicyNameFeatureMap> name_feature_map([] {
++    DocumentPolicyNameFeatureMap map;
++    for (const auto& entry : GetDocumentPolicyFeatureInfoMap())
++      map.emplace(entry.second.feature_name, entry.first);
++    return map;
++  }());
++  return *name_feature_map;
++}
++
++}  // namespace blink
++)cpp";
++  return std::move(out).str();
++}
++
+ std::string RenderPolicyFeatures(std::span<const PolicyFeature> features) {
+   std::string text = R"CPP(// Copyright 2020 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+@@ -2238,8 +2385,19 @@ void GenerateBlinkSettingsBase(const fs::path& source,
+     throw std::runtime_error(source.string() + ": " + error.what());
+   }
+ }
+
++void GenerateDocumentPolicyFeatures(const fs::path& source,
++                                     const fs::path& output) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    WriteGeneratedFile(output, RenderDocumentPolicyFeatures(
++                                   ReadDocumentPolicyFeatures(doc)));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ void GeneratePermissionsPolicyFeatures(const fs::path& source,
+                                        const fs::path& output) {
+   try {
+     const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index a1a0611055a8bc53b91f6b8247e5a2382d2fa91b..9ff758b8ff1e9a4fb25a0854ad106c2b717db894 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -31,8 +31,10 @@ void GenerateBlinkInternalRuntimeFlags(const std::filesystem::path& source,
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
+ void GenerateBlinkSettingsBase(const std::filesystem::path& source,
+                                 const std::filesystem::path& output_dir);
++void GenerateDocumentPolicyFeatures(const std::filesystem::path& source,
++                                     const std::filesystem::path& output);
+ void GeneratePermissionsPolicyFeatures(const std::filesystem::path& source,
+                                        const std::filesystem::path& output);
+ void GeneratePublicPermissionsPolicyNames(const std::filesystem::path& source,
+                                           const std::filesystem::path& output);
+diff --git a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+index 025afb05e77c2c58b69fb1e9e5a7868c0ae70a55..39e39bf00e889a098dda42979a387865f5267a93 100644
+--- a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+@@ -2,8 +2,9 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//build/config/jumbo.gni")
+ import("//build/config/rust.gni")
+ import("//build/nocompile.gni")
+ import("//media/media_options.gni")
+@@ -15,29 +16,42 @@ import("//third_party/protobuf/proto_library.gni")
+ if (is_ios) {
+   import("//build/config/ios/bundle_data_from_filelist.gni")
+ }
+
+-blink_python_runner("make_generated_document_policy_features") {
+-  script = "../renderer/build/scripts/make_document_policy_features.py"
+-
+-  inputs =
+-      scripts_for_json5_files + [
+-        "../renderer/build/scripts/make_runtime_features_utilities.py",
+-        "../renderer/build/scripts/make_runtime_features.py",
+-        "../renderer/build/scripts/make_document_policy_features_util.py",
+-        "../renderer/core/permissions_policy/document_policy_features.json5",
+-        "../renderer/build/scripts/templates/document_policy_features.cc.tmpl",
+-      ]
+-  outputs = [ "$root_gen_dir/third_party/blink/common/permissions_policy/document_policy_features.cc" ]
+-
+-  args = [
+-    rebase_path(
+-        "../renderer/core/permissions_policy/document_policy_features.json5",
+-        root_build_dir),
+-    "--output_dir",
+-    rebase_path("$root_gen_dir/third_party/blink/common/permissions_policy",
+-                root_build_dir),
+-  ]
++if (qt_filc_header_generators != "") {
++  action("make_generated_document_policy_features") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "../renderer/core/permissions_policy/document_policy_features.json5",
++    ]
++    outputs = [ "$root_gen_dir/third_party/blink/common/permissions_policy/document_policy_features.cc" ]
++    args = [ "blink-document-policy-features" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_generated_document_policy_features") {
++    script = "../renderer/build/scripts/make_document_policy_features.py"
++
++    inputs =
++        scripts_for_json5_files + [
++          "../renderer/build/scripts/make_runtime_features_utilities.py",
++          "../renderer/build/scripts/make_runtime_features.py",
++          "../renderer/build/scripts/make_document_policy_features_util.py",
++          "../renderer/core/permissions_policy/document_policy_features.json5",
++          "../renderer/build/scripts/templates/document_policy_features.cc.tmpl",
++        ]
++    outputs = [ "$root_gen_dir/third_party/blink/common/permissions_policy/document_policy_features.cc" ]
++
++    args = [
++      rebase_path(
++          "../renderer/core/permissions_policy/document_policy_features.json5",
++          root_build_dir),
++      "--output_dir",
++      rebase_path("$root_gen_dir/third_party/blink/common/permissions_policy",
++                  root_build_dir),
++    ]
++  }
+ }
+
+ blink_python_runner("make_generated_features") {
+   script = "../renderer/build/scripts/make_common_features.py"

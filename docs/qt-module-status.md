@@ -374,6 +374,8 @@ Fil-C C++ generates Blink's internal-settings Web IDL, header, and implementatio
 
 Fil-C C++ generates Blink's `SettingsBase` header and implementation. Both Linux profiles produced matching files with the script interpreter disabled. The regression checked all 180 getters and linked the generated base and internal-settings code together. Three platform cases exercised default values, string conversions, Boolean bit fields, and ordered change notifications, including reset. An isolated settings rename rebuilt both outputs. Run `build/qt-filc-test blink-settings-base GN_DIR`. Logs are in `build/port-tests/webengine-filc-blink-settings-base`. [Blink SettingsBase patch](../patches/qtwebengine/0172-generate-blink-settings-base-with-filc.patch)
 
+Fil-C C++ generates Blink's document-policy maps. WebEngine Core and Qt PDF produced the same implementation with the script interpreter disabled. A linked C++ fixture verified all six pinned names and defaults, numeric bounds, escaped policy names, and the priority of overlapping feature flags. Ninja regenerated the map after an isolated policy-name edit. Run `build/qt-filc-test blink-document-policy GN_DIR`. Logs are in `build/port-tests/webengine-filc-blink-document-policy`. [Blink document-policy patch](../patches/qtwebengine/0173-generate-blink-document-policy-features-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

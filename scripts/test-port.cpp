@@ -6034,6 +6034,167 @@ void blinkSettingsBase(const TestRun &test, const fs::path &gn)
     std::cout << "Verified " << definedSettings << " Blink SettingsBase getters and three platform cases\n";
 }
 
+void blinkDocumentPolicy(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target =
+            "gen/third_party/blink/common/permissions_policy/document_policy_features.cc";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators"
+            && command[1] == "blink-document-policy-features" && fs::path(command[3]) == target,
+            "Blink document policy features must invoke Fil-C directly");
+    const auto fixture = test.out / "document policy fixtures.json5";
+    const auto output = test.out / "generated policy" / "document_policy_features.cc";
+    const std::string data = R"json({data: [
+      {name: 'Numeric', document_policy_name: 'number', value_type: 'DecDouble', default_value: 'min',
+       default_value_behind_flag: [['First', 'max'], ['Second', 3.25]]},
+      {name: 'BoolOverride', document_policy_name: 'boolean', value_type: 'Bool', default_value: true,
+       default_value_behind_flag: [['First', false], ['Second', true]]},
+      {name: 'Escaped', document_policy_name: 'quoted"policy', value_type: 'Bool', default_value: false},
+    ]})json";
+    writeFile(fixture, data);
+    const Args generate{command[0], command[1], fixture, output};
+    execute(generate, gn);
+
+    const auto includes = test.out / "policy includes";
+    fs::create_directories(includes);
+    writeFile(includes / "document_policy_fixture.hpp", R"cpp(
+        #pragma once
+        #include <map>
+        #include <string>
+        #include <utility>
+        namespace base {
+        struct FeatureList {
+            static bool IsEnabled(bool flag) { return flag; }
+        };
+        template<typename Value> class NoDestructor {
+        public:
+            explicit NoDestructor(Value value) : value_(std::move(value)) {}
+            const Value &operator*() const { return value_; }
+        private:
+            Value value_;
+        };
+        }
+        namespace blink {
+        namespace mojom {
+        enum class PolicyValueType { kBool, kDecDouble };
+        enum class DocumentPolicyFeature {
+            kDefault, kForceLoadAtTop, kJSProfiling, kSyncXHR, kIncludeJSCallStacksInCrashReports,
+            kExpectNoLinkedResources, kNumeric, kBoolOverride, kEscaped,
+        };
+        }
+        namespace features {
+        inline bool kFirst = false;
+        inline bool kSecond = false;
+        }
+        struct PolicyValue {
+            mojom::PolicyValueType type;
+            double number;
+            int bound;
+            static PolicyValue CreateBool(bool value) {
+                return {mojom::PolicyValueType::kBool, value ? 1.0 : 0.0, 0};
+            }
+            static PolicyValue CreateDecDouble(double value) {
+                return {mojom::PolicyValueType::kDecDouble, value, 0};
+            }
+            static PolicyValue CreateMinPolicyValue(mojom::PolicyValueType type) {
+                return {type, 0.0, -1};
+            }
+            static PolicyValue CreateMaxPolicyValue(mojom::PolicyValueType type) {
+                return {type, 0.0, 1};
+            }
+        };
+        struct DocumentPolicyFeatureInfo {
+            std::string feature_name;
+            PolicyValue default_value;
+        };
+        using DocumentPolicyFeatureInfoMap = std::map<mojom::DocumentPolicyFeature, DocumentPolicyFeatureInfo>;
+        using DocumentPolicyNameFeatureMap = std::map<std::string, mojom::DocumentPolicyFeature>;
+        const DocumentPolicyFeatureInfoMap &GetDocumentPolicyFeatureInfoMap();
+        const DocumentPolicyNameFeatureMap &GetDocumentPolicyNameFeatureMap();
+        }
+    )cpp");
+    for (const fs::path include : {"base/no_destructor.h", "base/feature_list.h",
+             "third_party/blink/public/common/features.h",
+             "third_party/blink/public/common/permissions_policy/document_policy_features.h",
+             "third_party/blink/public/common/permissions_policy/policy_value.h",
+             "third_party/blink/public/mojom/permissions_policy/policy_value.mojom.h",
+             "third_party/blink/public/mojom/permissions_policy/document_policy_feature.mojom.h"}) {
+        const auto path = includes / include;
+        fs::create_directories(path.parent_path());
+        writeFile(path, "#include \"document_policy_fixture.hpp\"\n");
+    }
+    const auto consumer = test.out / "check-document-policy.cpp";
+    writeFile(consumer, R"cpp(
+        #include "document_policy_fixture.hpp"
+        int main(int argc, char **argv) {
+            using namespace blink;
+            using enum mojom::DocumentPolicyFeature;
+            const int mask = argc == 2 ? argv[1][0] - '0' : 0;
+            features::kFirst = mask & 1;
+            features::kSecond = mask & 2;
+            const auto &info = GetDocumentPolicyFeatureInfoMap();
+            const auto &names = GetDocumentPolicyNameFeatureMap();
+            #ifdef QT_FILC_REAL_POLICY
+            const std::pair<std::string_view, mojom::DocumentPolicyFeature> expected[]{
+                {"*", kDefault}, {"force-load-at-top", kForceLoadAtTop}, {"js-profiling", kJSProfiling},
+                {"sync-xhr", kSyncXHR}, {"include-js-call-stacks-in-crash-reports", kIncludeJSCallStacksInCrashReports},
+                {"expect-no-linked-resources", kExpectNoLinkedResources},
+            };
+            if (names.size() != 6 || info.size() != 6)
+                return 1;
+            for (const auto &[name, feature] : expected) {
+                const auto value = info.at(feature).default_value;
+                if (names.at(std::string(name)) != feature || info.at(feature).feature_name != name
+                    || value.type != mojom::PolicyValueType::kBool
+                    || value.number != (feature == kDefault || feature == kSyncXHR))
+                    return 2;
+            }
+            #else
+            if (names.size() != 3 || names.at("quoted\"policy") != kEscaped ||
+                names.at("number") != kNumeric || names.at("boolean") != kBoolOverride)
+                return 3;
+            const auto &value = info.at(kNumeric).default_value;
+            const int bound = mask & 1 ? 1 : mask & 2 ? 0 : -1;
+            if (value.type != mojom::PolicyValueType::kDecDouble || value.bound != bound ||
+                value.number != (bound == 0 ? 3.25 : 0.0) ||
+                info.at(kBoolOverride).default_value.number != ((mask & 1) ? 0.0 : 1.0))
+                return 4;
+            #endif
+        }
+    )cpp");
+    const Args compile{test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+                       "-I" + includes.string(), consumer};
+    const auto production = test.out / "pinned-policy";
+    auto productionArgs = compile;
+    productionArgs.insert(productionArgs.end(), {"-DQT_FILC_REAL_POLICY", gn / target, "-o", production});
+    execute(productionArgs);
+    execute({production});
+    const auto runtime = test.out / "check-document-policy";
+    auto fixtureArgs = compile;
+    fixtureArgs.insert(fixtureArgs.end(), {output, "-o", runtime});
+    execute(fixtureArgs);
+    for (const auto *mask : {"0", "1", "2", "3"})
+        execute({runtime, mask});
+
+    const auto expected = readFile(output);
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == stamp, "Unchanged document policies were rewritten");
+    const std::pair<std::string_view, std::string_view> invalid[]{
+        {"value_type: 'DecDouble'", "value_type: 'Enum'"},
+        {"['Second', 3.25]", "['Second']"},
+        {"document_policy_name: 'boolean'", "document_policy_name: 'number'"},
+    };
+    for (const auto &[from, to] : invalid) {
+        writeFile(fixture, replace(data, from, to));
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == expected
+                && fs::last_write_time(output) == stamp,
+                "Malformed document policies must preserve the earlier implementation");
+    }
+    std::cout << "Verified six Blink document policies and ordered flag overrides\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6683,6 +6844,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-internal-runtime-flags GN_DIR\n"
     "       build/qt-filc-test blink-internal-settings GN_DIR\n"
     "       build/qt-filc-test blink-settings-base GN_DIR\n"
+    "       build/qt-filc-test blink-document-policy GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6908,6 +7070,8 @@ int main(int argc, char *argv[])
             blinkInternalSettings(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-settings-base") {
             blinkSettingsBase(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-document-policy") {
+            blinkDocumentPolicy(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
