@@ -1,0 +1,306 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 9e52ec76fed099f9439ec3eb54da9f5f641cfbf4..7ec84fd2632df5fd56b3292f1681c0f5f26fae10 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -197,18 +197,19 @@ void InsertConstructorProperties(const fs::path& path,
+ }
+
+-void ReadConstEnum(const fs::path& path,
+-                   std::string_view source,
+-                   TSNode declaration,
+-                   ConstEnums& enums) {
+-  const auto name = Field(declaration, "name");
+-  if (!HasToken(declaration, "const") || Kind(name) != "identifier") {
+-    Unsupported(path, declaration);
+-  }
+-  const auto [existing, inserted] = enums.try_emplace(NodeText(source, name));
+-  if (!inserted) {
++struct EnumMember {
++  std::string_view name;
++  std::string value;
++  bool numeric;
++};
++
++std::vector<EnumMember> ReadEnumMembers(const fs::path& path,
++                                        std::string_view source,
++                                        TSNode declaration) {
++  const auto body = Field(declaration, "body");
++  if (Kind(body) != "enum_body") {
+     Unsupported(path, declaration);
+   }
+-  auto& entries = existing->second;
+-  const auto body = Field(declaration, "body");
++  std::vector<EnumMember> entries;
++  std::set<std::string_view> member_names;
+   std::optional<int64_t> next = 0;
+   constexpr int64_t max_safe_integer = 9007199254740991;
+@@ -224,4 +225,5 @@ void ReadConstEnum(const fs::path& path,
+     }
+     std::string initializer;
++    bool numeric = true;
+     if (ts_node_is_null(value)) {
+       if (!next) {
+@@ -233,4 +235,5 @@ void ReadConstEnum(const fs::path& path,
+       if (Kind(value) == "string" && raw.find_first_of("\n\r") == raw.npos) {
+         initializer = raw;
++        numeric = false;
+         next.reset();
+       } else {
+@@ -253,9 +256,54 @@ void ReadConstEnum(const fs::path& path,
+       }
+     }
+-    if (!entries.try_emplace(NodeText(source, key), std::move(initializer))
+-             .second) {
++    const auto name = NodeText(source, key);
++    if (!member_names.insert(name).second) {
+       Unsupported(path, member);
+     }
++    entries.push_back({name, std::move(initializer), numeric});
++  }
++  return entries;
++}
++
++void ReadConstEnum(const fs::path& path,
++                   std::string_view source,
++                   TSNode declaration,
++                   ConstEnums& enums) {
++  const auto name = Field(declaration, "name");
++  if (Kind(name) != "identifier") {
++    Unsupported(path, declaration);
++  }
++  const auto [existing, inserted] = enums.try_emplace(NodeText(source, name));
++  if (!inserted) {
++    Unsupported(path, declaration);
++  }
++  for (auto& member : ReadEnumMembers(path, source, declaration)) {
++    existing->second.emplace(member.name, std::move(member.value));
++  }
++}
++
++std::string RenderRuntimeEnum(const fs::path& path,
++                              std::string_view source,
++                              TSNode declaration,
++                              bool exported) {
++  const auto name = Field(declaration, "name");
++  if (Kind(name) != "identifier") {
++    Unsupported(path, declaration);
++  }
++  const std::string binding(NodeText(source, name));
++  std::string output = (exported ? "export var " : "var ") + binding +
++                       "; (function(" + binding + ") { ";
++  for (const auto& member : ReadEnumMembers(path, source, declaration)) {
++    const auto key = "\"" + std::string(member.name) + "\"";
++    if (member.numeric) {
++      output += binding + '[';
++    }
++    output += binding + '[' + key + "] = " + member.value;
++    if (member.numeric) {
++      output += "] = " + key;
++    }
++    output += "; ";
+   }
++  output += "})(" + binding + " || (" + binding + " = {}));";
++  return output;
+ }
+
+@@ -450,4 +498,79 @@ void AppendDeclarationParameters(const fs::path& path,
+ }
+
++bool HasLocalClass(std::string_view source,
++                   TSNode node,
++                   std::string_view name) {
++  while (!ts_node_is_null(node) && Kind(node) != "program") {
++    node = ts_node_parent(node);
++  }
++  if (ts_node_is_null(node)) {
++    return false;
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    auto declaration = ts_node_named_child(node, i);
++    if (Kind(declaration) == "export_statement") {
++      declaration = Field(declaration, "declaration");
++    }
++    const auto class_name = Field(declaration, "name");
++    if (Kind(declaration) == "class_declaration" &&
++        Kind(class_name) == "type_identifier" &&
++        NodeText(source, class_name) == name &&
++        ts_node_is_null(Field(declaration, "type_parameters"))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::string ObjectConstantType(const fs::path& path,
++                               std::string_view source,
++                               TSNode object,
++                               bool const_assertion) {
++  std::string type = "{\n";
++  std::set<std::string_view> keys;
++  for (uint32_t i = 0; i < ts_node_named_child_count(object); ++i) {
++    const auto member = ts_node_named_child(object, i);
++    if (Kind(member) == "comment") {
++      continue;
++    }
++    const auto key = Field(member, "key");
++    const auto value = Field(member, "value");
++    const auto key_kind = Kind(key);
++    if (Kind(member) != "pair" ||
++        (key_kind != "property_identifier" && key_kind != "string") ||
++        !keys.insert(NodeText(source, key)).second) {
++      Unsupported(path, member);
++    }
++    std::string_view property_type = DefaultParameterType(source, value);
++    if (const_assertion && !property_type.empty()) {
++      property_type = NodeText(source, value);
++    }
++    if (Kind(value) == "arrow_function" && !HasToken(value, "async")) {
++      const auto parameters = Field(value, "parameters");
++      const auto result = Field(value, "body");
++      const auto call = Field(result, "function");
++      if (Kind(parameters) == "formal_parameters" &&
++          ts_node_named_child_count(parameters) == 0 &&
++          Kind(result) == "call_expression" && Kind(call) == "identifier" &&
++          NodeText(source, call) == "Boolean") {
++        property_type = "() => boolean";
++      }
++    }
++    if (property_type.empty()) {
++      Unsupported(path, value);
++    }
++    type += "  ";
++    if (const_assertion) {
++      type += "readonly ";
++    }
++    type += NodeText(source, key);
++    type += ": ";
++    type += property_type;
++    type += ";\n";
++  }
++  type += '}';
++  return type;
++}
++
+ void AppendConstantDeclaration(const fs::path& path,
+                                std::string_view source,
+@@ -462,4 +585,8 @@ void AppendConstantDeclaration(const fs::path& path,
+   std::string_view literal;
+   std::string constructed_type;
++  const bool const_assertion =
++      Kind(value) == "as_expression" && HasToken(value, "const");
++  const auto initializer =
++      const_assertion ? ts_node_named_child(value, 0) : value;
+   if (const auto annotation = Field(variable, "type");
+       IsTypeAnnotation(Kind(annotation))) {
+@@ -468,13 +595,20 @@ void AppendConstantDeclaration(const fs::path& path,
+     const auto constructor = Field(value, "constructor");
+     const auto arguments = Field(value, "type_arguments");
+-    if (Kind(constructor) == "identifier" &&
+-        Kind(arguments) == "type_arguments") {
+-      const auto name = NodeText(source, constructor);
+-      if (name == "Set" || name == "Map") {
++    if (Kind(constructor) == "identifier") {
++      const auto class_name = NodeText(source, constructor);
++      if (Kind(arguments) == "type_arguments" &&
++          (class_name == "Set" || class_name == "Map")) {
+         constructed_type =
+-            std::string(name) + std::string(NodeText(source, arguments));
++            std::string(class_name) + std::string(NodeText(source, arguments));
+         type = constructed_type;
++      } else if (ts_node_is_null(arguments) &&
++                 HasLocalClass(source, variable, class_name)) {
++        type = class_name;
+       }
+     }
++  } else if (Kind(initializer) == "object") {
++    constructed_type =
++        ObjectConstantType(path, source, initializer, const_assertion);
++    type = constructed_type;
+   } else if (Kind(value) == "as_expression" && !HasToken(value, "const")) {
+     const auto count = ts_node_named_child_count(value);
+@@ -487,11 +621,9 @@ void AppendConstantDeclaration(const fs::path& path,
+     }
+   } else {
+-    const auto data =
+-        Kind(value) == "as_expression" ? ts_node_named_child(value, 0) : value;
+-    const auto kind = Kind(data);
++    const auto kind = Kind(initializer);
+     if (kind == "string" || kind == "number") {
+-      literal = NodeText(source, data);
++      literal = NodeText(source, initializer);
+     } else if (kind == "true" || kind == "false" || kind == "null") {
+-      type = NodeText(source, data);
++      type = NodeText(source, initializer);
+     }
+   }
+@@ -1848,5 +1980,6 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+         declaration = Field(declaration, "declaration");
+       }
+-      if (Kind(declaration) == "enum_declaration") {
++      if (Kind(declaration) == "enum_declaration" &&
++          HasToken(declaration, "const")) {
+         ReadConstEnum(path, source, declaration, enums);
+       }
+@@ -1898,5 +2031,11 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       result.declarations += NodeText(source, declaration);
+       result.declarations += '\n';
+-      edits.push_back(RemoveNode(statement));
++      auto edit = RemoveNode(statement);
++      if (!HasToken(declaration, "const")) {
++        edit.replacement =
++            RenderRuntimeEnum(path, source, declaration, exported);
++        runtime = true;
++      }
++      edits.push_back(std::move(edit));
+     } else if (annotated && declaration_kind == "class_declaration") {
+       if (exported) {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn
+index 84d214fa9e624645e3bca7a660080f27c84a24f2..78d24ff9f8841291480b765d637e58c3459703d6 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/root/BUILD.gn
+@@ -9,4 +9,5 @@ import("../../../scripts/build/typescript/typescript.gni")
+ devtools_module("root") {
+   sources = [ "Runtime.ts" ]
++  native_annotated_functions = true
+
+   deps = [ "../../core/platform:bundle" ]
+@@ -15,4 +16,5 @@ devtools_module("root") {
+ devtools_entrypoint("bundle") {
+   entrypoint = "root.ts"
++  native_module_entrypoint = true
+
+   deps = [ ":root" ]
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
+index 12fe0b6b95bc3c6f2837092c871a99a0216913b0..b6814c26491805b79225eb015024af4e42f529f9 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
+@@ -5,4 +5,20 @@
+ import("../../scripts/build/ninja/devtools_module.gni")
+ import("../../scripts/build/ninja/devtools_pre_built.gni")
++import("../../scripts/build/typescript/typescript.gni")
++
++_native_deprecations = false
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _native_deprecations =
++      qt_filc_devtools_type_declarations && qt_filc_header_generators != "" &&
++      !devtools_skip_typecheck
++}
++
++if (_native_deprecations) {
++  ts_library("deprecation") {
++    sources = [ "Deprecation.ts" ]
++    native_annotated_functions = true
++  }
++}
+
+ devtools_module("generated") {
+@@ -16,4 +32,8 @@ devtools_module("generated") {
+
+   deps = []
++  if (_native_deprecations) {
++    sources -= [ "Deprecation.ts" ]
++    deps += [ ":deprecation" ]
++  }
+
+   visibility = [

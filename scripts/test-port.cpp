@@ -1807,7 +1807,7 @@ void devToolsRuntimeTypeScript(const TestRun &test, const fs::path &gn)
     execute(generate, gn);
     require(fs::last_write_time(js) == stamp, "Unchanged DevTools executable script was rewritten");
     for (const std::string_view unsupported : {"export const inferred = (n: number) => n;\n",
-                                               "export enum Value {First}\n"}) {
+                                               "export enum Value {First = getValue()}\n"}) {
         writeFile(source, unsupported);
         require(test.capture(generate, gn, true).status != 0 &&
                 readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == dts,
@@ -2632,6 +2632,50 @@ void devToolsPrebuiltPackage(const TestRun &test, const fs::path &gn, const std:
     require(test.capture(produce, gn, true).status != 0 && readFile(output) == script &&
             readFile(outputMap) == map, "An unresolved prebuilt package must preserve its previous outputs");
     std::cout << "DevTools prebuilt namespace and source map passed\n";
+}
+
+void devToolsRuntimeEnums(const TestRun &test, const fs::path &gn, const std::string &target)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "The DevTools library must compile with Fil-C");
+    const auto root = test.out / "source";
+    const auto base = root / "tsconfig.base.json";
+    const auto input = root / "State.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "State.js";
+    const auto declarations = config.parent_path() / "State.d.ts";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(input, "export enum Count { Zero, Four = 4, Five }\n"
+                     "export enum Mode { On = 'on', Off = 'off' }\n"
+                     "export const enum CompileTime { Action = 'build' }\n"
+                     "export class State {}\n"
+                     "export const instance = new State();\n"
+                     "export const config = { name: 'original', enabled: () => Boolean(instance) };\n"
+                     "export const table = { title: 'read only' } as const;\n"
+                     "export function action(): string { return CompileTime.Action; }\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", input};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("export var Count;") &&
+            script.contains("Count[Count[\"Zero\"] = 0] = \"Zero\";") &&
+            script.contains("Count[Count[\"Five\"] = 5] = \"Five\";") &&
+            script.contains("Mode[\"On\"] = 'on';") &&
+            !script.contains("Mode[Mode[") && !script.contains("CompileTime") &&
+            script.contains("return ('build');") &&
+            dts.contains("export declare enum Count") &&
+            dts.contains("export declare const enum CompileTime") &&
+            dts.contains("instance: State;") && dts.contains("name: string;") &&
+            dts.contains("readonly title: 'read only';") &&
+            dts.contains("enabled: () => boolean;"),
+            "Runtime enum mappings, const enum erasure, or inferred declarations changed");
+    writeFile(input, "export enum Count { Value = compute() }\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(js) == script &&
+            readFile(declarations) == dts, "An unsupported enum value must preserve the previous outputs");
+    std::cout << "DevTools numeric and string enums, constructor types, and object declarations passed\n";
 }
 
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
@@ -3873,6 +3917,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-render-coordinator GN_DIR\n"
     "       build/qt-filc-test devtools-dom-extension GN_DIR\n"
     "       build/qt-filc-test devtools-prebuilt-package GN_DIR GEN_FILE\n"
+    "       build/qt-filc-test devtools-runtime-enums GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4005,6 +4050,8 @@ int main(int argc, char *argv[])
             devToolsDomExtension(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "devtools-prebuilt-package") {
             devToolsPrebuiltPackage(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
+        } else if (argc == 4 && command == "devtools-runtime-enums") {
+            devToolsRuntimeEnums(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
