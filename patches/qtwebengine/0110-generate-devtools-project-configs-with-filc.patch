@@ -1,0 +1,451 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 4da3dbb745ee5b5fdcbad2553a4daaee611b4a32..c5a3a36dc3fd6870eb7855fcb7ec1a02085ccf91 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1186,8 +1186,11 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsWorkspace(argv[2], argv[3]);
+     } else if (command == "devtools-tsconfig" && argc >= 4) {
+       qt_filc::GenerateDevToolsTsconfig(argv[2], argv[3],
+                                        std::span(argv + 4, argc - 4));
++    } else if (command == "devtools-project-config" && argc >= 4) {
++      qt_filc::GenerateDevToolsProjectConfig(argv[2],
++                                            std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-image-css" && argc >= 5) {
+       qt_filc::GenerateDevToolsImageCss(ParseUnixTimestamp(argv[2]), argv[3],
+@@ -1275,9 +1278,10 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+-          "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
++          "devtools-tsconfig, devtools-project-config, devtools-minify-json, "
++          "devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 32232b923d461fa6a25187b26af6533f15e2ea34..4fd456c95d157e1d8f6a2c80577d1ebce698cf3b 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -6,17 +6,24 @@
+
+ #include <openssl/sha.h>
+
+ #define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
+ #include <rapidjson/prettywriter.h>
+ #include <rapidjson/stringbuffer.h>
+
+ #include <algorithm>
+ #include <array>
+ #include <ctime>
++#include <initializer_list>
++#include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <utility>
++#include <vector>
+
++#include "toolchain/qt_filc_read_text.h"
++#include "toolchain/qt_filc_shell_words.h"
+ #include "toolchain/qt_filc_stylesheets.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+
+ #ifndef __FILC__
+@@ -199,8 +206,228 @@ void GenerateDevToolsTsconfig(const fs::path& output,
+   writer.EndObject();
+   WriteGeneratedFile(output, std::string(buffer.GetString(), buffer.GetSize()));
+ }
+
++namespace {
++
++struct ProjectConfigArguments {
++  fs::path output;
++  fs::path root_dir;
++  fs::path sources_list;
++  std::vector<std::string> sources;
++  std::optional<std::vector<std::string>> references;
++  std::vector<std::string> definitions;
++  bool test_only = false;
++  bool node = false;
++  bool web_worker = false;
++  bool declaration_only = false;
++  bool verify_lib_check = false;
++};
++
++ProjectConfigArguments ParseProjectConfigArguments(
++    std::span<char* const> args) {
++  ProjectConfigArguments result;
++  while (!args.empty()) {
++    const std::string_view option(args.front());
++    args = args.subspan(1);
++    if (option == "--tsconfig_output_location" ||
++        option == "--front_end_directory" || option == "--sources-list") {
++      if (args.empty() || std::string_view(args.front()).starts_with("--") ||
++          !*args.front()) {
++        throw std::invalid_argument("Missing path for " + std::string(option));
++      }
++      auto& destination = option == "--tsconfig_output_location" ? result.output
++                          : option == "--front_end_directory"
++                              ? result.root_dir
++                              : result.sources_list;
++      destination = args.front();
++      args = args.subspan(1);
++    } else if (option == "--sources" || option == "--deps" ||
++               option == "--additional-type-definitions") {
++      auto& list = option == "--sources" ? result.sources
++                   : option == "--deps"  ? result.references.emplace()
++                                         : result.definitions;
++      while (!args.empty() &&
++             !std::string_view(args.front()).starts_with("--")) {
++        list.emplace_back(args.front());
++        args = args.subspan(1);
++      }
++    } else if (option == "--test-only") {
++      result.test_only = true;
++    } else if (option.starts_with("--runs-in=")) {
++      result.node = option == "--runs-in=node";
++    } else if (option == "--is_web_worker") {
++      result.web_worker = true;
++    } else if (option == "--no-emit") {
++      result.declaration_only = true;
++    } else if (option == "--verify-lib-check") {
++      result.verify_lib_check = true;
++    } else if (option != "--tsconfig-only" && option != "--reset_timestamps" &&
++               option != "--use-esbuild") {
++      throw std::invalid_argument("Invalid DevTools option: " +
++                                  std::string(option));
++    }
++  }
++  if (result.output.empty() || result.root_dir.empty()) {
++    throw std::invalid_argument(
++        "Expected DevTools project output and source root");
++  }
++  if (result.sources.empty() && !result.sources_list.empty()) {
++    result.sources = SplitShellWords(ReadNormalizedText(result.sources_list));
++  }
++  return result;
++}
++
++using Json = rapidjson::Value;
++using JsonAllocator = rapidjson::Document::AllocatorType;
++
++void SetProjectOption(Json& object,
++                      const char* key,
++                      Json value,
++                      JsonAllocator& allocator) {
++  const auto existing = object.FindMember(key);
++  if (existing == object.MemberEnd()) {
++    object.AddMember(rapidjson::StringRef(key), std::move(value), allocator);
++  } else {
++    existing->value = std::move(value);
++  }
++}
++
++Json JsonText(std::string_view text, JsonAllocator& allocator) {
++  return Json(text.data(), static_cast<rapidjson::SizeType>(text.size()),
++              allocator);
++}
++
++using ProjectWriter =
++    rapidjson::PrettyWriter<rapidjson::StringBuffer, Utf8, rapidjson::ASCII<>>;
++
++void WriteProjectJson(ProjectWriter& writer, const Json& value) {
++  if (value.IsObject()) {
++    std::vector<const Json::Member*> members;
++    for (const auto& member : value.GetObject()) {
++      members.push_back(&member);
++    }
++    std::ranges::sort(members, {}, [](const Json::Member* member) {
++      return std::string_view(member->name.GetString(),
++                              member->name.GetStringLength());
++    });
++    writer.StartObject();
++    for (const auto* member : members) {
++      if (!writer.Key(member->name.GetString(),
++                      member->name.GetStringLength())) {
++        throw std::invalid_argument("DevTools configuration key is not UTF-8");
++      }
++      WriteProjectJson(writer, member->value);
++    }
++    writer.EndObject();
++  } else if (value.IsArray()) {
++    writer.StartArray();
++    for (const auto& element : value.GetArray()) {
++      WriteProjectJson(writer, element);
++    }
++    writer.EndArray();
++  } else if (!value.Accept(writer)) {
++    throw std::invalid_argument("Cannot write DevTools JSON value");
++  }
++}
++
++}  // namespace
++
++void GenerateDevToolsProjectConfig(const fs::path& base_config,
++                                   std::span<char* const> args) {
++  const auto options = ParseProjectConfigArguments(args);
++  const auto contents = ReadNormalizedText(base_config);
++  rapidjson::Document config;
++  config.Parse<rapidjson::kParseValidateEncodingFlag>(contents.data(),
++                                                      contents.size());
++  if (config.HasParseError() || !config.IsObject() ||
++      !config.HasMember("compilerOptions") ||
++      !config["compilerOptions"].IsObject()) {
++    throw std::invalid_argument("Invalid DevTools base configuration: " +
++                                base_config.string());
++  }
++  auto& allocator = config.GetAllocator();
++  const auto checkout = base_config.parent_path().parent_path().parent_path();
++  const auto output_dir =
++      fs::absolute(options.output).parent_path().lexically_normal();
++  const auto relative = [&](const fs::path& path) {
++    return fs::absolute(path)
++        .lexically_normal()
++        .lexically_relative(output_dir)
++        .generic_string();
++  };
++  const auto text = [&](std::string_view value) {
++    return JsonText(value, allocator);
++  };
++  const auto strings = [&](std::initializer_list<std::string_view> values) {
++    Json array(rapidjson::kArrayType);
++    for (const auto value : values) {
++      array.PushBack(text(value), allocator);
++    }
++    return array;
++  };
++
++  Json files(rapidjson::kArrayType);
++  for (const auto& source : options.sources) {
++    files.PushBack(text(relative(source)), allocator);
++  }
++  for (const auto* definition : {"front_end/legacy/legacy-defs.d.ts",
++                                 "front_end/global_typings/global_defs.d.ts",
++                                 "node_modules/@types/filesystem/index.d.ts"}) {
++    files.PushBack(text(relative(checkout / definition)), allocator);
++  }
++  for (const auto& definition : options.definitions) {
++    files.PushBack(text(relative(definition)), allocator);
++  }
++  SetProjectOption(config, "files", std::move(files), allocator);
++  if (options.references) {
++    Json references(rapidjson::kArrayType);
++    for (const auto& path : *options.references) {
++      Json reference(rapidjson::kObjectType);
++      SetProjectOption(reference, "path", text(path), allocator);
++      references.PushBack(std::move(reference), allocator);
++    }
++    SetProjectOption(config, "references", std::move(references), allocator);
++  }
++
++  auto& compiler = config["compilerOptions"];
++  const auto set = [&](const char* key, Json value) {
++    SetProjectOption(compiler, key, std::move(value), allocator);
++  };
++  set("module", text(options.node ? "nodenext" : "esnext"));
++  if (options.node) {
++    set("moduleResolution", text("nodenext"));
++  }
++  if (!options.verify_lib_check) {
++    set("skipLibCheck", Json(true));
++  }
++  set("rootDir", text(relative(options.root_dir)));
++  set("typeRoots", options.test_only || options.node
++                       ? strings({relative(checkout / "node_modules/@types")})
++                       : strings({}));
++  if (options.test_only) {
++    set("types", strings({"mocha", "chai", "sinon",
++                          options.node ? "node" : "karma-chai-sinon"}));
++    set("allowUmdGlobalAccess", Json(true));
++  }
++  if (options.declaration_only) {
++    set("emitDeclarationOnly", Json(true));
++  }
++  set("outDir", text("."));
++  set("tsBuildInfoFile",
++      text(options.output.filename().generic_string() + ".tsbuildinfo"));
++  set("lib", options.web_worker
++                 ? strings({"esnext", "webworker", "webworker.iterable"})
++                 : strings({"esnext", "dom", "dom.iterable"}));
++
++  rapidjson::StringBuffer buffer;
++  ProjectWriter writer(buffer);
++  writer.SetIndent(' ', 2);
++  WriteProjectJson(writer, config);
++  WriteGeneratedFile(options.output,
++                     std::string(buffer.GetString(), buffer.GetSize()));
++}
++
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const fs::path& output_dir,
+                               std::string_view target,
+                               std::span<char* const> sources) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index 1631534eb7a0df1c801e7814cc1a7a7ba4180c76..f0d9cba37bc723a41f72f0499743d2413caf79b1 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -20,8 +20,10 @@ void GenerateDevToolsWorkspace(const std::filesystem::path& checkout,
+                                const std::filesystem::path& output);
+ void GenerateDevToolsTsconfig(const std::filesystem::path& output,
+                               const std::filesystem::path& entrypoint,
+                               std::span<char* const> dependencies);
++void GenerateDevToolsProjectConfig(const std::filesystem::path& base_config,
++                                   std::span<char* const> args);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const std::filesystem::path& output_dir,
+                               std::string_view target,
+                               std::span<char* const> sources);
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+index 19f523b72a357c7cb4012e74dd916cfea3fd347e..89a7ef0898725fe2fad14057a3aa1a3333f87c61 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -9,8 +9,14 @@
+ import("//build/toolchain/rbe.gni")
+ import("//build/toolchain/siso.gni")
+ import("../ninja/vars.gni")
+
++_filc_project_config_tool = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_project_config_tool = qt_filc_header_generators
++}
++
+ declare_args() {
+   devtools_skip_typecheck = build_with_chromium && !is_official_build
+ }
+
+@@ -43,11 +49,8 @@ assert(!devtools_skip_typecheck || !is_official_build,
+ #   }
+ #
+ template("ts_library") {
+   action(target_name) {
+-    script =
+-        devtools_location_prepend + "scripts/build/typescript/ts_library.py"
+-
+     forward_variables_from(invoker,
+                            [
+                              "sources",
+                              "visibility",
+@@ -56,32 +59,56 @@ template("ts_library") {
+                              "inputs",
+                              "data_deps",
+                            ])
+
+-    inputs += [
+-      "//third_party/node/node.py",
+-      "//third_party/node/node_modules.py",
+-      devtools_location_prepend + "scripts/devtools_paths.py",
+-      devtools_location_prepend + "config/typescript/tsconfig.base.json",
+-      devtools_location_prepend + "node_modules/typescript/lib/tsc.js",
+-      devtools_location_prepend + "front_end/legacy/legacy-defs.d.ts",
+-      devtools_location_prepend + "front_end/global_typings/global_defs.d.ts",
+-      devtools_location_prepend + "node_modules/@types/filesystem/index.d.ts",
+-    ]
++    _tsconfig_only = defined(invoker.tsconfigonly) && invoker.tsconfigonly
++    _verify_lib_check =
++        defined(invoker.verify_lib_check) && invoker.verify_lib_check
++    _native_project_config =
++        _filc_project_config_tool != "" &&
++        (_tsconfig_only ||
++         (!_verify_lib_check && !defined(invoker.sourceslist) &&
++          (!defined(sources) || sources == [])))
++    _base_config =
++        devtools_location_prepend + "config/typescript/tsconfig.base.json"
++    inputs += [ _base_config ]
++    if (_native_project_config) {
++      script = _filc_project_config_tool
++      run_script_directly = true
++    } else {
++      script =
++          devtools_location_prepend + "scripts/build/typescript/ts_library.py"
++      inputs += [
++        "//third_party/node/node.py",
++        "//third_party/node/node_modules.py",
++        devtools_location_prepend + "scripts/devtools_paths.py",
++        devtools_location_prepend + "node_modules/typescript/lib/tsc.js",
++        devtools_location_prepend + "front_end/legacy/legacy-defs.d.ts",
++        devtools_location_prepend + "front_end/global_typings/global_defs.d.ts",
++        devtools_location_prepend + "node_modules/@types/filesystem/index.d.ts",
++      ]
+
+-    # When use_remoteexec=true, node actions run on remote Linux worker.
+-    # So it should include linux node binary in inputs.
+-    if (use_remoteexec) {
+-      inputs += [ "//third_party/node/linux/node-linux-x64/bin/node" ]
++      # When use_remoteexec=true, node actions run on remote Linux worker.
++      # So it should include linux node binary in inputs.
++      if (use_remoteexec) {
++        inputs += [ "//third_party/node/linux/node-linux-x64/bin/node" ]
++      }
+     }
+
+     _typescript_config_name = target_name
+
+     if (defined(invoker.typescript_config_name)) {
+       _typescript_config_name = invoker.typescript_config_name
+     }
+
+-    args = [
++    args = []
++    if (_native_project_config) {
++      args += [
++        "devtools-project-config",
++        rebase_path(_base_config, root_build_dir),
++      ]
++    }
++    args += [
+       "--tsconfig_output_location",
+       rebase_path(target_gen_dir, root_build_dir) +
+           "/$_typescript_config_name-tsconfig.json",
+     ]
+@@ -91,11 +118,8 @@ template("ts_library") {
+         "You must either specify an array of 'sources' or 'deps' or a 'sourceslist' for $target_name")
+
+     _test_only = defined(invoker.testonly) && invoker.testonly
+     _no_emit = defined(invoker.no_emit) && invoker.no_emit
+-    _tsconfig_only = defined(invoker.tsconfigonly) && invoker.tsconfigonly
+-    _verify_lib_check =
+-        defined(invoker.verify_lib_check) && invoker.verify_lib_check
+     _rootdir = "."
+
+     if (defined(invoker.rootdir)) {
+       _rootdir = invoker.rootdir
+@@ -127,8 +151,10 @@ template("ts_library") {
+     ]
+
+     if (_test_only) {
+       args += [ "--test-only" ]
++    }
++    if (_test_only && !_native_project_config) {
+       inputs += [
+         devtools_location_prepend + "node_modules/@types/chai/index.d.ts",
+         devtools_location_prepend + "node_modules/@types/mocha/index.d.ts",
+         devtools_location_prepend + "node_modules/@types/sinon/index.d.ts",
+@@ -150,8 +176,11 @@ template("ts_library") {
+       args += [
+         "--sources-list",
+         rebase_path(invoker.sourceslist, root_build_dir),
+       ]
++      if (_native_project_config) {
++        inputs += [ invoker.sourceslist ]
++      }
+     }
+
+     if (_no_emit) {
+       args += [ "--no-emit" ]
+@@ -186,9 +215,11 @@ template("ts_library") {
+     output_files = [ "$target_gen_dir/$_typescript_config_name-tsconfig.json" ]
+
+     if (defined(sources)) {
+       args += [ "--sources" ] + rebase_path(sources, root_build_dir)
++    }
+
++    if (defined(sources) && !_native_project_config) {
+       foreach(src, sources) {
+         _extension = get_path_info(src, "extension")
+         _relative_file_name = rebase_path(src, _rootdir)
+         _fileName = get_path_info(_relative_file_name, "dir") + "/" +

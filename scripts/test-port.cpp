@@ -1668,6 +1668,56 @@ void devToolsTsconfig(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools TypeScript config paths, declaration copies, and incremental outputs passed\n";
 }
 
+void devToolsProjectConfig(const TestRun &test, const fs::path &gn)
+{
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s",
+             "gen/third_party/devtools-frontend/src/frontend_indexer_tsconfig-tsconfig.json"}, gn));
+    require(command.size() >= 3 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-project-config", "DevTools project config must invoke Fil-C directly");
+
+    const auto root = test.out / "devtools source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto list = test.out / "files list.txt";
+    const auto result = test.out / "gen/project-tsconfig.json";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"strict":true,"module":"esnext","keep":42}})");
+    writeFile(list, "\"" + (root / "first file.ts").string() + "\"\n'" +
+                    (root / "second.ts").string() + "'\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", result,
+                        "--front_end_directory", root, "--sources-list", list,
+                        "--deps", "../dep/project-tsconfig.json", "--additional-type-definitions",
+                        root / "types.d.ts", "--test-only", "--runs-in=node",
+                        "--is_web_worker", "--no-emit", "--tsconfig-only"};
+    execute(generate, gn);
+    const auto output = readFile(result);
+    const auto first = output.find("../devtools source/first file.ts");
+    const auto second = output.find("../devtools source/second.ts");
+    const auto global = output.find("../devtools source/front_end/legacy/legacy-defs.d.ts");
+    const auto extra = output.find("../devtools source/types.d.ts");
+    require(first < second && second < global && global < extra && extra < output.size() &&
+            output.contains(R"("path": "../dep/project-tsconfig.json")") &&
+            output.contains(R"("rootDir": "../devtools source")") &&
+            output.contains(R"("module": "nodenext")") &&
+            output.contains(R"("moduleResolution": "nodenext")") &&
+            output.contains(R"("emitDeclarationOnly": true)") &&
+            output.contains(R"("skipLibCheck": true)") &&
+            output.contains(R"("keep": 42)") && output.contains(R"("webworker.iterable")") &&
+            output.contains(R"("../devtools source/node_modules/@types")") &&
+            !output.contains("karma-chai-sinon"), "DevTools project configuration changed");
+
+    const auto stamp = fs::last_write_time(result) - std::chrono::hours(24);
+    fs::last_write_time(result, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(result) == stamp, "Unchanged DevTools project config was rewritten");
+    writeFile(list, "'unclosed");
+    require(test.capture(generate, gn, true).status != 0 &&
+            readFile(result) == output && fs::last_write_time(result) == stamp,
+            "Invalid DevTools source list must leave the previous project config intact");
+    std::cout << "DevTools project paths, options, source-list validation, and incremental output passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -2887,6 +2937,7 @@ constexpr auto usage =
     "       build/qt-filc-test browser-protocol GN_DIR [content|chrome]\n"
     "       build/qt-filc-test devtools-entrypoints GN_DIR\n"
     "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
+    "       build/qt-filc-test devtools-project-config GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -2978,6 +3029,8 @@ int main(int argc, char *argv[])
             devToolsEntrypoints(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-tsconfig") {
             devToolsTsconfig(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-project-config") {
+            devToolsProjectConfig(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
