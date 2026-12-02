@@ -1,0 +1,636 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+index d0686d3ab1694ec6f60767694a883cc1abcfd07b..f1b9e2fb9aadf62587813c6a1bc33bc1ad59ff29 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -584,21 +584,35 @@ std::string GzipPackEntry(std::string_view input) {
+   return output;
+ }
+
++enum class PackPayload { kRaw, kLottie, kPng, kPreprocessedHtml };
++
+ struct BinaryPackResource {
+   std::string name;
+   fs::path file;
+   std::string plaintext;
+   bool gzip = false;
+-  bool lottie = false;
++  PackPayload payload = PackPayload::kRaw;
+   bool active = true;
+ };
+
++struct BinaryPackGroup {
++  std::string type;
++  std::vector<BinaryPackResource> resources;
++};
++
+ struct BinaryPack {
+   fs::path header;
+   fs::path pack;
+-  std::string resource_group;
++  std::string context;
+   std::vector<std::string> header_preludes;
+-  std::vector<BinaryPackResource> resources;
++  std::vector<BinaryPackGroup> groups;
++};
++
++struct BinaryPackOptions {
++  fs::path generated_root;
++  fs::path source_root;
++  qt_filc::GritDefines defines;
++  bool allowlist = false;
+ };
+
+ std::vector<std::string> ReadHeaderPreludes(xmlNode* output) {
+@@ -622,9 +636,17 @@ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+     if (Tag(node) != "output") {
+       throw std::runtime_error("Expected a GRIT pack output");
+     }
+-    CheckAttributes(node, {"filename", "type"});
++    CheckAttributes(node, {"filename", "type", "context"});
+     const auto type = Attribute(node, "type");
+     const auto path = LocalPackPath(Attribute(node, "filename"));
++    const auto context = Attribute(node, "context");
++    if (!pack.header.empty() || !pack.pack.empty()) {
++      if (context != pack.context) {
++        throw std::runtime_error("GRIT header and pack contexts must match");
++      }
++    } else {
++      pack.context = context;
++    }
+     if (type == "rc_header" && pack.header.empty()) {
+       pack.header = path;
+       pack.header_preludes = ReadHeaderPreludes(node);
+@@ -637,15 +659,37 @@ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+   }
+ }
+
++fs::path PackSourcePath(std::string_view file,
++                        const fs::path& source_dir,
++                        const fs::path& source_root) {
++  if (source_root.empty()) {
++    return (source_dir / LocalPackPath(file)).lexically_normal();
++  }
++  // A GRD may refer to sibling Chromium directories while all dependencies
++  // stay under the supplied source root.
++  auto directory = source_dir;
++  while (file.starts_with("../")) {
++    directory /= "..";
++    file.remove_prefix(3);
++  }
++  const auto path = (directory / LocalPackPath(file)).lexically_normal();
++  const auto relative = fs::weakly_canonical(path).lexically_relative(
++      fs::weakly_canonical(source_root));
++  if (relative.empty() || relative == "." || *relative.begin() == "..") {
++    FileError("GRIT input is outside the source root", path);
++  }
++  return path;
++}
++
+ fs::path PackAssetPath(const xmlNode* node,
+                        const fs::path& source_dir,
+-                       const fs::path& generated_root) {
++                       const BinaryPackOptions& options) {
+   const auto file = Attribute(node, "file");
+   const auto use_base_dir = Attribute(node, "use_base_dir");
+   constexpr std::string_view prefix = "${root_gen_dir}/";
+   if (file.starts_with(prefix) && use_base_dir == "false" &&
+-      !generated_root.empty()) {
+-    return (generated_root /
++      !options.generated_root.empty()) {
++    return (options.generated_root /
+             LocalPackPath(std::string_view(file).substr(prefix.size())))
+         .lexically_normal();
+   }
+@@ -653,18 +697,19 @@ fs::path PackAssetPath(const xmlNode* node,
+     throw std::runtime_error(
+         "Expected a GRIT input under the generated root: " + file);
+   }
+-  return (source_dir / LocalPackPath(file)).lexically_normal();
++  return PackSourcePath(file, source_dir, options.source_root);
+ }
+
+ BinaryPackResource ReadPackInclude(xmlNode* node,
+                                    const fs::path& source_dir,
+-                                   const fs::path& generated_root) {
++                                   const BinaryPackOptions& options) {
+   if (Tag(node) != "include" || Attribute(node, "type") != "BINDATA" ||
+       xmlFirstElementChild(node)) {
+-    throw std::runtime_error("Expected an unconditional GRIT BINDATA include");
++    throw std::runtime_error("Expected a GRIT BINDATA include");
+   }
+-  CheckAttributes(node, {"name", "file", "type", "compress", "use_base_dir"});
+-  const auto file = PackAssetPath(node, source_dir, generated_root);
++  CheckAttributes(node,
++                  {"name", "file", "type", "compress", "use_base_dir", "preprocess"});
++  const auto file = PackAssetPath(node, source_dir, options);
+   const auto extension = file.extension().string();
+   const auto compression = Attribute(node, "compress");
+   constexpr std::string_view compressible[] = {".js", ".html", ".css", ".svg",
+@@ -678,8 +723,14 @@ BinaryPackResource ReadPackInclude(xmlNode* node,
+     throw std::runtime_error("Unsupported GRIT compression for " +
+                              file.string());
+   }
+-  return {
+-      Attribute(node, "name"), file, {}, default_gzip || compression == "gzip"};
++  const auto preprocess = Attribute(node, "preprocess");
++  const bool preprocess_html = preprocess == "true" && extension == ".html";
++  if (!preprocess.empty() && preprocess != "false" && !preprocess_html) {
++    FileError("Unsupported GRIT include preprocessing", file);
++  }
++  return {Attribute(node, "name"), file, {},
++          default_gzip || compression == "gzip",
++          preprocess_html ? PackPayload::kPreprocessedHtml : PackPayload::kRaw};
+ }
+
+ constexpr std::string_view kMessageWhitespace = " \t\r\n\v\f";
+@@ -739,63 +790,83 @@ BinaryPackResource ReadLottieResource(xmlNode* node,
+   CheckAttributes(node, {"name", "file", "type", "compress"});
+   const auto file = (source_dir / LocalPackPath(Attribute(node, "file")))
+                         .lexically_normal();
+-  return {Attribute(node, "name"), file, {}, true, true};
++  return {Attribute(node, "name"), file, {}, true, PackPayload::kLottie};
++}
++
++BinaryPackResource ReadPackPng(xmlNode* node,
++                               const fs::path& source_dir,
++                               std::string_view context,
++                               const fs::path& source_root) {
++  if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_scaled_image" ||
++      context != "default_100_percent" || xmlFirstElementChild(node)) {
++    throw std::runtime_error("Expected a GRIT PNG at the default 100 percent scale");
++  }
++  CheckAttributes(node, {"name", "file", "type"});
++  const auto file =
++      PackSourcePath(Attribute(node, "file"), source_dir / context, source_root);
++  if (file.extension() != ".png") {
++    FileError("Expected a GRIT PNG input", file);
++  }
++  return {Attribute(node, "name"), file, {}, false, PackPayload::kPng};
+ }
+
++template <typename Visitor>
++void VisitGritChildren(xmlNode* parent,
++                       bool active,
++                       const qt_filc::GritDefines& defines,
++                       const Visitor& visit);
++
+ void ReadPackResources(xmlNode* release,
+                        const fs::path& source_dir,
+-                       const fs::path& generated_root,
+-                       std::optional<bool> use_aura,
++                       const BinaryPackOptions& options,
+                        BinaryPack& pack) {
+-  auto* group = xmlFirstElementChild(release);
+-  if (!group || (Tag(group) != "includes" && Tag(group) != "messages" &&
+-                 Tag(group) != "structures") ||
+-      xmlNextElementSibling(group)) {
+-    throw std::runtime_error("Expected one GRIT pack resource group");
+-  }
+-  pack.resource_group = Tag(group);
+-  if (pack.resource_group == "messages") {
+-    CheckAttributes(group, {"fallback_to_english"});
+-  } else {
+-    CheckAttributes(group, {});
+-  }
+   std::set<std::string> names;
+-  const auto append = [&](BinaryPackResource resource) {
+-    if (!ResourceIdentifier(resource.name) ||
+-        !names.insert(resource.name).second) {
+-      throw std::runtime_error("Invalid or duplicate GRIT resource: " +
+-                               resource.name);
++  std::set<std::string_view> types;
++  for (auto* group = xmlFirstElementChild(release); group;
++       group = xmlNextElementSibling(group)) {
++    const auto type = Tag(group);
++    if (!types.insert(type).second) {
++      throw std::runtime_error("Repeated GRIT pack resource group");
+     }
+-    pack.resources.push_back(std::move(resource));
+-  };
+-  for (auto* node = xmlFirstElementChild(group); node;
+-       node = xmlNextElementSibling(node)) {
+-    if (pack.resource_group == "includes") {
+-      append(ReadPackInclude(node, source_dir, generated_root));
+-    } else if (pack.resource_group == "messages") {
+-      append(ReadPackMessage(node));
+-    } else if (Tag(node) == "if") {
+-      CheckAttributes(node, {"expr"});
+-      if (Attribute(node, "expr") != "use_aura" || !use_aura.has_value()) {
+-        throw std::runtime_error(
+-            "Unsupported or undefined GRIT Lottie condition");
++    if (type == "messages") {
++      CheckAttributes(group, {"fallback_to_english"});
++    } else if (type == "structures") {
++      CheckAttributes(group, {"fallback_to_low_resolution"});
++    } else if (type == "includes") {
++      CheckAttributes(group, {});
++    } else {
++      throw std::runtime_error("Unsupported GRIT pack resource group");
++    }
++    BinaryPackGroup resources{std::string(type), {}};
++    VisitGritChildren(group, true, options.defines, [&](xmlNode* node, bool active) {
++      BinaryPackResource resource;
++      if (type == "includes") {
++        resource = ReadPackInclude(node, source_dir, options);
++      } else if (type == "messages") {
++        resource = ReadPackMessage(node);
++      } else if (Attribute(node, "type") == "chrome_scaled_image") {
++        resource = ReadPackPng(node, source_dir, pack.context, options.source_root);
++      } else {
++        resource = ReadLottieResource(node, source_dir);
+       }
+-      // Inactive structures still reserve their IDs in source order.
+-      for (auto* child = xmlFirstElementChild(node); child;
+-           child = xmlNextElementSibling(child)) {
+-        auto resource = ReadLottieResource(child, source_dir);
+-        resource.active = *use_aura;
+-        append(std::move(resource));
++      if (!ResourceIdentifier(resource.name) ||
++          !names.insert(resource.name).second) {
++        throw std::runtime_error("Invalid or duplicate GRIT resource: " +
++                                 resource.name);
+       }
+-    } else {
+-      append(ReadLottieResource(node, source_dir));
++      // Inactive resources still reserve their IDs in source order.
++      resource.active = active;
++      resources.resources.push_back(std::move(resource));
++    });
++    if (resources.resources.empty()) {
++      throw std::runtime_error("GRIT pack resource group is empty");
+     }
++    pack.groups.push_back(std::move(resources));
+   }
+ }
+
+ BinaryPack ParseBinaryPack(const fs::path& path,
+-                           const fs::path& generated_root,
+-                           std::optional<bool> use_aura) {
++                           const BinaryPackOptions& options) {
+   const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+       xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
+   auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+@@ -811,7 +882,7 @@ BinaryPack ParseBinaryPack(const fs::path& path,
+   }
+   BinaryPack pack;
+   bool outputs = false;
+-  bool release = false;
++  xmlNode* release = nullptr;
+   for (auto* node = xmlFirstElementChild(root); node;
+        node = xmlNextElementSibling(node)) {
+     const auto tag = Tag(node);
+@@ -820,16 +891,18 @@ BinaryPack ParseBinaryPack(const fs::path& path,
+       ReadPackOutputs(node, pack);
+     } else if (tag == "release" && !release &&
+                Attribute(node, "seq") == Attribute(root, "current_release")) {
+-      release = true;
++      release = node;
+       CheckAttributes(node, {"seq"});
+-      ReadPackResources(node, source_dir, generated_root, use_aura, pack);
+     } else if (tag != "translations" || xmlFirstElementChild(node)) {
+       FileError("Unsupported element in GRIT binary pack", path);
+     } else {
+       CheckAttributes(node, {});
+     }
+   }
+-  if (pack.header.empty() || pack.pack.empty() || pack.resources.empty() ||
++  if (release) {
++    ReadPackResources(release, source_dir, options, pack);
++  }
++  if (pack.header.empty() || pack.pack.empty() || pack.groups.empty() ||
+       pack.header == pack.pack || pack.pack.extension() != ".pak") {
+     FileError("Expected a resource header and data package with resources",
+               path);
+@@ -861,20 +934,84 @@ int64_t FirstPackResourceId(const fs::path& grd,
+                 " ID for GRIT pack", grd);
+ }
+
+-std::string ReadPackPayload(const BinaryPackResource& resource) {
++std::string PackPng(std::string_view data, const fs::path& path) {
++  constexpr std::string_view signature = "\x89PNG\r\n\x1a\n";
++  constexpr std::string_view retained[]{"bKGD", "cHRM", "gAMA", "iCCP", "pHYs",
++                                         "sBIT", "sRGB", "tRNS", "acTL", "fcTL", "fdAT"};
++  if (!data.starts_with(signature)) {
++    FileError("Invalid GRIT PNG signature", path);
++  }
++  std::string output(signature);
++  std::string special;
++  std::string rest;
++  bool ended = false;
++  for (size_t cursor = signature.size(); cursor < data.size();) {
++    if (ended || data.size() - cursor < 12) {
++      FileError("Invalid GRIT PNG chunk", path);
++    }
++    uint32_t length = 0;
++    for (const unsigned char byte : data.substr(cursor, 4)) {
++      length = length * 256 + byte;
++    }
++    if (length > data.size() - cursor - 12) {
++      FileError("Truncated GRIT PNG chunk", path);
++    }
++    const auto type = data.substr(cursor + 4, 4);
++    const auto chunk = data.substr(cursor, size_t{12} + length);
++    if (cursor == signature.size()) {
++      if (type != "IHDR" || length != 13) {
++        FileError("GRIT PNG is missing its image header", path);
++      }
++      output += chunk;
++    } else if (type == "IHDR") {
++      FileError("GRIT PNG has more than one image header", path);
++    } else if (type == "csCl" || type == "npTc") {
++      special += chunk;
++    } else if (type.front() < 'a' ||
++               std::ranges::find(retained, type) != std::end(retained)) {
++      rest += chunk;
++    }
++    ended = type == "IEND" && length == 0;
++    cursor += chunk.size();
++  }
++  if (!ended) {
++    FileError("GRIT PNG is missing its end chunk", path);
++  }
++  output += special;
++  output += rest;
++  return output;
++}
++
++std::string ReadPackPayload(const BinaryPackResource& resource,
++                            const qt_filc::GritDefines& defines = {}) {
+   auto bytes =
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+-  if (!resource.lottie) {
+-    return resource.gzip ? GzipPackEntry(bytes) : std::move(bytes);
++  if (resource.payload == PackPayload::kPng) {
++    return PackPng(bytes, resource.file);
++  }
++  if (resource.payload == PackPayload::kLottie ||
++      resource.payload == PackPayload::kPreprocessedHtml) {
++    if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
++        bytes.contains('\0')) {
++      FileError("Expected UTF-8 GRIT text", resource.file);
++    }
++    bytes = NormalizeNewlines(std::move(bytes));
++  }
++  if (resource.payload == PackPayload::kLottie) {
++    // Standalone Lottie assets need none of the HTML gatherer's image processing.
++    if (bytes.contains("<img") || bytes.contains("url(") ||
++        bytes.contains("image-set(")) {
++      FileError("Expected a standalone GRIT Lottie asset", resource.file);
++    }
++    return "LOTTIE" + GzipPackEntry(bytes);
+   }
+-  // The original gatherer reads UTF-8 text with universal newlines. Standalone
+-  // Lottie assets need none of the gatherer's HTML and CSS image processing.
+-  if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+-      bytes.contains('\0') || bytes.contains("<img") ||
+-      bytes.contains("url(") || bytes.contains("image-set(")) {
+-    FileError("Expected a standalone UTF-8 GRIT Lottie asset", resource.file);
++  if (resource.payload == PackPayload::kPreprocessedHtml) {
++    bytes = qt_filc::PreprocessGrit(bytes, defines, "linux", {});
++    if (bytes.contains("<include")) {
++      FileError("Unsupported nested include in GRIT HTML", resource.file);
++    }
+   }
+-  return "LOTTIE" + GzipPackEntry(NormalizeNewlines(std::move(bytes)));
++  return resource.gzip ? GzipPackEntry(bytes) : std::move(bytes);
+ }
+
+ void CheckPackOutputs(const fs::path& expected,
+@@ -946,34 +1083,40 @@ void BuildBinaryPack(const fs::path& grd,
+                      const fs::path& ids,
+                      const fs::path& expected,
+                      const fs::path& depfile,
+-                     const fs::path& generated_root,
+-                     std::optional<bool> use_aura,
+-                     bool allowlist) {
+-  const auto pack = ParseBinaryPack(grd, generated_root, use_aura);
++                     const BinaryPackOptions& options) {
++  const auto pack = ParseBinaryPack(grd, options);
+   const auto header_path = (directory / pack.header).lexically_normal();
+   const auto pack_path = (directory / pack.pack).lexically_normal();
+   CheckPackOutputs(expected, {header_path, pack_path});
+-  const auto first_id = FirstPackResourceId(grd, ids, pack.resource_group);
+-  CheckPackIdRange(grd, first_id, pack.resources.size());
+-  auto header = PackHeader(pack.header_preludes, allowlist);
++  auto header = PackHeader(pack.header_preludes, options.allowlist);
+   std::set<fs::path> dependencies{grd, ids, expected};
+   std::vector<std::string> contents;
+-  contents.reserve(pack.resources.size());
++  size_t resource_count = 0;
++  for (const auto& group : pack.groups) {
++    resource_count += group.resources.size();
++  }
++  contents.reserve(resource_count);
+   qt_filc::DataPackResources payloads;
+   std::string info;
+-  for (size_t index = 0; index < pack.resources.size(); ++index) {
+-    const auto& resource = pack.resources[index];
+-    if (!resource.active) {
+-      continue;
+-    }
+-    const auto id = static_cast<uint16_t>(first_id + index);
+-    AppendPackDefine(header, resource.name, id, allowlist);
+-    info += resource.name + ',' + std::to_string(id) + ',' +
+-            grd.generic_string() + '\n';
+-    contents.push_back(ReadPackPayload(resource));
+-    payloads.emplace(id, contents.back());
+-    if (!resource.file.empty()) {
+-      dependencies.insert(resource.file);
++  for (const auto& group : pack.groups) {
++    const auto first_id = FirstPackResourceId(grd, ids, group.type);
++    CheckPackIdRange(grd, first_id, group.resources.size());
++    for (size_t index = 0; index < group.resources.size(); ++index) {
++      const auto& resource = group.resources[index];
++      if (!resource.active) {
++        continue;
++      }
++      const auto id = static_cast<uint16_t>(first_id + index);
++      AppendPackDefine(header, resource.name, id, options.allowlist);
++      info += resource.name + ',' + std::to_string(id) + ',' +
++              grd.generic_string() + '\n';
++      contents.push_back(ReadPackPayload(resource, options.defines));
++      if (!payloads.emplace(id, contents.back()).second) {
++        FileError("GRIT resource groups share the same ID", grd);
++      }
++      if (!resource.file.empty()) {
++        dependencies.insert(resource.file);
++      }
+     }
+   }
+   constexpr uint8_t utf8 = 1;
+@@ -984,33 +1127,30 @@ void BuildBinaryPack(const fs::path& grd,
+   WritePackDependencies(depfile, dependencies);
+ }
+
+-bool OpenSourceLinuxGritCondition(std::string_view expression) {
+-  static const qt_filc::GritDefines defines{
+-      {"_google_chrome", false}, {"_is_chrome_for_testing_branded", false}};
+-  return qt_filc::EvaluateGritCondition(expression, defines, "linux");
+-}
+-
+ template <typename Visitor>
+-void VisitLinuxGritChildren(xmlNode* parent, bool active, const Visitor& visit) {
++void VisitGritChildren(xmlNode* parent,
++                       bool active,
++                       const qt_filc::GritDefines& defines,
++                       const Visitor& visit) {
+   for (auto* child = xmlFirstElementChild(parent); child;
+        child = xmlNextElementSibling(child)) {
+     if (Tag(child) == "if") {
+       CheckAttributes(child, {"expr"});
+-      const bool enabled =
+-          active && OpenSourceLinuxGritCondition(Attribute(child, "expr"));
++      const bool enabled = active && qt_filc::EvaluateGritCondition(
++                                        Attribute(child, "expr"), defines, "linux");
+       auto* first = xmlFirstElementChild(child);
+       if (first && Tag(first) == "then") {
+         CheckAttributes(first, {});
+-        VisitLinuxGritChildren(first, enabled, visit);
++        VisitGritChildren(first, enabled, defines, visit);
+         if (auto* other = xmlNextElementSibling(first)) {
+           CheckAttributes(other, {});
+           if (Tag(other) != "else" || xmlNextElementSibling(other)) {
+             throw std::runtime_error("Unexpected GRIT conditional branch");
+           }
+-          VisitLinuxGritChildren(other, active && !enabled, visit);
++          VisitGritChildren(other, active && !enabled, defines, visit);
+         }
+       } else {
+-        VisitLinuxGritChildren(child, enabled, visit);
++        VisitGritChildren(child, enabled, defines, visit);
+       }
+     } else {
+       visit(child, active);
+@@ -1018,6 +1158,13 @@ void VisitLinuxGritChildren(xmlNode* parent, bool active, const Visitor& visit)
+   }
+ }
+
++template <typename Visitor>
++void VisitLinuxGritChildren(xmlNode* node, bool active, const Visitor& visit) {
++  static const qt_filc::GritDefines defines{
++      {"_google_chrome", false}, {"_is_chrome_for_testing_branded", false}};
++  VisitGritChildren(node, active, defines, visit);
++}
++
+ struct NamedGritMessage {
+   std::string name;
+   std::string text;
+@@ -1368,27 +1515,31 @@ int Run(int argc, char** argv) {
+     return 0;
+   }
+   if (argc >= 7 && std::string_view(argv[1]) == "--build-data-pack") {
+-    bool allowlist = false;
+-    fs::path generated_root;
+-    std::optional<bool> use_aura;
++    BinaryPackOptions options;
+     for (int i = 7; i < argc; ++i) {
+       const std::string_view option = argv[i];
+-      if (option == "--allowlist" && !allowlist) {
+-        allowlist = true;
+-      } else if (option == "--generated-root" && generated_root.empty() &&
++      if (option == "--allowlist" && !options.allowlist) {
++        options.allowlist = true;
++      } else if (option == "--generated-root" && options.generated_root.empty() &&
++                 i + 1 < argc && !std::string_view(argv[i + 1]).empty() &&
++                 !std::string_view(argv[i + 1]).starts_with("--")) {
++        options.generated_root = argv[++i];
++      } else if (option == "--source-root" && options.source_root.empty() &&
+                  i + 1 < argc && !std::string_view(argv[i + 1]).empty() &&
+                  !std::string_view(argv[i + 1]).starts_with("--")) {
+-        generated_root = argv[++i];
++        options.source_root = argv[++i];
++      } else if (option == "--define" && i + 1 < argc &&
++                 !std::string_view(argv[i + 1]).starts_with("--")) {
++        qt_filc::SetGritDefine(options.defines, argv[++i]);
+       } else if ((option == "--use-aura=true" || option == "--use-aura=false") &&
+-                 !use_aura.has_value()) {
+-        use_aura = option == "--use-aura=true";
++                 !options.defines.contains("use_aura")) {
++        options.defines.emplace("use_aura", option == "--use-aura=true");
+       } else {
+         throw std::invalid_argument("Invalid GRIT binary pack option: " +
+                                     std::string(option));
+       }
+     }
+-    BuildBinaryPack(argv[2], argv[3], argv[4], argv[5], argv[6],
+-                    generated_root, use_aura, allowlist);
++    BuildBinaryPack(argv[2], argv[3], argv[4], argv[5], argv[6], options);
+     return 0;
+   }
+ #endif
+@@ -1400,7 +1551,8 @@ int Run(int argc, char** argv) {
+ #if defined(QT_FILC_GRIT_PACKS)
+     std::cerr << "       qt_filc_grit_resource_ids --build-data-pack "
+                  "INPUT DIR IDS EXPECTED DEPFILE "
+-                 "[--generated-root DIR] [--use-aura=true|false] [--allowlist]\n"
++                 "[--generated-root DIR] [--source-root DIR] [--define NAME=VALUE] "
++                 "[--use-aura=true|false] [--allowlist]\n"
+                  "       qt_filc_grit_resource_ids --build-localized-data-pack "
+                  "INPUT DIR IDS EXPECTED DEPFILE [--translate-genders] [--allowlist]\n"
+                  "       qt_filc_grit_resource_ids --analyze-localized-data-pack INPUT\n";
+diff --git a/src/3rdparty/chromium/qtwebengine/browser/BUILD.gn b/src/3rdparty/chromium/qtwebengine/browser/BUILD.gn
+index 12a5d02b03e942709b95322038ca6d2c9d03ede8..e0cfbd99ee18d65f0a7c88cb117fece3af3f1372 100644
+--- a/src/3rdparty/chromium/qtwebengine/browser/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/browser/BUILD.gn
+@@ -12,6 +12,24 @@ mojom("interfaces") {
+ grit("qt_webengine_resources") {
+   source = "qt_webengine_resources.grd"
+   defines = chrome_grit_defines
++  filc_binary_data_pack = is_linux && !is_chromeos
++  filc_pack_source_root = "//"
++  inputs = [
++    "default_100_percent/qt.png",
++    "default_100_percent/qtwebengine.png",
++    "devtools_discovery_page.html",
++    "version_ui/qt_version.css",
++    "version_ui/qt_version.html",
++  ]
++  if (enable_pdf) {
++    inputs += [ "//chrome/browser/resources/pdf/manifest.json" ]
++  }
++  if (enable_hangout_services_extension) {
++    inputs += [
++      "//chrome/browser/resources/hangout_services/manifest_v2.json",
++      "//chrome/browser/resources/hangout_services/manifest_v3.json",
++    ]
++  }
+   outputs = [
+     "grit/qt_webengine_resources.h",
+     "qt_webengine_resources.pak",
+diff --git a/src/3rdparty/chromium/tools/grit/grit_rule.gni b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+index 21afd8a25cb2157ae42612a72b1dfc53b22ad240..1c35031057cba9930ab05ab38adb0086f0257380 100644
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -185,7 +185,10 @@ template("grit") {
+       run_script_directly = true
+     } else {
+       script = "//tools/grit/grit.py"
+-      not_needed(invoker, [ "filc_pack_use_aura" ])
++      not_needed(invoker, [
++                   "filc_pack_source_root",
++                   "filc_pack_use_aura",
++                 ])
+     }
+     inputs = [ invoker.source ]
+
+@@ -358,6 +361,20 @@ template("grit") {
+         if (defined(invoker.filc_pack_use_aura)) {
+           args += [ "--use-aura=${invoker.filc_pack_use_aura}" ]
+         }
++        if (defined(invoker.filc_pack_source_root)) {
++          args += [
++            "--source-root",
++            rebase_path(invoker.filc_pack_source_root, root_build_dir),
++          ]
++          if (defined(invoker.defines)) {
++            foreach(define, invoker.defines) {
++              args += [
++                "--define",
++                define,
++              ]
++            }
++          }
++        }
+       }
+       if (enable_resource_allowlist_generation) {
+         args += [ "--allowlist" ]

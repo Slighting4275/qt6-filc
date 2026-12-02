@@ -4321,6 +4321,101 @@ void gritComponentsLocalePack(const TestRun &test, const fs::path &gn)
     std::cout << "GRIT Chromium components translations, terms payload, and conditional inputs passed\n";
 }
 
+void gritQtBrowserPack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/qtwebengine";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", directory / "qt_webengine_resources.pak"}, gn));
+    require(command.size() >= 11 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-data-pack" && fs::path(command[3]) == directory &&
+            std::ranges::find(command, "--source-root") != command.end(),
+            "The Qt WebEngine browser data pack must use Fil-C");
+    const bool pdf = std::ranges::find(command, "enable_pdf=true") != command.end();
+    const bool hangouts = std::ranges::find(command, "enable_hangout_services_extension=true") != command.end();
+    const auto source_dir = (gn / command[2]).parent_path();
+    const auto data = readFile(gn / directory / "qt_webengine_resources.pak");
+    const auto header = readFile(gn / directory / "grit/qt_webengine_resources.h");
+    const auto info = readFile(gn / directory / "qt_webengine_resources.pak.info");
+    require(header.contains("#define IDR_VERSION_UI_QT_HTML 50174") &&
+            header.contains("#define IDR_QT_LOGO 50180") &&
+            info.contains("IDR_QTWEBENGINE_LOGO,50181,") &&
+            header.contains("#define IDR_PDF_MANIFEST 50171") == pdf &&
+            header.contains("#define IDR_HANGOUT_SERVICES_MANIFEST_V2 50172") == hangouts &&
+            bool(readDataPackResource(data, 50171)) == pdf &&
+            bool(readDataPackResource(data, 50173)) == hangouts,
+            "Qt browser resource flags must select payloads and preserve IDs");
+    const auto compressed = test.out / "browser.gz";
+    const auto decode = [&](std::string_view bytes, uint16_t id) {
+        const auto payload = readDataPackResource(bytes, id);
+        require(payload && readDataPackInteger(*payload, 0, 2) == 0x8b1f &&
+                readDataPackInteger(*payload, 4, 4) == 0, "Expected deterministic browser resource gzip");
+        writeFile(compressed, *payload);
+        const auto unpacked = test.capture({"gzip", "-dc", compressed});
+        require(unpacked.status == 0, "The browser resource gzip must decode");
+        return unpacked.text;
+    };
+    require(decode(data, 50170) == readFile(source_dir / "devtools_discovery_page.html") &&
+            decode(data, 50174) == readFile(source_dir / "version_ui/qt_version.html") &&
+            decode(data, 50175) == readFile(source_dir / "version_ui/qt_version.css"),
+            "The discovery and version pages must recover their original HTML and CSS");
+    const auto manifests = source_dir / "../../chrome/browser/resources";
+    if (pdf)
+        require(decode(data, 50171) == readFile(manifests / "pdf/manifest.json"),
+                "The PDF viewer manifest must recover its original JSON");
+    if (hangouts)
+        require(decode(data, 50172) == readFile(manifests / "hangout_services/manifest_v2.json") &&
+                decode(data, 50173) == readFile(manifests / "hangout_services/manifest_v3.json"),
+                "Both Hangouts manifests must recover their original JSON");
+
+    const auto logo = readDataPackResource(data, 50180);
+    const auto engine_logo = readDataPackResource(data, 50181);
+    const auto engine_source = readFile(source_dir / "default_100_percent/qtwebengine.png");
+    require(logo == readFile(source_dir / "default_100_percent/qt.png") &&
+            engine_logo && engine_logo->starts_with("\x89PNG\r\n\x1a\n") &&
+            engine_logo->contains("IDAT") && engine_logo->contains("IEND") &&
+            engine_source.contains("iTXt") && !engine_logo->contains("iTXt") &&
+            engine_source.contains("tEXt") && !engine_logo->contains("tEXt"),
+            "The Qt logos must keep their image data and discard unused PNG metadata");
+
+    const auto root = test.out / "chromium root";
+    const auto source = root / "browser/fixture.grd";
+    const auto html = root / "shared/browser.html";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated";
+    const auto expected = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    fs::create_directories(source.parent_path());
+    fs::create_directories(html.parent_path());
+    const std::string fixture = R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package"/>
+      </outputs>
+      <release seq="1"><includes>
+        <if expr="enable_pdf">
+          <include name="IDR_HTML" file="../shared/browser.html" type="BINDATA" preprocess="true"/>
+        </if>
+      </includes></release>
+    </grit>)GRD";
+    writeFile(source, fixture);
+    writeFile(html, "<if expr=\"enable_pdf\">visible</if>\r\n<if expr=\"not enable_pdf\">hidden</if>");
+    writeFile(ids, R"({"SRCDIR":"chromium root","browser/fixture.grd":{"includes":[900]}})");
+    writeFile(expected, (out / "fixture.h").string() + '\n' + (out / "fixture.pak").string() + '\n');
+    Args build{command[0], command[1], source, out, ids, expected, dep,
+               "--source-root", root, "--define", "enable_pdf=true"};
+    execute(build, gn);
+    const auto real_pack = readFile(out / "fixture.pak");
+    const auto dependencies = readFile(dep);
+    require(decode(real_pack, 900) == "visible\n" && dependencies.contains("shared/browser.html"),
+            "The GRIT pack must preprocess enabled HTML and track sibling Chromium inputs");
+    writeFile(test.out / "outside.html", "outside the root");
+    writeFile(source, replace(fixture, "../shared/browser.html", "../../outside.html"));
+    require(test.capture(build, gn, true).status != 0 &&
+            readFile(out / "fixture.pak") == real_pack && readFile(dep) == dependencies,
+            "A source outside Chromium must be rejected before replacing the pack");
+    std::cout << "Qt WebEngine browser HTML, manifests, PNGs, and source dependencies passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5435,6 +5530,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-localized-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-chrome-locale-packs GN_DIR\n"
     "       build/qt-filc-test grit-components-locale-pack GN_DIR\n"
+    "       build/qt-filc-test grit-qt-browser-pak GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5619,6 +5715,8 @@ int main(int argc, char *argv[])
             gritChromeLocalePacks(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-components-locale-pack") {
             gritComponentsLocalePack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-qt-browser-pak") {
+            gritQtBrowserPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
