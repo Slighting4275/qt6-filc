@@ -1113,6 +1113,67 @@ void hyphenationZip(const TestRun &test, const fs::path &gn)
     std::cout << "Hyphenation ZIP bytes, entry paths, metadata, and output preservation passed\n";
 }
 
+void devToolsGrd(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/third_party/devtools-frontend/src/front_end/devtools_resources.grd";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require((command.size() == 4 || (command.size() == 5 && command[4] == "--compress")) &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-grd" && command[3] == target,
+            "The DevTools GRD action must invoke Fil-C directly");
+
+    const auto input = test.out / "frontend files.rsp";
+    const auto output = test.out / "gen files/devtools_resources.grd";
+    const std::string inventory =
+            "Images/first-icon.svg 'panels/test & fixture.js' \"images/icon.png\"\n"
+            "test/index.html test/theme.css test/list.json test/help.md test/README.MD "
+            "test/...css 'test\\nested-file.js'\n";
+    writeFile(input, inventory);
+    const Args plain{command[0], command[1], input, output};
+    execute(plain, gn);
+    const auto uncompressed = readFile(output);
+    auto compress = plain;
+    compress.emplace_back("--compress");
+    execute(compress, gn);
+    const auto compressed = readFile(output);
+    require(compressed.contains("filename=\"grit/devtools_resources.h\" type=\"rc_header\"") &&
+            compressed.contains("filename=\"grit/devtools_resources_map.cc\" type=\"resource_file_map_source\"") &&
+            compressed.contains("filename=\"grit/devtools_resources_map.h\" type=\"resource_map_header\"") &&
+            compressed.contains("filename=\"devtools_resources.pak\" type=\"data_package\"") &&
+            compressed.contains("name=\"COMPRESSED_PROTOCOL_JSON\" file=\"${protocol_file}\"") &&
+            compressed.contains("compress=\"brotli\" type=\"BINDATA\" skip_in_resource_map=\"true\""),
+            "The GRD must retain the standard outputs and the special debugger protocol include");
+    require(compressed.contains("file=\"Images/first-icon.svg.compressed\" name=\"IMAGES_FIRST_ICON_SVG\"") &&
+            compressed.contains("file=\"panels/test &amp; fixture.js.compressed\" "
+                                "name=\"PANELS_TEST &amp; FIXTURE_JS\" "
+                                "resource_path=\"panels/test &amp; fixture.js\" type=\"BINDATA\" compress=\"false\"") &&
+            compressed.contains("file=\"test\\nested-file.js.compressed\" name=\"TEST_NESTED_FILE_JS\"") &&
+            compressed.find("IMAGES_FIRST_ICON_SVG") < compressed.find("PANELS_TEST &amp; FIXTURE_JS") &&
+            compressed.find("PANELS_TEST &amp; FIXTURE_JS") < compressed.find("IMAGES_ICON_PNG"),
+            "The GRD must retain response-file quoting, paths, transformed IDs, and ordering");
+    for (const std::string_view file : {"Images/first-icon.svg", "test/index.html", "test/theme.css",
+                                        "test/list.json", "test/help.md"}) {
+        require(uncompressed.contains("file=\"" + std::string(file) + "\"") &&
+                compressed.contains("file=\"" + std::string(file) + ".compressed\""),
+                "Release and debug manifests disagree with the compression rules for " + std::string(file));
+    }
+    for (const std::string_view file : {"images/icon.png", "test/README.MD", "test/...css"}) {
+        require(compressed.contains("file=\"" + std::string(file) + "\""),
+                "The release manifest must retain the original file for " + std::string(file));
+    }
+
+    const auto timestamp = fs::last_write_time(output);
+    execute(compress, gn);
+    require(fs::last_write_time(output) == timestamp, "An unchanged DevTools GRD was rewritten");
+    for (const auto &bad : {inventory + "Images/first-icon.svg", inventory + "'unterminated"}) {
+        writeFile(input, bad);
+        require(test.capture(compress, gn, true).status != 0 && readFile(output) == compressed,
+                "Invalid DevTools resource entries replaced the previous GRD");
+    }
+    std::cout << "DevTools GRD ordering, names, compression, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1681,6 +1742,7 @@ constexpr auto usage =
     "       build/qt-filc-test permission-strings GN_DIR\n"
     "       build/qt-filc-test ct-log-table GN_DIR\n"
     "       build/qt-filc-test hyphenation-zip GN_DIR\n"
+    "       build/qt-filc-test devtools-grd GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1740,6 +1802,8 @@ int main(int argc, char *argv[])
             ctLogTable(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "hyphenation-zip") {
             hyphenationZip(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-grd") {
+            devToolsGrd(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
