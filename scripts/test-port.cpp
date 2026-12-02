@@ -1768,6 +1768,68 @@ void devToolsAssets(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools image, locale and timeline metadata and incremental writes passed\n";
 }
 
+void devToolsCss(const TestRun &test, const fs::path &gn)
+{
+    const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
+    const auto module = frontend + "entrypoints/inspector_main/nodeIcon.css.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", module}, gn));
+    require(command.size() == 8 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-css", "DevTools CSS wrappers must use the Fil-C generator");
+    const auto config = frontend + "entrypoints/inspector_main/css_files-tsconfig.json";
+    const auto rule = test.output({"ninja", "-t", "query", config}, gn);
+    require(rule.contains("nodeIcon.css") && !rule.contains("cssnano"),
+            "Ninja must track the stylesheet inputs and generated TypeScript config");
+
+    const auto source = test.out / "style inputs";
+    const auto output = test.out / "style outputs";
+    const auto debug = test.out / "debug outputs";
+    fs::create_directories(source / "nested");
+    const auto css = source / "nested/icon.css";
+    const std::string fixture = R"css(/* formatting comment */
+/*! keep license */
+.host    .icon {
+  --empty:  ;
+  width: calc(10px + 1px);
+  background: u\72 l(icons/a/*path/asset.svg);
+  content: "/* quoted */ ${tag} \31 0";
+}
+.a/**/.b { opacity: 0; }
+)css";
+    writeFile(css, fixture);
+    writeFile(source / "extra.css", ".extra { color: red; }\n");
+    const auto wrapped = output / "nested/icon.css.js";
+    const Args generate{command[0], command[1], "1735689600", "false",
+                        "styles", source, output, "nested/icon.css,extra.css"};
+    execute(generate, gn);
+    const auto compact = readFile(wrapped);
+    require(compact.starts_with("// Copyright 2025.") && !compact.contains("formatting comment") &&
+            compact.contains("/*! keep license */") && compact.contains(".host .icon") &&
+            compact.contains("--empty: ;") && compact.contains("calc(10px + 1px)") &&
+            compact.contains(R"(u\\72 l(icons/a/*path/asset.svg))") &&
+            compact.contains(R"("/* quoted */ \${tag} \\31 0")") && compact.contains(".a/**/.b") &&
+            compact.ends_with("/*# sourceURL=${import.meta.resolve('./nested/icon.css')} */`;"),
+            "Release CSS must compact formatting and preserve CSS and module boundaries");
+    require(readFile(output / "styles-tsconfig.json") ==
+            "{\n    \"compilerOptions\": {\n        \"composite\": true,\n        \"outDir\": \".\"\n"
+            "    },\n    \"files\": [\n        \"nested/icon.css.js\",\n        \"extra.css.js\"\n    ]\n}\n",
+            "The TypeScript config must reference each output in build order");
+    execute({command[0], command[1], "1735689600", "true", "styles", source, debug, "nested/icon.css"}, gn);
+    require(readFile(debug / "nested/icon.css.js").contains("/* formatting comment */\n"
+            "/*! keep license */\n.host    .icon {\n  --empty:  ;"), "Debug CSS must retain the original layout");
+
+    const auto stamp = fs::last_write_time(wrapped) - std::chrono::hours(24);
+    fs::last_write_time(wrapped, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(wrapped) == stamp, "An unchanged CSS module was rewritten");
+    writeFile(css, ".different { color: blue; }\n");
+    fs::remove(source / "extra.css");
+    const auto failure = test.capture(generate, gn, true);
+    require(failure.status != 0 && failure.text.contains("extra.css") &&
+            readFile(wrapped) == compact && fs::last_write_time(wrapped) == stamp,
+            "A missing stylesheet must be reported before replacing generated modules");
+    std::cout << "DevTools CSS wrapping, minification, TypeScript inputs and incremental writes passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2348,6 +2410,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
+    "       build/qt-filc-test devtools-css GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2431,6 +2494,8 @@ int main(int argc, char *argv[])
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
             devToolsAssets(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-css") {
+            devToolsCss(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

@@ -1,0 +1,438 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index df5aa61e7a4975d85cf6835293b42dc3f7e50894..6d72bd384dc18b642288219151aa5be61c70a2ca 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -24,8 +24,9 @@
+ #include <iostream>
+ #include <iterator>
+ #include <limits>
+ #include <optional>
++#include <ranges>
+ #include <set>
+ #include <span>
+ #include <sstream>
+ #include <stdexcept>
+@@ -848,8 +849,47 @@ void MinifyDevToolsJson(const fs::path& output_dir,
+     qt_filc::WriteGeneratedFile(path, contents);
+   }
+ }
+
++void GenerateDevToolsCss(std::time_t timestamp,
++                         bool is_debug,
++                         const fs::path& target,
++                         const fs::path& source_dir,
++                         const fs::path& output_dir,
++                         std::string_view names) {
++  if (target.empty() || target != target.filename()) {
++    throw std::invalid_argument("Expected a DevTools CSS target basename");
++  }
++  std::vector<std::string> files;
++  std::vector<std::string> modules;
++  for (const auto part : names | std::views::split(',')) {
++    const std::string_view name(part);
++    const fs::path file(name);
++    if (!file.has_filename() || file.is_absolute() ||
++        std::ranges::find(file, fs::path("..")) != file.end()) {
++      throw std::invalid_argument("Expected a relative stylesheet path: " +
++                                  file.string());
++    }
++    const auto contents = ReadBinaryFile(source_dir / file);
++    try {
++      modules.push_back(qt_filc::RenderDevToolsCss(timestamp, is_debug, name,
++                                                 contents));
++    } catch (const std::invalid_argument& error) {
++      throw std::invalid_argument(file.string() + ": " + error.what());
++    }
++    files.emplace_back(file.string() + ".js");
++  }
++  if (files.empty()) {
++    throw std::invalid_argument("Expected at least one DevTools stylesheet");
++  }
++  const auto config = qt_filc::RenderDevToolsCssConfig(files);
++  for (size_t i = 0; i < files.size(); ++i) {
++    qt_filc::WriteGeneratedFile(output_dir / files[i], modules[i]);
++  }
++  qt_filc::WriteGeneratedFile(output_dir / (target.string() + "-tsconfig.json"),
++                               config);
++}
++
+ void GenerateGpuWorkarounds(const fs::path& output,
+                             std::span<char* const> files) {
+   constexpr std::string_view whitespace = " \t\v\f";
+   constexpr std::string_view identifier_chars =
+@@ -1038,8 +1078,14 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsImageCss(ParseUnixTimestamp(argv[2]), argv[3],
+                                        argv[4], std::span(argv + 5, argc - 5));
+     } else if (command == "devtools-locales") {
+       qt_filc::GenerateDevToolsLocales(std::span(argv + 2, argc - 2));
++    } else if (command == "devtools-css" && argc == 8 &&
++               (std::string_view(argv[3]) == "true" ||
++                std::string_view(argv[3]) == "false")) {
++      GenerateDevToolsCss(ParseUnixTimestamp(argv[2]),
++                          std::string_view(argv[3]) == "true", argv[4], argv[5],
++                          argv[6], argv[7]);
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+                 (argc == 4 && std::string_view(argv[3]) == "--should-enable"))) {
+       qt_filc::GenerateDevToolsEasterEgg(argv[2], argc == 4);
+@@ -1087,10 +1133,10 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+-          "devtools-locales, devtools-easter-egg, devtools-check-grd, "
+-          "devtools-check-readmes, "
++          "devtools-locales, devtools-css, devtools-easter-egg, "
++          "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 32555e14e4c1b3c16def00dd85b9c3103ce3cbe7..a8faa3bd6019ee977718f14a6c928f9a443720ed 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -27,8 +27,16 @@ namespace {
+
+ namespace fs = std::filesystem;
+ using Utf8 = rapidjson::UTF8<>;
+
++std::string DevToolsYear(std::time_t timestamp) {
++  std::tm date;
++  if (!gmtime_r(&timestamp, &date)) {
++    throw std::invalid_argument("Timestamp is outside the supported range");
++  }
++  return std::to_string(1900LL + date.tm_year);
++}
++
+ void WriteJsonPath(auto& writer, std::string_view path) {
+   if (!writer.String(path.data(), path.size())) {
+     throw std::invalid_argument("DevTools path is not UTF-8");
+   }
+@@ -55,8 +63,134 @@ void AppendModuleString(std::string& output, std::string_view contents) {
+   }
+   output += '\'';
+ }
+
++bool CssWhitespace(char c) {
++  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
++}
++
++unsigned CssHexDigit(unsigned char c) {
++  if (c >= '0' && c <= '9') {
++    return c - '0';
++  }
++  c |= 0x20;
++  return c >= 'a' && c <= 'f' ? c - 'a' + 10 : 16;
++}
++
++struct CssEscape {
++  size_t end;
++  unsigned value;
++};
++
++CssEscape ReadCssEscape(std::string_view css, size_t start) {
++  size_t end = start + 1;
++  unsigned value = 0;
++  while (end < css.size() && end - start <= 6) {
++    const unsigned digit = CssHexDigit(css[end]);
++    if (digit == 16) {
++      break;
++    }
++    value = value * 16 + digit;
++    ++end;
++  }
++  if (end == start + 1 && end < css.size()) {
++    value = static_cast<unsigned char>(css[end]);
++    ++end;
++  } else if (end < css.size() && CssWhitespace(css[end])) {
++    ++end;
++  }
++  if (end < css.size() && css[end - 1] == '\r' && css[end] == '\n') {
++    ++end;
++  }
++  return {end, value};
++}
++
++bool CssNameByte(unsigned char c) {
++  return c >= 128 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++         (c >= '0' && c <= '9') || c == '-' || c == '_';
++}
++
++size_t FindCssClosing(std::string_view css, size_t start, char closing) {
++  size_t end = start;
++  while (end < css.size()) {
++    const char c = css[end];
++    if (c == closing) {
++      return end + 1;
++    }
++    end = c == '\\' ? ReadCssEscape(css, end).end : end + 1;
++  }
++  return end;
++}
++
++size_t ReadCssNameOrUrl(std::string_view css, size_t start) {
++  constexpr std::string_view kUrl = "url";
++  size_t end = start;
++  size_t letters = 0;
++  bool is_url = true;
++  while (end < css.size() && (CssNameByte(css[end]) || css[end] == '\\')) {
++    const auto piece = css[end] == '\\'
++                           ? ReadCssEscape(css, end)
++                           : CssEscape{end + 1, static_cast<unsigned char>(css[end])};
++    end = piece.end;
++    is_url = is_url && letters < kUrl.size() &&
++             (piece.value | 0x20) == static_cast<unsigned>(kUrl[letters]);
++    ++letters;
++  }
++  if (is_url && letters == kUrl.size() && end < css.size() && css[end] == '(' &&
++      (start == 0 || (css[start - 1] != '@' && css[start - 1] != '#'))) {
++    const auto argument = css.find_first_not_of(" \t\n\r\f", end + 1);
++    if (argument != css.npos && css[argument] != '\'' && css[argument] != '"') {
++      return FindCssClosing(css, argument, ')');
++    }
++  }
++  return end;
++}
++
++std::string CompactDevToolsCss(std::string_view css) {
++  std::string output;
++  output.reserve(css.size());
++  bool pending_space = false;
++  for (size_t start = 0; start < css.size();) {
++    const char c = css[start];
++    if (CssWhitespace(c)) {
++      pending_space = !output.empty();
++      ++start;
++      continue;
++    }
++
++    size_t end = start + 1;
++    if (c == '\'' || c == '"') {
++      end = FindCssClosing(css, end, c);
++    } else if (CssNameByte(c) || c == '\\') {
++      end = ReadCssNameOrUrl(css, start);
++    }
++    auto chunk = css.substr(start, end - start);
++    if (css.substr(start).starts_with("/*")) {
++      const auto close = css.find("*/", start + 2);
++      if (close == css.npos) {
++        throw std::invalid_argument("Unterminated CSS comment");
++      }
++      end = close + 2;
++      chunk = css.substr(start, end - start);
++      if (!chunk.starts_with("/*!") && !chunk.starts_with("/*#")) {
++        if (output.empty() || pending_space) {
++          start = end;
++          continue;
++        }
++        // CSS comments can separate tokens without adding a descendant space.
++        chunk = "/**/";
++      }
++    }
++    if (pending_space) {
++      output += ' ';
++      pending_space = false;
++    }
++    output += chunk;
++    start = end;
++  }
++  return output;
++}
++
+ std::string TsconfigReference(std::string_view dependency) {
+   const auto separator = dependency.find(':');
+   auto directory = dependency.substr(0, separator);
+   std::string_view target;
+@@ -194,19 +328,15 @@ void GenerateDevToolsTsconfig(const fs::path& output,
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const fs::path& output_dir,
+                               std::string_view target,
+                               std::span<char* const> sources) {
+-  std::tm date;
+-  if (!gmtime_r(&timestamp, &date)) {
+-    throw std::invalid_argument("Image timestamp is outside the supported range");
+-  }
+   const fs::path basename(target);
+   if (basename.empty() || basename != basename.filename()) {
+     throw std::invalid_argument("Invalid DevTools image target: " +
+                                 std::string(target));
+   }
+
+-  std::string output = "\n// Copyright " + std::to_string(1900LL + date.tm_year);
++  std::string output = "\n// Copyright " + DevToolsYear(timestamp);
+   output += R"(. The Chromium Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ const sheet = new CSSStyleSheet();
+@@ -293,5 +423,63 @@ void GenerateDevToolsEasterEgg(const fs::path& output_dir, bool enabled) {
+                      enabled ? "export const SHOULD_SHOW_EASTER_EGG = true;"
+                              : "export const SHOULD_SHOW_EASTER_EGG = false;");
+ }
+
++std::string RenderDevToolsCss(std::time_t timestamp,
++                              bool is_debug,
++                              std::string_view filename,
++                              std::string_view source) {
++  const std::string compact = is_debug ? std::string() : CompactDevToolsCss(source);
++  if (!is_debug) {
++    source = compact;
++  }
++  std::string output = "// Copyright " + DevToolsYear(timestamp);
++  output += R"(. The Chromium Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// IMPORTANT: this file is auto generated. Please do not edit this file.
++/* istanbul ignore file */
++export default `)";
++  for (size_t i = 0; i < source.size(); ++i) {
++    const char c = source[i];
++    if (c == '`') {
++      output += R"(\\')";
++      continue;
++    }
++    if (c == '\\' ||
++        (c == '$' && i + 1 < source.size() && source[i + 1] == '{')) {
++      output += '\\';
++    }
++    output += c;
++  }
++  output += "\n/*# sourceURL=${import.meta.resolve(";
++  AppendModuleString(output, "./" + std::string(filename));
++  output += ")} */`;";
++  return output;
++}
++
++std::string RenderDevToolsCssConfig(std::span<const std::string> files) {
++  rapidjson::StringBuffer buffer;
++  rapidjson::PrettyWriter<rapidjson::StringBuffer, Utf8, Utf8,
++                          rapidjson::CrtAllocator,
++                          rapidjson::kWriteValidateEncodingFlag>
++      writer(buffer);
++  writer.SetIndent(' ', 4);
++  writer.StartObject();
++  writer.Key("compilerOptions");
++  writer.StartObject();
++  writer.Key("composite");
++  writer.Bool(true);
++  writer.Key("outDir");
++  writer.String(".");
++  writer.EndObject();
++  writer.Key("files");
++  writer.StartArray();
++  for (const auto& file : files) {
++    WriteJsonPath(writer, file);
++  }
++  writer.EndArray();
++  writer.EndObject();
++  return std::string(buffer.GetString(), buffer.GetSize()) + '\n';
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index 8b0bade8e46688f3c92ccc2f04aba788f503c3ab..1631534eb7a0df1c801e7814cc1a7a7ba4180c76 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -7,8 +7,9 @@
+
+ #include <ctime>
+ #include <filesystem>
+ #include <span>
++#include <string>
+ #include <string_view>
+
+ namespace qt_filc {
+
+@@ -26,8 +27,13 @@ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               std::span<char* const> sources);
+ void GenerateDevToolsLocales(std::span<char* const> args);
+ void GenerateDevToolsEasterEgg(const std::filesystem::path& output_dir,
+                                bool enabled);
++std::string RenderDevToolsCss(std::time_t timestamp,
++                              bool is_debug,
++                              std::string_view filename,
++                              std::string_view source);
++std::string RenderDevToolsCssConfig(std::span<const std::string> files);
+
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_ENTRYPOINTS_H_
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/generate_css.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/generate_css.gni
+index f4e2dba27a4e23d79ae5658be4204cad4af5b525..a743210aa426c273df980c79bad6196046f1d3de 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/generate_css.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/generate_css.gni
+@@ -6,40 +6,40 @@ import("//build/timestamp.gni")
+ import("./node.gni")
+ import("./vars.gni")
+
+ template("generate_css") {
+-  node_action(target_name) {
++  devtools_generator(target_name) {
+     forward_variables_from(invoker, [ "sources" ])
+
+     script = "scripts/build/generate_css_js_files.js"
++    filc_command = "devtools-css"
+
+     _src = rebase_path(".", root_build_dir)
+     _dest = rebase_path(target_gen_dir, root_build_dir)
+
+-    inputs +=
++    node_inputs =
+         [ devtools_location_prepend + "node_modules/cssnano/package.json" ]
+
+-    _minify = is_debug
+-
+     args = [
+       build_timestamp,
+-      "$_minify",
++      "$is_debug",
+       target_name,
+       _src,
+       _dest,
+       string_join(",", sources),
+     ]
+
+-    outputs = []
++    _stylesheets = []
+     foreach(_input, sources) {
+-      outputs += [ "$target_gen_dir/$_input.js" ]
++      _stylesheets += [ "$target_gen_dir/$_input.js" ]
+     }
++    outputs = _stylesheets + [ "$target_gen_dir/$target_name-tsconfig.json" ]
+
+-    data = outputs
++    data = _stylesheets
+
+     if (!devtools_bundle) {
+       metadata = {
+-        grd_files = outputs
++        grd_files = _stylesheets
+       }
+     }
+   }
+ }
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
+index 07e80538d5e049e7fec657f87b049299ff7776af..c9a945b7fa03ced01be90cbb8f2f5fb064cc4378 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/node.gni
+@@ -58,8 +58,9 @@ template("devtools_generator") {
+                            "*",
+                            [
+                              "args",
+                              "filc_command",
++                             "node_inputs",
+                              "script",
+                            ])
+     if (_filc_devtools_generator != "") {
+       script = _filc_devtools_generator
+@@ -67,7 +68,10 @@ template("devtools_generator") {
+       args = [ invoker.filc_command ] + invoker.args
+     } else {
+       script = invoker.script
+       args = invoker.args
++      if (defined(invoker.node_inputs)) {
++        inputs += invoker.node_inputs
++      }
+     }
+   }
+ }
