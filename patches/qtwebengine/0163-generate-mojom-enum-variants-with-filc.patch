@@ -1,0 +1,393 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+index fed6cfb8afa6d374f1da29a1f9059943d08932ea..5a0603cf74d71dfd7dcafbc168ab962817b8f541 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -152,12 +152,17 @@ int main(int argc, char* argv[]) {
+     } else if (mode == "parse-enum-mojom") {
+       qt_filc::GenerateMojomEnums(argc, argv, qt_filc::MojomEnumOutput::kModule);
+     } else if (mode == "generate-shared-enum-mojom") {
+       qt_filc::GenerateMojomEnums(argc, argv, qt_filc::MojomEnumOutput::kSharedCpp);
++    } else if (mode == "generate-variant-enum-mojom") {
++      qt_filc::GenerateMojomEnums(argc, argv, qt_filc::MojomEnumOutput::kVariantCpp);
++    } else if (mode == "generate-enum-message-ids") {
++      qt_filc::GenerateMojomEnums(argc, argv, qt_filc::MojomEnumOutput::kMessageIds);
+     } else {
+       throw std::runtime_error(
+           "Expected concatenate, replace-closure-exports, "
+-          "list-validation-data, parse-enum-mojom, or generate-shared-enum-mojom");
++          "list-validation-data, parse-enum-mojom, generate-shared-enum-mojom, "
++          "generate-variant-enum-mojom, or generate-enum-message-ids");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_mojo_files: " << error.what() << '\n';
+     return 1;
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+index 34c82c08ec9136d6ba27e26e539cc736949bbe84..89210a57bb41390e38c61b876ecaa1cc3ef3d137 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -27,8 +27,19 @@ constexpr std::string_view kParams = "-params-data.h";
+ constexpr std::string_view kSendValidation = "-send-validation.h";
+ constexpr std::string_view kShared = "-shared.h";
+ constexpr std::string_view kInternal = "-shared-internal.h";
+ constexpr std::string_view kSource = "-shared.cc";
++constexpr std::string_view kMessageIds = "-shared-message-ids.h";
++
++void CheckBindingPath(std::string_view path) {
++  constexpr std::string_view valid =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_/.";
++  if (path.empty() ||
++      !std::ranges::all_of(path, [&](char c) { return valid.contains(c); })) {
++    throw std::runtime_error("Invalid path for Mojom C++ bindings: " +
++                             std::string(path));
++  }
++}
+
+ std::string CppNamespace(std::string_view name) {
+   std::string result;
+   for (char letter : name) {
+@@ -280,13 +291,9 @@ std::string SharedSource(const EnumModule& module,
+
+ std::map<std::string, std::string> WriteSharedEnumBindings(
+     const EnumModule& module,
+     std::string_view path) {
+-  constexpr std::string_view valid =
+-      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_/.";
+-  if (path.empty() || !std::ranges::all_of(path, [&](char c) { return valid.contains(c); })) {
+-    throw std::runtime_error("Invalid path for Mojom C++ bindings: " + std::string(path));
+-  }
++  CheckBindingPath(path);
+   const auto cpp_namespace = CppNamespace(module.namespace_name);
+   return {
+       {std::string(kDataView), Header(path, kDataView, DataViewHeader(module, path, cpp_namespace))},
+       {std::string(kFeatures), Header(path, kFeatures, {})},
+@@ -301,5 +308,65 @@ std::map<std::string, std::string> WriteSharedEnumBindings(
+       {std::string(kSource), SharedSource(module, path, cpp_namespace)},
+   };
+ }
+
++std::map<std::string, std::string> WriteEnumVariantBindings(
++    const EnumModule& module,
++    std::string_view path,
++    bool blink) {
++  CheckBindingPath(path);
++  const std::string variant = blink ? "-blink" : "";
++  const std::string filename = std::string(path) + variant;
++  const auto cpp_namespace = CppNamespace(module.namespace_name);
++
++  std::ostringstream forward;
++  forward << "#include <stdint.h>\n\n"
++             "namespace " << cpp_namespace << " {\n";
++  for (const auto& definition : module.enums) {
++    forward << "enum class " << definition.name << " : int32_t;\n";
++  }
++  forward << "}  // namespace " << cpp_namespace << "\n";
++  if (blink) {
++    forward << "\nnamespace " << cpp_namespace << "::blink {\n";
++    for (const auto& definition : module.enums) {
++      forward << "using " << definition.name << " = ::" << cpp_namespace
++              << "::" << definition.name << ";\n";
++    }
++    forward << "}  // namespace " << cpp_namespace << "::blink\n";
++  }
++
++  std::ostringstream public_header;
++  public_header << "#include <stdint.h>\n"
++                   "\n"
++                   "#include <limits>\n"
++                   "#include <optional>\n"
++                   "#include <type_traits>\n"
++                   "#include <utility>\n";
++  if (!blink) {
++    public_header << "#include <string>\n#include <vector>\n";
++  }
++  public_header << "\n"
++                   "#include \"mojo/public/cpp/bindings/type_converter.h\"\n"
++                   "#include \"" << path << kFeatures << "\"  // IWYU pragma: export\n"
++                   "#include \"" << path << kShared << "\"  // IWYU pragma: export\n"
++                   "#include \"" << filename << "-forward.h\"  // IWYU pragma: export\n";
++
++  const std::string include = "#include \"" + filename + ".h\"\n";
++  return {
++      {variant + "-forward.h", Header(path, variant + "-forward.h", forward.str())},
++      {variant + "-import-headers.h", Header(path, variant + "-import-headers.h", {})},
++      {variant + "-test-utils.h", Header(path, variant + "-test-utils.h", include)},
++      {variant + ".cc", std::string(kGenerated) + include},
++      {variant + ".h", Header(path, variant + ".h", public_header.str())},
++  };
++}
++
++std::string WriteEnumMessageIds(const EnumModule& module,
++                                std::string_view path) {
++  CheckBindingPath(path);
++  const auto cpp_namespace = CppNamespace(module.namespace_name) + "::messages";
++  return Header(path, kMessageIds,
++                "#include <stdint.h>\n\nnamespace " + cpp_namespace +
++                    " {\n}  // namespace " + cpp_namespace + "\n");
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+index d54136471c97d7a918d8a1f9fa98d2a8173cc6c3..e1cf83a87068937f503a10a6569308a27fbef13d 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+@@ -16,7 +16,15 @@ namespace qt_filc {
+ std::map<std::string, std::string> WriteSharedEnumBindings(
+     const EnumModule& module,
+     std::string_view path);
+
++std::map<std::string, std::string> WriteEnumVariantBindings(
++    const EnumModule& module,
++    std::string_view path,
++    bool blink);
++
++std::string WriteEnumMessageIds(const EnumModule& module,
++                                std::string_view path);
++
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_BINDINGS_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+index f96a648908c21e1c43aef759e61e6b9d60982de4..5b8016881719672a6312b81d5d5e2cc4983e8480 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -468,8 +468,9 @@ struct Options {
+   std::vector<fs::path> input_roots;
+   fs::path output_root;
+   fs::path file_list;
+   Metadata metadata;
++  bool blink = false;
+ };
+
+ Options ReadOptions(int argc, char* argv[]) {
+   Options options;
+@@ -484,8 +485,10 @@ Options ReadOptions(int argc, char* argv[]) {
+     } else if (flag == "--output-root" && options.output_root.empty()) {
+       options.output_root = value;
+     } else if (flag == "--mojom-file-list" && options.file_list.empty()) {
+       options.file_list = value;
++    } else if (flag == "--variant" && value == "blink" && !options.blink) {
++      options.blink = true;
+     } else if (flag == "--add-module-metadata") {
+       const auto equal = value.find('=');
+       if (equal == 0 || equal == value.npos ||
+           !options.metadata.emplace(value.substr(0, equal),
+@@ -530,8 +533,11 @@ std::string ReadSource(const fs::path& filename) {
+ }  // namespace
+
+ void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
++  if (options.blink && output_kind != MojomEnumOutput::kVariantCpp) {
++    throw std::runtime_error("Only variant bindings accept the Blink option");
++  }
+   std::ifstream inputs(options.file_list);
+   if (!inputs) {
+     throw std::runtime_error("Cannot read Mojom file list " +
+                              options.file_list.string());
+@@ -559,14 +565,26 @@ void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output_kind) {
+       if (!modules.emplace(output, std::move(contents)).second) {
+         throw std::runtime_error("Repeated Mojom output " + output.string());
+       }
+     };
+-    if (output_kind == MojomEnumOutput::kModule) {
+-      append("-module", WriteModule(module, relative, options.metadata));
+-    } else {
+-      for (auto& [suffix, contents] : WriteSharedEnumBindings(module, relative)) {
+-        append(suffix, std::move(contents));
+-      }
++    switch (output_kind) {
++      case MojomEnumOutput::kModule:
++        append("-module", WriteModule(module, relative, options.metadata));
++        break;
++      case MojomEnumOutput::kSharedCpp:
++        for (auto& [suffix, contents] : WriteSharedEnumBindings(module, relative)) {
++          append(suffix, std::move(contents));
++        }
++        break;
++      case MojomEnumOutput::kVariantCpp:
++        for (auto& [suffix, contents] :
++             WriteEnumVariantBindings(module, relative, options.blink)) {
++          append(suffix, std::move(contents));
++        }
++        break;
++      case MojomEnumOutput::kMessageIds:
++        append("-shared-message-ids.h", WriteEnumMessageIds(module, relative));
++        break;
+     }
+   }
+   if (modules.empty()) {
+     throw std::runtime_error("The Mojom file list is empty");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+index 127f7338fc64294f3fff84a77afdcb831b9f2190..5902f879e033042a6ee7cb419549cc13743b8c10 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -27,9 +27,9 @@ struct EnumModule {
+   std::string namespace_name;
+   std::vector<MojomEnum> enums;
+ };
+
+-enum class MojomEnumOutput { kModule, kSharedCpp };
++enum class MojomEnumOutput { kModule, kSharedCpp, kVariantCpp, kMessageIds };
+
+ void GenerateMojomEnums(int argc, char* argv[], MojomEnumOutput output);
+
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index 29f8ebfadf56c7284ed5083c439f8d2d6d62b724..227989e041e0b709b563a7c7375b3a35a872740c 100644
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -946,16 +946,23 @@ template("mojom") {
+       }
+     }
+
+     action(generator_cpp_message_ids_target_name) {
+-      script = mojom_generator_script
+-      inputs = mojom_generator_sources + jinja2_sources
+-      sources = sources_list +
+-                [ "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip" ]
+-      deps = [
+-        ":$parser_target_name",
+-        "//mojo/public/tools/bindings:precompile_templates",
+-      ]
++      _filc_enum_ids = defined(invoker.filc_enum_parser) &&
++                       invoker.filc_enum_parser && qt_filc_mojo_files != "" &&
++                       !defined(invoker.input_root_override)
++      sources = sources_list
++      deps = [ ":$parser_target_name" ]
++      if (_filc_enum_ids) {
++        script = qt_filc_mojo_files
++        run_script_directly = true
++        inputs = []
++      } else {
++        script = mojom_generator_script
++        inputs = mojom_generator_sources + jinja2_sources
++        sources += [ "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip" ]
++        deps += [ "//mojo/public/tools/bindings:precompile_templates" ]
++      }
+       if (defined(invoker.parser_deps)) {
+         deps += invoker.parser_deps
+       }
+       outputs = []
+@@ -983,10 +990,23 @@ template("mojom") {
+         "-g",
+         "c++",
+       ]
+
+-      if (!defined(invoker.scramble_message_ids) ||
+-          invoker.scramble_message_ids) {
++      if (_filc_enum_ids) {
++        args = []
++        args = [
++          "generate-enum-message-ids",
++          "--input-root",
++          rebase_path("//.", root_build_dir),
++          "--input-root",
++          rebase_path(root_gen_dir, root_build_dir),
++          "--output-root",
++          rebase_path(root_gen_dir, root_build_dir),
++          "--mojom-file-list",
++          rebase_path(rsp_file, root_build_dir),
++        ]
++      } else if (!defined(invoker.scramble_message_ids) ||
++                 invoker.scramble_message_ids) {
+         inputs += message_scrambling_inputs
+         args += message_scrambling_args
+       }
+     }
+@@ -1439,27 +1459,41 @@ template("mojom") {
+
+       # TODO(crbug.com/40758345): Investigate nondeterminism in Py3 builds.
+       action(generator_target_name) {
+         visibility = [ ":*" ]
+-        script = mojom_generator_script
+-        inputs = mojom_generator_sources + jinja2_sources
+-        sources =
+-            sources_list + [
+-              "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip",
+-              type_mappings_path,
+-            ]
++        _filc_enum_variant =
++            defined(invoker.filc_enum_parser) && invoker.filc_enum_parser &&
++            qt_filc_mojo_files != "" && export_args == [] &&
++            !enable_kythe_annotations && !defined(invoker.input_root_override) &&
++            !defined(invoker.extra_cpp_template_paths) &&
++            !defined(invoker.cpp_typemaps) && !defined(invoker.blink_cpp_typemaps) &&
++            (!defined(bindings_configuration.variant) ||
++             bindings_configuration.variant == "blink") &&
++            (!generate_mojolpm_fuzzing || defined(bindings_configuration.variant))
++        sources = sources_list
++        deps = [ ":$parser_target_name" ]
++        if (_filc_enum_variant) {
++          script = qt_filc_mojo_files
++          run_script_directly = true
++          inputs = []
++        } else {
++          script = mojom_generator_script
++          inputs = mojom_generator_sources + jinja2_sources
++          sources += [
++            "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip",
++            type_mappings_path,
++          ]
++          deps += [
++            ":$type_mappings_target_name",
++            "//mojo/public/tools/bindings:precompile_templates",
++          ]
++        }
+         if (generate_mojolpm_fuzzing &&
+             !defined(bindings_configuration.variant)) {
+           sources += [
+             "$root_gen_dir/mojo/public/tools/bindings/mojolpm_templates.zip",
+           ]
+         }
+-        deps = [
+-          ":$parser_target_name",
+-          ":$type_mappings_target_name",
+-          "//mojo/public/tools/bindings:precompile_templates",
+-        ]
+-
+         if (defined(invoker.parser_deps)) {
+           deps += invoker.parser_deps
+         }
+         outputs = []
+@@ -1525,10 +1559,11 @@ template("mojom") {
+         if (enable_kythe_annotations) {
+           args += [ "--enable_kythe_annotations" ]
+         }
+
+-        if (!defined(invoker.scramble_message_ids) ||
+-            invoker.scramble_message_ids) {
++        if (!_filc_enum_variant &&
++            (!defined(invoker.scramble_message_ids) ||
++             invoker.scramble_message_ids)) {
+           inputs += message_scrambling_inputs
+           args += message_scrambling_args
+         }
+
+@@ -1548,8 +1583,28 @@ template("mojom") {
+               outputs += [ "$root_gen_dir/${base_path}${variant_dash_suffix}-${template_file_name}" ]
+             }
+           }
+         }
++        if (_filc_enum_variant) {
++          args = []
++          args = [
++            "generate-variant-enum-mojom",
++            "--input-root",
++            rebase_path("//.", root_build_dir),
++            "--input-root",
++            rebase_path(root_gen_dir, root_build_dir),
++            "--output-root",
++            rebase_path(root_gen_dir, root_build_dir),
++            "--mojom-file-list",
++            rebase_path(rsp_file, root_build_dir),
++          ]
++          if (defined(bindings_configuration.variant)) {
++            args += [
++              "--variant",
++              bindings_configuration.variant,
++            ]
++          }
++        }
+       }
+     }
+
+     # Validate the emitted typemapping configuration for this target to catch

@@ -4489,6 +4489,25 @@ void mojomEnumModules(const TestRun &test, const fs::path &gn)
     std::cout << "Fil-C Mojom enums, serialized references, and incremental outputs passed\n";
 }
 
+Args mojomBindingsCompiler(const TestRun &test, const fs::path &chromium, const fs::path &flags,
+                           std::initializer_list<fs::path> generated)
+{
+    const auto support = flags / "gen";
+    require(fs::is_regular_file(support / "base/debug/debugging_buildflags.h") &&
+            fs::is_regular_file(support / "third_party/perfetto/build_config/perfetto_build_flags.h"),
+            "Expected generated Chromium and Perfetto build flags");
+    Args compile{test.fil / "bin/fil++", "-std=c++23", "-DNDEBUG", "-O0", "-Wall", "-Wextra",
+                 "-Wno-unused-parameter", "-ffunction-sections", "-Wl,--gc-sections"};
+    for (const auto &include : generated)
+        compile.push_back("-I" + include.string());
+    const fs::path partition = "base/allocator/partition_allocator/src";
+    for (const auto &include : {chromium, support, chromium / partition, support / partition,
+                                chromium / "third_party/abseil-cpp", chromium / "third_party/perfetto/include",
+                                support / "third_party/perfetto/build_config", support / "third_party/perfetto"})
+        compile.push_back("-I" + include.string());
+    return compile;
+}
+
 void mojomEnumBindings(const TestRun &test, const fs::path &gn, const fs::path &flags)
 {
     const fs::path relative = "components/attribution_reporting";
@@ -4500,10 +4519,6 @@ void mojomEnumBindings(const TestRun &test, const fs::path &gn, const fs::path &
             command[1] == "generate-shared-enum-mojom" && command[2] == "--input-root",
             "The attribution shared C++ bindings must use the Fil-C generator");
     const auto chromium = (gn / command[3]).lexically_normal();
-    const auto support = flags / "gen";
-    require(fs::is_regular_file(support / "base/debug/debugging_buildflags.h") &&
-            fs::is_regular_file(support / "third_party/perfetto/build_config/perfetto_build_flags.h"),
-            "Expected generated Chromium and Perfetto build flags");
 
     const auto fixture = test.out / "alias.mojom";
     const auto fixture_output = test.out / "gen";
@@ -4531,15 +4546,7 @@ void mojomEnumBindings(const TestRun &test, const fs::path &gn, const fs::path &
             "A conflicting generated enum member must preserve the existing bindings");
 
     const auto runtime = test.out / "mojo-enum-runtime";
-    Args compile{test.fil / "bin/fil++", "-std=c++23", "-DNDEBUG", "-O0", "-Wall", "-Wextra",
-                 "-Wno-unused-parameter", "-ffunction-sections", "-Wl,--gc-sections"};
-    const fs::path partition = "base/allocator/partition_allocator/src";
-    for (const auto &include : {output_root, fixture_output, chromium, support,
-                                chromium / partition, support / partition, chromium / "third_party/abseil-cpp",
-                                chromium / "third_party/perfetto/include",
-                                support / "third_party/perfetto/build_config", support / "third_party/perfetto"}) {
-        compile.push_back("-I" + include.string());
-    }
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {output_root, fixture_output});
     for (const auto name : attributionMojomEnums) {
         const auto prefix = std::string(name) + ".mojom";
         for (const auto *ext : {"-data-view.h", "-features.h", "-params-data.h", "-send-validation.h",
@@ -4550,6 +4557,46 @@ void mojomEnumBindings(const TestRun &test, const fs::path &gn, const fs::path &
     }
     compile.insert(compile.end(), {fixture_output / "alias.mojom-shared.cc",
                    test.root / "tests/webengine/mojom-enum-bindings.cpp", "-o", runtime});
+    execute(compile);
+    execute({runtime});
+}
+
+void mojomEnumVariants(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const fs::path output = "gen/components/attribution_reporting";
+    const auto commandFor = [&](std::string_view suffix, std::string_view mode) {
+        const auto target = output / ("source_type.mojom" + std::string(suffix));
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(command.size() >= 10 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+                command[1] == mode && command[2] == "--input-root",
+                "The C++ enum variant and message-ID bindings must use Fil-C");
+        return command;
+    };
+    const auto ordinary = commandFor(".h", "generate-variant-enum-mojom");
+    const auto blink = commandFor("-blink.h", "generate-variant-enum-mojom");
+    const auto messages = commandFor("-shared-message-ids.h", "generate-enum-message-ids");
+    require(ordinary.size() == 10 && messages.size() == 10 && blink.size() == 12 &&
+            blink[10] == "--variant" && blink[11] == "blink",
+            "Only the Blink variant should receive the Blink option");
+    const auto chromium = (gn / ordinary[3]).lexically_normal();
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    for (const auto name : attributionMojomEnums) {
+        const auto prefix = std::string(name) + ".mojom";
+        for (const auto *variant : {"", "-blink"}) {
+            for (const auto *ext : {".h", ".cc", "-forward.h", "-test-utils.h", "-import-headers.h"}) {
+                require(fs::is_regular_file(gn / output / (prefix + variant + ext)),
+                        "Missing ordinary or Blink enum wrapper");
+            }
+            compile.push_back(gn / output / (prefix + variant + ".cc"));
+        }
+        const auto ids = readFile(gn / output / (prefix + "-shared-message-ids.h"));
+        require(ids.contains("namespace attribution_reporting::mojom::messages {\n}") &&
+                !ids.contains("enum class"),
+                "The message-ID namespace for an import-free enum module must be empty");
+    }
+    const auto runtime = test.out / "mojom-variants";
+    compile.insert(compile.end(), {test.root / "tests/webengine/mojom-enum-variants.cpp",
+                   "-o", runtime});
     execute(compile);
     execute({runtime});
 }
@@ -5671,6 +5718,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-qt-browser-pak GN_DIR\n"
     "       build/qt-filc-test mojom-enum-modules GN_DIR\n"
     "       build/qt-filc-test mojom-enum-bindings GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-enum-variants GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5861,6 +5909,8 @@ int main(int argc, char *argv[])
             mojomEnumModules(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "mojom-enum-bindings") {
             mojomEnumBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-enum-variants") {
+            mojomEnumVariants(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
