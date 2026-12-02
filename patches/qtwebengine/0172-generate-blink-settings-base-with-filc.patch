@@ -1,0 +1,426 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index ad42d2d3462f478cb98dc8d251a42f9b0f36f49b..87b358697bb04816c5e6fe837ffc522d6a39307a 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1445,8 +1445,10 @@ int main(int argc, char* argv[]) {
+     } else if (command == "blink-internal-runtime-flags" && argc == 5) {
+       qt_filc::GenerateBlinkInternalRuntimeFlags(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-internal-settings" && argc == 4) {
+       qt_filc::GenerateBlinkInternalSettings(argv[2], argv[3]);
++    } else if (command == "blink-settings-base" && argc == 4) {
++      qt_filc::GenerateBlinkSettingsBase(argv[2], argv[3]);
+     } else if (command == "webrtc-field-trials" && argc == 4) {
+       qt_filc::GenerateWebRtcFieldTrials(argv[2], argv[3]);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+@@ -1513,9 +1515,9 @@ int main(int argc, char* argv[]) {
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+-          "blink-internal-runtime-flags, blink-internal-settings, "
++          "blink-internal-runtime-flags, blink-internal-settings, blink-settings-base, "
+           "permissions-policy-features, permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 3bcd1f9ca24b965902260fd4f324a4c9687c9720..5dd0d04e811267da125f0cb0eca536c71dbd01ed 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -9,8 +9,9 @@
+ #include <rapidjson/error/en.h>
+
+ #include <algorithm>
+ #include <cctype>
++#include <charconv>
+ #include <iterator>
+ #include <limits>
+ #include <map>
+ #include <regex>
+@@ -732,8 +733,9 @@ std::string_view SettingsIdlType(std::string_view type) {
+ struct BlinkSetting {
+   std::string name;
+   std::string accessor;
+   std::string type;
++  const Value* definition;
+
+   std::string_view PassingType() const {
+     return type == "String" ? std::string_view("const String&") : type;
+   }
+@@ -766,9 +768,9 @@ std::vector<BlinkSetting> ParseBlinkSettings(const Value& doc) {
+     auto accessor = SymbolFor(name).substr(1);
+     if (!accessors.insert(accessor).second) {
+       throw std::invalid_argument("Repeated Blink setting accessor " + accessor);
+     }
+-    settings.push_back({std::move(name), std::move(accessor), std::move(type)});
++    settings.push_back({std::move(name), std::move(accessor), std::move(type), &entry});
+   };
+   if (data->IsArray()) {
+     for (const auto& entry : data->GetArray()) {
+       if (entry.IsString()) {
+@@ -893,8 +895,266 @@ Settings& InternalSettingsGenerated::GetSettings() {
+   WriteGeneratedFile(output_dir / "internal_settings_generated.cc",
+                      implementation.str());
+ }
+
++std::string SettingsVariableName(const std::string& name) {
++  std::string result;
++  for (const auto& token : NameTokens(name)) {
++    if (!result.empty()) {
++      result += '_';
++    }
++    result += Lower(token);
++  }
++  return result;
++}
++
++std::string SettingsInitialValue(const Value& value) {
++  if (value.IsString()) {
++    auto expression = std::string(AsString(value, "initial"));
++    if (expression.empty() || expression.find_first_of("\r\n") != expression.npos ||
++        expression.contains('\0')) {
++      throw std::invalid_argument("Invalid Blink setting initial expression");
++    }
++    return expression;
++  }
++  if (value.IsBool()) {
++    return value.GetBool() ? "true" : "false";
++  }
++  if (value.IsInt64()) {
++    return std::to_string(value.GetInt64());
++  }
++  if (value.IsUint64()) {
++    return std::to_string(value.GetUint64());
++  }
++  if (value.IsDouble()) {
++    char buffer[64];
++    const auto formatted = std::to_chars(buffer, buffer + sizeof(buffer), value.GetDouble());
++    if (formatted.ec != std::errc{}) {
++      throw std::invalid_argument("Cannot format a numeric Blink setting");
++    }
++    std::string result(buffer, formatted.ptr);
++    if (result.find_first_of(".eE") == result.npos) {
++      result += ".0";
++    }
++    return result;
++  }
++  throw std::invalid_argument("Expected a C++ expression, number, or boolean for a Blink setting");
++}
++
++struct BlinkSettingBase {
++  const BlinkSetting* setting;
++  std::string variable;
++  std::optional<std::string> initial;
++  std::map<std::string, std::string, std::less<>> platform_initials;
++  std::vector<std::string> invalidations;
++};
++
++void WriteSettingsBase(const fs::path& source,
++                       const fs::path& output_dir,
++                       const Value& doc,
++                       std::span<const BlinkSetting> settings) {
++  constexpr std::string_view guard =
++      "THIRD_PARTY_BLINK_RENDERER_CORE_SETTINGS_BASE_H_";
++  const auto* parameters = Member(doc, "parameters");
++  const auto param = [&](const char* name, const char* key) -> const Value* {
++    const auto* schema = parameters ? Member(*parameters, name) : nullptr;
++    return schema ? Member(*schema, key) : nullptr;
++  };
++  std::set<std::string, std::less<>> platforms;
++  if (const auto* keys = param("initial", "valid_keys"); keys && keys->IsArray()) {
++    for (const auto& key : keys->GetArray()) {
++      const auto platform = AsString(key, "initial valid_keys");
++      if (platform != "default" && IsIdentifier(platform)) {
++        platforms.emplace(platform);
++      }
++    }
++  }
++  std::set<std::string> include_paths;
++  std::set<std::string> variables;
++  std::vector<BlinkSettingBase> fields;
++  for (const auto& setting : settings) {
++    auto variable = SettingsVariableName(setting.name);
++    if (!IsIdentifier(variable) || !variables.insert(variable).second) {
++      throw std::invalid_argument("Invalid or repeated Blink setting field " +
++                                  variable);
++    }
++    const auto property = [&](const char* key) {
++      const auto* value = Member(*setting.definition, key);
++      return value ? value : param(key, "default");
++    };
++    const auto list = [&](const char* key, const auto& visitor) {
++      const auto* values = property(key);
++      if (!values || values->IsNull()) {
++        return;
++      }
++      if (!values->IsArray()) {
++        throw std::invalid_argument(setting.name + ": expected a list for " + key);
++      }
++      for (const auto& value : values->GetArray()) {
++        visitor(AsString(value, key));
++      }
++    };
++    BlinkSettingBase field{&setting, std::move(variable), {}, {}, {}};
++    list("include_paths", [&](std::string_view path) {
++      if (path.empty() || path.find_first_of("\r\n\"\\") != path.npos ||
++          path.contains('\0')) {
++        throw std::invalid_argument(setting.name + ": invalid Blink include path");
++      }
++      include_paths.emplace(path);
++    });
++    list("invalidate", [&](std::string_view change) {
++      if (!IsIdentifier(change)) {
++        throw std::invalid_argument(setting.name + ": invalid Blink change type");
++      }
++      field.invalidations.emplace_back(change);
++    });
++    if (const auto* initial = property("initial"); initial && !initial->IsNull()) {
++      if (initial->IsObject()) {
++        const auto* default_value = Member(*initial, "default");
++        if (!default_value) {
++          throw std::invalid_argument(setting.name + ": missing default initial value");
++        }
++        field.initial = SettingsInitialValue(*default_value);
++        for (const auto& entry : initial->GetObject()) {
++          const auto platform = AsString(entry.name, "platform");
++          if (platform == "default") {
++            continue;
++          }
++          if (!platforms.contains(platform) ||
++              !field.platform_initials.emplace(platform, SettingsInitialValue(entry.value)).second) {
++            throw std::invalid_argument(setting.name + ": invalid or repeated Blink platform " +
++                                        std::string(platform));
++          }
++        }
++      } else {
++        field.initial = SettingsInitialValue(*initial);
++      }
++    }
++    fields.push_back(std::move(field));
++  }
++
++  std::ostringstream header;
++  header << Preamble("templates/settings_base.h.tmpl", source)
++         << "#ifndef " << guard << "\n#define " << guard << R"cpp(
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/core/frame/settings_delegate.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++)cpp";
++  for (const auto& path : include_paths) {
++    header << "#include " << CppString(path) << '\n';
++  }
++  header << R"cpp(
++namespace blink {
++
++class CORE_EXPORT SettingsBase {
++  DISALLOW_NEW();
++
++ public:
++)cpp";
++  for (const auto& field : fields) {
++    const auto& setting = *field.setting;
++    header << "  " << setting.PassingType() << " Get" << setting.accessor
++           << "() const { return " << field.variable << "_; }\n"
++           << "  void Set" << setting.accessor << '(' << setting.PassingType()
++           << ' ' << field.variable << ");\n";
++  }
++  header << R"cpp(
++  void SetFromStrings(const String& name, const String& value);
++  void SetDelegate(SettingsDelegate* delegate);
++
++ protected:
++  SettingsBase();
++  void Invalidate(SettingsDelegate::ChangeType);
++
++ private:
++  SettingsDelegate* delegate_;
++
++)cpp";
++  std::ostringstream implementation;
++  implementation << Preamble("templates/settings_base.cc.tmpl", source)
++                 << R"cpp(#include "third_party/blink/renderer/core/settings_base.h"
++
++#include "build/build_config.h"
++#include "third_party/blink/renderer/core/frame/settings_string_converter.h"
++
++namespace blink {
++
++SettingsBase::SettingsBase()
++    : delegate_(nullptr)
++)cpp";
++  for (const bool bit_field : {false, true}) {
++    for (const auto& field : fields) {
++      const auto& type = field.setting->type;
++      if ((type == "bool") != bit_field) {
++        continue;
++      }
++      header << "  " << type << ' ' << field.variable << '_'
++             << (bit_field ? " : 1;\n" : ";\n");
++      if (!field.initial) {
++        continue;
++      }
++      const auto initialize = [&](std::string_view value) {
++        implementation << "    , " << field.variable << "_(" << value << ")\n";
++      };
++      bool first = true;
++      for (const auto& [key, value] : field.platform_initials) {
++        std::string platform = key;
++        for (auto& letter : platform) {
++          letter = static_cast<char>(std::toupper(static_cast<unsigned char>(letter)));
++        }
++        implementation << (first ? "#if" : "#elif") << " BUILDFLAG(IS_"
++                       << platform << ")\n";
++        first = false;
++        initialize(value);
++      }
++      if (!first) {
++        implementation << "#else\n";
++      }
++      initialize(*field.initial);
++      if (!first) {
++        implementation << "#endif\n";
++      }
++    }
++  }
++  header << "};\n\n}  // namespace blink\n\n#endif  // " << guard << '\n';
++  implementation << "    {}\n\n";
++  for (const auto& field : fields) {
++    const auto& setting = *field.setting;
++    const auto& name = field.variable;
++    implementation << "void SettingsBase::Set" << setting.accessor << '('
++                   << setting.PassingType() << ' ' << name << ") {\n"
++                   << "  if (" << name << "_ == " << name << ")\n    return;\n"
++                   << "  " << name << "_ = " << name << ";\n";
++    for (const auto& change : field.invalidations) {
++      implementation << "  Invalidate(SettingsDelegate::ChangeType::k" << change << ");\n";
++    }
++    implementation << "}\n\n";
++  }
++  implementation << "void SettingsBase::SetFromStrings(const String& name, const String& value) {\n";
++  for (const auto& setting : settings) {
++    implementation << "  if (name == " << CppString(setting.name) << ") {\n"
++                   << "    Set" << setting.accessor << "(FromString<" << setting.type
++                   << ">()(value));\n    return;\n  }\n";
++  }
++  implementation << R"cpp(}
++
++void SettingsBase::SetDelegate(SettingsDelegate* delegate) {
++  delegate_ = delegate;
++}
++
++void SettingsBase::Invalidate(SettingsDelegate::ChangeType change_type) {
++  if (delegate_) {
++    delegate_->SettingsChanged(change_type);
++  }
++}
++
++}  // namespace blink
++)cpp";
++  WriteGeneratedFile(output_dir / "settings_base.h", header.str());
++  WriteGeneratedFile(output_dir / "settings_base.cc", implementation.str());
++}
++
+ std::string_view ExportHeader(std::string_view name) {
+   if (name == "CORE_EXPORT") {
+     return "third_party/blink/renderer/core/core_export.h";
+   }
+@@ -1967,8 +2227,19 @@ void GenerateBlinkInternalSettings(const fs::path& source,
+     throw std::runtime_error(source.string() + ": " + error.what());
+   }
+ }
+
++void GenerateBlinkSettingsBase(const fs::path& source,
++                                const fs::path& output_dir) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    const auto settings = ParseBlinkSettings(doc);
++    WriteSettingsBase(source, output_dir, doc, settings);
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ void GeneratePermissionsPolicyFeatures(const fs::path& source,
+                                        const fs::path& output) {
+   try {
+     const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index c063f69d8d3590df220621e2e0c13eeceaa6e22d..a1a0611055a8bc53b91f6b8247e5a2382d2fa91b 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -29,8 +29,10 @@ void GenerateBlinkInternalRuntimeFlags(const std::filesystem::path& source,
+                                        const std::filesystem::path& overrides,
+                                        const std::filesystem::path& output_dir);
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
++void GenerateBlinkSettingsBase(const std::filesystem::path& source,
++                                const std::filesystem::path& output_dir);
+ void GeneratePermissionsPolicyFeatures(const std::filesystem::path& source,
+                                        const std::filesystem::path& output);
+ void GeneratePublicPermissionsPolicyNames(const std::filesystem::path& source,
+                                           const std::filesystem::path& output);
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index 4a7dbf212bb13b1b6df0cc6b46438c2dbace0cb0..3a8da8cd63bf66d876855089cc5844cbff61898d 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -695,27 +695,41 @@ group("generated_testing_idls") {
+     ":make_core_generated_settings",
+   ]
+ }
+
+-blink_python_runner("make_core_generated_settings") {
+-  script = "../build/scripts/make_settings.py"
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_settings") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [ "frame/settings.json5" ]
++    outputs = [
++      "$blink_core_output_dir/settings_base.cc",
++      "$blink_core_output_dir/settings_base.h",
++    ]
++    args = [ "blink-settings-base" ] + rebase_path(inputs, root_build_dir) +
++           [ rel_blink_core_gen_dir ]
++  }
++} else {
++  blink_python_runner("make_core_generated_settings") {
++    script = "../build/scripts/make_settings.py"
+
+-  inputs = scripts_for_json5_files + [
+-             "../build/scripts/make_settings.py",
+-             "../build/scripts/templates/settings_base.cc.tmpl",
+-             "../build/scripts/templates/settings_base.h.tmpl",
+-             "frame/settings.json5",
+-           ]
+-  outputs = [
+-    "$blink_core_output_dir/settings_base.cc",
+-    "$blink_core_output_dir/settings_base.h",
+-  ]
++    inputs = scripts_for_json5_files + [
++               "../build/scripts/make_settings.py",
++               "../build/scripts/templates/settings_base.cc.tmpl",
++               "../build/scripts/templates/settings_base.h.tmpl",
++               "frame/settings.json5",
++             ]
++    outputs = [
++      "$blink_core_output_dir/settings_base.cc",
++      "$blink_core_output_dir/settings_base.h",
++    ]
+
+-  args = [
+-    rebase_path("frame/settings.json5", root_build_dir),
+-    "--output_dir",
+-    rel_blink_core_gen_dir,
+-  ]
++    args = [
++      rebase_path("frame/settings.json5", root_build_dir),
++      "--output_dir",
++      rel_blink_core_gen_dir,
++    ]
++  }
+ }
+
+ if (qt_filc_header_generators != "") {
+   action("generated_testing_idls_settings") {

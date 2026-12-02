@@ -372,6 +372,8 @@ Fil-C C++ generates Blink's internal runtime-flags header and Web IDL from the r
 
 Fil-C C++ generates Blink's internal-settings Web IDL, header, and implementation. Both Linux profiles produced three matching files with the script interpreter disabled. The regression verified that all 180 settings have backup operations. A linked Fil++ fixture exercised the six Web IDL type mappings and confirmed that resetting also restores C++-only settings. An isolated settings rename rebuilt all three Ninja outputs. Run `build/qt-filc-test blink-internal-settings GN_DIR`. Logs are in `build/port-tests/webengine-filc-blink-internal-settings`. [Blink internal settings patch](../patches/qtwebengine/0171-generate-blink-internal-settings-with-filc.patch)
 
+Fil-C C++ generates Blink's `SettingsBase` header and implementation. Both Linux profiles produced matching files with the script interpreter disabled. The regression checked all 180 getters and linked the generated base and internal-settings code together. Three platform cases exercised default values, string conversions, Boolean bit fields, and ordered change notifications, including reset. An isolated settings rename rebuilt both outputs. Run `build/qt-filc-test blink-settings-base GN_DIR`. Logs are in `build/port-tests/webengine-filc-blink-settings-base`. [Blink SettingsBase patch](../patches/qtwebengine/0172-generate-blink-settings-base-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

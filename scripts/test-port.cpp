@@ -5819,6 +5819,221 @@ void blinkInternalSettings(const TestRun &test, const fs::path &gn)
     std::cout << "Verified backups for " << definedSettings << " Blink settings and reset behavior\n";
 }
 
+void blinkSettingsBase(const TestRun &test, const fs::path &gn)
+{
+    const fs::path base = "third_party/blink/renderer/core";
+    const auto target = fs::path("gen") / base / "settings_base.h";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators"
+            && command[1] == "blink-settings-base" && fs::path(command[3]) == target.parent_path(),
+            "Blink SettingsBase must invoke Fil-C directly");
+    const auto productionHeader = readFile(gn / target);
+    const auto productionSource = readFile(gn / target.parent_path() / "settings_base.cc");
+    const std::string setter = "void SetDefaultTextEncodingName(const String& default_text_encoding_name);";
+    require(productionHeader.contains(setter)
+            && productionSource.contains("SetDefaultTextEncodingName(FromString<String>()(value));")
+            && productionSource.contains("BUILDFLAG(IS_MAC)")
+            && productionSource.contains("#if BUILDFLAG(IS_WIN)"),
+            "Blink's pinned settings must preserve conversions and platform defaults");
+    size_t generatedGetters = 0;
+    std::istringstream generated(productionHeader);
+    for (std::string line; std::getline(generated, line);)
+        generatedGetters += line.starts_with("  ") && line.contains("() const { return ");
+    size_t definedSettings = 0;
+    std::istringstream input(readFile(gn / command[2]));
+    for (std::string line; std::getline(input, line);)
+        definedSettings += line.starts_with("      name:");
+    require(definedSettings > 0 && generatedGetters == definedSettings,
+            "Blink SettingsBase must expose every pinned setting");
+
+    const auto fixture = test.out / "settings fixture.json5";
+    const auto gen = test.out / "generated";
+    const auto output = gen / base;
+    const auto testing = output / "testing";
+    const auto header = output / "settings_base.h";
+    const auto source = output / "settings_base.cc";
+    const std::string data = R"json({
+      parameters: {
+        type: {default: 'bool'},
+        initial: {valid_keys: ['Mac', 'Win']},
+      },
+      data: [
+        {name: 'weight', type: 'double', initial: -0.0},
+        {name: 'limit', type: 'int', initial: {Mac: 7, Win: 9, default: 3},
+            invalidate: ['Style', 'MediaQuery'], include_paths: ['fixture_extra.h']},
+        {name: 'flag', initial: {Win: true, default: false}},
+        {name: 'label', type: 'String', initial: '"baseline"', include_paths: ['fixture_extra.h']},
+      ],
+    })json";
+    writeFile(fixture, data);
+    const Args generate{command[0], command[1], fixture, output};
+    execute(generate, gn);
+    execute({command[0], "blink-internal-settings", fixture, testing}, gn);
+    const auto expectedHeader = readFile(header);
+    const auto expectedSource = readFile(source);
+    const std::string_view extraInclude = "#include \"fixture_extra.h\"";
+    require(expectedHeader.contains("bool flag_ : 1;") && expectedSource.contains("weight_(-0.0)")
+            && expectedSource.contains("#elif BUILDFLAG(IS_WIN)")
+            && expectedHeader.contains(extraInclude)
+            && expectedHeader.find(extraInclude) == expectedHeader.rfind(extraInclude),
+            "Blink SettingsBase must preserve bit fields, numeric defaults, and platform branches");
+
+    const auto includes = test.out / "settings includes";
+    fs::create_directories(includes);
+    const auto writeStub = [&](const fs::path &path, std::string_view text) {
+        const auto destination = includes / path;
+        fs::create_directories(destination.parent_path());
+        writeFile(destination, text);
+    };
+    writeStub("third_party/blink/renderer/core/core_export.h", R"cpp(
+        #pragma once
+        #define CORE_EXPORT
+        #define DISALLOW_NEW() static constexpr bool stack_only = true
+    )cpp");
+    writeStub("build/build_config.h", R"cpp(
+        #define BUILDFLAG(value) (value)
+        #define IS_MAC (QT_FILC_SETTINGS_PLATFORM == 1)
+        #define IS_WIN (QT_FILC_SETTINGS_PLATFORM == 2)
+    )cpp");
+    writeStub(base / "frame/settings_delegate.h", R"cpp(
+        #pragma once
+        namespace blink {
+        struct SettingsDelegate {
+            enum class ChangeType { kStyle, kMediaQuery };
+            virtual void SettingsChanged(ChangeType) = 0;
+        };
+        }
+    )cpp");
+    writeStub("third_party/blink/renderer/platform/wtf/text/wtf_string.h", R"cpp(
+        #pragma once
+        #include <string>
+        namespace blink { using String = std::string; }
+    )cpp");
+    writeStub(base / "frame/settings_string_converter.h", R"cpp(
+        #pragma once
+        #include <type_traits>
+        namespace blink {
+        template<typename T> struct FromString {
+            T operator()(const String &value) const {
+                if constexpr (std::is_same_v<T, String>)
+                    return value;
+                else if constexpr (std::is_same_v<T, bool>)
+                    return value == "true";
+                else
+                    return static_cast<T>(std::stod(value));
+            }
+        };
+        }
+    )cpp");
+    writeStub(base / "frame/settings.h", R"cpp(
+        #pragma once
+        #include "third_party/blink/renderer/core/settings_base.h"
+        namespace blink { struct Settings : SettingsBase {}; }
+    )cpp");
+    writeStub(base / "page/page.h", R"cpp(
+        #pragma once
+        #include <cassert>
+        #include "third_party/blink/renderer/core/frame/settings.h"
+        #define CHECK(value) assert(value)
+        namespace blink {
+        struct Visitor;
+        struct Page {
+            Settings settings;
+            Settings &GetSettings() { return settings; }
+        };
+        class InternalSettingsPageSupplementBase {
+        public:
+            explicit InternalSettingsPageSupplementBase(Page &page) : page_(&page) {}
+            Page *GetSupplementable() const { return page_; }
+            void Trace(Visitor *) const {}
+        private:
+            Page *page_;
+        };
+        }
+    )cpp");
+    writeStub("third_party/blink/renderer/platform/bindings/script_wrappable.h", R"cpp(
+        #pragma once
+        #define DEFINE_WRAPPERTYPEINFO() static constexpr bool wrapper = true
+        namespace blink {
+        struct Visitor {};
+        class ScriptWrappable {
+        public:
+            virtual ~ScriptWrappable() = default;
+            virtual void Trace(Visitor *) const {}
+        };
+        }
+    )cpp");
+    for (const fs::path empty : {"base/memory/scoped_refptr.h", "fixture_extra.h",
+                                "third_party/blink/renderer/platform/heap/garbage_collected.h",
+                                "third_party/blink/renderer/platform/heap/member.h",
+                                "third_party/blink/renderer/platform/wtf/ref_counted.h"}) {
+        writeStub(empty, "");
+    }
+    const auto consumer = test.out / "check-settings-base.cpp";
+    writeFile(consumer, R"cpp(
+        #include "internal_settings_generated.h"
+        #include <cmath>
+        #include <vector>
+        struct TestSettings : blink::InternalSettingsGenerated {
+            using InternalSettingsGenerated::InternalSettingsGenerated;
+            using InternalSettingsGenerated::ResetToConsistentState;
+        };
+        struct Delegate : blink::SettingsDelegate {
+            std::vector<ChangeType> changes;
+            void SettingsChanged(ChangeType type) override { changes.push_back(type); }
+        };
+        int main() {
+            constexpr int limits[] = {3, 7, 9};
+            const int defaultLimit = limits[QT_FILC_SETTINGS_PLATFORM];
+            const bool defaultFlag = QT_FILC_SETTINGS_PLATFORM == 2;
+            blink::Page page;
+            auto &settings = page.settings;
+            if (settings.GetLimit() != defaultLimit || settings.GetFlag() != defaultFlag ||
+                settings.GetLabel() != "baseline" || !std::signbit(settings.GetWeight()))
+                return 1;
+            Delegate delegate;
+            settings.SetDelegate(&delegate);
+            TestSettings internals(page);
+            settings.SetFromStrings("limit", "12");
+            settings.SetFromStrings("limit", "12");
+            settings.SetFromStrings("unknown", "ignore");
+            internals.setFlag(!defaultFlag);
+            internals.setLabel("modified");
+            internals.setWeight(0.25);
+            using Change = Delegate::ChangeType;
+            const std::vector pair{Change::kStyle, Change::kMediaQuery};
+            if (settings.GetLimit() != 12 || settings.GetFlag() == defaultFlag ||
+                settings.GetLabel() != "modified" || settings.GetWeight() != 0.25 ||
+                delegate.changes != pair)
+                return 2;
+            internals.ResetToConsistentState();
+            const std::vector reset{Change::kStyle, Change::kMediaQuery, Change::kStyle, Change::kMediaQuery};
+            return settings.GetLimit() == defaultLimit && settings.GetFlag() == defaultFlag &&
+                    settings.GetLabel() == "baseline" && std::signbit(settings.GetWeight()) &&
+                    delegate.changes == reset ? 0 : 3;
+        }
+    )cpp");
+    const auto runtime = test.out / "check-settings-base";
+    for (const char platform : {'0', '1', '2'}) {
+        execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+                 "-DQT_FILC_SETTINGS_PLATFORM=" + std::string(1, platform),
+                 "-I" + includes.string(), "-I" + gen.string(), "-I" + testing.string(), source,
+                 testing / "internal_settings_generated.cc", consumer, "-o", runtime});
+        execute({runtime});
+    }
+
+    const auto stamp = fs::last_write_time(header) - std::chrono::hours(24);
+    fs::last_write_time(header, stamp);
+    fs::last_write_time(source, stamp);
+    execute(generate, gn);
+    writeFile(fixture, replace(data, "Win: 9, default: 3", "Win: 9"));
+    require(test.capture(generate, gn, true).status != 0 && readFile(header) == expectedHeader
+            && readFile(source) == expectedSource && fs::last_write_time(header) == stamp
+            && fs::last_write_time(source) == stamp,
+            "Unchanged and invalid Blink setting defaults must preserve both output files");
+    std::cout << "Verified " << definedSettings << " Blink SettingsBase getters and three platform cases\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6467,6 +6682,7 @@ constexpr auto usage =
     "       build/qt-filc-test v8-build-config GN_DIR [TARGET]\n"
     "       build/qt-filc-test blink-internal-runtime-flags GN_DIR\n"
     "       build/qt-filc-test blink-internal-settings GN_DIR\n"
+    "       build/qt-filc-test blink-settings-base GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6690,6 +6906,8 @@ int main(int argc, char *argv[])
             blinkInternalRuntimeFlags(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-internal-settings") {
             blinkInternalSettings(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-settings-base") {
+            blinkSettingsBase(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
