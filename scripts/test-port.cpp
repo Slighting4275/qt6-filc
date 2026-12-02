@@ -2938,6 +2938,26 @@ void devToolsCodeHighlighter(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools code highlighter and readonly constructor properties passed\n";
 }
 
+void devToolsCodeHighlighterBundle(const TestRun &test, const fs::path &gn)
+{
+    const fs::path base = "gen/third_party/devtools-frontend/src/front_end/ui/components/code_highlighter";
+    const auto target = base / "code_highlighter.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" &&
+            fs::path(command[4]).filename() == "CodeHighlighter.js" &&
+            fs::path(command[5]).filename() == "codeHighlighter.css.js",
+            "The DevTools highlighter release must link its code and stylesheet with Fil-C");
+    const auto code = readFile(gn / target);
+    const auto map = readFile(gn / base / "code_highlighter.js.map");
+    require(code.contains(R"(from "../../../third_party/codemirror.next/codemirror.next.js")") &&
+            code.contains("import.meta.resolve('./codeHighlighter.css')") &&
+            code.contains(" as codeHighlighterStyles") && code.contains(" as CodeHighlighter") &&
+            map.contains("CodeHighlighter.ts") && map.contains("codeHighlighter.css.js"),
+            "The release must retain the external parser and preserve both bundle source maps");
+    std::cout << "DevTools CodeHighlighter release code, stylesheet, and source maps passed\n";
+}
+
 void devToolsCoreI18nDeclarations(const TestRun &test, const fs::path &gn)
 {
     const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/i18n/";
@@ -4496,6 +4516,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-acorn-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-source-map-scopes GN_DIR\n"
     "       build/qt-filc-test devtools-code-highlighter GN_DIR\n"
+    "       build/qt-filc-test devtools-code-highlighter-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-core-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-collect-strings GN_DIR\n"
@@ -4647,6 +4668,8 @@ int main(int argc, char *argv[])
             devToolsSourceMapScopes(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-code-highlighter") {
             devToolsCodeHighlighter(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-code-highlighter-bundle") {
+            devToolsCodeHighlighterBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-declarations") {
             devToolsCoreI18nDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-core-i18n-bundle") {

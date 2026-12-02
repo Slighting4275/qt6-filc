@@ -318,6 +318,8 @@ Fil-C C++ compiles all nine DevTools source-map scopes codec modules, including 
 
 Fil-C C++ compiles DevTools `CodeHighlighter` and its static entrypoint in both Qt profiles. The emitter initializes readonly constructor properties and includes their types in the generated declarations. Brave's Chromium engine used the generated prebundle to highlight JavaScript tokens, update a DOM element, and load CodeMirror's Svelte support on demand. Run `build/qt-filc-test devtools-code-highlighter GN_DIR` after building `CodeHighlighter.js`. Logs are in `build/port-tests/webengine-filc-devtools-code-highlighter`. [CodeHighlighter compilation patch](../patches/qtwebengine/0144-compile-devtools-code-highlighter-with-filc.patch)
 
+Fil-C C++ packages the CodeHighlighter release with its generated stylesheet and an indexed source map for both inputs. WebEngine Core and Qt PDF produced identical bundles with Node and Python disabled. Brave's Chromium engine ran each isolated release with the public CodeMirror and DOM dependencies and verified token highlighting and lazy Svelte loading. Run `build/qt-filc-test devtools-code-highlighter-bundle GN_DIR` after building the release. Logs are in `build/port-tests/webengine-filc-devtools-code-highlighter-release`. [CodeHighlighter release patch](../patches/qtwebengine/0145-package-devtools-code-highlighter-release-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
