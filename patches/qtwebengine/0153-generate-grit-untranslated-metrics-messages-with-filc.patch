@@ -1,0 +1,246 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+index 1b158d04b37142b06fc03f6f349d0c50d4e23baf..baf652e3251135d162f4cd1c3331bcc8cb7f40e3 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -513,6 +513,12 @@ std::string_view Tag(const xmlNode* node) {
+   return reinterpret_cast<const char*>(node->name);
+ }
+
++std::string XmlText(xmlNode* node) {
++  const std::unique_ptr<xmlChar, decltype(xmlFree)> content(
++      xmlNodeGetContent(node), xmlFree);
++  return content ? reinterpret_cast<const char*>(content.get()) : "";
++}
++
+ void CheckAttributes(const xmlNode* node,
+                      std::initializer_list<std::string_view> supported) {
+   for (auto* attribute = node->properties; attribute;
+@@ -580,12 +586,14 @@ std::string GzipPackEntry(std::string_view input) {
+ struct BinaryPackResource {
+   std::string name;
+   fs::path file;
+-  bool gzip;
++  std::string plaintext;
++  bool gzip = false;
+ };
+
+ struct BinaryPack {
+   fs::path header;
+   fs::path pack;
++  std::string resource_group;
+   std::vector<std::string> header_preludes;
+   std::vector<BinaryPackResource> resources;
+ };
+@@ -609,10 +617,7 @@ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+             xmlFirstElementChild(emit)) {
+           throw std::runtime_error("Unsupported GRIT header prelude");
+         }
+-        const std::unique_ptr<xmlChar, decltype(xmlFree)> content(
+-            xmlNodeGetContent(emit), xmlFree);
+-        pack.header_preludes.emplace_back(
+-            content ? reinterpret_cast<const char*>(content.get()) : "");
++        pack.header_preludes.push_back(XmlText(emit));
+       }
+     } else if (type == "data_package" && pack.pack.empty() &&
+                !xmlFirstElementChild(node)) {
+@@ -623,45 +628,100 @@ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+   }
+ }
+
++BinaryPackResource ReadPackInclude(xmlNode* node, const fs::path& source_dir) {
++  if (Tag(node) != "include" || Attribute(node, "type") != "BINDATA" ||
++      xmlFirstElementChild(node)) {
++    throw std::runtime_error("Expected an unconditional GRIT BINDATA include");
++  }
++  CheckAttributes(node, {"name", "file", "type", "compress"});
++  const auto file = LocalPackPath(Attribute(node, "file"));
++  const auto extension = file.extension().string();
++  const auto compression = Attribute(node, "compress");
++  constexpr std::string_view compressible[] = {".js", ".html", ".css", ".svg",
++                                               ".json"};
++  const bool default_gzip =
++      (compression.empty() || compression == "default") &&
++      std::ranges::find(compressible, extension) != std::end(compressible);
++  if ((!compression.empty() && compression != "default" &&
++       compression != "false" && compression != "gzip") ||
++      (compression == "gzip" && (extension == ".jpg" || extension == ".png"))) {
++    throw std::runtime_error("Unsupported GRIT compression for " +
++                             file.string());
++  }
++  return {Attribute(node, "name"),
++          source_dir / file,
++          {},
++          default_gzip || compression == "gzip"};
++}
++
++std::string PlainMessage(std::string text) {
++  constexpr std::string_view whitespace = " \t\r\n\v\f";
++  const auto first = text.find_first_not_of(whitespace);
++  if (first == text.npos) {
++    return {};
++  }
++  text = text.substr(first, text.find_last_not_of(whitespace) - first + 1);
++  if (text.starts_with("'''")) {
++    text.erase(0, 3);
++  }
++  if (text.ends_with("'''")) {
++    text.resize(text.size() - 3);
++  }
++  for (size_t pos = 0; (pos = text.find("...", pos)) != text.npos; pos += 3) {
++    if ((pos == 0 || text[pos - 1] != '.') &&
++        (pos + 3 == text.size() || whitespace.contains(text[pos + 3]))) {
++      text.replace(pos, 3, "\xe2\x80\xa6");
++    }
++  }
++  constexpr std::string_view bom = "\xef\xbb\xbf";
++  for (size_t pos = 0; (pos = text.find(bom, pos)) != text.npos;) {
++    text.erase(pos, bom.size());
++  }
++  constexpr std::string_view language = "[GRITLANGCODE]";
++  for (size_t pos = 0; (pos = text.find(language, pos)) != text.npos;) {
++    text.replace(pos, language.size(), "en");
++    pos += 2;
++  }
++  return text;
++}
++
++BinaryPackResource ReadPackMessage(xmlNode* node) {
++  if (Tag(node) != "message" || Attribute(node, "translateable") != "false" ||
++      xmlFirstElementChild(node)) {
++    throw std::runtime_error(
++        "Expected an untranslated GRIT message without placeholders");
++  }
++  CheckAttributes(
++      node, {"name", "translateable", "desc", "meaning", "use_name_for_id"});
++  return {Attribute(node, "name"), {}, PlainMessage(XmlText(node)), false};
++}
++
+ void ReadPackResources(xmlNode* release,
+                        const fs::path& source_dir,
+                        BinaryPack& pack) {
+-  auto* includes = xmlFirstElementChild(release);
+-  if (!includes || Tag(includes) != "includes" ||
+-      xmlNextElementSibling(includes)) {
+-    throw std::runtime_error("Expected one GRIT pack includes element");
++  auto* group = xmlFirstElementChild(release);
++  if (!group || (Tag(group) != "includes" && Tag(group) != "messages") ||
++      xmlNextElementSibling(group)) {
++    throw std::runtime_error("Expected one GRIT pack resource group");
++  }
++  pack.resource_group = Tag(group);
++  const bool includes = pack.resource_group == "includes";
++  if (includes) {
++    CheckAttributes(group, {});
++  } else {
++    CheckAttributes(group, {"fallback_to_english"});
+   }
+-  CheckAttributes(includes, {});
+   std::set<std::string> names;
+-  for (auto* node = xmlFirstElementChild(includes); node;
++  for (auto* node = xmlFirstElementChild(group); node;
+        node = xmlNextElementSibling(node)) {
+-    if (Tag(node) != "include" || Attribute(node, "type") != "BINDATA" ||
+-        xmlFirstElementChild(node)) {
+-      throw std::runtime_error(
+-          "Expected an unconditional GRIT BINDATA include");
+-    }
+-    CheckAttributes(node, {"name", "file", "type", "compress"});
+-    auto name = Attribute(node, "name");
+-    if (!ResourceIdentifier(name) || !names.insert(name).second) {
+-      throw std::runtime_error("Invalid or duplicate GRIT resource: " + name);
+-    }
+-    auto file = LocalPackPath(Attribute(node, "file"));
+-    const auto extension = file.extension().string();
+-    const auto compression = Attribute(node, "compress");
+-    constexpr std::string_view compressible[] = {".js", ".html", ".css", ".svg",
+-                                                 ".json"};
+-    const bool default_gzip =
+-        (compression.empty() || compression == "default") &&
+-        std::ranges::find(compressible, extension) != std::end(compressible);
+-    if ((!compression.empty() && compression != "default" &&
+-         compression != "false" && compression != "gzip") ||
+-        (compression == "gzip" &&
+-         (extension == ".jpg" || extension == ".png"))) {
+-      throw std::runtime_error("Unsupported GRIT compression for " +
+-                               file.string());
+-    }
+-    pack.resources.push_back({std::move(name), source_dir / file,
+-                              default_gzip || compression == "gzip"});
++    auto resource =
++        includes ? ReadPackInclude(node, source_dir) : ReadPackMessage(node);
++    if (!ResourceIdentifier(resource.name) ||
++        !names.insert(resource.name).second) {
++      throw std::runtime_error("Invalid or duplicate GRIT resource: " +
++                               resource.name);
++    }
++    pack.resources.push_back(std::move(resource));
+   }
+ }
+
+@@ -701,13 +761,15 @@ BinaryPack ParseBinaryPack(const fs::path& path) {
+   }
+   if (pack.header.empty() || pack.pack.empty() || pack.resources.empty() ||
+       pack.header == pack.pack || pack.pack.extension() != ".pak") {
+-    FileError("Expected a resource header and data package with includes",
++    FileError("Expected a resource header and data package with resources",
+               path);
+   }
+   return pack;
+ }
+
+-int64_t FirstPackResourceId(const fs::path& grd, const fs::path& ids) {
++int64_t FirstPackResourceId(const fs::path& grd,
++                            const fs::path& ids,
++                            std::string_view resource_group) {
+   const auto text = NormalizeNewlines(ReadFile(ids));
+   const auto spec = SpecParser(ids, text).Parse();
+   const auto source =
+@@ -718,8 +780,9 @@ int64_t FirstPackResourceId(const fs::path& grd, const fs::path& ids) {
+                        .generic_string();
+   const auto group = std::ranges::find(spec.groups, key, &Group::grd);
+   if (group == spec.groups.end() || group->resources.size() != 1 ||
+-      group->resources.front().type != "includes") {
+-    FileError("Missing includes ID for GRIT pack", grd);
++      group->resources.front().type != resource_group) {
++    FileError("Missing " + std::string(resource_group) + " ID for GRIT pack",
++              grd);
+   }
+   return group->resources.front().id;
+ }
+@@ -744,7 +807,7 @@ void BuildBinaryPack(const fs::path& grd,
+   if (declared != required) {
+     FileError("Unexpected GRIT binary pack outputs", expected);
+   }
+-  const auto first_id = FirstPackResourceId(grd, ids);
++  const auto first_id = FirstPackResourceId(grd, ids, pack.resource_group);
+   if (first_id <= 0 ||
+       static_cast<uint64_t>(first_id) + pack.resources.size() - 1 >
+           std::numeric_limits<uint16_t>::max()) {
+@@ -777,10 +840,13 @@ void BuildBinaryPack(const fs::path& grd,
+                               id_text + ")\n"
+                         : id_text + '\n';
+     info += resource.name + ',' + id_text + ',' + grd.generic_string() + '\n';
+-    auto bytes = ReadFile(resource.file);
++    auto bytes =
++        resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+     contents.push_back(resource.gzip ? GzipPackEntry(bytes) : std::move(bytes));
+     payloads.emplace(id, contents.back());
+-    dependencies.insert(resource.file);
++    if (!resource.file.empty()) {
++      dependencies.insert(resource.file);
++    }
+   }
+   constexpr uint8_t utf8 = 1;
+   const auto data = qt_filc::BuildDataPack(payloads, utf8);
+diff --git a/src/3rdparty/chromium/components/metrics/BUILD.gn b/src/3rdparty/chromium/components/metrics/BUILD.gn
+index 0aa7d5931e868fb9091e330cfbc70943030cbca7..b8034256c61ad135b5f5ba78316c69d8888614d9 100644
+--- a/src/3rdparty/chromium/components/metrics/BUILD.gn
++++ b/src/3rdparty/chromium/components/metrics/BUILD.gn
+@@ -747,6 +747,7 @@ grit("server_urls_grd") {
+     source = "internal/server_urls.grd"
+   } else {
+     source = "server_urls.grd"
++    filc_binary_data_pack = true
+   }
+   outputs = [
+     "grit/metrics_server_urls.h",

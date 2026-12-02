@@ -3682,6 +3682,15 @@ REGISTERED_FIELD_TRIALS: FrozenSet[FieldTrial] = ACTIVE_FIELD_TRIALS.union(
     std::cout << "WebRTC field trial formatting, validation and incremental outputs passed\n";
 }
 
+uint32_t readDataPackInteger(std::string_view data, size_t offset, size_t bytes)
+{
+    require(offset <= data.size() && bytes <= data.size() - offset, "Truncated data pack index");
+    uint32_t value = 0;
+    for (size_t i = 0; i < bytes; ++i)
+        value |= uint32_t(static_cast<unsigned char>(data[offset + i])) << (i * 8);
+    return value;
+}
+
 void gritBinaryDataPack(const TestRun &test, const fs::path &gn)
 {
     const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
@@ -3728,11 +3737,7 @@ void gritBinaryDataPack(const TestRun &test, const fs::path &gn)
     const auto headerText = readFile(header);
     const auto dependencies = readFile(dep);
     const auto number = [&](size_t offset, size_t bytes) {
-        require(offset <= data.size() && bytes <= data.size() - offset, "Truncated data pack index");
-        uint32_t value = 0;
-        for (size_t i = 0; i < bytes; ++i)
-            value |= uint32_t(static_cast<unsigned char>(data[offset + i])) << (i * 8);
-        return value;
+        return readDataPackInteger(data, offset, bytes);
     };
     require(number(0, 4) == 5 && number(4, 1) == 1 && number(8, 2) == 2 &&
             number(10, 2) == 1 && number(12, 2) == 120 && number(18, 2) == 121 &&
@@ -3758,6 +3763,66 @@ void gritBinaryDataPack(const TestRun &test, const fs::path &gn)
             readFile(header) == headerText && readFile(info) == listing && readFile(dep) == dependencies,
             "Unsupported resources must preserve the existing pack outputs");
     std::cout << "GRIT network data pack compression, aliases, and dependencies passed\n";
+}
+
+void gritPlainMessagePack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/components/metrics";
+    const auto target = directory / "metrics_server_urls.pak";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require((command.size() == 7 || (command.size() == 8 && command[7] == "--allowlist")) &&
+            fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-data-pack" && fs::path(command[3]) == directory,
+            "The untranslated GRIT metrics pack must be generated with Fil-C");
+    const auto data = readFile(gn / target);
+    const auto header = readFile(gn / directory / "grit/metrics_server_urls.h");
+    const auto listing = readFile(gn / directory / "metrics_server_urls.pak.info");
+    require(readDataPackInteger(data, 0, 4) == 5 && readDataPackInteger(data, 4, 1) == 1 &&
+            readDataPackInteger(data, 8, 2) == 1 && readDataPackInteger(data, 10, 2) == 5 &&
+            readDataPackInteger(data, 12, 2) == 42270 && readDataPackInteger(data, 14, 4) == 44 &&
+            data.substr(44) == "-" && header.contains("IDS_METRICS_SERVER_URL") &&
+            listing.contains("IDS_PRIVATE_METRICS_SERVER_URL,42275,"),
+            "The metrics pack must contain six references to the original dash placeholder");
+    for (size_t index = 0; index < 5; ++index)
+        require(readDataPackInteger(data, 24 + index * 4, 2) == 42271 + index &&
+                readDataPackInteger(data, 26 + index * 4, 2) == 0,
+                "Each additional metrics resource must alias the single placeholder payload");
+
+    const auto source = test.out / "plain-message.grd";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated";
+    const auto pak = out / "fixture.pak";
+    const auto asserted = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    const Args build{command[0], command[1], source, out, ids, asserted, dep};
+    const std::string fixture = R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package"/>
+      </outputs>
+      <release seq="1"><messages fallback_to_english="true">
+        <message name="IDS_FIRST" translateable="false">'''  Example &amp; [GRITLANGCODE]&#xFEFF;...  '''</message>
+        <message name="IDS_SECOND" translateable="false"> Keep .... in place. End...&#xFEFF; </message>
+      </messages></release>
+    </grit>)GRD";
+    writeFile(source, fixture);
+    writeFile(ids, R"({"SRCDIR":".","plain-message.grd":{"messages":[500]}})");
+    writeFile(asserted, (out / "fixture.h").string() + '\n' + pak.string() + '\n');
+    execute(build, gn);
+    const auto bytes = readFile(pak);
+    const auto start = readDataPackInteger(bytes, 14, 4);
+    const auto next = readDataPackInteger(bytes, 20, 4);
+    require(readDataPackInteger(bytes, 12, 2) == 500 && readDataPackInteger(bytes, 18, 2) == 501 &&
+            bytes.substr(start, next - start) == "  Example & en…  " &&
+            bytes.substr(next) == "Keep .... in place. End...",
+            "Plain GRIT messages must preserve explicit whitespace and normalize source text");
+    auto invalid = fixture;
+    invalid.replace(invalid.find("translateable=\"false\""),
+                    std::string_view("translateable=\"false\"").size(), "translateable=\"true\"");
+    writeFile(source, invalid);
+    require(test.capture(build, gn, true).status != 0 && readFile(pak) == bytes,
+            "A translated message request must preserve the existing plain pack");
+    std::cout << "GRIT untranslated metrics messages, text normalization, and aliases passed\n";
 }
 
 void gritResourceIds(const TestRun &test, const fs::path &gn)
@@ -4868,6 +4933,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test grit-resource-ids GN_DIR\n"
     "       build/qt-filc-test grit-binary-data-pack GN_DIR\n"
+    "       build/qt-filc-test grit-plain-message-pack GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5040,6 +5106,8 @@ int main(int argc, char *argv[])
             gritResourceIds(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-binary-data-pack") {
             gritBinaryDataPack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-plain-message-pack") {
+            gritPlainMessagePack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
