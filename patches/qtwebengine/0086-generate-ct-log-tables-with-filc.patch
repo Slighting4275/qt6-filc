@@ -1,0 +1,409 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 24e9666ca146db990b76ba30fd537ffafe1b833c..0544e88b5a4405c5fbfe335fec3dc05fa01feb2c 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -577,2 +577,3 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index cb8b8cd40e2a0662cd7f35b708df7c8fc5c41186..131c604b366776b56b391fc274a5276576436255 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -35,2 +35,3 @@
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
++#include "toolchain/qt_filc_ct_logs.h"
+ #include "toolchain/qt_filc_dafsa.h"
+@@ -948,2 +949,4 @@ int main(int argc, char* argv[]) {
+       qt_filc::GeneratePermissionStrings(argv[2], argv[3], argv[4], argv[5]);
++    } else if (command == "ct-log-table" && argc == 4) {
++      qt_filc::GenerateCtLogTable(argv[2], argv[3]);
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+@@ -978,3 +981,3 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+-          "autofill-patterns, permission-strings, "
++          "autofill-patterns, permission-strings, ct-log-table, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..00a702079fe636b7535bd8bf5b73da4b528d613d
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc
+@@ -0,0 +1,313 @@
++// Copyright 2017 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_ct_logs.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <charconv>
++#include <chrono>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <optional>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_c_string.h"
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++using Json = rapidjson::Value;
++
++const Json& Field(const Json& object, const char* field) {
++  if (object.IsObject()) {
++    const auto member = object.FindMember(field);
++    if (member != object.MemberEnd()) {
++      return member->value;
++    }
++  }
++  throw std::runtime_error("Missing CT log field " + std::string(field));
++}
++
++std::string_view String(const Json& value) {
++  if (!value.IsString()) {
++    throw std::runtime_error("Expected a CT log string");
++  }
++  const std::string_view text(value.GetString(), value.GetStringLength());
++  if (text.contains('\0')) {
++    throw std::runtime_error("NUL in CT log string");
++  }
++  return text;
++}
++
++auto Array(const Json& value) {
++  if (!value.IsArray()) {
++    throw std::runtime_error("Expected a CT log list array");
++  }
++  return value.GetArray();
++}
++
++std::string DecodeBase64(std::string_view text) {
++  constexpr std::string_view alphabet =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  if (text.empty() || text.size() % 4 != 0) {
++    throw std::runtime_error("Invalid CT log base64 length");
++  }
++  std::string bytes;
++  bytes.reserve(text.size() / 4 * 3);
++  for (size_t group = 0; group < text.size(); group += 4) {
++    uint32_t value = 0;
++    int padding = 0;
++    for (size_t i = 0; i != 4; ++i) {
++      const char c = text[group + i];
++      value <<= 6;
++      if (c == '=' && group + 4 == text.size() && i >= 2) {
++        ++padding;
++      } else {
++        const auto index = alphabet.find(c);
++        if (index == alphabet.npos || padding) {
++          throw std::runtime_error(
++              "Invalid CT log base64 character or padding");
++        }
++        value |= static_cast<uint32_t>(index);
++      }
++    }
++    if (padding && (value & ((1u << (8 * padding)) - 1u))) {
++      throw std::runtime_error("Nonzero CT log base64 padding bits");
++    }
++    for (int i = 2; i >= padding; --i) {
++      bytes += static_cast<char>((value >> (8 * i)) & 0xff);
++    }
++  }
++  return bytes;
++}
++
++int64_t Timestamp(const Json& value) {
++  using namespace std::chrono;
++  const auto text = String(value);
++  const auto invalid = [&] {
++    return std::runtime_error("Invalid CT log UTC timestamp " +
++                              std::string(text));
++  };
++  if (text.size() != 20 || text[4] != '-' || text[7] != '-' ||
++      text[10] != 'T' || text[13] != ':' || text[16] != ':' ||
++      text[19] != 'Z') {
++    throw invalid();
++  }
++  const auto digits = [&](size_t offset, size_t length) {
++    unsigned number;
++    const char* begin = text.data() + offset;
++    const char* end = begin + length;
++    const auto [next, error] = std::from_chars(begin, end, number);
++    if (error != std::errc{} || next != end) {
++      throw invalid();
++    }
++    return number;
++  };
++  const auto year_value = digits(0, 4);
++  const auto date =
++      year(static_cast<int>(year_value)) / digits(5, 2) / digits(8, 2);
++  const auto hour = digits(11, 2);
++  const auto minute = digits(14, 2);
++  const auto second = digits(17, 2);
++  if (!year_value || !date.ok() || hour > 23 || minute > 59 || second > 59) {
++    throw invalid();
++  }
++  const auto time =
++      sys_days(date) + hours(hour) + minutes(minute) + seconds(second);
++  return time.time_since_epoch().count();
++}
++
++struct OperatorEntry {
++  std::string_view name;
++  int64_t end_time;
++};
++
++struct Log {
++  std::string key;
++  std::string_view description;
++  std::string_view owner;
++  bool tiled;
++  std::vector<OperatorEntry> previous;
++};
++
++struct RetiredLog {
++  Log info;
++  std::string id;
++  int64_t retired_at;
++};
++
++Log ReadLog(const Json& log, std::string_view owner, bool tiled) {
++  Log result{DecodeBase64(String(Field(log, "key"))),
++             String(Field(log, "description")),
++             owner,
++             tiled,
++             {}};
++  if (const auto entries = log.FindMember("previous_operators");
++      entries != log.MemberEnd()) {
++    for (const auto& entry : Array(entries->value)) {
++      result.previous.push_back(
++          {String(Field(entry, "name")), Timestamp(Field(entry, "end_time"))});
++    }
++    std::ranges::stable_sort(result.previous, {}, &OperatorEntry::end_time);
++  }
++  return result;
++}
++
++void ReadLogs(const Json& entries,
++              std::string_view owner,
++              bool tiled,
++              std::vector<Log>& qualified,
++              std::vector<RetiredLog>& retired) {
++  for (const auto& entry : Array(entries)) {
++    const auto& state = Field(entry, "state");
++    if (!state.IsObject() || state.MemberCount() != 1) {
++      throw std::runtime_error("Each CT log must have exactly one state");
++    }
++    const auto status = String(state.MemberBegin()->name);
++    if (status == "pending" || status == "rejected") {
++      continue;
++    }
++    if (status == "retired") {
++      auto id = DecodeBase64(String(Field(entry, "log_id")));
++      if (id.size() != 32) {
++        throw std::runtime_error("Invalid retired CT log ID length");
++      }
++      retired.push_back(
++          {ReadLog(entry, owner, tiled), std::move(id),
++           Timestamp(Field(state.MemberBegin()->value, "timestamp"))});
++    } else {
++      qualified.push_back(ReadLog(entry, owner, tiled));
++    }
++  }
++}
++
++void WriteBytes(std::ostream& output, std::string_view bytes) {
++  constexpr std::string_view digits = "0123456789abcdef";
++  output << '"';
++  for (const unsigned char byte : bytes) {
++    output << "\\x" << digits[byte >> 4] << digits[byte & 0xf];
++  }
++  output << '"';
++}
++
++void WritePrevious(std::ostream& output, const Log& log, size_t index) {
++  if (log.previous.empty()) {
++    return;
++  }
++  output << "const PreviousOperatorEntry kPreviousOperators" << index
++         << "[] = {\n";
++  for (const auto& previous : log.previous) {
++    output << "  {" << QuoteCString(previous.name) << ", base::Time::FromTimeT("
++           << previous.end_time << ")},\n";
++  }
++  output << "};\n\n";
++}
++
++void WriteLog(std::ostream& output, const Log& log, size_t index) {
++  output << '{';
++  WriteBytes(output, log.key);
++  output << ",\n     " << log.key.size() << ", "
++         << QuoteCString(log.description) << ", "
++         << (log.tiled ? "LogType::kStaticCTAPI" : "LogType::kRFC6962") << ", "
++         << QuoteCString(log.owner) << ", ";
++  if (log.previous.empty()) {
++    output << "nullptr, 0}";
++  } else {
++    output << "kPreviousOperators" << index << ", " << log.previous.size()
++           << "}";
++  }
++}
++
++std::string Render(const Json& document) {
++  std::vector<Log> qualified;
++  std::vector<RetiredLog> retired;
++  for (const auto& owner : Array(Field(document, "operators"))) {
++    const auto name = String(Field(owner, "name"));
++    ReadLogs(Field(owner, "logs"), name, false, qualified, retired);
++    ReadLogs(Field(owner, "tiled_logs"), name, true, qualified, retired);
++  }
++  std::ranges::stable_sort(retired, {}, &RetiredLog::id);
++  std::ostringstream output;
++  output << "// Generated by qt_filc_header_generators.\n\n"
++            "const base::Time kLogListTimestamp = base::Time::FromTimeT("
++         << Timestamp(Field(document, "log_list_timestamp")) << ");\n\n";
++  for (size_t i = 0; i != qualified.size(); ++i) {
++    WritePrevious(output, qualified[i], i);
++  }
++  for (size_t i = 0; i != retired.size(); ++i) {
++    WritePrevious(output, retired[i].info, qualified.size() + i);
++  }
++
++  output << "const std::array<CTLogInfo, " << qualified.size()
++         << "> kCTLogList = {{\n";
++  for (size_t i = 0; i != qualified.size(); ++i) {
++    output << "  ";
++    WriteLog(output, qualified[i], i);
++    output << ",\n";
++  }
++  output << "}};\n\n"
++            "struct DisqualifiedCTLogInfo {\n"
++            "  const char log_id[33];\n"
++            "  const CTLogInfo log_info;\n"
++            "  const base::Time disqualification_date;\n"
++            "};\n\n"
++            "// Sorted by the binary log ID.\n"
++            "constexpr std::array<DisqualifiedCTLogInfo, "
++         << retired.size() << "> kDisqualifiedCTLogList = {{\n";
++  for (size_t i = 0; i != retired.size(); ++i) {
++    output << "  {";
++    WriteBytes(output, retired[i].id);
++    output << ",\n   ";
++    WriteLog(output, retired[i].info, qualified.size() + i);
++    output << ",\n   base::Time::FromTimeT(" << retired[i].retired_at
++           << ")},\n";
++  }
++  output << "}};\n";
++  return std::move(output).str();
++}
++
++}  // namespace
++
++void GenerateCtLogTable(const std::filesystem::path& input,
++                        const std::filesystem::path& output) {
++  try {
++    std::ifstream file(input, std::ios::binary);
++    if (!file) {
++      throw std::runtime_error("Cannot open CT log list");
++    }
++    file.exceptions(std::ios::badbit);
++    const std::string text{std::istreambuf_iterator<char>(file), {}};
++    if (text.contains('\0')) {
++      throw std::runtime_error("NUL in CT log JSON");
++    }
++    rapidjson::Document document;
++    document.Parse<rapidjson::kParseValidateEncodingFlag>(text.data(),
++                                                          text.size());
++    if (document.HasParseError()) {
++      throw std::runtime_error(
++          "Invalid JSON at byte " + std::to_string(document.GetErrorOffset()) +
++          ": " + rapidjson::GetParseError_En(document.GetParseError()));
++    }
++    WriteGeneratedFile(output, Render(document));
++  } catch (const std::runtime_error& error) {
++    throw std::runtime_error(input.string() + ": " + error.what());
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.h b/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a9ca2dd3cb9190608a8e1117c1d2905c143c58f
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.h
+@@ -0,0 +1,17 @@
++// Copyright 2017 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_CT_LOGS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_CT_LOGS_H_
++
++#include <filesystem>
++
++namespace qt_filc {
++
++void GenerateCtLogTable(const std::filesystem::path& input,
++                        const std::filesystem::path& output);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_CT_LOGS_H_
+diff --git a/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs.cc b/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs.cc
+index 4b1671886f38dfd0f619521c2896e58628ae0f0b..92d2ceee87b9c58f811141b0202d7ea0dce55755 100644
+--- a/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs.cc
++++ b/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs.cc
+@@ -10,2 +10,3 @@
+ #include <algorithm>
++#include <array>
+ #include <iterator>
+diff --git a/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs_unittest.cc b/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs_unittest.cc
+index 92d617c936b5188da85261ac28d9afe47f971529..9e2231d98a0d61498fc5baebebc0bfbbe53694d5 100644
+--- a/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs_unittest.cc
++++ b/src/3rdparty/chromium/components/certificate_transparency/ct_known_logs_unittest.cc
+@@ -10,2 +10,3 @@
+ #include <algorithm>
++#include <array>
+
+diff --git a/src/3rdparty/chromium/components/certificate_transparency/data/BUILD.gn b/src/3rdparty/chromium/components/certificate_transparency/data/BUILD.gn
+index 21596f935a2302c6ea7f20dda9006f5f72bb7a11..9d4577146b0f0214889a9a7bbc0c9c338d1b330c 100644
+--- a/src/3rdparty/chromium/components/certificate_transparency/data/BUILD.gn
++++ b/src/3rdparty/chromium/components/certificate_transparency/data/BUILD.gn
+@@ -4,8 +4,17 @@
+
++import("//build/config/filc.gni")
++
+ action_foreach("ct_log_list") {
+-  script =
+-      "//components/certificate_transparency/tools/make_ct_known_logs_list.py"
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args = [ "ct-log-table" ]
++  } else {
++    script =
++        "//components/certificate_transparency/tools/make_ct_known_logs_list.py"
++    args = []
++  }
+   sources = [ "log_list.json" ]
+   outputs = [ "${target_gen_dir}/{{source_name_part}}-inc.cc" ]
+-  args = [
++  args += [
+     "{{source}}",

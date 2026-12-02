@@ -982,6 +982,89 @@ void permissionStrings(const TestRun &test, const fs::path &gn)
     std::cout << "Permission-string fingerprints, locale aliases, XML escaping, and dependency tracking passed\n";
 }
 
+void ctLogTable(const TestRun &test, const fs::path &gn)
+{
+    const auto target = "gen/components/certificate_transparency/data/log_list-inc.cc";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "ct-log-table", "The CT log table action must invoke Fil-C directly");
+    const auto input = test.out / "log list.json";
+    const auto header = test.out / "generated tables/logs.inc";
+    const Args generate{command[0], command[1], input, header};
+    const auto fixture = R"json({"log_list_timestamp":"2025-01-01T00:00:00Z","operators":[{
+      "name":"Fixture \"operator\"", "logs":[
+        {"state":{"pending":{}}}, {"state":{"rejected":{}}},
+        {"key":"AAH/","description":"Qualified","state":{"usable":{}},
+         "previous_operators":[{"name":"Later","end_time":"1970-01-01T00:02:00Z"},
+                               {"name":"Earlier","end_time":"1970-01-01T00:01:00Z"}]},
+        {"key":"AQ==","description":"High","log_id":"@high@","state":{"retired":{"timestamp":"1970-01-02T00:00:00Z"}}}
+      ], "tiled_logs":[
+        {"key":"AAI=","description":"Static","state":{"qualified":{}}},
+        {"key":"Ag==","description":"Low","log_id":"@low@","state":{"retired":{"timestamp":"1970-01-03T00:00:00Z"}}}
+      ]}]})json";
+    const auto data = replace(replace(fixture, "@high@", std::string(42, '/') + "8="),
+                              "@low@", std::string(43, 'A') + "=");
+    writeFile(input, data);
+    execute(generate, gn);
+    const auto before = readFile(header);
+
+    const auto probe = header.parent_path() / "check.cpp";
+    const auto binary = test.out / "check-ct-table";
+    writeFile(probe, R"cpp(
+#include <array>
+#include <cstdint>
+#include <string_view>
+namespace base {
+struct Time {
+    int64_t seconds;
+    static constexpr Time FromTimeT(int64_t value) { return {value}; }
+};
+}
+enum class LogType { kRFC6962, kStaticCTAPI };
+struct PreviousOperatorEntry { const char* name; base::Time end_time; };
+struct CTLogInfo {
+    const char* key;
+    std::size_t length;
+    const char* name;
+    LogType type;
+    const char* owner;
+    const PreviousOperatorEntry* previous;
+    std::size_t previous_count;
+};
+#include "logs.inc"
+int main()
+{
+    using std::string_view;
+    return !(kLogListTimestamp.seconds == 1735689600 && std::size(kCTLogList) == 2 &&
+             std::size(kDisqualifiedCTLogList) == 2 &&
+             string_view(kCTLogList[0].key, kCTLogList[0].length) == string_view("\x00\x01\xff", 3) &&
+             kCTLogList[0].type == LogType::kRFC6962 && kCTLogList[1].type == LogType::kStaticCTAPI &&
+             string_view(kCTLogList[0].owner) == "Fixture \"operator\"" &&
+             kCTLogList[0].previous_count == 2 && kCTLogList[0].previous[0].end_time.seconds == 60 &&
+             string_view(kCTLogList[0].previous[0].name) == "Earlier" &&
+             kCTLogList[0].previous[1].end_time.seconds == 120 &&
+             string_view(kDisqualifiedCTLogList[0].log_info.name) == "Low" &&
+             kDisqualifiedCTLogList[0].disqualification_date.seconds == 172800 &&
+             static_cast<unsigned char>(kDisqualifiedCTLogList[1].log_id[31]) == 255 &&
+             kDisqualifiedCTLogList[1].disqualification_date.seconds == 86400);
+}
+)cpp");
+    execute({test.fil / "bin/fil++", "-std=c++23", "-Wall", "-Wextra", "-Werror", probe, "-o", binary});
+    execute({binary});
+    fs::last_write_time(header, fs::last_write_time(header) - std::chrono::seconds(10));
+    const auto timestamp = fs::last_write_time(header);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == timestamp, "An unchanged CT log table was rewritten");
+    for (const auto &invalid : {replace(data, "AAH/", "A?H/"),
+                                replace(data, "2025-01-01", "2025-02-29"),
+                                replace(data, "\"usable\":{}", "\"usable\":{},\"retired\":{}")}) {
+        writeFile(input, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(header) == before,
+                "Invalid CT log input replaced the previous table");
+    }
+    std::cout << "CT log states, binary keys, retirement order, and operator history passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1548,6 +1631,7 @@ constexpr auto usage =
     "       build/qt-filc-test geolanguage-data GN_DIR\n"
     "       build/qt-filc-test autofill-patterns GN_DIR\n"
     "       build/qt-filc-test permission-strings GN_DIR\n"
+    "       build/qt-filc-test ct-log-table GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1603,6 +1687,8 @@ int main(int argc, char *argv[])
             autofillPatterns(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "permission-strings") {
             permissionStrings(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "ct-log-table") {
+            ctLogTable(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
