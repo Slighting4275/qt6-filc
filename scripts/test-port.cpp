@@ -2116,6 +2116,54 @@ void blinkMediaFeatures(const TestRun &test, const fs::path &gn)
     std::cout << "Blink media feature symbols, source order and incremental outputs passed\n";
 }
 
+void blinkAtRuleDescriptors(const TestRun &test, const fs::path &gn)
+{
+    const std::string dir = "gen/third_party/blink/renderer/core/css/parser/";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", dir + "at_rule_descriptors.h"}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "blink-atrule-descriptors",
+            "Blink at-rule descriptor generation must invoke Fil-C directly");
+
+    const auto input = test.out / "at_rule_names.json5";
+    const auto output = test.out / "generated descriptors";
+    const auto header = output / "at_rule_descriptors.h";
+    const auto implementation = output / "at_rule_descriptors.cc";
+    const Args generate{command[0], command[1], output, input};
+    writeFile(input, R"({
+        parameters: {alias: {valid_type: 'str', default: ''}},
+        data: [
+            {name: 'font-feature-settings', alias: '-webkit-font-feature-settings'},
+            {name: 'src'},
+        ],
+    })");
+    execute(generate, gn);
+    const auto names = readFile(header);
+    const auto source = readFile(implementation);
+    require(names.contains("Invalid = 0,") && names.contains("Variable = 1,") &&
+            names.contains("FontFeatureSettings = 2,") && names.contains("Src = 3,") &&
+            names.contains("const int numAtRuleDescriptors = 4;"),
+            "At-rule descriptor IDs must preserve the reserved entries and source order");
+    require(source.contains("name == \"-webkit-font-feature-settings\"") &&
+            source.contains("name == \"font-feature-settings\"") &&
+            !names.contains("WebkitFontFeatureSettings") &&
+            source.contains("return CSSPropertyID::kFontFeatureSettings;") &&
+            source.contains("case CSSPropertyID::kFontFeatureSettings:"),
+            "Alias lookup must resolve to the canonical descriptor and CSS property ID");
+    const auto stamp = fs::last_write_time(header) - std::chrono::hours(24);
+    fs::last_write_time(header, stamp);
+    fs::last_write_time(implementation, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(header) == stamp && fs::last_write_time(implementation) == stamp,
+            "Unchanged Blink descriptor outputs were rewritten");
+
+    writeFile(input, "{data: [{name: 'src'}, {name: 'syntax', alias: 'src'}]}");
+    const auto failure = test.capture(generate, gn, true);
+    require(failure.status != 0 && failure.text.contains("src") && readFile(header) == names &&
+            readFile(implementation) == source, "Conflicting aliases must leave generated descriptors intact");
+    std::cout << "Blink at-rule descriptors, canonical aliases and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2702,6 +2750,7 @@ constexpr auto usage =
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
+    "       build/qt-filc-test blink-atrule-descriptors GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2797,6 +2846,8 @@ int main(int argc, char *argv[])
             blinkNames(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-media-features") {
             blinkMediaFeatures(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-atrule-descriptors") {
+            blinkAtRuleDescriptors(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

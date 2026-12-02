@@ -1,0 +1,371 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index ee9fbc075900c26274aa5051be9b67228c1ea9d5..d4ee22d6a14f899aa8897fa693f4e9437ef7282e 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1210,8 +1210,10 @@ int main(int argc, char* argv[]) {
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+                                           command == "blink-media-feature-names");
++    } else if (command == "blink-atrule-descriptors" && argc == 4) {
++      qt_filc::GenerateBlinkAtRuleDescriptors(argv[2], argv[3]);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+@@ -1264,8 +1266,9 @@ int main(int argc, char* argv[]) {
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "blink-media-feature-names, blink-media-features, "
++          "blink-atrule-descriptors, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index 5466eb2f1194a7bf87f1fb9e70b47ebd46c272fb..7e7c6bae86dfa6e5623647a936d1c6fbc20c4676 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -278,9 +278,12 @@ bool SameEntry(const Value& left, const Value& right) {
+   }
+   return false;
+ }
+
+-NameTable ParseTable(std::string_view contents) {
++rapidjson::Document ParseBlinkJson5(std::string_view contents) {
++  if (contents.contains('\0')) {
++    throw std::invalid_argument("NUL in Blink JSON5 input");
++  }
+   const auto json = NormalizeJson5(contents);
+   rapidjson::Document doc;
+   doc.Parse<rapidjson::kParseTrailingCommasFlag |
+             rapidjson::kParseValidateEncodingFlag>(json.data(), json.size());
+@@ -289,8 +292,13 @@ NameTable ParseTable(std::string_view contents) {
+         "Invalid Blink JSON5 at normalized byte " +
+         std::to_string(doc.GetErrorOffset()) + ": " +
+         rapidjson::GetParseError_En(doc.GetParseError()));
+   }
++  return doc;
++}
++
++NameTable ParseTable(std::string_view contents) {
++  const auto doc = ParseBlinkJson5(contents);
+   const auto* metadata = Member(doc, "metadata");
+   const auto* data = Member(doc, "data");
+   if (!metadata || !metadata->IsObject() || !data ||
+       (!data->IsArray() && !data->IsObject())) {
+@@ -507,8 +515,212 @@ std::string MediaFeatureHeader(const NameTable& table,
+   }
+   return output + "\n\n#endif  // " + guard + "\n";
+ }
+
++struct AtRuleDescriptor {
++  std::string name;
++  std::string id;
++  std::string alias;
++};
++
++std::vector<AtRuleDescriptor> ParseAtRuleDescriptors(
++    std::string_view contents) {
++  const auto doc = ParseBlinkJson5(contents);
++  const auto* data = Member(doc, "data");
++  if (!data || (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected Blink at-rule descriptor entries");
++  }
++  std::vector<AtRuleDescriptor> descriptors;
++  std::set<std::string> spellings;
++  std::set<std::string> ids{"Invalid", "Variable"};
++  const auto add_spelling = [&](const std::string& name) {
++    if (name.empty() || name.starts_with("--") ||
++        !std::ranges::all_of(name, [](unsigned char c) {
++          return c > 32 && c < 127 && !(c >= 'A' && c <= 'Z');
++        })) {
++      throw std::invalid_argument("Invalid Blink descriptor spelling: " + name);
++    }
++    if (!spellings.insert(name).second) {
++      throw std::invalid_argument("Duplicate Blink descriptor spelling: " +
++                                  name);
++    }
++  };
++  const auto add = [&](std::string name, const Value& entry) {
++    add_spelling(name);
++    auto id = SymbolFor(name).substr(1);
++    if (!IsIdentifier(id) || !ids.insert(id).second) {
++      throw std::invalid_argument("Invalid or duplicate Blink descriptor ID: " +
++                                  id);
++    }
++    auto alias = Parameter(doc, entry, "alias");
++    if (!alias.empty()) {
++      add_spelling(alias);
++    }
++    descriptors.push_back({std::move(name), std::move(id), std::move(alias)});
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(entry.IsString() ? std::string(AsString(entry, "name"))
++                           : StringMember(entry, "name"),
++          entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      add(std::string(AsString(entry.name, "name")), entry.value);
++    }
++  }
++  return descriptors;
++}
++
++constexpr std::string_view kAtRulePreamble =
++    "// Copyright 2017 The Chromium Authors\n"
++    "// Use of this source code is governed by a BSD-style license that can "
++    "be\n"
++    "// found in the LICENSE file.\n\n";
++
++std::string AtRuleHeader(std::span<const AtRuleDescriptor> descriptors) {
++  std::string text(kAtRulePreamble);
++  text +=
++      R"(#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_PARSER_AT_RULE_DESCRIPTORS_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_PARSER_AT_RULE_DESCRIPTORS_H_
++
++#include "base/notreached.h"
++#include "third_party/blink/renderer/core/css/css_property_names.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
++#include <string.h>
++
++namespace blink {
++
++enum class AtRuleDescriptorID {
++  Invalid = 0,
++  Variable = 1,
++)";
++  for (size_t i = 0; i < descriptors.size(); ++i) {
++    text += "  " + descriptors[i].id + " = " + std::to_string(i + 2) + ",\n";
++  }
++  text += "};\n\nconst int numAtRuleDescriptors = " +
++          std::to_string(descriptors.size() + 2) + R"(;
++
++const char* getValueName(AtRuleDescriptorID);
++
++AtRuleDescriptorID AsAtRuleDescriptorID(StringView string);
++
++CSSPropertyID AtRuleDescriptorIDAsCSSPropertyID(AtRuleDescriptorID);
++AtRuleDescriptorID CSSPropertyIDAsAtRuleDescriptor(CSSPropertyID id);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_CSS_PARSER_AT_RULE_DESCRIPTORS_H_
++)";
++  return text;
++}
++
++std::string AtRuleImplementation(
++    std::span<const AtRuleDescriptor> descriptors) {
++  std::vector<std::pair<std::string_view, std::string_view>> lookup;
++  for (const auto& entry : descriptors) {
++    lookup.emplace_back(entry.name, entry.id);
++    if (!entry.alias.empty()) {
++      lookup.emplace_back(entry.alias, entry.id);
++    }
++  }
++  std::ranges::stable_sort(
++      lookup, {}, [](const auto& entry) { return entry.first.size(); });
++  const auto max_length = lookup.empty() ? 0 : lookup.back().first.size();
++  std::string text(kAtRulePreamble);
++  text +=
++      R"(#include "third_party/blink/renderer/core/css/parser/at_rule_descriptors.h"
++
++#include <string_view>
++
++#include "base/containers/span.h"
++#include "third_party/blink/renderer/platform/wtf/text/ascii_ctype.h"
++
++namespace blink {
++namespace {
++
++template <typename CharacterType>
++AtRuleDescriptorID LookupDescriptor(base::span<const CharacterType> descriptor) {
++  const auto length = descriptor.size();
++  if (length == 0) {
++    return AtRuleDescriptorID::Invalid;
++  }
++  if (length >= 3 && descriptor[0] == '-' && descriptor[1] == '-') {
++    return AtRuleDescriptorID::Variable;
++  }
++)";
++  text += "  constexpr size_t kLongestName = " + std::to_string(max_length) +
++          R"(;
++  if (length > kLongestName) {
++    return AtRuleDescriptorID::Invalid;
++  }
++
++  char buffer[kLongestName + 1];
++  for (size_t i = 0; i < length; ++i) {
++    const auto c = descriptor[i];
++    if (c == 0 || c >= 0x7f) {
++      return AtRuleDescriptorID::Invalid;
++    }
++    buffer[i] = static_cast<char>(ToASCIILower(c));
++  }
++  const std::string_view name(buffer, length);
++  switch (length) {
++)";
++  for (size_t i = 0; i < lookup.size(); ++i) {
++    const auto [name, id] = lookup[i];
++    if (i == 0 || lookup[i - 1].first.size() != name.size()) {
++      text += "    case " + std::to_string(name.size()) + ":\n";
++    }
++    text += "      if (name == " + CppString(name) +
++            ") return AtRuleDescriptorID::" + std::string(id) + ";\n";
++    if (i + 1 == lookup.size() || lookup[i + 1].first.size() != name.size()) {
++      text += "      break;\n";
++    }
++  }
++  text += R"(  }
++  return AtRuleDescriptorID::Invalid;
++}
++
++}  // namespace
++
++AtRuleDescriptorID AsAtRuleDescriptorID(StringView string) {
++  return string.Is8Bit() ? LookupDescriptor(string.Span8())
++                         : LookupDescriptor(string.Span16());
++}
++
++CSSPropertyID AtRuleDescriptorIDAsCSSPropertyID(AtRuleDescriptorID id) {
++  switch (id) {
++    case AtRuleDescriptorID::Variable:
++      return CSSPropertyID::kVariable;
++)";
++  for (const auto& entry : descriptors) {
++    text += "    case AtRuleDescriptorID::" + entry.id +
++            ":\n      return CSSPropertyID::k" + entry.id + ";\n";
++  }
++  text += R"(    default:
++      NOTREACHED();
++  }
++}
++
++AtRuleDescriptorID CSSPropertyIDAsAtRuleDescriptor(CSSPropertyID id) {
++  switch (id) {
++    case CSSPropertyID::kVariable:
++      return AtRuleDescriptorID::Variable;
++)";
++  for (const auto& entry : descriptors) {
++    text += "    case CSSPropertyID::k" + entry.id +
++            ":\n      return AtRuleDescriptorID::" + entry.id + ";\n";
++  }
++  text += R"(    default:
++      return AtRuleDescriptorID::Invalid;
++  }
++}
++
++}  // namespace blink
++)";
++  return text;
++}
++
+ }  // namespace
+
+ void GenerateBlinkNames(const fs::path& output_dir,
+                         const fs::path& include_dir,
+@@ -587,5 +799,22 @@ void GenerateBlinkMediaFeatures(const fs::path& output_dir,
+     throw std::runtime_error(source.string() + ": " + error.what());
+   }
+ }
+
++void GenerateBlinkAtRuleDescriptors(const fs::path& output_dir,
++                                    const fs::path& source) {
++  try {
++    if (source.extension() != ".json5") {
++      throw std::invalid_argument(
++          "Expected a Blink at-rule descriptor JSON5 input");
++    }
++    const auto descriptors = ParseAtRuleDescriptors(ReadNormalizedText(source));
++    const auto header = AtRuleHeader(descriptors);
++    const auto implementation = AtRuleImplementation(descriptors);
++    WriteGeneratedFile(output_dir / "at_rule_descriptors.h", header);
++    WriteGeneratedFile(output_dir / "at_rule_descriptors.cc", implementation);
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index f551f8df51a800a793ee7213ed741d2a04238fc6..d3ac964f02170e94a9bc669822dba695101bf5cf 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -16,8 +16,10 @@ void GenerateBlinkNames(const std::filesystem::path& output_dir,
+ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 const std::filesystem::path& include_dir,
+                                 const std::filesystem::path& source,
+                                 bool generate_names);
++void GenerateBlinkAtRuleDescriptors(const std::filesystem::path& output_dir,
++                                    const std::filesystem::path& source);
+
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_BLINK_NAMES_H_
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+index a596d346ff75624b6801ca45388973b3b0de7abe..359e030d10aea9edfc423d13e444c1b3e7a8a015 100644
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -846,24 +846,42 @@ css_properties("make_core_generated_css_property_names") {
+     "$blink_core_output_dir/css/css_property_names.h",
+   ]
+ }
+
+-code_generator("make_core_generated_atrule_names") {
+-  script = "../build/scripts/core/css/parser/make_atrule_names.py"
+-  json_inputs = [ "css/parser/at_rule_names.json5" ]
+-  other_inputs = [ "../build/scripts/gperf.py" ]
+-  templates = [
+-    "../build/scripts/core/css/parser/templates/at_rule_descriptors.cc.tmpl",
+-    "../build/scripts/core/css/parser/templates/at_rule_descriptors.h.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/css/parser/at_rule_descriptors.cc",
+-    "$blink_core_output_dir/css/parser/at_rule_descriptors.h",
+-  ]
+-  other_args = [
+-    "--gperf",
+-    gperf_exe,
+-  ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_atrule_names") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [ "css/parser/at_rule_names.json5" ]
++    _output_dir = "$blink_core_output_dir/css/parser"
++    outputs = [
++      "$_output_dir/at_rule_descriptors.cc",
++      "$_output_dir/at_rule_descriptors.h",
++    ]
++    args = [
++      "blink-atrule-descriptors",
++      rebase_path(_output_dir, root_build_dir),
++      rebase_path(inputs[0], root_build_dir),
++    ]
++  }
++} else {
++  code_generator("make_core_generated_atrule_names") {
++    script = "../build/scripts/core/css/parser/make_atrule_names.py"
++    json_inputs = [ "css/parser/at_rule_names.json5" ]
++    other_inputs = [ "../build/scripts/gperf.py" ]
++    templates = [
++      "../build/scripts/core/css/parser/templates/at_rule_descriptors.cc.tmpl",
++      "../build/scripts/core/css/parser/templates/at_rule_descriptors.h.tmpl",
++    ]
++    outputs = [
++      "$blink_core_output_dir/css/parser/at_rule_descriptors.cc",
++      "$blink_core_output_dir/css/parser/at_rule_descriptors.h",
++    ]
++    other_args = [
++      "--gperf",
++      gperf_exe,
++    ]
++  }
+ }
+
+ template("media_feature_generator") {
+   _source = "css/media_feature_names.json5"
