@@ -1956,6 +1956,67 @@ void gritPreprocess(const TestRun &test, const fs::path &gn)
     std::cout << "Grit conditional preprocessing, manifests, line markers and incremental outputs passed\n";
 }
 
+void webUiHtml(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/chrome/browser/resources/access_code_cast/preprocessed/access_code_cast.html.ts";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 8 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "webui-html-wrapper", "WebUI HTML wrappers must use the Fil-C generator");
+
+    const auto source = test.out / "HTML sources";
+    const auto output = test.out / "HTML wrappers";
+    fs::create_directories(source / "nested");
+    const auto input = source / "nested/my_panel.html";
+    writeFile(input, "<!-- #html_wrapper_imports_start\r\n"
+            "import {when} from './helpers.js';\r\n"
+            "#html_wrapper_imports_end -->\r\n"
+            "<div>${this.title}</div>\r\n");
+    writeFile(source / "nested/my_panel.ts", "import {LitElement} from '//resources/lit/v3_0/lit.rollup.js';");
+    writeFile(source / "nested/icons_lit.html", "<!-- Uses the paired icon set -->\n");
+    writeFile(source / "nested/icons.html", "<iron-iconset-svg name=\"demo\"></iron-iconset-svg>\n");
+    const auto generated = output / "nested/my_panel.html.ts";
+    const Args run{command[0], command[1], "--in_folder", source, "--out_folder", output,
+                   "--in_files", "nested/my_panel.html", "nested/icons_lit.html",
+                   "--template", "detect", "--scheme", "chrome"};
+    execute(run, gn);
+    const std::string expected =
+            "import {html} from 'chrome://resources/lit/v3_0/lit.rollup.js';\n"
+            "import type {MyPanelElement} from './my_panel.js';\n"
+            "import {when} from './helpers.js';\n\n"
+            "export function getHtml(this: MyPanelElement) {\n"
+            "  return html`<!--_html_template_start_--><div>${this.title}</div><!--_html_template_end_-->`;\n"
+            "}";
+    require(readFile(generated) == expected, "Lit detection must retain imports and template bindings");
+    const auto icons = readFile(output / "nested/icons_lit.html.ts");
+    require(icons.contains("chrome://resources/cr_elements/cr_icon/cr_iconset.js") &&
+            icons.contains("<cr-iconset name=\"demo\"></cr-iconset>") &&
+            !icons.contains("iron-iconset-svg"), "Lit icons must use the paired Polymer icon source");
+    const auto stamp = fs::last_write_time(generated) - std::chrono::hours(24);
+    fs::last_write_time(generated, stamp);
+    execute(run, gn);
+    require(fs::last_write_time(generated) == stamp, "An unchanged HTML wrapper was rewritten");
+
+    writeFile(source / "native.html", "<style media=\"screen\">\n  /* spacing */ .child  .label {color: red;}\n"
+            "</style><style>\n  .second {color: blue;}\n</style><p>Plain</p>\n");
+    writeFile(source / "native.js", "export const native = true;\n");
+    execute({command[0], command[1], "--in_folder", source, "--out_folder", output,
+             "--in_files", "native.html", "--template", "detect", "--minify", "--use_js"}, gn);
+    const auto native = readFile(output / "native.html.js");
+    require(native.contains("import {getTrustedHTML} from '//resources/js/static_types.js';") &&
+            native.contains("<style media=\"screen\">.child .label {color: red;}</style>") &&
+            native.contains("<style>\n  .second {color: blue;}\n</style>"),
+            "Native JavaScript wrappers must compact only the first inline style");
+
+    writeFile(input, "<div>Changed but should not publish</div>");
+    fs::remove(source / "nested/icons.html");
+    const auto failure = test.capture(run, gn, true);
+    require(failure.status != 0 && failure.text.contains("icons.html") &&
+            readFile(generated) == expected && fs::last_write_time(generated) == stamp,
+            "Missing icon sources must fail before replacing existing wrappers");
+    std::cout << "WebUI HTML template detection, Lit imports, icon conversion and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2539,6 +2600,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-css GN_DIR\n"
     "       build/qt-filc-test webui-css GN_DIR\n"
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
+    "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2628,6 +2690,8 @@ int main(int argc, char *argv[])
             webUiCss(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-preprocess") {
             gritPreprocess(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "webui-html") {
+            webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
