@@ -346,6 +346,8 @@ Fil-C C++ builds Chromium's browser and Linux platform locale settings. WebEngin
 
 GN generates the GRIT fallback actions when the native pack tool is unavailable. The Lottie and locale fallback commands matched their original commands, and the native locale and analyze profiles passed their regressions. The full Qt PDF target built with Python and Node disabled, and the staged Qt PDF smoke test passed. Logs are in `build/port-tests/webengine-filc-grit-fallback-scope`. [GRIT fallback patch](../patches/qtwebengine/0158-preserve-grit-fallback-when-native-tools-are-unavailable.patch)
 
+Fil-C C++ builds the open-source Chromium components locale packs using the same condition evaluator as the Fil-C GRIT preprocessor. All 84 default locale packs contain the original 303-byte Chromium terms HTML and the locale's language preferences and character encoding. WebEngine Core and Qt PDF produced identical results with Python disabled, including the 252 empty gender variants. An isolated GN analyze run found the 53 XTB files and the HTML. Editing the HTML rebuilt the packs, and restoring it recovered the original bytes. Branded builds still select the upstream GRIT action. Run `build/qt-filc-test grit-components-locale-pack GN_DIR`. Logs are in `build/port-tests/webengine-filc-grit-components-locale`. [GRIT components locale settings patch](../patches/qtwebengine/0159-package-grit-components-locale-settings-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

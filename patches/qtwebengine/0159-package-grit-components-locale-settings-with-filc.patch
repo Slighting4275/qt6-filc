@@ -1,0 +1,310 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 8b58c95fdc26944463038c7ab327bc12f8d5279e..c01fa71c38102cb881781eee3a34695d63b6c2ea 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -883,6 +883,19 @@ function(add_gn_command)
+                 target_include_directories(${filc_grit_resource_ids_target} SYSTEM PRIVATE
+                     "${filc_xml_include}")
+                 target_link_libraries(${filc_grit_resource_ids_target} PRIVATE "${filc_xml_library}")
++                if(EXISTS "${filc_toolchain_dir}/include/zlib.h" AND
++                   EXISTS "${filc_toolchain_dir}/lib/libz.so")
++                    target_sources(${filc_grit_resource_ids_target} PRIVATE
++                        "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc")
++                    target_compile_definitions(${filc_grit_resource_ids_target}
++                        PRIVATE QT_FILC_GRIT_PACKS)
++                    target_include_directories(${filc_grit_resource_ids_target} PRIVATE
++                        "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build")
++                    target_include_directories(${filc_grit_resource_ids_target}
++                        SYSTEM PRIVATE "${filc_toolchain_dir}/include")
++                    target_link_libraries(${filc_grit_resource_ids_target}
++                        PRIVATE "${filc_toolchain_dir}/lib/libz.so")
++                endif()
+                 set_target_properties(${filc_grit_resource_ids_target} PROPERTIES
+                     AUTOMOC OFF
+                     RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
+@@ -892,12 +905,6 @@ function(add_gn_command)
+                 "qt_filc_grit_resource_ids=\"${filc_generator_dir}/${filc_grit_resource_ids_target}\"")
+             if(EXISTS "${filc_toolchain_dir}/include/zlib.h" AND
+                EXISTS "${filc_toolchain_dir}/lib/libz.so")
+-                target_compile_definitions(${filc_grit_resource_ids_target}
+-                    PRIVATE QT_FILC_GRIT_PACKS)
+-                target_include_directories(${filc_grit_resource_ids_target}
+-                    SYSTEM PRIVATE "${filc_toolchain_dir}/include")
+-                target_link_libraries(${filc_grit_resource_ids_target}
+-                    PRIVATE "${filc_toolchain_dir}/lib/libz.so")
+                 list(APPEND arg_GN_ARGS
+                     "qt_filc_grit_data_pack=\"${filc_generator_dir}/${filc_grit_resource_ids_target}\"")
+             endif()
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc
+index 765fe645e093eaeee3def27f9bd041220001c605..99828706375102f85521920960d10cb3eccc3a26 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc
+@@ -416,6 +416,12 @@ void SetGritDefine(GritDefines& defines, std::string_view argument) {
+   }
+ }
+
++bool EvaluateGritCondition(std::string_view expression,
++                           const GritDefines& defines,
++                           std::string_view platform) {
++  return GritCondition(expression, defines, platform).Evaluate();
++}
++
+ std::string PreprocessGrit(std::string_view source,
+                            const GritDefines& defines,
+                            std::string_view platform,
+@@ -436,7 +442,7 @@ std::string PreprocessGrit(std::string_view source,
+     if (tag->expression) {
+       blocks.push_back({tag->start, keep});
+       if (keep) {
+-        keep = GritCondition(*tag->expression, defines, platform).Evaluate();
++        keep = EvaluateGritCondition(*tag->expression, defines, platform);
+       }
+       if (keep) {
+         AddRemovedLines(output,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h
+index c23a48e672ef8967408b6209b84166b712babfde..377058944246daa514a5a98abe0554ac133425fc 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h
+@@ -16,6 +16,9 @@ using GritDefines =
+     std::map<std::string, std::variant<bool, std::string>, std::less<>>;
+
+ void SetGritDefine(GritDefines& defines, std::string_view argument);
++bool EvaluateGritCondition(std::string_view expression,
++                           const GritDefines& defines,
++                           std::string_view platform);
+ std::string PreprocessGrit(std::string_view source,
+                            const GritDefines& defines,
+                            std::string_view platform,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+index 424a5935221c34e93bd6f2da27b5eed6d060ce4f..d0686d3ab1694ec6f60767694a883cc1abcfd07b 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -11,6 +11,7 @@
+ #include <zlib.h>
+
+ #include "qt_filc_data_pack.h"
++#include "qt_filc_grit_preprocess.h"
+ #endif
+
+ #include <algorithm>
+@@ -848,12 +849,16 @@ int64_t FirstPackResourceId(const fs::path& grd,
+                        .lexically_relative(source)
+                        .generic_string();
+   const auto group = std::ranges::find(spec.groups, key, &Group::grd);
+-  if (group == spec.groups.end() || group->resources.size() != 1 ||
+-      group->resources.front().type != resource_group) {
+-    FileError("Missing " + std::string(resource_group) + " ID for GRIT pack",
+-              grd);
++  if (group != spec.groups.end()) {
++    const auto entry =
++        std::ranges::find(group->resources, resource_group, &Resource::type);
++    if (entry != group->resources.end() &&
++        std::ranges::count(group->resources, resource_group, &Resource::type) == 1) {
++      return entry->id;
++    }
+   }
+-  return group->resources.front().id;
++  FileError("Missing or repeated " + std::string(resource_group) +
++                " ID for GRIT pack", grd);
+ }
+
+ std::string ReadPackPayload(const BinaryPackResource& resource) {
+@@ -979,28 +984,10 @@ void BuildBinaryPack(const fs::path& grd,
+   WritePackDependencies(depfile, dependencies);
+ }
+
+-bool LinuxGritCondition(std::string_view expression) {
+-  bool matched = false;
+-  for (;;) {
+-    const auto separator = expression.find(" or ");
+-    auto name = expression.substr(0, separator);
+-    const bool negate = name.starts_with("not ");
+-    if (negate) {
+-      name.remove_prefix(4);
+-    }
+-    constexpr std::string_view platforms[]{
+-        "is_linux", "is_android", "is_bsd",   "is_chromeos",
+-        "is_fuchsia", "is_ios", "is_macosx", "is_win"};
+-    if (std::ranges::find(platforms, name) == std::end(platforms)) {
+-      throw std::runtime_error("Unsupported GRIT platform condition: " +
+-                               std::string(name));
+-    }
+-    matched |= (name == "is_linux") != negate;
+-    if (separator == expression.npos) {
+-      return matched;
+-    }
+-    expression.remove_prefix(separator + 4);
+-  }
++bool OpenSourceLinuxGritCondition(std::string_view expression) {
++  static const qt_filc::GritDefines defines{
++      {"_google_chrome", false}, {"_is_chrome_for_testing_branded", false}};
++  return qt_filc::EvaluateGritCondition(expression, defines, "linux");
+ }
+
+ template <typename Visitor>
+@@ -1009,8 +996,22 @@ void VisitLinuxGritChildren(xmlNode* parent, bool active, const Visitor& visit)
+        child = xmlNextElementSibling(child)) {
+     if (Tag(child) == "if") {
+       CheckAttributes(child, {"expr"});
+-      const bool enabled = LinuxGritCondition(Attribute(child, "expr"));
+-      VisitLinuxGritChildren(child, active && enabled, visit);
++      const bool enabled =
++          active && OpenSourceLinuxGritCondition(Attribute(child, "expr"));
++      auto* first = xmlFirstElementChild(child);
++      if (first && Tag(first) == "then") {
++        CheckAttributes(first, {});
++        VisitLinuxGritChildren(first, enabled, visit);
++        if (auto* other = xmlNextElementSibling(first)) {
++          CheckAttributes(other, {});
++          if (Tag(other) != "else" || xmlNextElementSibling(other)) {
++            throw std::runtime_error("Unexpected GRIT conditional branch");
++          }
++          VisitLinuxGritChildren(other, active && !enabled, visit);
++        }
++      } else {
++        VisitLinuxGritChildren(child, enabled, visit);
++      }
+     } else {
+       visit(child, active);
+     }
+@@ -1030,6 +1031,8 @@ struct LocalizedPack {
+   std::map<fs::path, std::string> locales;
+   std::map<std::string, fs::path> translations;
+   std::vector<NamedGritMessage> messages;
++  std::vector<std::pair<size_t, BinaryPackResource>> includes;
++  size_t include_count = 0;
+   size_t id_count = 0;
+ };
+
+@@ -1092,6 +1095,30 @@ void ReadNamedGritMessages(xmlNode* group, LocalizedPack& pack) {
+   pack.id_count = offsets.size();
+ }
+
++void ReadLocalizedIncludes(xmlNode* group,
++                           const fs::path& source_dir,
++                           LocalizedPack& pack) {
++  CheckAttributes(group, {});
++  std::map<std::string, size_t> offsets;
++  std::set<std::string> active_names;
++  VisitLinuxGritChildren(group, true, [&](xmlNode* node, bool active) {
++    auto resource = ReadPackInclude(node, source_dir, {});
++    if (!ResourceIdentifier(resource.name)) {
++      throw std::runtime_error("Invalid GRIT include: " + resource.name);
++    }
++    const auto offset =
++        offsets.emplace(resource.name, offsets.size()).first->second;
++    if (active) {
++      if (!active_names.insert(resource.name).second) {
++        throw std::runtime_error("Duplicate active GRIT include: " +
++                                 resource.name);
++      }
++      pack.includes.emplace_back(offset, std::move(resource));
++    }
++  });
++  pack.include_count = offsets.size();
++}
++
+ LocalizedPack ParseLocalizedPack(const fs::path& path) {
+   const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+       xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
+@@ -1126,6 +1153,10 @@ LocalizedPack ParseLocalizedPack(const fs::path& path) {
+     } else if (name == "release") {
+       CheckAttributes(child, {"seq", "allow_pseudo"});
+       auto* messages = xmlFirstElementChild(child);
++      if (messages && Tag(messages) == "includes") {
++        ReadLocalizedIncludes(messages, path.parent_path(), pack);
++        messages = xmlNextElementSibling(messages);
++      }
+       if (Attribute(child, "seq") != Attribute(root, "current_release") ||
+           Attribute(child, "allow_pseudo") != "false" || !messages ||
+           Tag(messages) != "messages" || xmlNextElementSibling(messages)) {
+@@ -1230,13 +1261,29 @@ void BuildLocalizedPack(const fs::path& grd,
+   CheckPackIdRange(grd, first_id, pack.id_count);
+   auto header = PackHeader(pack.header_preludes, allowlist);
+   std::string info;
++  std::set<fs::path> dependencies{grd, ids, expected};
++  std::vector<std::string> include_contents;
++  include_contents.reserve(pack.includes.size());
++  qt_filc::DataPackResources includes;
++  if (pack.include_count) {
++    const auto first_include_id = FirstPackResourceId(grd, ids, "includes");
++    CheckPackIdRange(grd, first_include_id, pack.include_count);
++    for (const auto& [offset, resource] : pack.includes) {
++      const auto id = static_cast<uint16_t>(first_include_id + offset);
++      AppendPackDefine(header, resource.name, id, allowlist);
++      info += resource.name + ',' + std::to_string(id) + ',' +
++              grd.generic_string() + '\n';
++      include_contents.push_back(ReadPackPayload(resource));
++      includes.emplace(id, include_contents.back());
++      dependencies.insert(resource.file);
++    }
++  }
+   for (const auto& message : pack.messages) {
+     const auto id = static_cast<uint16_t>(first_id + message.id_offset);
+     AppendPackDefine(header, message.name, id, allowlist);
+     info += message.name + ',' + std::to_string(id) + ',' +
+             grd.generic_string() + '\n';
+   }
+-  std::set<fs::path> dependencies{grd, ids, expected};
+   std::map<std::string, NamedTranslations> translations;
+   for (const auto& [lang, file] : pack.translations) {
+     dependencies.insert(file);
+@@ -1248,7 +1295,7 @@ void BuildLocalizedPack(const fs::path& grd,
+   for (const auto& [file, lang] : pack.locales) {
+     std::vector<std::string> contents;
+     contents.reserve(pack.messages.size());
+-    qt_filc::DataPackResources payloads;
++    auto payloads = includes;
+     const auto bundle = translations.find(lang);
+     for (const auto& message : pack.messages) {
+       const std::string* translation = nullptr;
+@@ -1261,8 +1308,10 @@ void BuildLocalizedPack(const fs::path& grd,
+       contents.push_back(
+           translation ? FormatNamedTranslation(message.text, *translation, lang)
+                       : FormatMessage(message.text, lang));
+-      payloads.emplace(static_cast<uint16_t>(first_id + message.id_offset),
+-                       contents.back());
++      const auto id = static_cast<uint16_t>(first_id + message.id_offset);
++      if (!payloads.emplace(id, contents.back()).second) {
++        FileError("GRIT messages and includes use the same resource ID", grd);
++      }
+     }
+     localized.emplace((directory / file).lexically_normal(),
+                       qt_filc::BuildDataPack(payloads, utf8));
+@@ -1287,7 +1336,15 @@ void BuildLocalizedPack(const fs::path& grd,
+ int Run(int argc, char** argv) {
+ #if defined(QT_FILC_GRIT_PACKS)
+   if (argc == 3 && std::string_view(argv[1]) == "--analyze-localized-data-pack") {
+-    for (const auto& [_, file] : ParseLocalizedPack(argv[2]).translations) {
++    const auto pack = ParseLocalizedPack(argv[2]);
++    std::set<fs::path> inputs;
++    for (const auto& [_, file] : pack.translations) {
++      inputs.insert(file);
++    }
++    for (const auto& [_, resource] : pack.includes) {
++      inputs.insert(resource.file);
++    }
++    for (const auto& file : inputs) {
+       std::cout << file.generic_string() << '\n';
+     }
+     return 0;
+diff --git a/src/3rdparty/chromium/components/strings/BUILD.gn b/src/3rdparty/chromium/components/strings/BUILD.gn
+index 8f4e98211edf86b72e7dca591a126f573acb45a5..faf08223d45fcddf3afb044eff49eae3b5246d5a 100644
+--- a/src/3rdparty/chromium/components/strings/BUILD.gn
++++ b/src/3rdparty/chromium/components/strings/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+
++import("//build/config/chrome_build.gni")
+ import("//build/config/features.gni")
+ import("//build/config/locales.gni")
+ import("//content/public/common/features.gni")
+@@ -59,6 +60,7 @@ grit_strings("components_branded_strings") {
+
+ grit_strings("components_locale_settings") {
+   source = "../components_locale_settings.grd"
++  filc_localized_data_pack = !is_chrome_branded && !is_chrome_for_testing_branded
+   outputs = [ "grit/components_locale_settings.h" ]
+
+   if (is_android) {

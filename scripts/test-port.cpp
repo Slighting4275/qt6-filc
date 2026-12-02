@@ -4210,6 +4210,117 @@ void gritChromeLocalePacks(const TestRun &test, const fs::path &gn)
     std::cout << "GRIT Chromium locale inventories, font aliases, and untranslated settings passed\n";
 }
 
+void gritComponentsLocalePack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/components/strings";
+    const std::string_view stem = "components_locale_settings_";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", directory / "components_locale_settings_de.pak"}, gn));
+    require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-localized-data-pack" && fs::path(command[3]) == directory,
+            "The components locale data pack must use the Fil-C action");
+    const auto header = readFile(gn / directory / "grit/components_locale_settings.h");
+    require(header.contains("#define IDS_TERMS_HTML 36120") &&
+            header.contains("#define IDS_ACCEPT_LANGUAGES 36130") &&
+            header.contains("#define IDS_DEFAULT_ENCODING 36131"),
+            "The terms file and messages must keep their independently assigned IDs");
+    const auto pack = [&](std::string_view locale) {
+        return readFile(gn / directory / (std::string(stem) + std::string(locale) + ".pak"));
+    };
+    const auto german = pack("de");
+    const auto japanese = pack("ja");
+    const auto english = pack("en-US");
+    const auto bidi = pack("ar-XB");
+    require(readDataPackResource(german, 36130) == "de-DE,de,en-US,en" &&
+            readDataPackResource(japanese, 36130) == "ja,en-US,en" &&
+            readDataPackResource(japanese, 36131) == "Shift_JIS" &&
+            readDataPackResource(english, 36131) == "windows-1252" &&
+            readDataPackResource(bidi, 36130) == "en-US,en",
+            "The Chromium locale settings must preserve translated and source values");
+    const auto terms = readDataPackResource(german, 36120);
+    require(terms && readDataPackInteger(*terms, 0, 2) == 0x8b1f &&
+            readDataPackInteger(*terms, 4, 4) == 0 &&
+            readDataPackInteger(*terms, 9, 1) == 255,
+            "The open-source HTML must use deterministic gzip");
+    const auto compressed = test.out / "terms.gz";
+    writeFile(compressed, *terms);
+    const auto source_path = (gn / command[2]).parent_path() / "resources/terms/terms_chromium.html";
+    const auto unpacked = test.capture({"gzip", "-dc", compressed});
+    require(unpacked.status == 0 && unpacked.text == readFile(source_path),
+            "The terms resource must recover the original Chromium HTML");
+    const auto info = readFile(gn / directory / "components_locale_settings_de.pak.info");
+    require(info.starts_with("IDS_TERMS_HTML,36120,") &&
+            info.contains("\nIDS_ACCEPT_LANGUAGES,36130,") &&
+            info.contains("\nIDS_DEFAULT_ENCODING,36131,"),
+            "The pack inventory must include both resource groups");
+
+    size_t locales = 0;
+    size_t variants = 0;
+    const bool genders = std::ranges::find(command, "--translate-genders") != command.end();
+    for (const auto &entry : fs::directory_iterator(gn / directory)) {
+        const auto name = entry.path().filename().string();
+        if (!name.starts_with(stem) || entry.path().extension() != ".pak")
+            continue;
+        const auto bytes = readFile(entry.path());
+        if (std::string_view(name).substr(stem.size()).contains('_')) {
+            require(bytes.size() == 18 && !readDataPackResource(bytes, 36120) &&
+                    readFile(entry.path().string() + ".info").empty(),
+                    "Identical HTML and translations must be absent from every gender variant");
+            ++variants;
+        } else {
+            require(readDataPackResource(bytes, 36120) == terms,
+                    "Every default locale must include the same Chromium terms");
+            ++locales;
+        }
+    }
+    require(locales == 84 && variants == (genders ? 252 : 0),
+            "The components action must write all configured locale outputs");
+
+    const auto source = test.out / "components.grd";
+    const auto active = test.out / "linux asset.txt";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated";
+    const auto expected = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    writeFile(source, R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package" lang="en"/>
+      </outputs>
+      <release seq="1" allow_pseudo="false">
+        <includes>
+          <if expr="not is_android and not is_ios">
+            <if expr="_google_chrome or _is_chrome_for_testing_branded">
+              <then>
+                <if expr="'de' == lang"><include name="IDR_INACTIVE" file="missing.html" type="BINDATA"/></if>
+              </then>
+              <else><include name="IDR_ACTIVE" file="linux asset.txt" type="BINDATA"/></else>
+            </if>
+          </if>
+        </includes>
+        <messages fallback_to_english="true">
+          <message name="IDS_SETTING" use_name_for_id="true">setting</message>
+        </messages>
+      </release>
+    </grit>)GRD");
+    writeFile(active, "terms");
+    writeFile(ids, R"({"SRCDIR":".","components.grd":{"includes":[300],"messages":[310]}})");
+    writeFile(expected, (out / "fixture.h").string() + '\n' + (out / "fixture.pak").string() + '\n');
+    const Args build{command[0], command[1], source, out, ids, expected, dep};
+    execute(build, gn);
+    const auto data = readFile(out / "fixture.pak");
+    const auto dependencies = readFile(dep);
+    require(!readDataPackResource(data, 300) && readDataPackResource(data, 301) == "terms" &&
+            readDataPackResource(data, 310) == "setting" &&
+            dependencies.contains("linux\\ asset.txt") && !dependencies.contains("missing.html") &&
+            test.output({command[0], "--analyze-localized-data-pack", source}, gn) == active.string(),
+            "An inactive include reserves its ID without adding an input dependency");
+    writeFile(ids, R"({"SRCDIR":".","components.grd":{"includes":[309],"messages":[310]}})");
+    require(test.capture(build, gn, true).status != 0 && readFile(out / "fixture.pak") == data &&
+            readFile(dep) == dependencies, "Overlapping resource IDs must preserve existing output");
+    std::cout << "GRIT Chromium components translations, terms payload, and conditional inputs passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5323,6 +5434,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-lottie-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-localized-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-chrome-locale-packs GN_DIR\n"
+    "       build/qt-filc-test grit-components-locale-pack GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5505,6 +5617,8 @@ int main(int argc, char *argv[])
             gritLocalizedDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-chrome-locale-packs") {
             gritChromeLocalePacks(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-components-locale-pack") {
+            gritComponentsLocalePack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
