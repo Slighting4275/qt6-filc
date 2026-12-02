@@ -1,0 +1,221 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 8c24edf371f278f2648ed7d25b2207f69af7ab80..4ede817c0c038c8ba765ce2d9aa1094c90ce326d 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -979,6 +979,12 @@ int main(int argc, char* argv[]) {
+                                    argc == 5);
+     } else if (command == "devtools-copy" && argc == 3) {
+       CopyDevToolsFiles(argv[2]);
++    } else if (command == "devtools-check-grd" && argc == 5) {
++      qt_filc::ValidateDevToolsGrd(ReadBinaryFile(argv[2]),
++                                  ReadBinaryFile(argv[3]), argv[4]);
++    } else if (command == "devtools-check-readmes" && argc == 5) {
++      qt_filc::ValidateDevToolsReadmes(ReadBinaryFile(argv[2]),
++                                      ReadBinaryFile(argv[3]), argv[4]);
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+       GenerateGpuWorkarounds(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "gpu-control-lists" && argc == 5) {
+@@ -1010,7 +1016,7 @@ int main(int argc, char* argv[]) {
+           "angle-program-version, metadata-parser-version, libdrm-fourcc, "
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+-          "devtools-grd, devtools-copy, "
++          "devtools-grd, devtools-copy, devtools-check-grd, devtools-check-readmes, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc
+index 919ef29f697a32c36f15f7c2b16ceed32eb0217f..11b7d4e0e94b54d2374fe7b8e15ba7d5269a8055 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc
+@@ -4,8 +4,13 @@
+
+ #include "toolchain/qt_filc_devtools_grd.h"
+
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++
+ #include <algorithm>
+ #include <array>
++#include <set>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+@@ -67,6 +72,54 @@ bool IsCompressible(std::string_view path) {
+          std::ranges::contains(kCompressedExtensions, filename.substr(dot));
+ }
+
++using Inventory = std::set<std::string>;
++
++Inventory ReadInventory(std::string_view json, std::string_view label) {
++  rapidjson::Document document;
++  if (json.contains('\0') ||
++      document
++          .Parse<rapidjson::kParseValidateEncodingFlag>(json.data(),
++                                                        json.size())
++          .HasParseError() ||
++      !document.IsArray()) {
++    throw std::invalid_argument("Expected a JSON array for " +
++                                std::string(label));
++  }
++  Inventory entries;
++  for (const auto& item : document.GetArray()) {
++    if (!item.IsString()) {
++      throw std::invalid_argument("Expected a string in " + std::string(label));
++    }
++    const std::string_view value(item.GetString(), item.GetStringLength());
++    if (value.contains('\0')) {
++      throw std::invalid_argument("NUL in " + std::string(label));
++    }
++    entries.emplace(value);
++  }
++  return entries;
++}
++
++void CheckInventory(const Inventory& expected,
++                    const Inventory& actual,
++                    std::string_view missing,
++                    std::string_view unused) {
++  std::string errors;
++  for (const auto& entry : expected) {
++    if (!actual.contains(entry)) {
++      errors += std::string(missing) + ": " + entry + "\n";
++    }
++  }
++  for (const auto& entry : actual) {
++    if (!expected.contains(entry)) {
++      errors += std::string(unused) + ": " + entry + "\n";
++    }
++  }
++  if (!errors.empty()) {
++    errors.pop_back();
++    throw std::runtime_error(errors);
++  }
++}
++
+ }  // namespace
+
+ void GenerateDevToolsGrd(std::string_view inventory,
+@@ -94,4 +147,40 @@ void GenerateDevToolsGrd(std::string_view inventory,
+   WriteGeneratedFile(output, grd);
+ }
+
++void ValidateDevToolsGrd(std::string_view expected,
++                         std::string_view actual,
++                         const std::filesystem::path& stamp) {
++  CheckInventory(ReadInventory(expected, "the expected GRD inventory"),
++                 ReadInventory(actual, "the generated GRD inventory"),
++                 "Missing generated resource", "Unexpected generated resource");
++  WriteGeneratedFile(stamp, {});
++}
++
++void ValidateDevToolsReadmes(std::string_view grd,
++                             std::string_view readmes,
++                             const std::filesystem::path& stamp) {
++  constexpr std::string_view kThirdParty = "front_end/third_party/";
++  Inventory packages;
++  for (std::string_view resource : ReadInventory(grd, "the GRD inventory")) {
++    if (!resource.starts_with(kThirdParty)) {
++      continue;
++    }
++    resource.remove_prefix(kThirdParty.size());
++    const auto package = resource.substr(0, resource.find('/'));
++    if (package.empty()) {
++      throw std::invalid_argument("Missing third-party directory in GRD path");
++    }
++    packages.emplace(package);
++  }
++  auto listed = ReadInventory(readmes, "additional_readme_paths.json");
++  // These upstream exceptions allow entries that have no direct GRD files.
++  std::erase_if(listed, [&](const std::string& entry) {
++    return !packages.contains(entry) &&
++           (entry == "codemirror" || entry.starts_with("puppeteer/"));
++  });
++  CheckInventory(packages, listed, "Missing third-party README",
++                 "Unused third-party README");
++  WriteGeneratedFile(stamp, {});
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.h
+index 91de5698766a8b02d84c7f4aa5fda8e10a9d1c52..33acbb6dc79fbec907f94554b75a5b9cd84d557d 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.h
+@@ -13,6 +13,12 @@ namespace qt_filc {
+ void GenerateDevToolsGrd(std::string_view inventory,
+                          const std::filesystem::path& output,
+                          bool compress);
++void ValidateDevToolsGrd(std::string_view expected,
++                         std::string_view actual,
++                         const std::filesystem::path& stamp);
++void ValidateDevToolsReadmes(std::string_view grd,
++                             std::string_view readmes,
++                             const std::filesystem::path& stamp);
+
+ }  // namespace qt_filc
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+index 6da667ab9538cb754c5b97f86c5754ba30808ba6..75ca4bb395367e6940cd5a47a7365b819b409c61 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -47,7 +47,14 @@ group("generate_devtools_inspector_overlay_resources") {
+ }
+
+ action("assert_grd") {
+-  script = "scripts/build/assert_grd.py"
++  args = []
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args += [ "devtools-check-grd" ]
++  } else {
++    script = "scripts/build/assert_grd.py"
++  }
+
+   deps = [
+     ":expected_grd_files",
+@@ -59,17 +66,19 @@ action("assert_grd") {
+     "$target_gen_dir/input_grd_files.json",
+   ]
+
+-  args = [
+-    rebase_path("$target_gen_dir/expected_grd_files.json", root_build_dir),
+-    rebase_path("$target_gen_dir/input_grd_files.json", root_build_dir),
+-    rebase_path("$target_gen_dir/assert_grd.stamp", root_build_dir),
+-  ]
+-
+   outputs = [ "$target_gen_dir/assert_grd.stamp" ]
++  args += rebase_path(inputs + outputs, root_build_dir)
+ }
+
+ action("assert_third_party_readmes") {
+-  script = "scripts/build/assert_third_party_readmes.py"
++  args = []
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args += [ "devtools-check-readmes" ]
++  } else {
++    script = "scripts/build/assert_third_party_readmes.py"
++  }
+
+   deps = [ ":expected_grd_files" ]
+
+@@ -78,15 +87,8 @@ action("assert_third_party_readmes") {
+     "front_end/third_party/additional_readme_paths.json",
+   ]
+
+-  args = [
+-    rebase_path("$target_gen_dir/expected_grd_files.json", root_build_dir),
+-    rebase_path("front_end/third_party/additional_readme_paths.json",
+-                root_build_dir),
+-    rebase_path("$target_gen_dir/assert_third_party_readmes.stamp",
+-                root_build_dir),
+-  ]
+-
+   outputs = [ "$target_gen_dir/assert_third_party_readmes.stamp" ]
++  args += rebase_path(inputs + outputs, root_build_dir)
+ }
+
+ _expected_grd_files = []

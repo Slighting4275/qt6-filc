@@ -1290,6 +1290,70 @@ void devToolsCopy(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools staging passed for binary bytes, renamed paths, hardlinks, and restat\n";
 }
 
+void devToolsValidation(const TestRun &test, const fs::path &gn)
+{
+    const auto commandFor = [&](std::string_view stamp, std::string_view subcommand) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                "gen/third_party/devtools-frontend/src/" + std::string(stamp)}, gn));
+        require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == subcommand, "The DevTools validation rules must invoke Fil-C directly");
+        return command[0];
+    };
+    const auto tool = commandFor("assert_grd.stamp", "devtools-check-grd");
+    require(commandFor("assert_third_party_readmes.stamp", "devtools-check-readmes") == tool,
+            "The DevTools validation rules must share a Fil-C tool");
+
+    const auto expected = test.out / "expected files.json";
+    const auto actual = test.out / "input files.json";
+    const auto readmes = test.out / "additional_readme_paths.json";
+    const auto grdStamp = test.out / "gen/assert_grd.stamp";
+    const auto readmeStamp = test.out / "gen/assert_third_party_readmes.stamp";
+    const Args checkGrd{tool, "devtools-check-grd", expected, actual, grdStamp};
+    const Args checkReadmes{tool, "devtools-check-readmes", expected, readmes, readmeStamp};
+    writeFile(expected, R"(["front_end/third_party/sample/a.js",
+                            "front_end/third_party/puppeteer/b.js",
+                            "front_end/third_party_tools/é.js"])");
+    writeFile(actual, R"(["front_end/third_party_tools/\u00e9.js",
+                          "front_end/third_party/puppeteer/b.js"])");
+    const auto missing = test.capture(checkGrd, gn, true);
+    require(missing.status != 0 && missing.text.contains("Missing generated resource") &&
+            missing.text.contains("sample/a.js") && !fs::exists(grdStamp),
+            "A missing resource must fail before writing a success stamp");
+    writeFile(actual, R"(["front_end/third_party_tools/\u00e9.js",
+                          "front_end/third_party/puppeteer/b.js",
+                          "front_end/third_party/sample/a.js",
+                          "front_end/third_party/sample/a.js"])");
+    execute(checkGrd, gn);
+    writeFile(readmes, R"(["sample", "puppeteer", "codemirror", "puppeteer/third_party/mitt"])");
+    execute(checkReadmes, gn);
+    require(readFile(grdStamp).empty() && readFile(readmeStamp).empty(),
+            "Both validations must publish empty success stamps");
+
+    const auto timestamp = fs::last_write_time(grdStamp) - std::chrono::hours(24);
+    fs::last_write_time(grdStamp, timestamp);
+    fs::last_write_time(readmeStamp, timestamp);
+    execute(checkGrd, gn);
+    execute(checkReadmes, gn);
+    writeFile(actual, R"(["front_end/unexpected.js", "front_end/third_party/sample/a.js"])");
+    const auto mismatch = test.capture(checkGrd, gn, true);
+    require(mismatch.status != 0 && mismatch.text.contains("Missing generated resource") &&
+            mismatch.text.contains("Unexpected generated resource") &&
+            mismatch.text.contains("unexpected.js"), "Report missing and unexpected resources together");
+    writeFile(actual, R"(["front_end/third_party/sample/a.js", 17])");
+    require(test.capture(checkGrd, gn, true).status != 0,
+            "A resource inventory must be a JSON array of strings");
+    writeFile(readmes, R"(["unused", "puppeteer", "codemirror", "puppeteer/third_party/mitt"])");
+    const auto licenses = test.capture(checkReadmes, gn, true);
+    require(licenses.status != 0 && licenses.text.contains("Missing third-party README: sample") &&
+            licenses.text.contains("Unused third-party README: unused") &&
+            !licenses.text.contains("codemirror") && !licenses.text.contains("mitt"),
+            "Report missing and unused README entries while honoring the existing exceptions");
+    require(readFile(grdStamp).empty() && fs::last_write_time(grdStamp) == timestamp &&
+            readFile(readmeStamp).empty() && fs::last_write_time(readmeStamp) == timestamp,
+            "Unchanged or invalid validation inputs must preserve existing stamps");
+    std::cout << "DevTools resource and license inventory validation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1861,6 +1925,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-grd GN_DIR\n"
     "       build/qt-filc-test devtools-compress GN_DIR\n"
     "       build/qt-filc-test devtools-copy GN_DIR\n"
+    "       build/qt-filc-test devtools-validation GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1926,6 +1991,8 @@ int main(int argc, char *argv[])
             devToolsCompression(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-copy") {
             devToolsCopy(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-validation") {
+            devToolsValidation(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
