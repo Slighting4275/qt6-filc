@@ -2361,6 +2361,51 @@ void devToolsLitBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools Lit wildcard exports, scoped bindings and rebased maps passed\n";
 }
 
+void devToolsStylesheetBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/ui/components/input/input.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-stylesheet-bundle" && command[3] == target,
+            "DevTools input bundle must invoke Fil-C with both stylesheet modules");
+    const auto root = test.out / "source files";
+    const auto source = root / "entry.prebundle.js";
+    const auto first = root / "checkbox.css.js";
+    const auto second = root / "text input.css.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(root);
+    writeFile(source, "import checkbox from './checkbox.css.js';\n"
+                      "import text from './text input.css.js';\n"
+                      "export {checkbox, text as textInput};\n");
+    writeFile(first, "/* Input licence */\n"
+                     "export default `input{color:blue}\n"
+                     "/*# sourceURL=${import.meta.resolve('./checkbox.css')} */`;\n");
+    writeFile(second, "export default `input{padding:1px}\n"
+                      "/*# sourceURL=${import.meta.resolve('./text input.css')} */`;\n");
+    const Args generate{command[0], command[1], source, output, second, first};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains("/* Input licence */") &&
+            script.contains("input{color:blue}") && script.contains("input{padding:1px}") &&
+            script.contains("import.meta.resolve('./text input.css')") &&
+            script.contains(" as checkbox,") && script.contains(" as textInput,") &&
+            !script.contains("export default") &&
+            map.contains(R"("sources":["checkbox.css.js"])") &&
+            map.contains(R"("sources":["text input.css.js"])") &&
+            map.find("checkbox.css.js") < map.find("text input.css.js"),
+            "The stylesheet bundle lost a declaration, relative CSS URL or source map");
+    for (const std::string_view invalid : {
+            "export default `input{} ${import.meta.url}`;\n",
+            "export default `input{} ${import.meta.resolve('../unrelated.css')}`;\n"}) {
+        writeFile(first, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+                readFile(outputMap) == map, "An unrelated stylesheet expression must preserve both outputs");
+    }
+    std::cout << "DevTools stylesheet import aliases, CSS URLs and generated maps passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3594,6 +3639,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-i18n GN_DIR\n"
     "       build/qt-filc-test devtools-image-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-lit-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-stylesheet-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3714,6 +3760,8 @@ int main(int argc, char *argv[])
             devToolsImageBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-lit-bundle") {
             devToolsLitBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-stylesheet-bundle") {
+            devToolsStylesheetBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

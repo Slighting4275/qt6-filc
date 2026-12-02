@@ -1,0 +1,314 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index de6bed44fce312ddf86aecc0e1b94a3297c27411..b76fc8e8a42a320cfa2071c01d5d419ff18413da 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1205,5 +1205,7 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateDevToolsLeafBundle(argv[2], argv[3], argv[4]);
+-    } else if (command == "devtools-namespace-bundle" && argc >= 5) {
++    } else if ((command == "devtools-namespace-bundle" ||
++                command == "devtools-stylesheet-bundle") && argc >= 5) {
+       qt_filc::GenerateDevToolsNamespaceBundle(argv[2], argv[3],
+-                                              std::span(argv + 4, argc - 4));
++                                              std::span(argv + 4, argc - 4),
++                                              command == "devtools-stylesheet-bundle");
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+@@ -1303,3 +1305,3 @@ int main(int argc, char* argv[]) {
+           "devtools-leaf-bundle, devtools-namespace-bundle, "
+-          "devtools-image-bundle, "
++          "devtools-image-bundle, devtools-stylesheet-bundle, "
+           "devtools-minify-json, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index ec45c41d45e8485043399e93860d3971b01779b7..803c1ebd2596de6193fbad7f4ad2e81878b5ae6a 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -632,3 +632,4 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                                      const fs::path& output,
+-                                     std::span<char* const> modules) {
++                                     std::span<char* const> modules,
++                                     bool stylesheets) {
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+@@ -637,4 +638,6 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   const auto output_dir = output_path.parent_path();
+-  if (entry_path == output_path) {
+-    throw std::invalid_argument("DevTools bundle would overwrite its input");
++  if (entry_path == output_path ||
++      (stylesheets && entry_path.parent_path() != output_dir)) {
++    throw std::invalid_argument("Invalid DevTools bundle entrypoint: " +
++                                entry_path.string());
+   }
+@@ -649,2 +652,7 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+     }
++    if (stylesheets && (path.parent_path() != output_dir ||
++                        !path.filename().string().ends_with(".css.js"))) {
++      throw std::invalid_argument("Expected a stylesheet beside the DevTools bundle: " +
++                                  path.string());
++    }
+     auto contents = ReadBinaryFile(path);
+@@ -652,4 +660,6 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   }
+-  auto bundle = EmitDevToolsNamespaceBundle(
+-      entry_path, ReadBinaryFile(entry_path), sources);
++  const auto entrypoint_source = ReadBinaryFile(entry_path);
++  auto bundle = stylesheets
++                    ? EmitDevToolsStylesheetBundle(entry_path, entrypoint_source, sources)
++                    : EmitDevToolsNamespaceBundle(entry_path, entrypoint_source, sources);
+   auto map = output_path;
+@@ -666,5 +676,12 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   for (const auto& section : bundle.sections) {
+-    auto path = sources[section.source_index].path;
+-    path += ".map";
+-    const auto original = ReadBinaryFile(path);
++    const auto& input = sources[section.source_index];
++    auto path = input.path;
++    std::string original;
++    if (stylesheets) {
++      original = RenderTypeScriptSourceMap(output_path, input.path, input.source,
++                                           section.mappings);
++    } else {
++      path += ".map";
++      original = ReadBinaryFile(path);
++    }
+     rapidjson::Document document;
+@@ -679,3 +696,5 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+     }
+-    RebaseBundleMap(document, path, output_dir);
++    if (!stylesheets) {
++      RebaseBundleMap(document, path, output_dir);
++    }
+     writer.StartObject();
+@@ -702,2 +721,3 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   (void)modules;
++  (void)stylesheets;
+   throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index ee8f1f9fd412469885aa59fd8d70da9f496d81e7..b21c14cacec1d18841fe325f30f2f9cf712a42fb 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -35,3 +35,4 @@ void GenerateDevToolsNamespaceBundle(const std::filesystem::path& entrypoint,
+                                      const std::filesystem::path& output,
+-                                     std::span<char* const> modules);
++                                     std::span<char* const> modules,
++                                     bool stylesheets);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index a3ed063ebdbf224fe4e469761b2240a3de3b0990..1f81af938fb4cbe8f2bf2f2ee310a23c9b6f6761 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1058,7 +1058,7 @@ struct NamespaceLinks {
+
+-NamespaceLinks ReadNamespaceLinks(
+-    const fs::path& path,
+-    std::string_view source,
+-    TSNode root,
+-    std::span<const DevToolsBundleModule> inputs) {
++NamespaceLinks ReadNamespaceLinks(const fs::path& path,
++                                  std::string_view source,
++                                  TSNode root,
++                                  std::span<const DevToolsBundleModule> inputs,
++                                  bool stylesheets = false) {
+   std::map<fs::path, size_t> paths;
+@@ -1085,6 +1085,6 @@ NamespaceLinks ReadNamespaceLinks(
+       if (ts_node_named_child_count(clause) != 1 ||
+-          Kind(binding) != "namespace_import") {
++          Kind(binding) != (stylesheets ? "identifier" : "namespace_import")) {
+         Unsupported(path, statement);
+       }
+-      const auto name = ts_node_named_child(binding, 0);
++      const auto name = stylesheets ? binding : ts_node_named_child(binding, 0);
+       const auto input =
+@@ -1106,3 +1106,3 @@ NamespaceLinks ReadNamespaceLinks(
+           paths.find(ResolveBundleModule(path, source, statement));
+-      if (has_wildcard || from == paths.end()) {
++      if (stylesheets || has_wildcard || from == paths.end()) {
+         Unsupported(path, statement);
+@@ -1121,4 +1121,4 @@ NamespaceLinks ReadNamespaceLinks(
+                : paths.end();
+-    if (direct &&
+-        (reexport == paths.end() || !used_modules.contains(reexport->second))) {
++    if (direct && (stylesheets || reexport == paths.end() ||
++                   !used_modules.contains(reexport->second))) {
+       Unsupported(path, statement);
+@@ -1395,2 +1395,61 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
+
++DevToolsTypeScriptOutput ReadStylesheetModule(const DevToolsBundleModule& input,
++                                              std::string_view binding) {
++  const auto& path = input.path;
++  const std::string_view source = input.source;
++  const auto tree = ParseSource(path, source);
++  const auto root = ts_tree_root_node(tree.get());
++  const auto expected_css = "./" + path.stem().generic_string();
++  std::vector<SourceEdit> edits;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) == "comment") {
++      continue;
++    }
++    const auto value = Field(statement, "value");
++    if (!edits.empty() || Kind(statement) != "export_statement" ||
++        !HasToken(statement, "default") || Kind(value) != "template_string") {
++      Unsupported(path, statement);
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(value); ++j) {
++      const auto part = ts_node_named_child(value, j);
++      if (Kind(part) != "template_substitution") {
++        continue;
++      }
++      const auto call = ts_node_named_child(part, 0);
++      const auto function = Field(call, "function");
++      const auto object = Field(function, "object");
++      const auto property = Field(function, "property");
++      const auto arguments = Field(call, "arguments");
++      if (ts_node_named_child_count(part) != 1 ||
++          Kind(call) != "call_expression" ||
++          Kind(function) != "member_expression" ||
++          Kind(object) != "meta_property" ||
++          NodeText(source, object) != "import.meta" ||
++          Kind(property) != "property_identifier" ||
++          NodeText(source, property) != "resolve" ||
++          Kind(arguments) != "arguments" ||
++          ts_node_named_child_count(arguments) != 1) {
++        Unsupported(path, part);
++      }
++      const auto argument = ts_node_named_child(arguments, 0);
++      if (Kind(argument) != "string") {
++        Unsupported(path, argument);
++      }
++      const auto literal = NodeText(source, argument);
++      if (literal.substr(1, literal.size() - 2) != expected_css) {
++        Unsupported(path, argument);
++      }
++    }
++    edits.push_back({ts_node_start_byte(statement), ts_node_start_byte(value),
++                     "const " + std::string(binding) + " = "});
++  }
++  if (edits.empty()) {
++    Unsupported(path, root);
++  }
++  DevToolsTypeScriptOutput result;
++  RenderErasedSource(source, edits, result);
++  return result;
++}
++
+ }  // namespace
+@@ -1575,2 +1634,34 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+
++DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
++    const fs::path& entrypoint,
++    std::string_view entrypoint_source,
++    std::span<const DevToolsBundleModule> sources) {
++  const auto tree = ParseSource(entrypoint, entrypoint_source);
++  const auto links =
++      ReadNamespaceLinks(entrypoint, entrypoint_source,
++                         ts_tree_root_node(tree.get()), sources, true);
++  const auto binding = [](size_t index) {
++    return "__qtFilcStylesheet" + std::to_string(index);
++  };
++  DevToolsNamespaceBundle result;
++  size_t line = 0;
++  for (const auto index : links.import_order) {
++    auto stylesheet = ReadStylesheetModule(sources[index], binding(index));
++    if (!stylesheet.script.ends_with('\n')) {
++      stylesheet.script += '\n';
++    }
++    result.sections.push_back({index, line, std::move(stylesheet.mappings)});
++    line += CountBundleLines(stylesheet.script);
++    result.script += stylesheet.script;
++  }
++  result.script += "export {\n";
++  for (const auto& link : links.exports) {
++    result.script += "  " + binding(link.module_index) + " as ";
++    result.script += link.alias;
++    result.script += ",\n";
++  }
++  result.script += "};\n";
++  return result;
++}
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index e0ae37e18f092d4110f6e769698c67385fda1d81..09dca64efd19b904bef5f49337920da51d14d8ea 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -46,2 +46,3 @@ struct DevToolsBundleSection {
+   size_t line;
++  std::string mappings = {};
+ };
+@@ -58,2 +59,7 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+
++DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
++    const std::filesystem::path& entrypoint,
++    std::string_view entrypoint_source,
++    std::span<const DevToolsBundleModule> sources);
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/input/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/input/BUILD.gn
+index 643dd82aa136308a760e82b04200c8fb95924201..8f45947ec0711b051047c256db5a97f072d25a18 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/input/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/input/BUILD.gn
+@@ -19,2 +19,4 @@ devtools_entrypoint("bundle") {
+   native_module_entrypoint = true
++  stylesheet_modules = filter_include(get_target_outputs(":css_files"),
++                                      [ "*.css.js" ])
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+index 822b567aaba4b63355246a9382b1dd486c6cf56a..c5e61b5b0d59b730fd7ac1bc773837ea0821e4cc 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+@@ -28,5 +28,10 @@ template("bundle") {
+   }
+-  _namespace_modules = []
++  _linked_modules = []
++  _stylesheets = false
+   if (defined(invoker.namespace_modules)) {
+-    _namespace_modules = invoker.namespace_modules
++    _linked_modules = invoker.namespace_modules
++  }
++  if (defined(invoker.stylesheet_modules)) {
++    _linked_modules = invoker.stylesheet_modules
++    _stylesheets = true
+   }
+@@ -34,6 +39,7 @@ template("bundle") {
+                "_leaf_es_module",
+-               "_namespace_modules",
++               "_linked_modules",
++               "_stylesheets",
+              ])
+   if (_filc_bundle_tool != "" &&
+-      (_leaf_es_module != "" || _namespace_modules != [])) {
++      (_leaf_es_module != "" || _linked_modules != [])) {
+     action(target_name) {
+@@ -51,11 +57,16 @@ template("bundle") {
+       ]
+-      if (_namespace_modules != []) {
+-        sources = [ invoker.entrypoint ] + _namespace_modules
++      if (_linked_modules != []) {
++        sources = [ invoker.entrypoint ] + _linked_modules
+         inputs = []
+-        foreach(module, _namespace_modules) {
+-          inputs += [ module + ".map" ]
++        _command = "devtools-namespace-bundle"
++        if (_stylesheets) {
++          _command = "devtools-stylesheet-bundle"
++        } else {
++          foreach(module, _linked_modules) {
++            inputs += [ module + ".map" ]
++          }
+         }
+-        args = [ "devtools-namespace-bundle" ] +
++        args = [ _command ] +
+                rebase_path([ invoker.entrypoint, invoker.output_file_location ] +
+-                           _namespace_modules, root_build_dir)
++                           _linked_modules, root_build_dir)
+       } else {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 69339c891e22f6192b1fccfb0bdd924ace1392b6..338da3660bbba73d6b119f6e45375de58d78211c 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -51,2 +51,3 @@ template("devtools_entrypoint") {
+                  "namespace_modules",
++                 "stylesheet_modules",
+                ])
+@@ -149,2 +150,3 @@ template("devtools_entrypoint") {
+                                "namespace_modules",
++                               "stylesheet_modules",
+                              ])
