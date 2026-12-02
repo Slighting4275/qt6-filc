@@ -2100,6 +2100,61 @@ void devToolsModuleEntrypoint(const TestRun &test, const fs::path &gn, const std
     std::cout << "DevTools static module imports, re-exports, and source mappings passed\n";
 }
 
+void devToolsLeafBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/third_party/"
+                               "intl-messageformat/intl-messageformat.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-leaf-bundle" && command.back() == target,
+            "DevTools formatter bundle must invoke Fil-C directly");
+
+    const auto root = test.out / "source files";
+    const auto source = root / "entry.prebundle.js";
+    const auto module = root / "package/leaf module.js";
+    const auto output = test.out / "generated files/result file.js";
+    auto map = output;
+    map += ".map";
+    fs::create_directories(module.parent_path());
+    writeFile(source, "import Formatter from './package/leaf module.js';\n"
+                      "export {Formatter as PublicFormatter};\n");
+    const std::string original = "// Copyright fixture\nconst formatter = 42;\n"
+                                 "const internal = 17;\n"
+                                 "export {formatter as default, internal};\n"
+                                 "/*! package licence */\n";
+    writeFile(module, original);
+    const Args generate{command[0], command[1], source, module, output};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto sourceMap = readFile(map);
+    require(script == "// Copyright fixture\nconst formatter = 42;\nconst internal = 17;\n"
+                      "export {formatter as PublicFormatter};\n/*! package licence */\n"
+                      "//# sourceMappingURL=result%20file.js.map\n" &&
+            sourceMap.contains("../source files/package/leaf module.js") &&
+            sourceMap.contains("sourcesContent"),
+            "Native leaf bundle lost its public binding, source map, or package licence");
+    const auto outputTime = fs::last_write_time(output);
+    const auto mapTime = fs::last_write_time(map);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == outputTime && fs::last_write_time(map) == mapTime,
+            "Unchanged leaf bundle outputs must keep their timestamps");
+    for (const std::string_view invalid : {
+            "const formatter = 42; export {formatter};\n",
+            "import './another.js'; const formatter = 42; export {formatter as default};\n",
+            "const formatter = import('./another.js'); export {formatter as default};\n",
+            "const formatter = import.meta.url; export {formatter as default};\n"}) {
+        writeFile(module, invalid);
+        require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+                readFile(map) == sourceMap,
+                "An invalid leaf module must preserve both bundle artifacts");
+    }
+    writeFile(module, original);
+    writeFile(source, "import Formatter from './wrong.js'; export {Formatter};\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(map) == sourceMap, "An entrypoint importing another file must fail");
+    std::cout << "DevTools leaf bundle public export, licence, map, and failure handling passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3328,6 +3383,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-classes GN_DIR\n"
     "       build/qt-filc-test devtools-color-utils GN_DIR\n"
     "       build/qt-filc-test devtools-module-entrypoint GN_DIR GEN_FILE\n"
+    "       build/qt-filc-test devtools-leaf-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3437,6 +3493,8 @@ int main(int argc, char *argv[])
             devToolsColorUtils(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "devtools-module-entrypoint") {
             devToolsModuleEntrypoint(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
+        } else if (argc == 3 && command == "devtools-leaf-bundle") {
+            devToolsLeafBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

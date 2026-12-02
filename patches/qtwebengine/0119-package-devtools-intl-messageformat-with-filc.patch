@@ -1,0 +1,348 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index c1399df470a69fefd874b0d2a7ca54f1555b3c3b..503925dfb10123811e49c3abe584c8af210e495e 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1201,6 +1201,8 @@ int main(int argc, char* argv[]) {
+       }
+       qt_filc::GenerateDevToolsTypeScript(argv[2], std::span(argv + 3, argc - 3),
+                                           mode);
++    } else if (command == "devtools-leaf-bundle" && argc == 5) {
++      qt_filc::GenerateDevToolsLeafBundle(argv[2], argv[3], argv[4]);
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-image-css" && argc >= 5) {
+@@ -1292,6 +1294,7 @@ int main(int argc, char* argv[]) {
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-project-config, devtools-type-declarations, "
+           "devtools-annotated-functions, devtools-module-entrypoint, "
++          "devtools-leaf-bundle, "
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 0778946d10d1c12103eebe17c94cc2527561c935..47e6a8fac82cb0835e1c210094cc75fe697e2102 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -545,6 +545,38 @@ void GenerateDevToolsTypeScript(const fs::path& base_config,
+ #endif
+ }
+
++void GenerateDevToolsLeafBundle(const fs::path& entrypoint,
++                                const fs::path& module,
++                                const fs::path& output) {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++  const auto entry_path = fs::absolute(entrypoint).lexically_normal();
++  const auto module_path = fs::absolute(module).lexically_normal();
++  const auto output_path = fs::absolute(output).lexically_normal();
++  if (output_path == entry_path || output_path == module_path) {
++    throw std::invalid_argument("DevTools bundle would overwrite its input");
++  }
++  const auto contents = ReadBinaryFile(module_path);
++  auto bundle = EmitDevToolsLeafBundle(
++      entry_path, ReadBinaryFile(entry_path), module_path, contents);
++  auto map = output_path;
++  map += ".map";
++  auto map_contents = RenderTypeScriptSourceMap(
++      output_path, module_path, contents, bundle.mappings);
++  if (!bundle.script.ends_with('\n')) {
++    bundle.script += '\n';
++  }
++  bundle.script += "//# sourceMappingURL=" +
++                   SourceMapUrl(map.filename().generic_string()) + '\n';
++  WriteGeneratedFile(map, map_contents);
++  WriteGeneratedFile(output_path, bundle.script);
++#else
++  (void)entrypoint;
++  (void)module;
++  (void)output;
++  throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
++#endif
++}
++
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const fs::path& output_dir,
+                               std::string_view target,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index 9b1ffe57dd319cc65a0e88238ed9247e2361b877..87cffaf006550dee062301bb1a5f0bade36769db 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -28,6 +28,9 @@ void GenerateDevToolsProjectConfig(const std::filesystem::path& base_config,
+ void GenerateDevToolsTypeScript(const std::filesystem::path& base_config,
+                                  std::span<char* const> args,
+                                  DevToolsTypeScriptMode mode);
++void GenerateDevToolsLeafBundle(const std::filesystem::path& entrypoint,
++                                const std::filesystem::path& module,
++                                const std::filesystem::path& output);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const std::filesystem::path& output_dir,
+                               std::string_view target,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 4ecb94e4a5fcfb30bead84b5eb302ba4e44b600a..e3f7b97a0e23582af2274072e00aec789d61684e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -694,11 +694,9 @@ DevToolsTypeScriptOutput EmitModuleEntrypoint(const fs::path& path,
+   return result;
+ }
+
+-}  // namespace
++using SyntaxTree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
+
+-DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+-                                                std::string_view source,
+-                                                DevToolsTypeScriptMode mode) {
++SyntaxTree ParseSource(const fs::path& path, std::string_view source) {
+   if (source.size() > std::numeric_limits<uint32_t>::max()) {
+     throw std::invalid_argument("DevTools input is too large: " +
+                                 path.string());
+@@ -709,13 +707,144 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       !ts_parser_set_language(parser.get(), tree_sitter_typescript())) {
+     throw std::runtime_error("Cannot initialize the Fil-C TypeScript grammar");
+   }
+-  const std::unique_ptr<TSTree, decltype(&ts_tree_delete)> tree(
+-      ts_parser_parse_string(parser.get(), nullptr, source.data(),
+-                             static_cast<uint32_t>(source.size())),
+-      ts_tree_delete);
++  SyntaxTree tree(ts_parser_parse_string(parser.get(), nullptr, source.data(),
++                                         static_cast<uint32_t>(source.size())),
++                  ts_tree_delete);
+   if (!tree || ts_node_has_error(ts_tree_root_node(tree.get()))) {
+     throw std::invalid_argument("Cannot parse TypeScript in " + path.string());
+   }
++  return tree;
++}
++
++std::string_view ReadLeafEntrypoint(const fs::path& path,
++                                    std::string_view source,
++                                    TSNode root,
++                                    const fs::path& leaf) {
++  std::string_view imported;
++  std::string_view exported;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    const auto kind = Kind(statement);
++    if (kind == "comment" || kind == "empty_statement") {
++      continue;
++    }
++    if (kind == "import_statement" && imported.empty() && exported.empty()) {
++      const auto clause = ModuleClause(path, statement, "import_clause");
++      const auto name = ts_node_named_child(clause, 0);
++      const auto source_node = Field(statement, "source");
++      if (ts_node_named_child_count(clause) != 1 ||
++          Kind(name) != "identifier" || Kind(source_node) != "string") {
++        Unsupported(path, statement);
++      }
++      const auto literal = NodeText(source, source_node);
++      const auto specifier = literal.substr(1, literal.size() - 2);
++      const auto relative = fs::path(specifier).lexically_normal();
++      if (!specifier.starts_with("./") || specifier.contains('\\') ||
++          relative.empty() || *relative.begin() == ".." ||
++          (path.parent_path() / relative).lexically_normal() != leaf) {
++        Unsupported(path, source_node);
++      }
++      imported = NodeText(source, name);
++    } else if (kind == "export_statement" && !imported.empty() &&
++               exported.empty() &&
++               ts_node_is_null(Field(statement, "source"))) {
++      const auto clause = ModuleClause(path, statement, "export_clause");
++      const auto specifier = ts_node_named_child(clause, 0);
++      const auto name = Field(specifier, "name");
++      const auto alias = Field(specifier, "alias");
++      if (ts_node_named_child_count(clause) != 1 ||
++          Kind(specifier) != "export_specifier" ||
++          HasToken(specifier, "type") || Kind(name) != "identifier" ||
++          NodeText(source, name) != imported ||
++          (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
++        Unsupported(path, statement);
++      }
++      exported = ts_node_is_null(alias) ? imported : NodeText(source, alias);
++    } else {
++      Unsupported(path, statement);
++    }
++  }
++  if (exported.empty()) {
++    Unsupported(path, root);
++  }
++  return exported;
++}
++
++void CheckLeafDependencies(const fs::path& path, TSNode node) {
++  const auto kind = Kind(node);
++  if (kind == "import_statement" || kind == "import" ||
++      kind == "meta_property") {
++    Unsupported(path, node);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    CheckLeafDependencies(path, ts_node_named_child(node, i));
++  }
++}
++
++}  // namespace
++
++DevToolsTypeScriptOutput EmitDevToolsLeafBundle(
++    const fs::path& entrypoint,
++    std::string_view entrypoint_source,
++    const fs::path& module,
++    std::string_view module_source) {
++  const auto entrypoint_tree = ParseSource(entrypoint, entrypoint_source);
++  const auto exported =
++      ReadLeafEntrypoint(entrypoint, entrypoint_source,
++                         ts_tree_root_node(entrypoint_tree.get()), module);
++
++  const auto module_tree = ParseSource(module, module_source);
++  const auto root = ts_tree_root_node(module_tree.get());
++  CheckLeafDependencies(module, root);
++  std::vector<SourceEdit> edits;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) != "export_statement") {
++      continue;
++    }
++    if (!edits.empty() || !ts_node_is_null(Field(statement, "source"))) {
++      Unsupported(module, statement);
++    }
++    const auto clause = ModuleClause(module, statement, "export_clause");
++    for (uint32_t j = 0; j < ts_node_named_child_count(clause); ++j) {
++      const auto specifier = ts_node_named_child(clause, j);
++      const auto alias = Field(specifier, "alias");
++      if (Kind(alias) != "identifier" ||
++          NodeText(module_source, alias) != "default") {
++        continue;
++      }
++      const auto name = Field(specifier, "name");
++      if (Kind(name) != "identifier" || HasToken(specifier, "type") ||
++          !edits.empty()) {
++        Unsupported(module, specifier);
++      }
++      auto edit = RemoveNode(statement);
++      const auto binding = NodeText(module_source, name);
++      edit.replacement = "export {";
++      edit.replacement += binding;
++      if (binding != exported) {
++        edit.replacement += " as ";
++        edit.replacement += exported;
++      }
++      edit.replacement += "};";
++      edits.push_back(std::move(edit));
++    }
++    if (edits.empty()) {
++      Unsupported(module, clause);
++    }
++  }
++  if (edits.empty()) {
++    Unsupported(module, root);
++  }
++  DevToolsTypeScriptOutput result;
++  RenderErasedSource(module_source, edits, result);
++  return result;
++}
++
++DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
++                                                std::string_view source,
++                                                DevToolsTypeScriptMode mode) {
++  const auto tree = ParseSource(path, source);
+   const auto root = ts_tree_root_node(tree.get());
+   if (mode == DevToolsTypeScriptMode::kModuleEntrypoint) {
+     return EmitModuleEntrypoint(path, source, root);
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+index 796c777e241b8b6d75e86824006db072786755b2..6533dba1efb25f99bb75ad55a2f86fc16f516e6b 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -28,6 +28,12 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(
+     std::string_view source,
+     DevToolsTypeScriptMode mode);
+
++DevToolsTypeScriptOutput EmitDevToolsLeafBundle(
++    const std::filesystem::path& entrypoint,
++    std::string_view entrypoint_source,
++    const std::filesystem::path& module,
++    std::string_view module_source);
++
+ }  // namespace qt_filc
+
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_TYPESCRIPT_H_
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn
+index dfe2310213c318ec5862892bc80bb1e7875100f1..ee4f47edc644ff0c6429582cbff3ce606c2058e8 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/intl-messageformat/BUILD.gn
+@@ -26,6 +26,7 @@ devtools_pre_built("intl-messageformat") {
+ devtools_entrypoint("bundle") {
+   entrypoint = "intl-messageformat.ts"
+   native_module_entrypoint = true
++  leaf_es_module = "$target_gen_dir/package/intl-messageformat.esm.js"
+
+   deps = [ ":intl-messageformat" ]
+
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+index 93bde351e5c7dd972aec5dc002ad0a0b00872dec..58c8cb1a0a573ed76accab5810a488593e8cc8ef 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/bundle.gni
+@@ -6,6 +6,14 @@ import("../../../scripts/build/typescript/typescript.gni")
+ import("./node.gni")
+ import("./vars.gni")
+
++_filc_leaf_bundle_tool = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  if (qt_filc_devtools_type_declarations && !devtools_skip_typecheck) {
++    _filc_leaf_bundle_tool = qt_filc_header_generators
++  }
++}
++
+ template("bundle") {
+   assert(defined(invoker.entrypoint),
+          "You must define the 'entrypoint' for a bundle target")
+@@ -14,7 +22,30 @@ template("bundle") {
+   assert(!is_official_build || !_fast_bundle,
+          "Fast bundling is disallowed for official builds.")
+
+-  if (_fast_bundle) {
++  _leaf_es_module = ""
++  if (defined(invoker.leaf_es_module)) {
++    _leaf_es_module = invoker.leaf_es_module
++  }
++  if (_filc_leaf_bundle_tool != "" && _leaf_es_module != "") {
++    action(target_name) {
++      script = _filc_leaf_bundle_tool
++      run_script_directly = true
++      forward_variables_from(invoker,
++                             [
++                               "visibility",
++                               "deps",
++                               "public_deps",
++                             ])
++      sources = [ invoker.entrypoint, _leaf_es_module ]
++      outputs = [
++        invoker.output_file_location,
++        invoker.output_file_location + ".map",
++      ]
++      args = [ "devtools-leaf-bundle" ] +
++             rebase_path(sources + [ invoker.output_file_location ],
++                         root_build_dir)
++    }
++  } else if (_fast_bundle) {
+     node_action(target_name) {
+       script = "scripts/build/esbuild.js"
+       forward_variables_from(invoker,
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+index 82efeffc72a3123f871a4441bee67b324e973c29..bcf421bdc550fda7036e7a4faa8592ca9f91af47 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -41,6 +41,10 @@ template("devtools_entrypoint") {
+   _is_web_worker = defined(invoker.is_web_worker) && invoker.is_web_worker
+   _native_module_entrypoint =
+       defined(invoker.native_module_entrypoint) && invoker.native_module_entrypoint
++  _leaf_es_module = ""
++  if (defined(invoker.leaf_es_module)) {
++    _leaf_es_module = invoker.leaf_es_module
++  }
+
+   # If we don't bundle, the entrypoint is kept as-is. This means we only
+   # need to compile with TypeScript/esbuild, which means it will fetch all
+@@ -139,6 +143,7 @@ template("devtools_entrypoint") {
+       entrypoint = _prebundle_output_file_name
+
+       output_file_location = _entrypoint_gen_file_location
++      leaf_es_module = _leaf_es_module
+
+       # Since bundles both the entrypoint and the files it imports,
+       # we have to make sure that, when you change a file it imports, we
