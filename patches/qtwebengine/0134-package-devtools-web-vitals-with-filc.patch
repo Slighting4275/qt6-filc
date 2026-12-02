@@ -1,0 +1,355 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 44f45899295ac16bf2c43b994d9e986ccab4251e..a4fd198d33d5dbce85ef492f857de6d9564d55ae 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1238,4 +1238,9 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+   bool has_wildcard = false;
+   bool side_effect_import = false;
++  const auto use_module = [&](size_t index) {
++    if (used_modules.insert(index).second) {
++      result.import_order.push_back(index);
++    }
++  };
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     const auto statement = ts_node_named_child(root, i);
+@@ -1252,7 +1257,5 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+         Unsupported(path, statement);
+       }
+-      if (used_modules.insert(input->second).second) {
+-        result.import_order.push_back(input->second);
+-      }
++      use_module(input->second);
+       if (ts_node_is_null(clause)) {
+         side_effect_import = true;
+@@ -1282,10 +1285,31 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+       }
+       has_wildcard = true;
+-      if (used_modules.insert(from->second).second) {
+-        result.import_order.push_back(from->second);
+-      }
++      use_module(from->second);
+       result.exports.push_back({from->second, {}, {}, true});
+       continue;
+     }
++    TSNode namespace_export{};
++    for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++      const auto child = ts_node_named_child(statement, j);
++      if (Kind(child) == "namespace_export") {
++        namespace_export = child;
++        break;
++      }
++    }
++    if (!ts_node_is_null(namespace_export)) {
++      const auto clause = ModuleClause(path, statement, "namespace_export");
++      const auto name = ts_node_named_child(clause, 0);
++      const auto from =
++          paths.find(ResolveBundleModule(path, source, statement));
++      if (stylesheets || from == paths.end() ||
++          ts_node_named_child_count(clause) != 1 ||
++          Kind(name) != "identifier" ||
++          !aliases.insert(NodeText(source, name)).second) {
++        Unsupported(path, statement);
++      }
++      use_module(from->second);
++      result.exports.push_back({from->second, {}, NodeText(source, name)});
++      continue;
++    }
+     const auto clause = ModuleClause(path, statement, "export_clause");
+     const bool direct = !ts_node_is_null(Field(statement, "source"));
+@@ -1293,8 +1317,10 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+         direct ? paths.find(ResolveBundleModule(path, source, statement))
+                : paths.end();
+-    if (direct && (stylesheets || reexport == paths.end() ||
+-                   !used_modules.contains(reexport->second))) {
++    if (direct && (stylesheets || reexport == paths.end())) {
+       Unsupported(path, statement);
+     }
++    if (direct) {
++      use_module(reexport->second);
++    }
+     for (uint32_t j = 0; j < ts_node_named_child_count(clause); ++j) {
+       const auto specifier = ts_node_named_child(clause, j);
+@@ -1323,5 +1349,5 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+   }
+   if ((result.exports.empty() && !side_effect_import) ||
+-      result.import_order.size() != inputs.size()) {
++      (stylesheets && result.import_order.size() != inputs.size())) {
+     Unsupported(path, root);
+   }
+@@ -1488,10 +1514,11 @@ struct NamespaceModule {
+   std::map<std::string_view, std::string_view> exports;
+   std::set<std::string_view> assigned;
+-  struct Import {
++  struct Dependency {
+     fs::path module;
+     std::string_view member;
+-    std::string_view local;
++    std::string_view binding;
++    bool reexport = false;
+   };
+-  std::vector<Import> imports;
++  std::vector<Dependency> dependencies;
+ };
+
+@@ -1517,8 +1544,8 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+       const auto module = ResolveBundleModule(path, source, statement, true);
+       if (Kind(binding) == "namespace_import") {
+-        result.imports.push_back(
++        result.dependencies.push_back(
+             {module, {}, NodeText(source, ts_node_named_child(binding, 0))});
+       } else {
+-        const auto first_import = result.imports.size();
++        const auto first_import = result.dependencies.size();
+         for (uint32_t j = 0; j < ts_node_named_child_count(binding); ++j) {
+           const auto item = ts_node_named_child(binding, j);
+@@ -1528,9 +1555,9 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+           const auto name = Field(item, "name");
+           const auto alias = Field(item, "alias");
+-          result.imports.push_back(
++          result.dependencies.push_back(
+               {module, NodeText(source, name),
+                NodeText(source, ts_node_is_null(alias) ? name : alias)});
+         }
+-        if (result.imports.size() == first_import) {
++        if (result.dependencies.size() == first_import) {
+           Unsupported(path, statement);
+         }
+@@ -1547,4 +1574,17 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+       continue;
+     }
++    const bool reexport = !ts_node_is_null(Field(statement, "source"));
++    if (reexport &&
++        std::ranges::any_of(NodeText(source, statement),
++                            [](unsigned char c) { return c >= 0x80; })) {
++      Unsupported(path, statement);
++    }
++    if (reexport && HasToken(statement, "*")) {
++      ModuleClause(path, statement, {});
++      result.dependencies.push_back(
++          {ResolveBundleModule(path, source, statement, true), {}, {}, true});
++      BlankMappedText(result.script, statement);
++      continue;
++    }
+     const auto add_export = [&](TSNode name, TSNode alias = TSNode{}) {
+       if ((Kind(name) != "identifier" && Kind(name) != "type_identifier") ||
+@@ -1563,7 +1603,5 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+     if (ts_node_is_null(declaration)) {
+       const auto clause = ModuleClause(path, statement, "export_clause");
+-      if (!ts_node_is_null(Field(statement, "source"))) {
+-        Unsupported(path, statement);
+-      }
++      const auto dependency_count = result.dependencies.size();
+       for (uint32_t j = 0; j < ts_node_named_child_count(clause); ++j) {
+         const auto specifier = ts_node_named_child(clause, j);
+@@ -1575,5 +1613,21 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+           Unsupported(path, specifier);
+         }
+-        add_export(Field(specifier, "name"), Field(specifier, "alias"));
++        const auto name = Field(specifier, "name");
++        const auto alias = Field(specifier, "alias");
++        if (reexport) {
++          if (Kind(name) != "identifier" ||
++              (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
++            Unsupported(path, specifier);
++          }
++          result.dependencies.push_back(
++              {ResolveBundleModule(path, source, statement, true),
++               NodeText(source, name),
++               NodeText(source, ts_node_is_null(alias) ? name : alias), true});
++        } else {
++          add_export(name, alias);
++        }
++      }
++      if (reexport && result.dependencies.size() == dependency_count) {
++        Unsupported(path, statement);
+       }
+       BlankMappedText(result.script, statement);
+@@ -1791,5 +1845,5 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     }
+     states[index] = State::kVisiting;
+-    for (const auto& link : modules[index].imports) {
++    for (const auto& link : modules[index].dependencies) {
+       const auto local = module_paths.find(link.module);
+       if (local != module_paths.end()) {
+@@ -1798,5 +1852,5 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+       }
+       const auto relative = link.module.lexically_relative(root);
+-      if (!link.member.empty() || relative.empty() ||
++      if (link.reexport || !link.member.empty() || relative.empty() ||
+           *relative.begin() != ".." || link.module.extension() != ".js" ||
+           link.module.stem() != link.module.parent_path().filename()) {
+@@ -1814,4 +1868,23 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     visit(visit, index);
+   }
++  if (ordered.size() != modules.size()) {
++    const auto unused = std::ranges::find(states, State::kWaiting);
++    const auto index = static_cast<size_t>(unused - states.begin());
++    throw std::invalid_argument("Unreachable DevTools bundle module: " +
++                                sources[index].path.string());
++  }
++  struct Binding {
++    std::pair<size_t, std::string_view> origin;
++    bool modified = false;
++    std::optional<std::pair<size_t, std::string_view>> reference;
++  };
++  using Bindings = std::map<std::string_view, Binding>;
++  std::vector<Bindings> module_exports(modules.size());
++  std::vector<std::set<std::string_view>> ambiguous_exports(modules.size());
++  const auto find_export = [&](size_t index, std::string_view name) {
++    const auto& exports = module_exports[index];
++    const auto found = exports.find(name);
++    return found == exports.end() ? nullptr : &found->second;
++  };
+   DevToolsNamespaceBundle result;
+   auto& script = result.script;
+@@ -1838,17 +1911,20 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+   for (const auto index : ordered) {
+     const auto& module = modules[index];
++    auto& exports = module_exports[index];
++    Bindings imported;
+     script += "const " + namespace_var(index) + " = " + prefix +
+               "MakeNamespace((() => {\n";
+     ++line;
+-    for (const auto& link : module.imports) {
++    for (const auto& link : module.dependencies) {
++      if (link.reexport) {
++        continue;
++      }
+       const auto local = module_paths.find(link.module);
+-      auto reference = local == module_paths.end()
+-                           ? external_var(external_ids.at(link.module))
+-                           : namespace_var(local->second);
++      const bool external = local == module_paths.end();
++      auto reference = external ? external_var(external_ids.at(link.module))
++                                : namespace_var(local->second);
+       if (!link.member.empty()) {
+-        const auto& dependency = modules[local->second];
+-        const auto binding = dependency.exports.find(link.member);
+-        if (binding == dependency.exports.end() ||
+-            dependency.assigned.contains(binding->second)) {
++        const auto* binding = find_export(local->second, link.member);
++        if (!binding || binding->modified) {
+           throw std::invalid_argument(
+               "Expected a stable imported DevTools binding " +
+@@ -1858,10 +1934,69 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+         reference += link.member;
+         reference += "\"]";
++        imported.emplace(link.binding, Binding{binding->origin, false, {}});
++      } else {
++        const auto origin = external
++                                ? modules.size() + external_ids.at(link.module)
++                                : local->second;
++        imported.emplace(link.binding, Binding{{origin, {}}, false, {}});
+       }
+       script += "const ";
+-      script += link.local;
++      script += link.binding;
+       script += " = " + reference + ";\n";
+       ++line;
+     }
++    for (const auto& [exposed, local] : module.exports) {
++      const auto alias = imported.find(local);
++      const auto origin = alias == imported.end() ? std::pair{index, local}
++                                                  : alias->second.origin;
++      exports.emplace(exposed,
++                      Binding{origin, module.assigned.contains(local), {}});
++    }
++    for (const auto& link : module.dependencies) {
++      if (!link.reexport || link.member.empty()) {
++        continue;
++      }
++      const auto from = module_paths.at(link.module);
++      const auto* binding = find_export(from, link.member);
++      if (!binding || !exports
++                           .emplace(link.binding,
++                                    Binding{binding->origin, binding->modified,
++                                            std::pair{from, link.member}})
++                           .second) {
++        throw std::invalid_argument("Invalid DevTools re-export " +
++                                    std::string(link.binding) + " from " +
++                                    link.module.string());
++      }
++    }
++    std::set<std::string_view> explicit_exports;
++    for (const auto& [name, binding] : exports) {
++      explicit_exports.insert(name);
++    }
++    auto& ambiguous = ambiguous_exports[index];
++    for (const auto& link : module.dependencies) {
++      if (!link.reexport || !link.member.empty()) {
++        continue;
++      }
++      const auto from = module_paths.at(link.module);
++      for (const auto name : ambiguous_exports[from]) {
++        if (!explicit_exports.contains(name)) {
++          exports.erase(name);
++          ambiguous.insert(name);
++        }
++      }
++      for (const auto& [name, binding] : module_exports[from]) {
++        if (name == "default" || explicit_exports.contains(name) ||
++            ambiguous.contains(name)) {
++          continue;
++        }
++        const auto [known, inserted] = exports.emplace(
++            name,
++            Binding{binding.origin, binding.modified, std::pair{from, name}});
++        if (!inserted && known->second.origin != binding.origin) {
++          exports.erase(known);
++          ambiguous.insert(name);
++        }
++      }
++    }
+     result.sections.push_back({index, line});
+     if (generate_maps) {
+@@ -1877,9 +2012,16 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     }
+     script += "return [\n";
+-    for (const auto& [name, binding] : module.exports) {
++    for (const auto& [name, binding] : exports) {
+       script += "  [\"";
+       script += name;
+       script += "\", () => ";
+-      script += binding;
++      if (binding.reference) {
++        const auto& [dependency, member] = *binding.reference;
++        script += namespace_var(dependency) + "[\"";
++        script += member;
++        script += "\"]";
++      } else {
++        script += module.exports.at(name);
++      }
+       script += "],\n";
+     }
+@@ -1899,5 +2041,5 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+       continue;
+     }
+-    for (const auto& [name, binding] : modules[link.module_index].exports) {
++    for (const auto& [name, binding] : module_exports[link.module_index]) {
+       if (name != "default" && !explicit_names.contains(name)) {
+         exports_to_write.push_back({link.module_index, name, name});
+@@ -1910,8 +2052,6 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     auto local = namespace_var(link.module_index);
+     if (!link.member.empty()) {
+-      const auto& module = modules[link.module_index];
+-      const auto binding = module.exports.find(link.member);
+-      if (binding == module.exports.end() ||
+-          module.assigned.contains(binding->second)) {
++      const auto* binding = find_export(link.module_index, link.member);
++      if (!binding || binding->modified) {
+         throw std::invalid_argument("Expected a stable DevTools export " +
+                                     std::string(link.member) + " in " +
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/web-vitals/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/web-vitals/BUILD.gn
+index b08a9e9b60c74b3aa19a96098bc7f149f82e795a..2e9bdc3397cb047ca62fd7aee690385ba4105872 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/web-vitals/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/web-vitals/BUILD.gn
+@@ -115,4 +115,9 @@ devtools_entrypoint("bundle") {
+   entrypoint = "web-vitals.ts"
+   native_module_entrypoint = true
++  namespace_modules = filter_include(get_target_outputs(":web-vitals"), [ "*.js" ])
++  # The pinned entrypoint does not reach this polyfill.
++  namespace_modules -=
++      [ "$target_gen_dir/package/dist/modules/lib/polyfills/getFirstHiddenTimePolyfill.js" ]
++  generate_source_maps = true
+
+   deps = [ ":web-vitals" ]

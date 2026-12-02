@@ -2733,6 +2733,59 @@ void devToolsRuntimeBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools runtime bundle exports, computed imports and source maps passed\n";
 }
 
+void devToolsWebVitalsBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/third_party/devtools-frontend/src/front_end/third_party/web-vitals/web-vitals.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() > 10 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[2] == "--generate-source-maps" &&
+            command[4] == target, "The Web Vitals release bundle must invoke Fil-C directly");
+
+    const auto root = test.out / "vitals source";
+    const auto entry = root / "entry.prebundle.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    const auto dir = root / "lib";
+    const auto index = dir / "index.js";
+    const auto barrel = dir / "barrel.js";
+    const auto left = dir / "left.js";
+    const auto right = dir / "right.js";
+    const auto sample = dir / "sample.js";
+    fs::create_directories(dir);
+    writeFile(entry, "export * from './lib/index.js';\n"
+                     "export * as Attribution from './lib/left.js';\n"
+                     "export {mean as direct} from './lib/sample.js';\n");
+    writeFile(index, "export * from './barrel.js';\nexport * from './left.js';\n"
+                     "export {selected} from './right.js';\n");
+    writeFile(barrel, "export * from './left.js';\nexport * from './right.js';\n");
+    writeFile(left, "export {mean as shared} from './sample.js';\n"
+                    "export const conflict = 1, selected = 3, exclusive = 5;\n");
+    writeFile(right, "export {alsoMean as shared} from './sample.js';\n"
+                     "export const conflict = 2, selected = 4;\n");
+    writeFile(sample, "const average = () => 42; export {average as mean, average as alsoMean};\n");
+    const Args generate{command[0], command[1], command[2], entry, output, index, barrel, left, right, sample};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains(" as shared,") && script.contains(" as selected,") &&
+            script.contains(" as exclusive,") && !script.contains(" as conflict,") &&
+            script.contains(" as Attribution,") && script.contains(" as direct,") &&
+            map.find("lib/sample.js") < map.find("lib/left.js") &&
+            map.find("lib/right.js") < map.find("lib/index.js"),
+            "The bundle lost a stable re-export, exported an ambiguous name, or changed evaluation order");
+    const auto unchanged = [&] { return readFile(output) == script && readFile(outputMap) == map; };
+    for (const std::string_view invalid : {
+            "export * from './index.js';\n",
+            "export {missing} from './sample.js';\n",
+            "export * from './missing.js';\n"}) {
+        writeFile(right, invalid);
+        require(test.capture(generate, gn, true).status != 0 && unchanged(),
+                "A cyclic or unresolved re-export must preserve both output files");
+    }
+    std::cout << "DevTools Web Vitals re-export resolution, ordering and source maps passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3974,6 +4027,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-prebuilt-package GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-runtime-enums GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-runtime-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-web-vitals-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -4110,6 +4164,8 @@ int main(int argc, char *argv[])
             devToolsRuntimeEnums(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if (argc == 3 && command == "devtools-runtime-bundle") {
             devToolsRuntimeBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-web-vitals-bundle") {
+            devToolsWebVitalsBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
