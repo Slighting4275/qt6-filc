@@ -1,0 +1,761 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 8afc3e2ff50286fc11535d1d9e8ca96e1c714fbd..8b58c95fdc26944463038c7ab327bc12f8d5279e 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -890,6 +890,17 @@ function(add_gn_command)
+             endif()
+             list(APPEND arg_GN_ARGS
+                 "qt_filc_grit_resource_ids=\"${filc_generator_dir}/${filc_grit_resource_ids_target}\"")
++            if(EXISTS "${filc_toolchain_dir}/include/zlib.h" AND
++               EXISTS "${filc_toolchain_dir}/lib/libz.so")
++                target_compile_definitions(${filc_grit_resource_ids_target}
++                    PRIVATE QT_FILC_GRIT_PACKS)
++                target_include_directories(${filc_grit_resource_ids_target}
++                    SYSTEM PRIVATE "${filc_toolchain_dir}/include")
++                target_link_libraries(${filc_grit_resource_ids_target}
++                    PRIVATE "${filc_toolchain_dir}/lib/libz.so")
++                list(APPEND arg_GN_ARGS
++                    "qt_filc_grit_data_pack=\"${filc_generator_dir}/${filc_grit_resource_ids_target}\"")
++            endif()
+         endif()
+         set(filc_ozone_lists_target qt_filc_ozone_lists)
+         if(NOT TARGET ${filc_ozone_lists_target})
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index fa9741cd49d17ffaf4eff65478fc858c40fab917..c38f42daa3830698ff8418f264d55b9ea1cf464d 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -23,6 +23,7 @@ declare_args() {
+   qt_filc_devtools_compress = ""
+   qt_filc_metrics_allowlist = ""
+   qt_filc_grit_resource_ids = ""
++  qt_filc_grit_data_pack = ""
+   qt_filc_ozone_lists = ""
+   qt_filc_localization = ""
+   qt_filc_vulkan_manifests = ""
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_data_pack.h b/src/3rdparty/chromium/build/toolchain/qt_filc_data_pack.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9bbc690904abae11df02fb19226638a7f1bee45c
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_data_pack.h
+@@ -0,0 +1,97 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DATA_PACK_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DATA_PACK_H_
++
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <map>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++namespace qt_filc {
++
++inline constexpr size_t kDataPackV5HeaderSize = 12;
++inline constexpr size_t kDataPackEntrySize = 6;
++inline constexpr size_t kDataPackAliasSize = 4;
++
++using DataPackResources = std::map<uint16_t, std::string_view>;
++
++template <typename T>
++void AppendDataPackInteger(std::string& bytes, T value) {
++  for (size_t i = 0; i < sizeof(T); ++i) {
++    bytes += static_cast<char>((value >> (8 * i)) & 0xff);
++  }
++}
++
++inline std::string BuildDataPack(const DataPackResources& resources,
++                                 uint8_t encoding) {
++  struct Resource {
++    uint16_t id;
++    std::string_view bytes;
++  };
++  std::vector<Resource> entries;
++  std::vector<std::pair<uint16_t, size_t>> aliases;
++  std::unordered_map<std::string_view, size_t> index_by_payload;
++
++  // IDs are sorted, so each payload's lowest ID is its canonical entry.
++  for (const auto& [id, bytes] : resources) {
++    const auto [index, inserted] =
++        index_by_payload.try_emplace(bytes, entries.size());
++    if (inserted) {
++      entries.push_back({id, bytes});
++    } else {
++      aliases.emplace_back(id, index->second);
++    }
++  }
++  constexpr auto kMaxCount = std::numeric_limits<uint16_t>::max();
++  if (entries.size() > kMaxCount || aliases.size() > kMaxCount) {
++    throw std::runtime_error("repacked entries exceed the version 5 limits");
++  }
++  const size_t data_start = kDataPackV5HeaderSize +
++                            kDataPackEntrySize * (entries.size() + 1) +
++                            kDataPackAliasSize * aliases.size();
++  constexpr auto kMaxOffset = std::numeric_limits<uint32_t>::max();
++  size_t end = data_start;
++  for (const auto& entry : entries) {
++    if (entry.bytes.size() > kMaxOffset - end) {
++      throw std::runtime_error("repacked payload exceeds the version 5 limit");
++    }
++    end += entry.bytes.size();
++  }
++
++  std::string output;
++  output.reserve(end);
++  AppendDataPackInteger(output, uint32_t{5});
++  output += static_cast<char>(encoding);
++  output.append(3, '\0');
++  AppendDataPackInteger(output, static_cast<uint16_t>(entries.size()));
++  AppendDataPackInteger(output, static_cast<uint16_t>(aliases.size()));
++  size_t offset = data_start;
++  for (const auto& entry : entries) {
++    AppendDataPackInteger(output, entry.id);
++    AppendDataPackInteger(output, static_cast<uint32_t>(offset));
++    offset += entry.bytes.size();
++  }
++  AppendDataPackInteger(output, uint16_t{0});
++  AppendDataPackInteger(output, static_cast<uint32_t>(offset));
++  for (const auto& [id, index] : aliases) {
++    AppendDataPackInteger(output, id);
++    AppendDataPackInteger(output, static_cast<uint16_t>(index));
++  }
++  for (const auto& entry : entries) {
++    output += entry.bytes;
++  }
++  return output;
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DATA_PACK_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+index 4660294a63b5e4ce0ec21d93ce5461141046f2d6..1b158d04b37142b06fc03f6f349d0c50d4e23baf 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -7,16 +7,26 @@
+ #include <libxml/parser.h>
+ #include <libxml/tree.h>
+
++#if defined(QT_FILC_GRIT_PACKS)
++#include <zlib.h>
++
++#include "qt_filc_data_pack.h"
++#endif
++
+ #include <algorithm>
++#include <array>
+ #include <charconv>
+ #include <cstdint>
+ #include <filesystem>
+ #include <fstream>
+ #include <iostream>
++#include <initializer_list>
++#include <limits>
+ #include <map>
+ #include <memory>
+ #include <optional>
+ #include <set>
++#include <sstream>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+@@ -497,12 +507,320 @@ std::string DepPath(const fs::path& path) {
+   return escaped;
+ }
+
++#if defined(QT_FILC_GRIT_PACKS)
++
++std::string_view Tag(const xmlNode* node) {
++  return reinterpret_cast<const char*>(node->name);
++}
++
++void CheckAttributes(const xmlNode* node,
++                     std::initializer_list<std::string_view> supported) {
++  for (auto* attribute = node->properties; attribute;
++       attribute = attribute->next) {
++    const std::string_view name(reinterpret_cast<const char*>(attribute->name));
++    if (std::ranges::find(supported, name) == supported.end()) {
++      throw std::runtime_error("Unsupported GRIT attribute " +
++                               std::string(name));
++    }
++  }
++}
++
++fs::path LocalPackPath(std::string_view value) {
++  auto path = fs::path(value).lexically_normal();
++  if (path.empty() || path == "." || path.is_absolute() ||
++      *path.begin() == ".." || value.find_first_of("$<\\") != value.npos) {
++    throw std::runtime_error("Invalid GRIT pack path: " + std::string(value));
++  }
++  return path;
++}
++
++bool ResourceIdentifier(std::string_view name) {
++  constexpr std::string_view alphabet =
++      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
++  return !name.empty() && alphabet.contains(name.front()) &&
++         std::ranges::all_of(name, [&](char c) {
++           return alphabet.contains(c) || (c >= '0' && c <= '9');
++         });
++}
++
++std::string GzipPackEntry(std::string_view input) {
++  if (input.size() > std::numeric_limits<uInt>::max()) {
++    throw std::runtime_error("GRIT gzip input exceeds the data pack limit");
++  }
++  z_stream state{};
++  if (deflateInit2(&state, Z_BEST_COMPRESSION, Z_DEFLATED, MAX_WBITS + 16, 8,
++                   Z_DEFAULT_STRATEGY) != Z_OK) {
++    throw std::runtime_error("Cannot initialize GRIT gzip compression");
++  }
++  const std::unique_ptr<z_stream, decltype(&deflateEnd)> stream(&state,
++                                                                deflateEnd);
++  gz_header header{};
++  header.os = 255;
++  if (deflateSetHeader(stream.get(), &header) != Z_OK) {
++    throw std::runtime_error("Cannot set deterministic GRIT gzip metadata");
++  }
++  state.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
++  state.avail_in = static_cast<uInt>(input.size());
++  std::array<Bytef, 32768> buffer;
++  std::string output;
++  int status;
++  do {
++    state.next_out = buffer.data();
++    state.avail_out = buffer.size();
++    status = deflate(stream.get(), Z_FINISH);
++    if (status != Z_OK && status != Z_STREAM_END) {
++      throw std::runtime_error("Cannot compress GRIT payload");
++    }
++    output.append(reinterpret_cast<const char*>(buffer.data()),
++                  buffer.size() - state.avail_out);
++  } while (status != Z_STREAM_END);
++  return output;
++}
++
++struct BinaryPackResource {
++  std::string name;
++  fs::path file;
++  bool gzip;
++};
++
++struct BinaryPack {
++  fs::path header;
++  fs::path pack;
++  std::vector<std::string> header_preludes;
++  std::vector<BinaryPackResource> resources;
++};
++
++void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
++  CheckAttributes(outputs, {});
++  for (auto* node = xmlFirstElementChild(outputs); node;
++       node = xmlNextElementSibling(node)) {
++    if (Tag(node) != "output") {
++      throw std::runtime_error("Expected a GRIT pack output");
++    }
++    CheckAttributes(node, {"filename", "type"});
++    const auto type = Attribute(node, "type");
++    const auto path = LocalPackPath(Attribute(node, "filename"));
++    if (type == "rc_header" && pack.header.empty()) {
++      pack.header = path;
++      for (auto* emit = xmlFirstElementChild(node); emit;
++           emit = xmlNextElementSibling(emit)) {
++        CheckAttributes(emit, {"emit_type"});
++        if (Tag(emit) != "emit" || Attribute(emit, "emit_type") != "prepend" ||
++            xmlFirstElementChild(emit)) {
++          throw std::runtime_error("Unsupported GRIT header prelude");
++        }
++        const std::unique_ptr<xmlChar, decltype(xmlFree)> content(
++            xmlNodeGetContent(emit), xmlFree);
++        pack.header_preludes.emplace_back(
++            content ? reinterpret_cast<const char*>(content.get()) : "");
++      }
++    } else if (type == "data_package" && pack.pack.empty() &&
++               !xmlFirstElementChild(node)) {
++      pack.pack = path;
++    } else {
++      throw std::runtime_error("Unsupported or repeated GRIT pack output");
++    }
++  }
++}
++
++void ReadPackResources(xmlNode* release,
++                       const fs::path& source_dir,
++                       BinaryPack& pack) {
++  auto* includes = xmlFirstElementChild(release);
++  if (!includes || Tag(includes) != "includes" ||
++      xmlNextElementSibling(includes)) {
++    throw std::runtime_error("Expected one GRIT pack includes element");
++  }
++  CheckAttributes(includes, {});
++  std::set<std::string> names;
++  for (auto* node = xmlFirstElementChild(includes); node;
++       node = xmlNextElementSibling(node)) {
++    if (Tag(node) != "include" || Attribute(node, "type") != "BINDATA" ||
++        xmlFirstElementChild(node)) {
++      throw std::runtime_error(
++          "Expected an unconditional GRIT BINDATA include");
++    }
++    CheckAttributes(node, {"name", "file", "type", "compress"});
++    auto name = Attribute(node, "name");
++    if (!ResourceIdentifier(name) || !names.insert(name).second) {
++      throw std::runtime_error("Invalid or duplicate GRIT resource: " + name);
++    }
++    auto file = LocalPackPath(Attribute(node, "file"));
++    const auto extension = file.extension().string();
++    const auto compression = Attribute(node, "compress");
++    constexpr std::string_view compressible[] = {".js", ".html", ".css", ".svg",
++                                                 ".json"};
++    const bool default_gzip =
++        (compression.empty() || compression == "default") &&
++        std::ranges::find(compressible, extension) != std::end(compressible);
++    if ((!compression.empty() && compression != "default" &&
++         compression != "false" && compression != "gzip") ||
++        (compression == "gzip" &&
++         (extension == ".jpg" || extension == ".png"))) {
++      throw std::runtime_error("Unsupported GRIT compression for " +
++                               file.string());
++    }
++    pack.resources.push_back({std::move(name), source_dir / file,
++                              default_gzip || compression == "gzip"});
++  }
++}
++
++BinaryPack ParseBinaryPack(const fs::path& path) {
++  const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
++      xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++  auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
++  if (!root || Tag(root) != "grit" || doc->intSubset || doc->extSubset) {
++    FileError("Invalid GRIT binary pack XML", path);
++  }
++  CheckAttributes(root,
++                  {"current_release", "latest_public_release", "base_dir"});
++  auto source_dir = path.parent_path();
++  const auto base = Attribute(root, "base_dir");
++  if (!base.empty() && base != ".") {
++    source_dir /= LocalPackPath(base);
++  }
++  BinaryPack pack;
++  bool outputs = false;
++  bool release = false;
++  for (auto* node = xmlFirstElementChild(root); node;
++       node = xmlNextElementSibling(node)) {
++    const auto tag = Tag(node);
++    if (tag == "outputs" && !outputs) {
++      outputs = true;
++      ReadPackOutputs(node, pack);
++    } else if (tag == "release" && !release &&
++               Attribute(node, "seq") == Attribute(root, "current_release")) {
++      release = true;
++      CheckAttributes(node, {"seq"});
++      ReadPackResources(node, source_dir, pack);
++    } else if (tag != "translations" || xmlFirstElementChild(node)) {
++      FileError("Unsupported element in GRIT binary pack", path);
++    } else {
++      CheckAttributes(node, {});
++    }
++  }
++  if (pack.header.empty() || pack.pack.empty() || pack.resources.empty() ||
++      pack.header == pack.pack || pack.pack.extension() != ".pak") {
++    FileError("Expected a resource header and data package with includes",
++              path);
++  }
++  return pack;
++}
++
++int64_t FirstPackResourceId(const fs::path& grd, const fs::path& ids) {
++  const auto text = NormalizeNewlines(ReadFile(ids));
++  const auto spec = SpecParser(ids, text).Parse();
++  const auto source =
++      fs::absolute(ids.parent_path() / spec.source.value).lexically_normal();
++  const auto key = fs::absolute(grd)
++                       .lexically_normal()
++                       .lexically_relative(source)
++                       .generic_string();
++  const auto group = std::ranges::find(spec.groups, key, &Group::grd);
++  if (group == spec.groups.end() || group->resources.size() != 1 ||
++      group->resources.front().type != "includes") {
++    FileError("Missing includes ID for GRIT pack", grd);
++  }
++  return group->resources.front().id;
++}
++
++void BuildBinaryPack(const fs::path& grd,
++                     const fs::path& directory,
++                     const fs::path& ids,
++                     const fs::path& expected,
++                     const fs::path& depfile,
++                     bool allowlist) {
++  const auto pack = ParseBinaryPack(grd);
++  const auto header_path = (directory / pack.header).lexically_normal();
++  const auto pack_path = (directory / pack.pack).lexically_normal();
++  const std::set<fs::path> required{header_path, pack_path};
++  std::set<fs::path> declared;
++  std::istringstream list(NormalizeNewlines(ReadFile(expected)));
++  for (std::string line; std::getline(list, line);) {
++    if (!line.empty()) {
++      declared.insert(fs::path(line).lexically_normal());
++    }
++  }
++  if (declared != required) {
++    FileError("Unexpected GRIT binary pack outputs", expected);
++  }
++  const auto first_id = FirstPackResourceId(grd, ids);
++  if (first_id <= 0 ||
++      static_cast<uint64_t>(first_id) + pack.resources.size() - 1 >
++          std::numeric_limits<uint16_t>::max()) {
++    FileError("GRIT binary pack resource IDs are out of range", grd);
++  }
++
++  std::string header =
++      "// This file is automatically generated by GRIT. Do not edit.\n\n"
++      "#pragma once\n";
++  if (pack.header_preludes.empty()) {
++    header += "#include <atlres.h>\n\n";
++  }
++  for (const auto& line : pack.header_preludes) {
++    header += line + '\n';
++  }
++  if (allowlist) {
++    header += "#include \"ui/base/resource/allowlist.h\"\n";
++  }
++  std::set<fs::path> dependencies{grd, ids, expected};
++  std::vector<std::string> contents;
++  contents.reserve(pack.resources.size());
++  qt_filc::DataPackResources payloads;
++  std::string info;
++  for (size_t index = 0; index < pack.resources.size(); ++index) {
++    const auto& resource = pack.resources[index];
++    const auto id = static_cast<uint16_t>(first_id + index);
++    const auto id_text = std::to_string(id);
++    header += "#define " + resource.name + ' ';
++    header += allowlist ? "(::ui::AllowlistedResource<" + id_text + ">(), " +
++                              id_text + ")\n"
++                        : id_text + '\n';
++    info += resource.name + ',' + id_text + ',' + grd.generic_string() + '\n';
++    auto bytes = ReadFile(resource.file);
++    contents.push_back(resource.gzip ? GzipPackEntry(bytes) : std::move(bytes));
++    payloads.emplace(id, contents.back());
++    dependencies.insert(resource.file);
++  }
++  constexpr uint8_t utf8 = 1;
++  const auto data = qt_filc::BuildDataPack(payloads, utf8);
++  const fs::path stamp(depfile.string() + ".stamp");
++  std::string deps = DepPath(stamp) + ':';
++  for (const auto& dependency : dependencies) {
++    deps += ' ';
++    deps += DepPath(dependency);
++  }
++  deps += '\n';
++  qt_filc::WriteGeneratedFile(header_path, header);
++  qt_filc::WriteGeneratedFile(pack_path, data);
++  qt_filc::WriteGeneratedFile(pack_path.string() + ".info", info);
++  qt_filc::WriteGeneratedFile(depfile, deps);
++  qt_filc::WriteGeneratedFile(stamp, "");
++  fs::last_write_time(stamp, fs::file_time_type::clock::now());
++}
++
++#endif  // defined(QT_FILC_GRIT_PACKS)
++
+ int Run(int argc, char** argv) {
++#if defined(QT_FILC_GRIT_PACKS)
++  if ((argc == 7 || argc == 8) && std::string_view(argv[1]) == "--build-data-pack") {
++    const bool allowlist = argc == 8 && std::string_view(argv[7]) == "--allowlist";
++    if (argc == 8 && !allowlist) {
++      throw std::invalid_argument("Unknown GRIT binary pack option");
++    }
++    BuildBinaryPack(argv[2], argv[3], argv[4], argv[5], argv[6], allowlist);
++    return 0;
++  }
++#endif
+   const bool analyze =
+       argc == 3 && std::string_view(argv[1]) == "--analyze-inputs";
+   if (!analyze && argc != 4) {
+     std::cerr << "Usage: qt_filc_grit_resource_ids INPUT OUTPUT DEPFILE\n"
+                  "       qt_filc_grit_resource_ids --analyze-inputs INPUT\n";
++#if defined(QT_FILC_GRIT_PACKS)
++    std::cerr << "       qt_filc_grit_resource_ids --build-data-pack "
++                 "INPUT DIR IDS EXPECTED DEPFILE [--allowlist]\n";
++#endif
+     return 2;
+   }
+   const fs::path input = argv[analyze ? 2 : 1];
+@@ -555,7 +873,10 @@ int main(int argc, char** argv) {
+   try {
+     return Run(argc, argv);
+   } catch (const std::exception& error) {
+-    std::cerr << "GRIT resource ID assignment: " << error.what() << '\n';
++    const bool pack =
++        argc > 1 && std::string_view(argv[1]) == "--build-data-pack";
++    std::cerr << (pack ? "GRIT binary pack: " : "GRIT resource ID assignment: ")
++              << error.what() << '\n';
+     return 1;
+   }
+ }
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc
+index 63e0383254a393f70ecf79de887c8f3e261bd5cc..5cd9a8edcb7c2eefc3db22d3a33f321468d7a483 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_pak_repack.cc
+@@ -9,17 +9,17 @@
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
+-#include <limits>
+ #include <map>
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
+ #include <system_error>
+-#include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+ #include <vector>
+
++#include "qt_filc_data_pack.h"
++
+ #ifndef __FILC__
+ #error Build this tool with Fil-C.
+ #endif
+@@ -31,9 +31,9 @@ namespace fs = std::filesystem;
+ constexpr uint8_t kBinary = 0;
+ constexpr uint8_t kUtf16 = 2;
+ constexpr size_t kVersion4HeaderSize = 9;
+-constexpr size_t kVersion5HeaderSize = 12;
+-constexpr size_t kEntrySize = 6;
+-constexpr size_t kAliasSize = 4;
++using qt_filc::kDataPackAliasSize;
++using qt_filc::kDataPackEntrySize;
++using qt_filc::kDataPackV5HeaderSize;
+
+ template <typename T>
+ T ReadLittleEndian(std::string_view bytes, size_t offset) {
+@@ -47,13 +47,6 @@ T ReadLittleEndian(std::string_view bytes, size_t offset) {
+   return static_cast<T>(value);
+ }
+
+-template <typename T>
+-void AppendLittleEndian(std::string& bytes, T value) {
+-  for (size_t i = 0; i < sizeof(T); ++i) {
+-    bytes += static_cast<char>((value >> (8 * i)) & 0xff);
+-  }
+-}
+-
+ std::string ReadFile(const fs::path& path) {
+   std::ifstream input(path, std::ios::binary);
+   if (!input) {
+@@ -98,7 +91,7 @@ Pack ReadPack(std::string_view bytes) {
+     resource_count = ReadLittleEndian<uint32_t>(bytes, 4);
+     pack.encoding = ReadLittleEndian<uint8_t>(bytes, 8);
+   } else if (version == 5) {
+-    header_size = kVersion5HeaderSize;
++    header_size = kDataPackV5HeaderSize;
+     pack.encoding = ReadLittleEndian<uint8_t>(bytes, 4);
+     resource_count = ReadLittleEndian<uint16_t>(bytes, 8);
+     alias_count = ReadLittleEndian<uint16_t>(bytes, 10);
+@@ -113,8 +106,9 @@ Pack ReadPack(std::string_view bytes) {
+   if (resource_count > kIdCount || alias_count > kIdCount - resource_count) {
+     throw std::runtime_error("pack has too many resource IDs");
+   }
+-  const size_t alias_start = header_size + kEntrySize * (resource_count + 1);
+-  const size_t data_start = alias_start + kAliasSize * alias_count;
++  const size_t alias_start =
++      header_size + kDataPackEntrySize * (resource_count + 1);
++  const size_t data_start = alias_start + kDataPackAliasSize * alias_count;
+   if (data_start > bytes.size()) {
+     throw std::runtime_error("truncated pack index or alias table");
+   }
+@@ -133,9 +127,10 @@ Pack ReadPack(std::string_view bytes) {
+     throw std::runtime_error("pack payload starts outside the data region");
+   }
+   for (size_t i = 0; i < resource_count; ++i) {
+-    const size_t entry = header_size + kEntrySize * i;
++    const size_t entry = header_size + kDataPackEntrySize * i;
+     const auto id = ReadLittleEndian<uint16_t>(bytes, entry);
+-    const size_t end = ReadLittleEndian<uint32_t>(bytes, entry + kEntrySize + 2);
++    const size_t end =
++        ReadLittleEndian<uint32_t>(bytes, entry + kDataPackEntrySize + 2);
+     if (end < begin || end > bytes.size()) {
+       throw std::runtime_error("pack resource has an invalid end offset");
+     }
+@@ -143,7 +138,7 @@ Pack ReadPack(std::string_view bytes) {
+     begin = end;
+   }
+   for (size_t i = 0; i < alias_count; ++i) {
+-    const size_t entry = alias_start + kAliasSize * i;
++    const size_t entry = alias_start + kDataPackAliasSize * i;
+     const auto id = ReadLittleEndian<uint16_t>(bytes, entry);
+     const auto index = ReadLittleEndian<uint16_t>(bytes, entry + 2);
+     if (index >= resource_count) {
+@@ -154,64 +149,6 @@ Pack ReadPack(std::string_view bytes) {
+   return pack;
+ }
+
+-using Resources = std::map<uint16_t, std::string_view>;
+-
+-std::string BuildPack(const Resources& resources, uint8_t encoding) {
+-  std::vector<Resource> entries;
+-  std::vector<std::pair<uint16_t, size_t>> aliases;
+-  std::unordered_map<std::string_view, size_t> index_by_payload;
+-
+-  // IDs are sorted, so each payload's lowest ID is its canonical entry.
+-  for (const auto& [id, bytes] : resources) {
+-    const auto [index, inserted] =
+-        index_by_payload.try_emplace(bytes, entries.size());
+-    if (inserted) {
+-      entries.push_back({id, bytes});
+-    } else {
+-      aliases.emplace_back(id, index->second);
+-    }
+-  }
+-  constexpr auto kMaxCount = std::numeric_limits<uint16_t>::max();
+-  if (entries.size() > kMaxCount || aliases.size() > kMaxCount) {
+-    throw std::runtime_error("repacked entries exceed the version 5 limits");
+-  }
+-  const size_t data_start = kVersion5HeaderSize +
+-                            kEntrySize * (entries.size() + 1) +
+-                            kAliasSize * aliases.size();
+-  constexpr auto kMaxOffset = std::numeric_limits<uint32_t>::max();
+-  size_t end = data_start;
+-  for (const auto& entry : entries) {
+-    if (entry.bytes.size() > kMaxOffset - end) {
+-      throw std::runtime_error("repacked payload exceeds the version 5 limit");
+-    }
+-    end += entry.bytes.size();
+-  }
+-
+-  std::string output;
+-  output.reserve(end);
+-  AppendLittleEndian(output, uint32_t{5});
+-  output += static_cast<char>(encoding);
+-  output.append(3, '\0');
+-  AppendLittleEndian(output, static_cast<uint16_t>(entries.size()));
+-  AppendLittleEndian(output, static_cast<uint16_t>(aliases.size()));
+-  size_t offset = data_start;
+-  for (const auto& entry : entries) {
+-    AppendLittleEndian(output, entry.id);
+-    AppendLittleEndian(output, static_cast<uint32_t>(offset));
+-    offset += entry.bytes.size();
+-  }
+-  AppendLittleEndian(output, uint16_t{0});
+-  AppendLittleEndian(output, static_cast<uint32_t>(offset));
+-  for (const auto& [id, index] : aliases) {
+-    AppendLittleEndian(output, id);
+-    AppendLittleEndian(output, static_cast<uint16_t>(index));
+-  }
+-  for (const auto& entry : entries) {
+-    output += entry.bytes;
+-  }
+-  return output;
+-}
+-
+ struct Options {
+   fs::path allowlist;
+   fs::path output;
+@@ -322,7 +259,7 @@ void Repack(const Options& options) {
+   std::vector<std::string> input_bytes;
+   // Keep the backing storage stable for resource and alias views.
+   input_bytes.reserve(options.inputs.size());
+-  Resources merged;
++  qt_filc::DataPackResources merged;
+   std::string info;
+   uint8_t encoding = kBinary;
+   for (const auto& path : options.inputs) {
+@@ -351,7 +288,7 @@ void Repack(const Options& options) {
+     info += ReadTextFile(path.string() + ".info");
+   }
+
+-  const auto pack = BuildPack(merged, encoding);
++  const auto pack = qt_filc::BuildDataPack(merged, encoding);
+   const fs::path info_path = options.output.string() + ".info";
+   if (fs::is_directory(options.output) || fs::is_directory(info_path)) {
+     throw std::runtime_error("a directory occupies a repack output path");
+diff --git a/src/3rdparty/chromium/net/BUILD.gn b/src/3rdparty/chromium/net/BUILD.gn
+index 40fc8806a7f0509e848d0f730e2afca2da64b6b0..d7e8dc133a81512c994683b70ca2794379da6f80 100644
+--- a/src/3rdparty/chromium/net/BUILD.gn
++++ b/src/3rdparty/chromium/net/BUILD.gn
+@@ -1952,6 +1952,8 @@ source_set("net_public_deps") {
+
+ grit("net_resources") {
+   source = "base/net_resources.grd"
++  filc_binary_data_pack = true
++  inputs = [ "base/dir_header.html" ]
+   outputs = [
+     "grit/net_resources.h",
+     "net_resources.pak",
+diff --git a/src/3rdparty/chromium/tools/grit/grit_rule.gni b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+index 793d69720e93560febb2cc0761a4224a4fbf0a40..f8dd80959334af1c7a79f5deb70350e811737b85 100644
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -93,6 +93,12 @@ import("//build/config/locales.gni")
+ import("//build/config/sanitizers/sanitizers.gni")
+ import("//build/toolchain/gcc_toolchain.gni")
+ import("//tools/grit/grit_args.gni")
++
++_filc_grit_data_pack = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_grit_data_pack = qt_filc_grit_data_pack
++}
+ _strip_resource_files = is_android && is_official_build
+ _css_minifier = "//tools/grit/minimize_css.py"
+
+@@ -153,8 +159,20 @@ template("grit") {
+   }
+
+   _grit_custom_target = target_name + "_grit"
++  _binary_data_pack = defined(invoker.filc_binary_data_pack) &&
++                      invoker.filc_binary_data_pack &&
++                      _filc_grit_data_pack != "" &&
++                      !_create_android_resources && !_strip_resource_files &&
++                      (!defined(invoker.use_brotli) || !invoker.use_brotli) &&
++                      (!defined(invoker.grit_flags) || invoker.grit_flags == []) &&
++                      grit_predetermined_resource_ids_file == ""
+   action(_grit_custom_target) {
+-    script = "//tools/grit/grit.py"
++    if (_binary_data_pack) {
++      script = _filc_grit_data_pack
++      run_script_directly = true
++    } else {
++      script = "//tools/grit/grit.py"
++    }
+     inputs = [ invoker.source ]
+
+     testonly = defined(invoker.testonly) && invoker.testonly
+@@ -184,7 +202,7 @@ template("grit") {
+     _enable_grit_info =
+         !defined(invoker.enable_input_discovery_for_gn_analyze) ||
+         invoker.enable_input_discovery_for_gn_analyze
+-    if (_enable_grit_info && compute_inputs_for_analyze) {
++    if (_enable_grit_info && compute_inputs_for_analyze && !_binary_data_pack) {
+       # Only call exec_script when the user has explicitly opted into greater
+       # precision at the expense of performance.
+       _rel_inputs = exec_script("//tools/grit/grit_info.py",
+@@ -295,6 +313,21 @@ template("grit") {
+       ]
+       inputs += [ _css_minifier ]
+     }
++    if (_binary_data_pack) {
++      assert(_resource_ids != "", "Binary data packs require GRIT resource IDs")
++      args = []
++      args = [
++        "--build-data-pack",
++        _rebased_source_path,
++        rebase_path(_output_dir, root_build_dir),
++        rebase_path(_resource_ids, root_build_dir),
++        rebase_path(_asserted_list_file, root_build_dir),
++        rebase_path(depfile, root_build_dir),
++      ]
++      if (enable_resource_allowlist_generation) {
++        args += [ "--allowlist" ]
++      }
++    }
+
+     if (defined(invoker.visibility)) {
+       # This needs to include both what the invoker specified (since they

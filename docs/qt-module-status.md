@@ -332,6 +332,8 @@ Fil-C C++ generates Blink's public permissions-policy name maps from the same JS
 
 Fil-C builds omit Chromium's `raw_ptr` Clang lint annotation so that `base::flat_map` lookups can run in non-official builds. The two-entry reproducer and all 105 public permissions-policy lookups passed with the non-official settings. A preprocessor comparison confirmed that ordinary Clang still receives the annotation. Run `build/qt-filc-test chromium-flat-map CHROMIUM_DIR GN_DIR` with generated WebEngine build flags. Logs are in `build/port-tests/webengine-filc-raw-ptr-annotation`. [Chromium raw pointer annotation patch](../patches/qtwebengine/0151-omit-chromium-raw-ptr-lint-annotations-under-filc.patch)
 
+Fil-C C++ builds GRIT's network directory-listing resource into a version-5 pack using the assigned ID and deterministic gzip. WebEngine Core, Qt PDF, and the analyze profile produced identical headers, packs, and inventories with Python disabled. A Fil++ decoder recovered all 7,148 HTML bytes. A Ninja fixture rebuilt the pack after an HTML edit, and the shared serializer produced byte-identical results in the existing repacker. Run `build/qt-filc-test grit-binary-data-pack GN_DIR` for the pack and dependency regression. Logs are in `build/port-tests/webengine-filc-grit-net-pack`. [GRIT network data pack patch](../patches/qtwebengine/0152-generate-grit-network-data-pack-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

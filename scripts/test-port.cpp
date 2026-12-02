@@ -3682,6 +3682,84 @@ REGISTERED_FIELD_TRIALS: FrozenSet[FieldTrial] = ACTIVE_FIELD_TRIALS.union(
     std::cout << "WebRTC field trial formatting, validation and incremental outputs passed\n";
 }
 
+void gritBinaryDataPack(const TestRun &test, const fs::path &gn)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+                                                    "gen/net/net_resources.pak"}, gn));
+    require((command.size() == 7 || (command.size() == 8 && command[7] == "--allowlist")) &&
+            fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-data-pack" && command[3] == "gen/net",
+            "The network GRIT data pack must be generated with Fil-C");
+    const auto grd = test.out / "fixture.grd";
+    const auto ids = test.out / "resource_ids";
+    const auto output = test.out / "gen pack";
+    const auto pak = output / "fixture.pak";
+    const auto header = output / "grit/fixture.h";
+    const auto info = output / "fixture.pak.info";
+    const auto expected = test.out / "outputs.txt";
+    const auto dep = test.out / "fixture.d";
+    const auto stamp = test.out / "fixture.d.stamp";
+    const auto html = test.out / "page html.html";
+    const auto raw = test.out / "raw.bin";
+    const auto gzip = test.out / "page.gz";
+    const std::string fixture = R"GRD(<grit latest_public_release="0" current_release="1">
+      <outputs>
+        <output filename="grit/fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <output filename="fixture.pak" type="data_package"/>
+      </outputs>
+      <translations/>
+      <release seq="1"><includes>
+        <include name="IDR_PAGE" file="page html.html" type="BINDATA"/>
+        <include name="IDR_RAW" file="raw.bin" type="BINDATA"/>
+        <include name="IDR_ALIAS" file="raw.bin" type="BINDATA"/>
+      </includes></release>
+    </grit>)GRD";
+    const std::string page = "<p>Keep the original HTML bytes</p>\r\n";
+    const std::string binary("\0\x01\x02", 3);
+    writeFile(grd, fixture);
+    writeFile(ids, R"({"SRCDIR": ".", "fixture.grd": {"includes": [120]}})");
+    writeFile(expected, header.string() + '\n' + pak.string() + '\n');
+    writeFile(html, page);
+    writeFile(raw, binary);
+    const Args build{command[0], command[1], grd, output, ids, expected, dep};
+    execute(build, gn);
+    const auto data = readFile(pak);
+    const auto listing = readFile(info);
+    const auto headerText = readFile(header);
+    const auto dependencies = readFile(dep);
+    const auto number = [&](size_t offset, size_t bytes) {
+        require(offset <= data.size() && bytes <= data.size() - offset, "Truncated data pack index");
+        uint32_t value = 0;
+        for (size_t i = 0; i < bytes; ++i)
+            value |= uint32_t(static_cast<unsigned char>(data[offset + i])) << (i * 8);
+        return value;
+    };
+    require(number(0, 4) == 5 && number(4, 1) == 1 && number(8, 2) == 2 &&
+            number(10, 2) == 1 && number(12, 2) == 120 && number(18, 2) == 121 &&
+            number(24, 2) == 0 && number(26, 4) == data.size() &&
+            number(30, 2) == 122 && number(32, 2) == 1 && data.substr(number(20, 4)) == binary,
+            "The version-5 pack must preserve encoding, sorted IDs, payload offsets, and aliases");
+    const auto start = number(14, 4);
+    const auto end = number(20, 4);
+    require(start == 34 && end > start + 10 && number(start, 2) == 0x8b1f &&
+            number(start + 4, 4) == 0 && number(start + 9, 1) == 255,
+            "The HTML must use a deterministic gzip header");
+    writeFile(gzip, data.substr(start, end - start));
+    require(test.capture({"gzip", "-dc", gzip}).text == page,
+            "The gzip payload must preserve the original HTML bytes");
+    require(headerText.contains("#define IDR_PAGE 120") && headerText.contains("#define IDR_ALIAS 122") &&
+            listing.contains("IDR_ALIAS,122,") && dependencies.contains("page\\ html.html") &&
+            dependencies.contains("raw.bin") && fs::exists(stamp),
+            "The resource IDs, inventory, dependencies, and output stamp must match the pack");
+    auto invalid = fixture;
+    invalid.replace(invalid.find("type=\"BINDATA\""), std::string_view("type=\"BINDATA\"").size(), "type=\"UNKNOWN\"");
+    writeFile(grd, invalid);
+    require(test.capture(build, gn, true).status != 0 && readFile(pak) == data &&
+            readFile(header) == headerText && readFile(info) == listing && readFile(dep) == dependencies,
+            "Unsupported resources must preserve the existing pack outputs");
+    std::cout << "GRIT network data pack compression, aliases, and dependencies passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -4789,6 +4867,7 @@ constexpr auto usage =
     "       build/qt-filc-test webui-css GN_DIR\n"
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test grit-resource-ids GN_DIR\n"
+    "       build/qt-filc-test grit-binary-data-pack GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -4959,6 +5038,8 @@ int main(int argc, char *argv[])
             gritPreprocess(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-resource-ids") {
             gritResourceIds(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-binary-data-pack") {
+            gritBinaryDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
