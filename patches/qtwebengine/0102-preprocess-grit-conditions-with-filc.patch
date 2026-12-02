@@ -1,0 +1,762 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 8a191e7b12eb1a7b9077329c8eb561a46816d744..ddfa2f6f12eaf2e0afcf66e9da6e9316e74a004e 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -581,8 +581,9 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_grd.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_dafsa.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_geolanguage.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_glslang_headers.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index f28028b454735f3e4c700a94e76eb2ca5b84ad99..06c51e0e15ebfe2ab71551ad6d13ae0354fb320f 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -42,8 +42,9 @@
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
+ #include "toolchain/qt_filc_dafsa.h"
+ #include "toolchain/qt_filc_geolanguage.h"
++#include "toolchain/qt_filc_grit_preprocess.h"
+ #include "toolchain/qt_filc_drm_fourcc.h"
+ #include "toolchain/qt_filc_glslang_headers.h"
+ #include "toolchain/qt_filc_gpu_control_lists.h"
+ #include "toolchain/qt_filc_hyphenation_zip.h"
+@@ -799,8 +800,112 @@ std::string ReadNormalizedText(const fs::path& file) {
+   text.resize(output);
+   return text;
+ }
+
++std::string GritManifestString(std::string_view text) {
++  rapidjson::StringBuffer buffer;
++  rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>,
++                    rapidjson::ASCII<>, rapidjson::CrtAllocator,
++                    rapidjson::kWriteValidateEncodingFlag>
++      writer(buffer);
++  if (!writer.String(text.data(), text.size())) {
++    throw std::invalid_argument("Invalid UTF-8 in Grit manifest");
++  }
++  return std::string(buffer.GetString(), buffer.GetSize());
++}
++
++void GenerateGritPreprocessed(std::span<char* const> args) {
++  if (args.size() < 5 || std::string_view(args[0]) != "--in-folder" ||
++      std::string_view(args[2]) != "--out-folder" ||
++      std::string_view(args[4]) != "--in-files") {
++    throw std::invalid_argument("Expected Grit input and output folders and files");
++  }
++  const fs::path source_dir(args[1]);
++  const fs::path output_dir(args[3]);
++  std::vector<std::pair<fs::path, std::string>> outputs;
++  std::set<fs::path> declared;
++  size_t index = 5;
++  for (; index < args.size() && !std::string_view(args[index]).starts_with('-');
++       ++index) {
++    const fs::path file(args[index]);
++    if (!file.has_filename() || file.is_absolute() ||
++        std::ranges::find(file, fs::path("..")) != file.end()) {
++      throw std::invalid_argument("Expected a relative Grit input: " +
++                                  file.string());
++    }
++    declared.insert(file);
++    outputs.emplace_back(file, std::string());
++  }
++
++  qt_filc::GritDefines defines;
++  std::string_view platform = "linux";
++  std::optional<fs::path> manifest;
++  bool removal_comments = false;
++  while (index < args.size()) {
++    const std::string_view option = args[index++];
++    if (option == "--enable_removal_comments") {
++      removal_comments = true;
++      continue;
++    }
++    if (index == args.size()) {
++      throw std::invalid_argument("Missing value for " + std::string(option));
++    }
++    const std::string_view value = args[index++];
++    if (option == "-D" || option == "--defines") {
++      qt_filc::SetGritDefine(defines, value);
++    } else if (option == "-t" || option == "--target") {
++      platform = value;
++    } else if (option == "--out-manifest") {
++      manifest = fs::path(value);
++    } else if (option != "-E" && option != "--environment") {
++      throw std::invalid_argument("Unknown Grit option: " + std::string(option));
++    }
++    // Shared Grit environment options do not affect conditional processing.
++  }
++
++  for (auto& [file, contents] : outputs) {
++    std::string extension;
++    if (removal_comments) {
++      extension = file.stem().extension() == ".html" ? ".html"
++                                                      : file.extension().string();
++    }
++    const auto path = source_dir / file;
++    try {
++      contents = qt_filc::PreprocessGrit(ReadNormalizedText(path), defines,
++                                         platform, extension);
++    } catch (const std::exception& error) {
++      throw std::runtime_error(path.string() + ": " + error.what());
++    }
++  }
++
++  std::string manifest_json;
++  if (manifest) {
++    manifest_json = "{\"base_dir\": " + GritManifestString(args[3]) +
++                    ", \"files\": [";
++    for (size_t i = 0; i < outputs.size(); ++i) {
++      if (i != 0) {
++        manifest_json += ", ";
++      }
++      manifest_json += GritManifestString(args[5 + i]);
++    }
++    manifest_json += "]}";
++  }
++  for (const auto& [file, contents] : outputs) {
++    qt_filc::WriteGeneratedFile(output_dir / file, contents,
++                                 /*detach_hard_links=*/true);
++    if (file.extension() == ".js") {
++      auto stale = file;
++      stale.replace_extension(".ts");
++      if (!declared.contains(stale)) {
++        fs::remove(output_dir / stale);
++      }
++    }
++  }
++  if (manifest) {
++    qt_filc::WriteGeneratedFile(*manifest, manifest_json);
++  }
++}
++
+ void CopyDevToolsFile(const fs::path& source, const fs::path& output) {
+   qt_filc::WriteGeneratedFile(output, ReadBinaryFile(source));
+ }
+
+@@ -1120,8 +1225,10 @@ int main(int argc, char* argv[]) {
+                           std::string_view(argv[3]) == "true", argv[4], argv[5],
+                           argv[6], argv[7]);
+     } else if (command == "webui-css-wrapper") {
+       GenerateWebUiCss(std::span(argv + 2, argc - 2));
++    } else if (command == "grit-preprocess") {
++      GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+                (argc == 3 ||
+                 (argc == 4 && std::string_view(argv[3]) == "--should-enable"))) {
+       qt_filc::GenerateDevToolsEasterEgg(argv[2], argc == 4);
+@@ -1170,9 +1277,9 @@ int main(int argc, char* argv[]) {
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+           "devtools-tsconfig, devtools-minify-json, devtools-image-css, "
+           "devtools-locales, devtools-css, webui-css-wrapper, devtools-easter-egg, "
+-          "devtools-check-grd, devtools-check-readmes, "
++          "devtools-check-grd, devtools-check-readmes, grit-preprocess, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..765fe645e093eaeee3def27f9bd041220001c605
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.cc
+@@ -0,0 +1,474 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_grit_preprocess.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cstdint>
++#include <optional>
++#include <stdexcept>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++constexpr std::string_view kWhitespace = " \t\r\n\f\v";
++
++std::string_view Trim(std::string_view text) {
++  const auto first = text.find_first_not_of(kWhitespace);
++  if (first == text.npos) {
++    return {};
++  }
++  return text.substr(first, text.find_last_not_of(kWhitespace) - first + 1);
++}
++
++bool NameStart(char c) {
++  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
++}
++
++bool Digit(char c) {
++  return c >= '0' && c <= '9';
++}
++
++bool NameCharacter(char c) {
++  return NameStart(c) || Digit(c);
++}
++
++using Value = std::variant<bool, int64_t, std::string, const GritDefines*>;
++
++bool Truth(const Value& value) {
++  if (const auto* boolean = std::get_if<bool>(&value)) {
++    return *boolean;
++  }
++  if (const auto* number = std::get_if<int64_t>(&value)) {
++    return *number != 0;
++  }
++  if (const auto* text = std::get_if<std::string>(&value)) {
++    return !text->empty();
++  }
++  return !std::get<const GritDefines*>(value)->empty();
++}
++
++Value DefineValue(const GritDefines::mapped_type& define) {
++  if (const auto* boolean = std::get_if<bool>(&define)) {
++    return *boolean;
++  }
++  return std::get<std::string>(define);
++}
++
++std::optional<int64_t> Number(const Value& value) {
++  if (const auto* boolean = std::get_if<bool>(&value)) {
++    return *boolean ? 1 : 0;
++  }
++  if (const auto* integer = std::get_if<int64_t>(&value)) {
++    return *integer;
++  }
++  return std::nullopt;
++}
++
++bool Equal(const Value& left, const Value& right) {
++  if (left.index() == right.index()) {
++    return left == right;
++  }
++  const auto number = Number(left);
++  return number && number == Number(right);
++}
++
++bool Contains(const Value& container, const Value& key) {
++  if (const auto* defines = std::get_if<const GritDefines*>(&container)) {
++    const auto* name = std::get_if<std::string>(&key);
++    return name && (*defines)->contains(*name);
++  }
++  if (const auto* text = std::get_if<std::string>(&container)) {
++    if (const auto* substring = std::get_if<std::string>(&key)) {
++      return text->contains(*substring);
++    }
++  }
++  throw std::invalid_argument("Grit 'in' expects a string or defs");
++}
++
++class GritCondition {
++ public:
++  GritCondition(std::string_view expression,
++                const GritDefines& defines,
++                std::string_view platform)
++      : expression_(expression), defines_(defines), platform_(platform) {}
++
++  bool Evaluate() {
++    const auto result = ParseOr(true);
++    SkipSpace();
++    if (!expression_.empty() || !std::holds_alternative<bool>(result)) {
++      throw std::invalid_argument("Expected a boolean Grit expression");
++    }
++    return std::get<bool>(result);
++  }
++
++ private:
++  void SkipSpace() {
++    const auto first = expression_.find_first_not_of(kWhitespace);
++    expression_.remove_prefix(first == expression_.npos ? expression_.size()
++                                                        : first);
++  }
++
++  bool Take(std::string_view token) {
++    SkipSpace();
++    if (!expression_.starts_with(token)) {
++      return false;
++    }
++    expression_.remove_prefix(token.size());
++    return true;
++  }
++
++  bool TakeWord(std::string_view token) {
++    SkipSpace();
++    return expression_.starts_with(token) &&
++           (expression_.size() == token.size() ||
++            !NameCharacter(expression_[token.size()])) &&
++           Take(token);
++  }
++
++  void Expect(std::string_view token) {
++    if (!Take(token)) {
++      throw std::invalid_argument("Expected '" + std::string(token) +
++                                  "' in Grit expression");
++    }
++  }
++
++  Value ParseOr(bool evaluate) {
++    Value left = ParseAnd(evaluate);
++    while (TakeWord("or")) {
++      const bool use_right = evaluate && !Truth(left);
++      auto right = ParseAnd(use_right);
++      if (use_right) {
++        left = std::move(right);
++      }
++    }
++    return left;
++  }
++
++  Value ParseAnd(bool evaluate) {
++    Value left = ParseNot(evaluate);
++    while (TakeWord("and")) {
++      const bool use_right = evaluate && Truth(left);
++      auto right = ParseNot(use_right);
++      if (use_right) {
++        left = std::move(right);
++      }
++    }
++    return left;
++  }
++
++  Value ParseNot(bool evaluate) {
++    if (TakeWord("not")) {
++      return !Truth(ParseNot(evaluate));
++    }
++    return ParseComparison(evaluate);
++  }
++
++  Value ParseComparison(bool evaluate) {
++    Value left = ParseAtom(evaluate);
++    bool compared = false;
++    bool result = true;
++    for (;;) {
++      const bool equality = Take("==");
++      const bool inequality = !equality && Take("!=");
++      const bool negated_in = !equality && !inequality && TakeWord("not");
++      const bool membership = !equality && !inequality && TakeWord("in");
++      if (negated_in && !membership) {
++        throw std::invalid_argument("Expected 'not in' in Grit expression");
++      }
++      if (!equality && !inequality && !membership) {
++        break;
++      }
++      auto right = ParseAtom(evaluate && result);
++      compared = true;
++      if (evaluate && result) {
++        const bool matched =
++            membership ? Contains(right, left) : Equal(left, right);
++        result = matched != (negated_in || inequality);
++      }
++      left = std::move(right);
++    }
++    return compared ? Value(result) : left;
++  }
++
++  Value ParseAtom(bool evaluate) {
++    SkipSpace();
++    if (Take("(")) {
++      auto result = ParseOr(evaluate);
++      Expect(")");
++      return result;
++    }
++    if (expression_.empty()) {
++      throw std::invalid_argument("Missing Grit operand");
++    }
++    const char first = expression_.front();
++    if (first == '\'' || first == '"') {
++      return ParseString(first);
++    }
++    if (Digit(first) || first == '-') {
++      int64_t number = 0;
++      const auto parsed = std::from_chars(
++          expression_.data(), expression_.data() + expression_.size(), number);
++      if (parsed.ec != std::errc()) {
++        throw std::invalid_argument("Invalid Grit integer literal");
++      }
++      expression_.remove_prefix(parsed.ptr - expression_.data());
++      return number;
++    }
++    if (!NameStart(first)) {
++      throw std::invalid_argument("Invalid Grit operand");
++    }
++    size_t end = 1;
++    while (end < expression_.size() && NameCharacter(expression_[end])) {
++      ++end;
++    }
++    const auto name = expression_.substr(0, end);
++    expression_.remove_prefix(end);
++    if (name == "pp_if" || name == "pp_ifdef" ||
++        (name == "defs" && Take("["))) {
++      const bool subscript = name == "defs";
++      if (!subscript) {
++        Expect("(");
++      }
++      const auto argument = ParseOr(evaluate);
++      Expect(subscript ? "]" : ")");
++      if (!evaluate) {
++        return false;
++      }
++      const auto* key = std::get_if<std::string>(&argument);
++      if (!key) {
++        throw std::invalid_argument("Expected a Grit define name");
++      }
++      const auto found = defines_.find(*key);
++      if (name == "pp_ifdef") {
++        return found != defines_.end();
++      }
++      if (found != defines_.end()) {
++        return DefineValue(found->second);
++      }
++      if (subscript) {
++        throw std::invalid_argument("Unknown Grit define: " + *key);
++      }
++      return false;
++    }
++    return Resolve(name);
++  }
++
++  std::string ParseString(char quote) {
++    expression_.remove_prefix(1);
++    std::string value;
++    while (!expression_.empty()) {
++      const char c = expression_.front();
++      expression_.remove_prefix(1);
++      if (c == quote) {
++        return value;
++      }
++      if (c != '\\' || expression_.empty()) {
++        value += c;
++        continue;
++      }
++      const char escape = expression_.front();
++      expression_.remove_prefix(1);
++      switch (escape) {
++        case '\\':
++        case '\'':
++        case '"':
++          value += escape;
++          break;
++        case 'n':
++          value += '\n';
++          break;
++        case 'r':
++          value += '\r';
++          break;
++        case 't':
++          value += '\t';
++          break;
++        default:
++          value += '\\';
++          value += escape;
++      }
++    }
++    throw std::invalid_argument("Unterminated Grit string literal");
++  }
++
++  Value Resolve(std::string_view name) const {
++    if (name == "True" || name == "False") {
++      return name == "True";
++    }
++    if (name == "os") {
++      return std::string(platform_);
++    }
++    if (name == "defs") {
++      return &defines_;
++    }
++    if (name == "is_win") {
++      return platform_ == "win32" || platform_ == "cygwin";
++    }
++    if (name == "is_bsd") {
++      return platform_.contains("bsd");
++    }
++    if (name == "is_posix") {
++      return platform_ == "linux" || platform_ == "darwin" ||
++             platform_ == "sunos5" || platform_ == "android" ||
++             platform_ == "ios" || platform_ == "chromeos" ||
++             platform_.contains("bsd");
++    }
++    if (name == "is_macosx") {
++      return platform_ == "darwin";
++    }
++    if (name == "is_linux" || name == "is_chromeos" || name == "is_android" ||
++        name == "is_ios" || name == "is_fuchsia") {
++      return platform_ == name.substr(3);
++    }
++    if (const auto found = defines_.find(name); found != defines_.end()) {
++      return DefineValue(found->second);
++    }
++    throw std::invalid_argument("Undefined Grit variable: " +
++                                std::string(name));
++  }
++
++  std::string_view expression_;
++  const GritDefines& defines_;
++  const std::string_view platform_;
++};
++
++struct IfTag {
++  size_t start;
++  size_t end;
++  std::optional<std::string_view> expression;
++};
++
++std::optional<IfTag> FindOpeningTag(std::string_view source, size_t cursor) {
++  while (true) {
++    const auto start = source.find("<if ", cursor);
++    if (start == source.npos) {
++      return std::nullopt;
++    }
++    const auto right_bracket = source.find('>', start + 4);
++    const auto attributes = source.substr(start + 4, right_bracket - start - 4);
++    for (auto at = attributes.find("expr="); at != attributes.npos;
++         at = attributes.find("expr=", at + 5)) {
++      const auto value = attributes.substr(at + 5);
++      if (!value.empty() && (value.front() == '"' || value.front() == '\'')) {
++        const auto quote = value.find(value.front(), 1);
++        if (quote != value.npos && right_bracket != source.npos) {
++          return IfTag{start, right_bracket + 1, value.substr(1, quote - 1)};
++        }
++      }
++    }
++    cursor = start + 4;
++  }
++}
++
++std::optional<IfTag> FindTag(std::string_view source, size_t cursor) {
++  const auto close = source.find("</if>", cursor);
++  const auto opening = FindOpeningTag(source, cursor);
++  if (close != source.npos && (!opening || close < opening->start)) {
++    return IfTag{close, close + 5, std::nullopt};
++  }
++  return opening;
++}
++
++void AddRemovedLines(std::string& output,
++                     std::string_view removed,
++                     std::string_view extension) {
++  if (extension.empty()) {
++    return;
++  }
++  const auto lines = std::ranges::count(removed, '\n');
++  if (lines == 0) {
++    return;
++  }
++  const bool html = extension == ".html";
++  if (!html && extension != ".js" && extension != ".ts" &&
++      extension != ".css") {
++    throw std::invalid_argument("Unsupported Grit removal-comment extension");
++  }
++  output += html ? "<!--" : "/*";
++  output += "grit-removed-lines:" + std::to_string(lines);
++  output += html ? "-->" : "*/";
++}
++
++}  // namespace
++
++void SetGritDefine(GritDefines& defines, std::string_view argument) {
++  const auto separator = argument.find('=');
++  const auto name = Trim(argument.substr(0, separator));
++  if (name.empty()) {
++    throw std::invalid_argument("Empty Grit define name");
++  }
++  const auto value = separator == argument.npos
++                         ? "true"
++                         : Trim(argument.substr(separator + 1));
++  if (value == "true" || value == "false" || value == "1" || value == "0") {
++    defines[std::string(name)] = value == "true" || value == "1";
++  } else {
++    defines[std::string(name)] = std::string(value);
++  }
++}
++
++std::string PreprocessGrit(std::string_view source,
++                           const GritDefines& defines,
++                           std::string_view platform,
++                           std::string_view comment_extension) {
++  struct Block {
++    size_t start;
++    bool parent_kept;
++  };
++  std::vector<Block> blocks;
++  std::string output;
++  output.reserve(source.size());
++  bool keep = true;
++  size_t cursor = 0;
++  while (const auto tag = FindTag(source, cursor)) {
++    if (keep) {
++      output += source.substr(cursor, tag->start - cursor);
++    }
++    if (tag->expression) {
++      blocks.push_back({tag->start, keep});
++      if (keep) {
++        keep = GritCondition(*tag->expression, defines, platform).Evaluate();
++      }
++      if (keep) {
++        AddRemovedLines(output,
++                        source.substr(tag->start, tag->end - tag->start),
++                        comment_extension);
++      }
++    } else {
++      if (blocks.empty()) {
++        // Grit copies the text leading up to its next recognized opener.
++        if (!FindOpeningTag(source, tag->end)) {
++          throw std::invalid_argument("Unmatched </if>");
++        }
++        output += source.substr(tag->start, tag->end - tag->start);
++        cursor = tag->end;
++        continue;
++      }
++      const auto block = blocks.back();
++      blocks.pop_back();
++      if (!keep && block.parent_kept) {
++        AddRemovedLines(output,
++                        source.substr(block.start, tag->end - block.start),
++                        comment_extension);
++      }
++      keep = block.parent_kept;
++    }
++    cursor = tag->end;
++  }
++  if (!blocks.empty()) {
++    throw std::invalid_argument("Unmatched <if>");
++  }
++  output += source.substr(cursor);
++  return output;
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c23a48e672ef8967408b6209b84166b712babfde
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_preprocess.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_GRIT_PREPROCESS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_GRIT_PREPROCESS_H_
++
++#include <map>
++#include <string>
++#include <string_view>
++#include <variant>
++
++namespace qt_filc {
++
++using GritDefines =
++    std::map<std::string, std::variant<bool, std::string>, std::less<>>;
++
++void SetGritDefine(GritDefines& defines, std::string_view argument);
++std::string PreprocessGrit(std::string_view source,
++                           const GritDefines& defines,
++                           std::string_view platform,
++                           std::string_view comment_extension);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_GRIT_PREPROCESS_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h b/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h
+index 0909f5b1cabe6570521673829b48506113c720f3..93cdfaf6bd3368c5f0cdf2c3c8aab8e8a00b325d 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_write_generated_file.h
+@@ -16,13 +16,15 @@
+
+ namespace qt_filc {
+
+ inline void WriteGeneratedFile(const std::filesystem::path& file,
+-                               const std::string& content) {
++                               const std::string& content,
++                               bool detach_hard_links = false) {
+   namespace fs = std::filesystem;
+   if (std::ifstream existing(file, std::ios::binary); existing) {
+     existing.exceptions(std::ios::badbit);
+-    if (std::string(std::istreambuf_iterator<char>(existing), {}) == content) {
++    if (std::string(std::istreambuf_iterator<char>(existing), {}) == content &&
++        (!detach_hard_links || fs::hard_link_count(file) == 1)) {
+       return;
+     }
+   }
+   if (file.has_parent_path()) {
+diff --git a/src/3rdparty/chromium/tools/grit/preprocess_if_expr.gni b/src/3rdparty/chromium/tools/grit/preprocess_if_expr.gni
+index 850bff9aa94b453b1959e4c96cc63cafd6c58a77..78022ca754b67c06b04e78b0a483b2f441f8ca7d 100644
+--- a/src/3rdparty/chromium/tools/grit/preprocess_if_expr.gni
++++ b/src/3rdparty/chromium/tools/grit/preprocess_if_expr.gni
+@@ -3,18 +3,29 @@
+ # found in the LICENSE file.
+
+ import("//tools/grit/grit_args.gni")
+
++_filc_grit_preprocess = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_grit_preprocess = qt_filc_header_generators
++}
++
+ template("preprocess_if_expr") {
+   action(target_name) {
+-    script = "//tools/grit/preprocess_if_expr.py"
+-
+-    # Declare deps of preprocess_if_expr.py as inputs as well, to re-trigger
+-    # preprocess_if_expr() targets whenever those change.
+-    inputs = [
+-      "//tools/grit/grit/node/base.py",
+-      "//tools/grit/grit/format/html_inline.py",
+-    ]
++    inputs = []
++    args = []
++    if (_filc_grit_preprocess != "") {
++      script = _filc_grit_preprocess
++      run_script_directly = true
++      args += [ "grit-preprocess" ]
++    } else {
++      script = "//tools/grit/preprocess_if_expr.py"
++      inputs += [
++        "//tools/grit/grit/node/base.py",
++        "//tools/grit/grit/format/html_inline.py",
++      ]
++    }
+
+     forward_variables_from(invoker,
+                            [
+                              "deps",
+@@ -46,15 +57,15 @@ template("preprocess_if_expr") {
+             "enable_removal_comments requires .js or .ts input files. Found ${in_file}")
+       }
+     }
+
+-    args = [
+-             "--in-folder",
+-             rebase_path(in_folder, root_build_dir),
+-             "--out-folder",
+-             rebase_path(out_folder, root_build_dir),
+-             "--in-files",
+-           ] + invoker.in_files + grit_args
++    args += [
++              "--in-folder",
++              rebase_path(in_folder, root_build_dir),
++              "--out-folder",
++              rebase_path(out_folder, root_build_dir),
++              "--in-files",
++            ] + invoker.in_files + grit_args
+
+     if (defined(invoker.defines)) {
+       foreach(define, invoker.defines) {
+         args += [

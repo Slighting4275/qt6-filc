@@ -1895,6 +1895,67 @@ styleMod.register('foo-style');)web", "The Polymer wrapper must reuse the paired
     std::cout << "WebUI Polymer and Lit stylesheet wrapping, minification and incremental outputs passed\n";
 }
 
+void gritPreprocess(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/chrome/browser/resources/app_settings/preprocessed/app.css";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() > 8 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "grit-preprocess", "Grit conditional preprocessing must invoke Fil-C directly");
+
+    const auto input = test.out / "Grit source";
+    const auto output = test.out / "Grit output";
+    const auto manifest = test.out / "manifests/result.json";
+    fs::create_directories(input / "nested");
+    fs::create_directories(output / "nested");
+    const auto css = input / "nested/conditional.css";
+    writeFile(css,
+            "before\r\n"
+            "<if expr=\"is_linux and (pp_if('feature') or qualified == 'yes')\">"
+            "kept<if expr='not is_posix'>skip</if>"
+            "<if expr=\"'feature' in defs and pp_ifdef('feature')\">!</if></if>\r\n"
+            "<if expr='False'><if expr='not_defined'>skip</if></if>\r\n"
+            "/* <if \"legacy\">unchanged</if> */\r\n"
+            "<if expr=\"defs['qualified'] == 'yes' and os != 'win32'\">equal</if>\r\n");
+    writeFile(input / "clean.css", "unchanged\n");
+    fs::create_hard_link(input / "clean.css", output / "clean.css");
+    const auto generated = output / "nested/conditional.css";
+    const Args run{command[0], command[1], "--in-folder", input, "--out-folder", output,
+                   "--in-files", "nested/conditional.css", "clean.css",
+                   "-D", "feature=true", "--defines", "qualified = yes",
+                   "-E", "root_gen_dir=unused", "-E", "EXTRA=unused",
+                   "--target", "linux", "--out-manifest", manifest};
+    execute(run, gn);
+    const std::string expected = "before\nkept!\n\n/* <if \"legacy\">unchanged</if> */\nequal\n";
+    require(readFile(generated) == expected &&
+            readFile(output / "clean.css") == "unchanged\n" &&
+            !fs::equivalent(input / "clean.css", output / "clean.css"),
+            "Grit must preserve selected content, normalize newlines and detach hardlinked output");
+    require(readFile(manifest) == "{\"base_dir\": \"" + output.string() +
+            "\", \"files\": [\"nested/conditional.css\", \"clean.css\"]}",
+            "The preprocessing manifest must preserve output path and input order");
+    const auto stamp = fs::last_write_time(generated) - std::chrono::hours(24);
+    fs::last_write_time(generated, stamp);
+    execute(run, gn);
+    require(fs::last_write_time(generated) == stamp, "Unchanged preprocessed output was rewritten");
+
+    writeFile(input / "nested/template.html.js", "A<if \n expr=\"is_win\">\nremoved\n</if>B");
+    writeFile(input / "module.js", "A<if expr='is_win'>\nremoved\n</if>B");
+    writeFile(output / "module.ts", "stale");
+    execute({command[0], command[1], "--in-folder", input, "--out-folder", output,
+             "--in-files", "nested/template.html.js", "module.js", "-t", "linux",
+             "--enable_removal_comments"}, gn);
+    require(readFile(output / "nested/template.html.js") == "A<!--grit-removed-lines:3-->B" &&
+            readFile(output / "module.js") == "A/*grit-removed-lines:2*/B" &&
+            !fs::exists(output / "module.ts"), "Grit must emit removal comments and delete stale TypeScript");
+
+    writeFile(css, "<if expr='True'>missing end");
+    const auto failure = test.capture(run, gn, true);
+    require(failure.status != 0 && failure.text.contains("conditional.css") &&
+            readFile(generated) == expected && fs::last_write_time(generated) == stamp,
+            "Unmatched Grit tags must fail without replacing previous outputs");
+    std::cout << "Grit conditional preprocessing, manifests, line markers and incremental outputs passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2477,6 +2538,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
     "       build/qt-filc-test webui-css GN_DIR\n"
+    "       build/qt-filc-test grit-preprocess GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2564,6 +2626,8 @@ int main(int argc, char *argv[])
             devToolsCss(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-css") {
             webUiCss(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-preprocess") {
+            gritPreprocess(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
