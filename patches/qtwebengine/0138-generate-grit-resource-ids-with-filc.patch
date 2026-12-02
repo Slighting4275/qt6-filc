@@ -1,0 +1,696 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 4a5fd9cd0b846b97e7efd9260c86e86088a5df0e..4d82d5ca123aef2824aa6ad457a43314eb24950d 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -873,6 +873,21 @@ function(add_gn_command)
+             endif()
+             list(APPEND arg_GN_ARGS
+                 "qt_filc_metrics_allowlist=\"${filc_generator_dir}/${filc_metrics_allowlist_target}\"")
++            set(filc_grit_resource_ids_target qt_filc_grit_resource_ids)
++            if(NOT TARGET ${filc_grit_resource_ids_target})
++                add_executable(${filc_grit_resource_ids_target} EXCLUDE_FROM_ALL
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc")
++                target_compile_features(${filc_grit_resource_ids_target} PRIVATE cxx_std_23)
++                target_include_directories(${filc_grit_resource_ids_target} SYSTEM PRIVATE
++                    "${filc_xml_include}")
++                target_link_libraries(${filc_grit_resource_ids_target} PRIVATE "${filc_xml_library}")
++                set_target_properties(${filc_grit_resource_ids_target} PROPERTIES
++                    AUTOMOC OFF
++                    RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++                )
++            endif()
++            list(APPEND arg_GN_ARGS
++                "qt_filc_grit_resource_ids=\"${filc_generator_dir}/${filc_grit_resource_ids_target}\"")
+         endif()
+         set(filc_ozone_lists_target qt_filc_ozone_lists)
+         if(NOT TARGET ${filc_ozone_lists_target})
+@@ -990,6 +1005,7 @@ function(add_gn_command)
+             ${filc_dawn_extract_target}
+             ${filc_devtools_compress_target}
+             ${filc_metrics_allowlist_target}
++            ${filc_grit_resource_ids_target}
+             ${filc_ozone_lists_target}
+             ${filc_localization_target}
+             ${filc_vulkan_manifests_target}
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index b74ecc6e5d5ad2b82a4f7f01dc3e3a822660934b..fa9741cd49d17ffaf4eff65478fc858c40fab917 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -22,6 +22,7 @@ declare_args() {
+   qt_filc_dawn_extract = ""
+   qt_filc_devtools_compress = ""
+   qt_filc_metrics_allowlist = ""
++  qt_filc_grit_resource_ids = ""
+   qt_filc_ozone_lists = ""
+   qt_filc_localization = ""
+   qt_filc_vulkan_manifests = ""
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..4660294a63b5e4ce0ec21d93ce5461141046f2d6
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -0,0 +1,561 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_write_generated_file.h"
++
++#include <libxml/parser.h>
++#include <libxml/tree.h>
++
++#include <algorithm>
++#include <charconv>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <map>
++#include <memory>
++#include <optional>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++struct Range {
++  size_t begin;
++  size_t end;
++};
++
++struct String {
++  std::string value;
++  Range range;
++};
++
++struct Resource {
++  std::string type;
++  int64_t id;
++  Range range;
++};
++
++using Counts = std::map<std::string, int64_t>;
++
++struct Group {
++  std::string grd;
++  std::vector<Resource> resources;
++  std::optional<Counts> sizes;
++  int64_t alignment = 10;
++  int64_t join = 0;
++};
++
++struct Spec {
++  String source;
++  std::vector<Group> groups;
++};
++
++bool ResourceType(std::string_view type) {
++  return type.size() > 1 && type.ends_with('s');
++}
++
++class SpecParser {
++ public:
++  SpecParser(const fs::path& path, std::string_view data)
++      : path_(path), data_(data) {}
++
++  Spec Parse() {
++    Spec spec{};
++    std::set<std::string> unique;
++    Entries('{', '}', [&] {
++      auto key = ReadString();
++      if (!unique.insert(key.value).second) {
++        Fail("Duplicate key " + key.value);
++      }
++      Expect(':');
++      if (key.value == "SRCDIR") {
++        spec.source = ReadString();
++      } else {
++        if (!key.value.ends_with(".grd")) {
++          Fail("Expected a GRD path");
++        }
++        spec.groups.push_back(ReadGroup(std::move(key.value)));
++      }
++    });
++    SkipBlank();
++    if (position_ != data_.size()) {
++      Fail("Unexpected data after the resource spec");
++    }
++    if (!unique.contains("SRCDIR") || spec.groups.empty()) {
++      Fail("Expected SRCDIR and at least one resource group");
++    }
++    return spec;
++  }
++
++ private:
++  [[noreturn]] void Fail(std::string message) const {
++    const auto line = std::ranges::count(data_.substr(0, position_), '\n') + 1;
++    throw std::runtime_error(path_.string() + ":" + std::to_string(line) +
++                             ": " + message);
++  }
++
++  void SkipBlank() {
++    while (position_ < data_.size()) {
++      const char c = data_[position_];
++      if (c == '#') {
++        const auto newline = data_.find('\n', position_);
++        position_ = newline == data_.npos ? data_.size() : newline + 1;
++      } else if (std::string_view(" \t\r\n\f\v").contains(c)) {
++        ++position_;
++      } else {
++        return;
++      }
++    }
++  }
++
++  bool Consume(char c) {
++    SkipBlank();
++    if (position_ == data_.size() || data_[position_] != c) {
++      return false;
++    }
++    ++position_;
++    return true;
++  }
++
++  void Expect(char c) {
++    if (!Consume(c)) {
++      Fail(std::string("Expected '") + c + "'");
++    }
++  }
++
++  template <typename Entry>
++  void Entries(char opening, char closing, Entry entry) {
++    Expect(opening);
++    if (Consume(closing)) {
++      return;
++    }
++    do {
++      entry();
++      if (Consume(closing)) {
++        return;
++      }
++      Expect(',');
++    } while (!Consume(closing));
++  }
++
++  String ReadString() {
++    SkipBlank();
++    const size_t begin = position_;
++    if (position_ == data_.size() ||
++        (data_[position_] != '\'' && data_[position_] != '"')) {
++      Fail("Expected a quoted string");
++    }
++    const char quote = data_[position_++];
++    std::string value;
++    while (position_ < data_.size()) {
++      char c = data_[position_++];
++      if (c == quote) {
++        return {std::move(value), {begin, position_}};
++      }
++      if (c == '\\' && position_ < data_.size()) {
++        c = data_[position_++];
++        switch (c) {
++          case '\'':
++          case '"':
++          case '\\':
++            break;
++          case 'n':
++            c = '\n';
++            break;
++          case 'r':
++            c = '\r';
++            break;
++          case 't':
++            c = '\t';
++            break;
++          default:
++            Fail("Unsupported escape in resource path");
++        }
++      }
++      value += c;
++    }
++    Fail("Unterminated string");
++  }
++
++  std::pair<int64_t, Range> ReadNumber() {
++    SkipBlank();
++    const auto begin = position_;
++    if (position_ < data_.size() && data_[position_] == '+') {
++      ++position_;
++    }
++    const char* digits = data_.data() + position_;
++    int value = 0;
++    const auto result =
++        std::from_chars(digits, data_.data() + data_.size(), value);
++    if (result.ec != std::errc{} || value < 0) {
++      Fail("Expected a nonnegative integer");
++    }
++    position_ = static_cast<size_t>(result.ptr - data_.data());
++    return {value, {begin, position_}};
++  }
++
++  Counts ReadSizes() {
++    Counts sizes;
++    Entries('{', '}', [&] {
++      auto key = ReadString().value;
++      Expect(':');
++      if (!ResourceType(key) || sizes.contains(key)) {
++        Fail("Unexpected resource count " + key);
++      }
++      int64_t total = 0;
++      Entries('[', ']', [&] { total += ReadNumber().first; });
++      sizes.emplace(std::move(key), total);
++    });
++    return sizes;
++  }
++
++  void ReadMetadata(Group& group) {
++    std::set<std::string> unique;
++    Entries('{', '}', [&] {
++      auto key = ReadString().value;
++      Expect(':');
++      if (!unique.insert(key).second) {
++        Fail("Duplicate resource metadata " + key);
++      }
++      if (key == "sizes") {
++        group.sizes = ReadSizes();
++      } else if (key == "join" || key == "align") {
++        const auto value = ReadNumber().first;
++        if (value == 0) {
++          Fail("Expected positive resource metadata " + key);
++        }
++        (key == "join" ? group.join : group.alignment) = value;
++      } else {
++        Fail("Unexpected resource metadata " + key);
++      }
++    });
++  }
++
++  Group ReadGroup(std::string path) {
++    Group group{};
++    group.grd = std::move(path);
++    std::set<std::string> unique;
++    Entries('{', '}', [&] {
++      auto key = ReadString().value;
++      Expect(':');
++      if (!unique.insert(key).second) {
++        Fail("Duplicate resource entry " + key);
++      }
++      if (key == "META") {
++        ReadMetadata(group);
++        return;
++      }
++      if (!ResourceType(key)) {
++        Fail("Unexpected resource type " + key);
++      }
++      Expect('[');
++      const auto [id, range] = ReadNumber();
++      Consume(',');
++      Expect(']');
++      group.resources.push_back({std::move(key), id, range});
++    });
++    if (group.resources.empty() ||
++        (group.sizes && group.sizes->size() != group.resources.size())) {
++      Fail("Expected resource IDs for each type in " + group.grd);
++    }
++    if (group.sizes) {
++      for (const auto& entry : group.resources) {
++        if (!group.sizes->contains(entry.type)) {
++          Fail("Missing resource count for " + entry.type);
++        }
++      }
++    }
++    return group;
++  }
++
++  const fs::path& path_;
++  const std::string_view data_;
++  size_t position_ = 0;
++};
++
++[[noreturn]] void FileError(std::string_view action, const fs::path& path) {
++  throw std::runtime_error(std::string(action) + ": " + path.string());
++}
++
++std::string ReadFile(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    FileError("Cannot read", path);
++  }
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++std::string NormalizeNewlines(std::string text) {
++  size_t write = 0;
++  for (size_t read = 0; read < text.size(); ++read) {
++    if (text[read] == '\r') {
++      text[read] = '\n';
++      if (read + 1 < text.size() && text[read + 1] == '\n') {
++        ++read;
++      }
++    }
++    text[write++] = text[read];
++  }
++  text.resize(write);
++  return text;
++}
++
++std::string Attribute(const xmlNode* node, const char* name) {
++  const std::unique_ptr<xmlChar, decltype(xmlFree)> value(
++      xmlGetProp(node, reinterpret_cast<const xmlChar*>(name)), xmlFree);
++  return value ? reinterpret_cast<const char*>(value.get()) : "";
++}
++
++using ResourceNames = std::map<std::string, std::set<std::string>>;
++
++class GrdReader {
++ public:
++  explicit GrdReader(std::set<std::string>& dependencies)
++      : dependencies_(dependencies) {}
++
++  Counts Count(const fs::path& file) {
++    ReadXml(file, "grit");
++    Counts counts;
++    for (const auto& [type, names] : names_) {
++      counts[type] = static_cast<int64_t>(names.size());
++    }
++    return counts;
++  }
++
++ private:
++  void ReadXml(const fs::path& path, std::string_view root_tag) {
++    if (!active_.insert(path).second) {
++      FileError("Cyclic GRIT part", path);
++    }
++    const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
++        xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++    const auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
++    if (!root || root_tag != reinterpret_cast<const char*>(root->name)) {
++      FileError("Invalid GRIT XML", path);
++    }
++    dependencies_.insert(path.generic_string());
++    ReadElements(root->children, path);
++    active_.erase(path);
++  }
++
++  void ReadElements(const xmlNode* node, const fs::path& path) {
++    for (; node; node = node->next) {
++      if (node->type != XML_ELEMENT_NODE) {
++        continue;
++      }
++      const std::string_view tag(reinterpret_cast<const char*>(node->name));
++      if (tag == "part") {
++        const auto file = Attribute(node, "file");
++        if (file.empty()) {
++          FileError("Missing GRIT part file", path);
++        }
++        ReadXml((path.parent_path() / file).lexically_normal(), "grit-part");
++      } else if (tag == "include" || tag == "message" || tag == "structure") {
++        const auto name = Attribute(node, "name");
++        if (name.empty()) {
++          FileError("Missing GRIT resource name", path);
++        }
++        names_[std::string(tag) + 's'].insert(name);
++      }
++      // Count resources in both branches of every GRIT condition.
++      ReadElements(node->children, path);
++    }
++  }
++
++  std::set<std::string>& dependencies_;
++  std::set<fs::path> active_;
++  ResourceNames names_;
++};
++
++Counts GroupCounts(const Group& group,
++                   const fs::path& source,
++                   std::set<std::string>& dependencies) {
++  if (group.sizes) {
++    return *group.sizes;
++  }
++  if (group.grd.starts_with('<')) {
++    FileError("Generated GRIT resources require explicit sizes", group.grd);
++  }
++  const auto file = (source / group.grd).lexically_normal();
++  if (!fs::exists(file)) {
++    // Public checkouts omit some entries listed in the shared assignment file.
++    return {};
++  }
++  auto counts = GrdReader(dependencies).Count(file);
++  for (const auto& [type, count] : counts) {
++    if (std::ranges::find(group.resources, type, &Resource::type) ==
++        group.resources.end()) {
++      FileError("Missing resource IDs for " + type, file);
++    }
++  }
++  return counts;
++}
++
++struct Edit {
++  Range range;
++  std::string replacement;
++};
++
++int64_t Align(int64_t value, int64_t alignment) {
++  return (value + alignment - 1) / alignment * alignment;
++}
++
++void AssignIds(const std::vector<Group>& groups,
++               const std::vector<Counts>& counts,
++               std::vector<Edit>& edits) {
++  struct Node {
++    int64_t previous_id;
++    int64_t start;
++    int64_t end;
++  };
++  std::vector<Node> trace;
++  std::vector<Node> jumps;
++  for (size_t i = 0; i < groups.size(); ++i) {
++    const auto& group = groups[i];
++    const auto old = group.resources.front().id;
++    int64_t next = old;
++    if (!trace.empty() && trace.back().previous_id >= old) {
++      if (group.join) {
++        FileError("Cannot join on a GRIT branch jump", group.grd);
++      }
++      jumps.push_back(trace.back());
++      while (!trace.empty() && trace.back().previous_id > old) {
++        trace.pop_back();
++      }
++      if (trace.empty() || trace.back().previous_id != old) {
++        FileError("Cannot jump to an unvisited GRIT group", group.grd);
++      }
++      next = trace.back().start;
++      trace.pop_back();
++    } else if (!trace.empty()) {
++      next = trace.back().end;
++      for (int64_t branch = 1; branch < group.join; ++branch) {
++        if (jumps.empty()) {
++          FileError("Missing branch for GRIT join", group.grd);
++        }
++        next = std::max(next, jumps.back().end);
++        jumps.pop_back();
++      }
++    }
++    const auto start = Align(next, group.alignment);
++    auto end = start;
++    for (const auto& resource : group.resources) {
++      edits.push_back({resource.range, std::to_string(end)});
++      const auto found = counts[i].find(resource.type);
++      const auto usage = found == counts[i].end() ? 0 : found->second;
++      const auto quota = std::max((usage * 115 + 99) / 100, usage + 3);
++      end = Align(end + quota, 10);
++    }
++    trace.push_back({old, start, end});
++  }
++}
++
++fs::path Relative(const fs::path& to, const fs::path& from) {
++  const auto absolute = [](const fs::path& path) {
++    return (path.empty() ? fs::current_path() : fs::absolute(path))
++        .lexically_normal();
++  };
++  return absolute(to).lexically_relative(absolute(from));
++}
++
++std::string QuotePath(std::string_view path) {
++  const char delimiter =
++      path.contains('\'') && !path.contains('"') ? '"' : '\'';
++  std::string quoted(1, delimiter);
++  for (char c : path) {
++    if (c == delimiter || c == '\\') {
++      quoted += '\\';
++    }
++    quoted += c;
++  }
++  quoted += delimiter;
++  return quoted;
++}
++
++std::string DepPath(const fs::path& path) {
++  std::string escaped;
++  for (const char c : path.native()) {
++    if (c == ' ' || c == '\t' || c == '#' || c == '\\') {
++      escaped += '\\';
++    } else if (c == '$') {
++      escaped += '$';
++    }
++    escaped += c;
++  }
++  return escaped;
++}
++
++int Run(int argc, char** argv) {
++  const bool analyze =
++      argc == 3 && std::string_view(argv[1]) == "--analyze-inputs";
++  if (!analyze && argc != 4) {
++    std::cerr << "Usage: qt_filc_grit_resource_ids INPUT OUTPUT DEPFILE\n"
++                 "       qt_filc_grit_resource_ids --analyze-inputs INPUT\n";
++    return 2;
++  }
++  const fs::path input = argv[analyze ? 2 : 1];
++  const auto text = NormalizeNewlines(ReadFile(input));
++  const auto spec = SpecParser(input, text).Parse();
++  const auto source =
++      (input.parent_path() / spec.source.value).lexically_normal();
++  std::set<std::string> dependencies;
++  std::vector<Counts> counts;
++  for (const auto& group : spec.groups) {
++    counts.push_back(GroupCounts(group, source, dependencies));
++  }
++  if (analyze) {
++    for (const auto& file : dependencies) {
++      std::cout << file << '\n';
++    }
++    return 0;
++  }
++
++  const fs::path output = argv[2];
++  const auto new_source = Relative(source, output.parent_path());
++  std::vector<Edit> edits{{spec.source.range, QuotePath(new_source.string())}};
++  AssignIds(spec.groups, counts, edits);
++  std::ranges::sort(edits, {},
++                    [](const Edit& edit) { return edit.range.begin; });
++  std::string generated = "# GENERATED FILE.\n# Edit $SRCDIR/";
++  generated += Relative(input, new_source).generic_string() + " instead.\n";
++  generated += std::string(80, '#') + '\n';
++  size_t previous = 0;
++  for (const auto& edit : edits) {
++    generated += text.substr(previous, edit.range.begin - previous);
++    generated += edit.replacement;
++    previous = edit.range.end;
++  }
++  generated += text.substr(previous);
++
++  std::string depfile = DepPath(output) + ':';
++  for (const auto& file : dependencies) {
++    depfile += ' ';
++    depfile += DepPath(file);
++  }
++  qt_filc::WriteGeneratedFile(argv[3], depfile);
++  qt_filc::WriteGeneratedFile(output, generated);
++  return 0;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  try {
++    return Run(argc, argv);
++  } catch (const std::exception& error) {
++    std::cerr << "GRIT resource ID assignment: " << error.what() << '\n';
++    return 1;
++  }
++}
+diff --git a/src/3rdparty/chromium/tools/gritsettings/BUILD.gn b/src/3rdparty/chromium/tools/gritsettings/BUILD.gn
+index c38ea0efb4474dae38b9d3a3a364aa816a9d5d70..6c2b4d404bc67ef8c4e84eeeee76d6539b8fc00a 100644
+--- a/src/3rdparty/chromium/tools/gritsettings/BUILD.gn
++++ b/src/3rdparty/chromium/tools/gritsettings/BUILD.gn
+@@ -3,35 +3,56 @@
+ # found in the LICENSE file.
+
+ import("//build/config/compute_inputs_for_analyze.gni")
++import("//build/config/filc.gni")
+ import("//tools/grit/grit_rule.gni")
+
+ action("default_resource_ids") {
+-  script = "//tools/grit/grit.py"
+   inputs = [ "resource_ids.spec" ]
+   outputs = [ grit_resource_id_file ]
+   deps = [ "//tools/grit:grit_sources" ]
+   depfile = "$target_gen_dir/$target_name.d"
+   _rebased_input = rebase_path(inputs[0], root_build_dir)
+-  args = [
+-    "update_resource_ids",
+-    "-o",
+-    rebase_path(grit_resource_id_file, root_build_dir),
+-    "--add-header",
+-    "--depfile",
+-    rebase_path(depfile, root_build_dir),
+-    "--input",
+-    _rebased_input,
+-  ]
+-
+-  if (compute_inputs_for_analyze) {
+-    _depfile_inputs = exec_script(script,
+-                                  [
+-                                    "update_resource_ids",
+-                                    "--analyze-inputs",
+-                                    "--input",
+-                                    _rebased_input,
+-                                  ],
+-                                  "list lines")
+-    inputs += rebase_path(_depfile_inputs, ".", root_build_dir)
++  if (qt_filc_grit_resource_ids != "") {
++    script = qt_filc_grit_resource_ids
++    run_script_directly = true
++    args = [
++      _rebased_input,
++      rebase_path(grit_resource_id_file, root_build_dir),
++      rebase_path(depfile, root_build_dir),
++    ]
++    if (compute_inputs_for_analyze) {
++      _depfile_inputs = exec_script(script,
++                                    [
++                                      "--analyze-inputs",
++                                      _rebased_input,
++                                    ],
++                                    "list lines",
++                                    [ inputs[0] ],
++                                    true)
++      inputs += rebase_path(_depfile_inputs, ".", root_build_dir)
++    }
++  } else {
++    script = "//tools/grit/grit.py"
++    args = [
++      "update_resource_ids",
++      "-o",
++      rebase_path(grit_resource_id_file, root_build_dir),
++      "--add-header",
++      "--depfile",
++      rebase_path(depfile, root_build_dir),
++      "--input",
++      _rebased_input,
++    ]
++    if (compute_inputs_for_analyze) {
++      _depfile_inputs = exec_script(script,
++                                    [
++                                      "update_resource_ids",
++                                      "--analyze-inputs",
++                                      "--input",
++                                      _rebased_input,
++                                    ],
++                                    "list lines")
++      inputs += rebase_path(_depfile_inputs, ".", root_build_dir)
++    }
+   }
+ }

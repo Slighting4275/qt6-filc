@@ -304,6 +304,8 @@ Fil-C C++ compiles the DevTools Acorn adapter and preserves the ESTree types and
 
 Fil-C C++ packages the Acorn release by linking the compiled adapter and the pinned ESM parser. Both Qt profiles produced identical bundles with a two-section source map. SpiderMonkey and Brave's Chromium engine verified parsing, tokenization, and source positions from the isolated release file. The fallback command and unbundled adapter also passed their checks. Run `build/qt-filc-test devtools-acorn-bundle GN_DIR` for the release regression. Logs are in `build/port-tests/webengine-filc-devtools-acorn-release`. [DevTools Acorn release patch](../patches/qtwebengine/0137-package-devtools-acorn-release-with-filc.patch)
 
+With Fil-C's libxml2 available, GN generates Chromium's default GRIT resource IDs with Fil-C C++. The Core, PDF, and GN analyze profiles produced identical ID files, and GN and Ninja each reported 173 XML inputs. The regression checks the allocation across overlapping branches, explicit quotas, and ID changes after growing a nested GRIT part. It also checks that invalid XML preserves both generated files. Run `build/qt-filc-test grit-resource-ids GN_DIR` for the regression. Logs are in `build/port-tests/webengine-filc-grit-resource-ids`. [GRIT resource ID patch](../patches/qtwebengine/0138-generate-grit-resource-ids-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

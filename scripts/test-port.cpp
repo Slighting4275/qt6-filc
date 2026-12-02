@@ -3102,6 +3102,82 @@ styleMod.register('foo-style');)web", "The Polymer wrapper must reuse the paired
     std::cout << "WebUI Polymer and Lit stylesheet wrapping, minification and incremental outputs passed\n";
 }
 
+void gritResourceIds(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/tools/gritsettings/default_resource_ids";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[2] == target, "GRIT resource ID assignment must invoke Fil-C directly");
+
+    const auto root = test.out / "GRIT fixture";
+    const auto resources = root / "resources";
+    const auto input = root / "settings/resource_ids.spec";
+    const auto extra = resources / "details/extra.grdp";
+    const auto nested = extra.parent_path() / "nested/other.grdp";
+    const auto grd = resources / "a.grd";
+    const auto output = root / "generated/ids";
+    const auto depfile = root / "generated/ids.d";
+    fs::create_directories(input.parent_path());
+    fs::create_directories(nested.parent_path());
+    fs::create_directories(output.parent_path());
+    const std::string spec = R"({
+  "SRCDIR": "../resources",
+  # The first group owns two resource types.
+  "a.grd": {"includes": [100], "messages": [110]},
+  "b.grd": {"META": {"sizes": {"messages": [12, 6]}}, "messages": [200]},
+  "missing.grd": {"messages": [100]},
+  "<(SHARED_INTERMEDIATE_DIR)/joined.grd": {
+    "META": {"join": 2, "sizes": {"messages": [1]}}, "messages": [400],
+  },
+  "aligned.grd": {"META": {"align": 100}, "messages": [500]},
+}
+)";
+    writeFile(input, spec);
+    writeFile(grd, "<grit><release><includes><include name='A'/>"
+                   "<part file='details/extra.grdp'/></includes><messages><if expr='False'>"
+                   "<message name='M1'>first</message></if></messages></release></grit>");
+    std::string contents = "<grit-part><include name='B'/><part file='nested/other.grdp'/>";
+    for (int i = 0; i < 9; ++i)
+        contents += "<include name='A'/>";
+    writeFile(extra, contents + "</grit-part>");
+    writeFile(nested, "<grit-part><include name='C'/></grit-part>");
+    const Args generate{command[0], input, output, depfile};
+    execute(generate, output.parent_path());
+    const auto ids = readFile(output);
+    const auto dependencies = readFile(depfile);
+    require(ids.starts_with("# GENERATED FILE.\n# Edit $SRCDIR/../settings/resource_ids.spec instead.\n") &&
+            ids.contains("\"SRCDIR\": '../resources'") &&
+            ids.contains("# The first group owns two resource types.") &&
+            ids.contains("\"a.grd\": {\"includes\": [100], \"messages\": [110]}") &&
+            ids.contains("\"messages\": [120]}") && ids.contains("\"missing.grd\": {\"messages\": [100]}") &&
+            ids.contains("\"messages\": [150],") &&
+            ids.contains("\"aligned.grd\": {\"META\": {\"align\": 100}, \"messages\": [200]}"),
+            "GRIT changed a group start, branch join, quota, source path, or original comment");
+    require(dependencies.contains("/a.grd") && dependencies.contains("/details/extra.grdp") &&
+            dependencies.contains("/details/nested/other.grdp") && !dependencies.contains("missing.grd"),
+            "The GRIT depfile must include the XML fragments actually read");
+    const auto analyze = test.output({command[0], "--analyze-inputs", input}, gn);
+    require(analyze == grd.string() + "\n" + extra.string() + "\n" + nested.string(),
+            "GN analysis must see the same sorted XML inputs");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, output.parent_path());
+    require(fs::last_write_time(output) == stamp, "Unchanged GRIT resource IDs were rewritten");
+    writeFile(nested, "<grit-part><include name='broken'></grit-part>");
+    require(test.capture(generate, output.parent_path(), true).status != 0 && readFile(output) == ids &&
+            readFile(depfile) == dependencies && fs::last_write_time(output) == stamp,
+            "Malformed XML must preserve both generated files");
+    std::string grown = "<grit-part><include name='C'/>";
+    for (int i = 0; i < 10; ++i)
+        grown += "<include name='Extra" + std::to_string(i) + "'/>";
+    writeFile(nested, grown + "</grit-part>");
+    execute(generate, output.parent_path());
+    require(readFile(output).contains("\"a.grd\": {\"includes\": [100], \"messages\": [120]}") &&
+            readFile(output).contains("\"b.grd\": {\"META\": {\"sizes\": {\"messages\": [12, 6]}}, \"messages\": [130]}") &&
+            readFile(depfile) == dependencies, "Growing a nested part must update following resource groups");
+    std::cout << "GRIT resource ID quotas, joins, XML dependencies, and incremental outputs passed\n";
+}
+
 void gritPreprocess(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/chrome/browser/resources/app_settings/preprocessed/app.css";
@@ -4124,6 +4200,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-css GN_DIR\n"
     "       build/qt-filc-test webui-css GN_DIR\n"
     "       build/qt-filc-test grit-preprocess GN_DIR\n"
+    "       build/qt-filc-test grit-resource-ids GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
@@ -4271,6 +4348,8 @@ int main(int argc, char *argv[])
             webUiCss(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-preprocess") {
             gritPreprocess(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-resource-ids") {
+            gritResourceIds(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {
