@@ -1,0 +1,121 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 8928686a85a071ae237e4947e9f6d1fe53a5ea59..682bbf82116e33d31302a68d4c800f7c3af04b40 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -191,10 +191,56 @@ void AppendDeclarationParameters(const fs::path& path,
+   declarations += ')';
+ }
+
+-void AppendFunctionDeclaration(const fs::path& path,
++void AppendConstantDeclaration(const fs::path& path,
+                                std::string_view source,
+-                               TSNode statement,
++                               TSNode variable,
+                                std::string& declarations) {
++  const auto name = Field(variable, "name");
++  const auto value = Field(variable, "value");
++  if (Kind(name) != "identifier" || ts_node_is_null(value)) {
++    Unsupported(path, variable);
++  }
++  std::string_view type;
++  std::string_view literal;
++  if (const auto annotation = Field(variable, "type");
++      IsTypeAnnotation(Kind(annotation))) {
++    type = TypeText(source, annotation);
++  } else if (Kind(value) == "as_expression" && !HasToken(value, "const")) {
++    const auto count = ts_node_named_child_count(value);
++    for (auto i = count; i > 1; --i) {
++      const auto child = ts_node_named_child(value, i - 1);
++      if (Kind(child) != "comment") {
++        type = NodeText(source, child);
++        break;
++      }
++    }
++  } else {
++    const auto data =
++        Kind(value) == "as_expression" ? ts_node_named_child(value, 0) : value;
++    const auto kind = Kind(data);
++    if (kind == "string" || kind == "number") {
++      literal = NodeText(source, data);
++    } else if (kind == "true" || kind == "false" || kind == "null") {
++      type = NodeText(source, data);
++    }
++  }
++  if (type.empty() && literal.empty()) {
++    Unsupported(path, variable);
++  }
++  declarations += "export declare const ";
++  declarations += NodeText(source, name);
++  declarations += type.empty() ? " = " : ": ";
++  declarations += type.empty() ? literal : type;
++  declarations += ";\n";
++}
++
++void AppendExportDeclaration(const fs::path& path,
++                             std::string_view source,
++                             TSNode statement,
++                             std::string& declarations) {
++  if (HasToken(statement, "default")) {
++    Unsupported(path, statement);
++  }
+   const auto declaration = Field(statement, "declaration");
+   const bool named = Kind(declaration) == "function_declaration";
+   TSNode function = declaration;
+@@ -210,14 +256,14 @@ void AppendFunctionDeclaration(const fs::path& path,
+     name = Field(variable, "name");
+     if (Kind(function) != "arrow_function" &&
+         Kind(function) != "function_expression") {
+-      Unsupported(path, variable);
++      AppendConstantDeclaration(path, source, variable, declarations);
++      return;
+     }
+   }
+   const auto params = Field(function, "parameters");
+   const auto result = Field(function, "return_type");
+-  if (HasToken(statement, "default") || Kind(name) != "identifier" ||
+-      Kind(params) != "formal_parameters" || !IsTypeAnnotation(Kind(result)) ||
+-      HasToken(function, "async")) {
++  if (Kind(name) != "identifier" || Kind(params) != "formal_parameters" ||
++      !IsTypeAnnotation(Kind(result)) || HasToken(function, "async")) {
+     Unsupported(path, function);
+   }
+   declarations += named ? "export declare function " : "export declare const ";
+@@ -366,7 +412,7 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       types.push_back(RemoveNode(statement));
+     } else if (mode == DevToolsTypeScriptMode::kAnnotatedFunctions &&
+                exported) {
+-      AppendFunctionDeclaration(path, source, statement, result.declarations);
++      AppendExportDeclaration(path, source, statement, result.declarations);
+       CollectRemovedTypes(path, declaration, types);
+       runtime = true;
+     } else if (mode == DevToolsTypeScriptMode::kAnnotatedFunctions &&
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index 196695acd9aeca39d0645d5a7259482316975c2e..0e34c0d5594d3edb320bf29a7a1c0eb971f2e2d5 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -28,9 +28,12 @@ if (_native_platform_types) {
+     sources = [
+       "DOMUtilities.ts",
+       "DateUtilities.ts",
++      "DevToolsPath.ts",
+       "NumberUtilities.ts",
++      "StringUtilities.ts",
+       "Timing.ts",
+       "TypescriptUtilities.ts",
++      "UIString.ts",
+     ]
+     deps = [ ":platform_types" ]
+     native_annotated_functions = true
+@@ -62,9 +65,12 @@ devtools_module("platform") {
+       "Constructor.ts",
+       "DOMUtilities.ts",
+       "DateUtilities.ts",
++      "DevToolsPath.ts",
+       "NumberUtilities.ts",
++      "StringUtilities.ts",
+       "Timing.ts",
+       "TypescriptUtilities.ts",
++      "UIString.ts",
+     ]
+     deps = [
+       ":platform_annotated",

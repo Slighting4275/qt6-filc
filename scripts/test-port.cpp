@@ -1862,6 +1862,53 @@ void devToolsExtendedSignatures(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools optional, defaulted, rest, assertion and predicate signatures passed\n";
 }
 
+void devToolsExportedConstants(const TestRun &test, const fs::path &gn)
+{
+    const std::string platform = "gen/third_party/devtools-frontend/src/front_end/core/platform/";
+    const auto action = [&](std::string_view output) {
+        return splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", platform + std::string(output)}, gn));
+    };
+    const auto command = action("StringUtilities.js");
+    require(command.size() >= 3 && command == action("DevToolsPath.js") &&
+            command == action("UIString.js") &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "DevTools exported constants must invoke Fil-C directly");
+
+    const auto root = test.out / "source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto source = root / "Constants.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Constants.js";
+    const auto declarations = config.parent_path() / "Constants.d.ts";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "export type Count = number;\n"
+                      "export const literal = 'text';\n"
+                      "export const count = 25 as Count;\n"
+                      "export const annotated: number = 31;\n"
+                      "export const inferred = 'same' as const;\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("export const literal = 'text';") &&
+            script.contains("export const count = 25;") &&
+            script.contains("export const annotated = 31;") &&
+            script.contains("export const inferred = 'same';") &&
+            dts.contains("export declare const literal = 'text';") &&
+            dts.contains("export declare const count: Count;") &&
+            dts.contains("export declare const annotated: number;") &&
+            dts.contains("export declare const inferred = 'same';"),
+            "DevTools exported constants changed values or lost declaration types");
+    writeFile(source, "export const unsupported = getUnknownType();\n");
+    require(test.capture(generate, gn, true).status != 0 &&
+            readFile(js) == script && readFile(declarations) == dts,
+            "An uninferable DevTools constant must preserve emitted outputs");
+    std::cout << "DevTools exported literals, annotations and branded constants passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3085,6 +3132,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-type-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-annotated-functions GN_DIR\n"
     "       build/qt-filc-test devtools-extended-signatures GN_DIR\n"
+    "       build/qt-filc-test devtools-exported-constants GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3184,6 +3232,8 @@ int main(int argc, char *argv[])
             devToolsRuntimeTypeScript(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-extended-signatures") {
             devToolsExtendedSignatures(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-exported-constants") {
+            devToolsExportedConstants(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {
