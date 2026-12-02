@@ -3487,6 +3487,47 @@ void permissionsPolicyFeatures(const TestRun &test, const fs::path &gn)
     std::cout << "Permissions policy defaults, flag priority, and unload variants passed\n";
 }
 
+void publicPermissionsPolicyNames(const TestRun &test, const fs::path &gn)
+{
+    const std::string target =
+            "gen/third_party/blink/public/common/permissions_policy/policy_helper_public.cc";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "permissions-policy-public-names" && command[3] == target,
+            "Blink's public permissions policy names must be generated with Fil-C");
+    const auto source = test.out / "policy names.json5";
+    const auto output = test.out / "generated/policy_names.cc";
+    const Args generate{command[0], command[1], source, output};
+    const std::string fixture = R"JSON5({
+      parameters: {permissions_policy_name: {default: 'default-token'}},
+      data: [
+        {name: 'Guarded', permissions_policy_name: 'guarded-feature', depends_on: ['RuntimeFlag']},
+        {name: 'Hidden', permissions_policy_name: null},
+        {name: 'Unnamed', permissions_policy_name: ''},
+        'Fallback',
+      ],
+    })JSON5";
+    writeFile(source, fixture);
+    execute(generate, gn);
+    const auto generated = readFile(output);
+    require(generated.contains(R"({"guarded-feature", network::mojom::PermissionsPolicyFeature::kGuarded})") &&
+            generated.contains(R"({network::mojom::PermissionsPolicyFeature::kGuarded, "guarded-feature"})") &&
+            generated.contains(R"({"default-token", network::mojom::PermissionsPolicyFeature::kFallback})") &&
+            !generated.contains("kHidden") && !generated.contains("kUnnamed") &&
+            !generated.contains("RuntimeFlag"),
+            "Both public maps must include named features regardless of runtime flags and omit blank names");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == stamp, "The unchanged public policy maps were rewritten");
+    auto invalid = fixture;
+    invalid.replace(invalid.find("'guarded-feature'"), std::string_view("'guarded-feature'").size(), "true");
+    writeFile(source, invalid);
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == generated,
+            "Invalid public policy names must preserve the existing source");
+    std::cout << "Blink public policy lookup maps and unconditional names passed\n";
+}
+
 void angleCommitId(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/angle/angle_commit.h";
@@ -4723,6 +4764,7 @@ constexpr auto usage =
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
+    "       build/qt-filc-test permissions-policy-public-names GN_DIR\n"
     "       build/qt-filc-test webui-html GN_DIR\n"
     "       build/qt-filc-test blink-names GN_DIR\n"
     "       build/qt-filc-test blink-media-features GN_DIR\n"
@@ -4894,6 +4936,8 @@ int main(int argc, char *argv[])
             angleCommitId(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "permissions-policy-features") {
             permissionsPolicyFeatures(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "permissions-policy-public-names") {
+            publicPermissionsPolicyNames(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-html") {
             webUiHtml(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-names") {

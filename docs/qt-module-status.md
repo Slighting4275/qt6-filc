@@ -328,6 +328,8 @@ Fil-C C++ generates ANGLE's revision header and tracks Git metadata for working 
 
 Fil-C C++ generates the Chromium network permissions-policy table from the pinned JSON5. Both Qt profiles produced identical sources with Python disabled. A focused Fil++ consumer checked all 105 base defaults, the restricted-policy flag, both unload variants, and first-enabled precedence. It used the pinned Mojo enum values and a fixture for the feature-flag API. Run `build/qt-filc-test permissions-policy-features GN_DIR` for the regeneration and validation regression. Logs are in `build/port-tests/webengine-filc-permissions-policy`. [Network permissions-policy patch](../patches/qtwebengine/0149-generate-permissions-policy-tables-with-filc.patch)
 
+Fil-C C++ generates Blink's public permissions-policy name maps from the same JSON5. WebEngine Core and Qt PDF produced identical sources with Python disabled. A Fil++ consumer using Chromium's `base::flat_map`, the official-build flags, and the pinned Mojo enum values verified all 105 lookups in both directions. Run `build/qt-filc-test permissions-policy-public-names GN_DIR` for the name and regeneration regression. Logs are in `build/port-tests/webengine-filc-permissions-policy-public`. [Blink public policy name patch](../patches/qtwebengine/0150-generate-blink-public-policy-names-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

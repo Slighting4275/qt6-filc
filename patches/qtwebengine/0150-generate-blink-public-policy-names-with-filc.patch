@@ -1,0 +1,282 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 21b9b5fd235eec0bf2618502e8a8f49c6ba463a8..5701fa4dfb40b3a9502ced5af8dfe92d0b5bc824 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1381,6 +1381,8 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateBlinkColorData(argv[2], argv[3]);
+     } else if (command == "permissions-policy-features" && argc == 4) {
+       qt_filc::GeneratePermissionsPolicyFeatures(argv[2], argv[3]);
++    } else if (command == "permissions-policy-public-names" && argc == 4) {
++      qt_filc::GeneratePublicPermissionsPolicyNames(argv[2], argv[3]);
+     } else if (command == "blink-deprecation-info" && argc == 4) {
+       qt_filc::GenerateBlinkDeprecationInfo(argv[2], argv[3]);
+     } else if (command == "webrtc-field-trials" && argc == 4) {
+@@ -1449,7 +1451,7 @@ int main(int argc, char* argv[]) {
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+-          "permissions-policy-features, "
++          "permissions-policy-features, permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+index e8f888305e739fbe8443d544550e8c261b9c40c1..cd2524ef525bc2574f4acf369a9e7f6b513f84e4 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -21,6 +21,7 @@
+ #include <utility>
+ #include <vector>
+
++#include "toolchain/qt_filc_c_string.h"
+ #include "toolchain/qt_filc_read_text.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+
+@@ -1097,6 +1098,42 @@ const DeprecationInfo GetDeprecationInfo(WebFeature feature) {
+   return output;
+ }
+
++struct PolicyEntry {
++  std::string name;
++  const Value* contents;
++};
++
++std::vector<PolicyEntry> ReadPolicyEntries(const Value& doc) {
++  const auto* data = Member(doc, "data");
++  if (!data || (!data->IsArray() && !data->IsObject())) {
++    throw std::invalid_argument("Expected permissions policy feature entries");
++  }
++  std::vector<PolicyEntry> entries;
++  std::set<std::string> names;
++  const auto add = [&](std::string name, const Value& entry) {
++    if (!IsIdentifier(name) || !names.insert(name).second) {
++      throw std::invalid_argument("Invalid or duplicate policy feature: " + name);
++    }
++    entries.push_back({std::move(name), &entry});
++  };
++  if (data->IsArray()) {
++    for (const auto& entry : data->GetArray()) {
++      add(entry.IsObject() ? StringMember(entry, "name")
++                           : std::string(AsString(entry, "policy feature name")),
++          entry);
++    }
++  } else {
++    for (const auto& entry : data->GetObject()) {
++      if (!entry.value.IsObject()) {
++        throw std::invalid_argument("Expected an object for a named policy feature");
++      }
++      add(std::string(AsString(entry.name, "policy feature name")), entry.value);
++    }
++    std::ranges::sort(entries, {}, &PolicyEntry::name);
++  }
++  return entries;
++}
++
+ struct PolicyFeature {
+   std::string name;
+   std::string default_value;
+@@ -1114,10 +1151,6 @@ std::string PolicyDefault(const Value& field) {
+ }
+
+ std::vector<PolicyFeature> ReadPolicyFeatures(const Value& doc) {
+-  const auto* data = Member(doc, "data");
+-  if (!data || (!data->IsArray() && !data->IsObject())) {
+-    throw std::invalid_argument("Expected permissions policy feature entries");
+-  }
+   const auto* parameters = Member(doc, "parameters");
+   const auto* defaults =
+       parameters ? Member(*parameters, "feature_default") : nullptr;
+@@ -1132,11 +1165,8 @@ std::vector<PolicyFeature> ReadPolicyFeatures(const Value& doc) {
+   const auto* default_value = defaults ? Member(*defaults, "default") : nullptr;
+
+   std::vector<PolicyFeature> features;
+-  std::set<std::string> names;
+-  const auto add = [&](std::string name, const Value& entry) {
+-    if (!IsIdentifier(name) || !names.insert(name).second) {
+-      throw std::invalid_argument("Invalid or duplicate policy feature: " + name);
+-    }
++  for (const auto& [name, contents] : ReadPolicyEntries(doc)) {
++    const auto& entry = *contents;
+     const auto* value = Member(entry, "feature_default");
+     if (!value) {
+       value = default_value;
+@@ -1144,7 +1174,7 @@ std::vector<PolicyFeature> ReadPolicyFeatures(const Value& doc) {
+     if (!value) {
+       throw std::invalid_argument("Missing permissions policy default for " + name);
+     }
+-    PolicyFeature feature{std::move(name), PolicyDefault(*value), {}};
++    PolicyFeature feature{name, PolicyDefault(*value), {}};
+     if (values &&
+         std::ranges::none_of(values->GetArray(), [&](const Value& allowed) {
+           return AsString(allowed, "allowed policy default") == feature.default_value;
+@@ -1174,21 +1204,6 @@ std::vector<PolicyFeature> ReadPolicyFeatures(const Value& doc) {
+       }
+     }
+     features.push_back(std::move(feature));
+-  };
+-  if (data->IsArray()) {
+-    for (const auto& entry : data->GetArray()) {
+-      add(entry.IsObject() ? StringMember(entry, "name")
+-                           : std::string(AsString(entry, "policy feature name")),
+-          entry);
+-    }
+-  } else {
+-    for (const auto& entry : data->GetObject()) {
+-      if (!entry.value.IsObject()) {
+-        throw std::invalid_argument("Expected an object for a named policy feature");
+-      }
+-      add(std::string(AsString(entry.name, "policy feature name")), entry.value);
+-    }
+-    std::ranges::sort(features, {}, &PolicyFeature::name);
+   }
+   return features;
+ }
+@@ -1263,6 +1278,57 @@ PermissionsPolicyFeatureList GetBasePermissionsPolicyFeatureList() {
+   return text;
+ }
+
++std::string RenderPublicPolicyNames(const Value& doc) {
++  constexpr char name_key[] = "permissions_policy_name";
++  const auto* parameters = Member(doc, "parameters");
++  const auto* schema = parameters ? Member(*parameters, name_key) : nullptr;
++  const auto* default_name = schema ? Member(*schema, "default") : nullptr;
++  std::string by_name;
++  std::string by_feature;
++  for (const auto& [feature, contents] : ReadPolicyEntries(doc)) {
++    const auto* name = Member(*contents, name_key);
++    if (!name) {
++      name = default_name;
++    }
++    if (!name || name->IsNull()) {
++      continue;
++    }
++    const auto token = AsString(*name, name_key);
++    if (token.empty()) {
++      continue;
++    }
++    const auto key = "network::mojom::PermissionsPolicyFeature::k" + feature;
++    const auto literal = QuoteCString(token);
++    by_name += "      {" + literal + ", " + key + "},\n";
++    by_feature += "      {" + key + ", " + literal + "},\n";
++  }
++  std::string text = R"CPP(// Copyright 2022 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/public/common/permissions_policy/policy_helper_public.h"
++
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
++
++namespace blink {
++
++// Public names are available before runtime features and origin trials resolve.
++const PermissionsPolicyNameToFeatureMap& GetPermissionsPolicyNameToFeatureMap() {
++  static const PermissionsPolicyNameToFeatureMap default_feature_name_map = {
++)CPP";
++  text += by_name;
++  text += R"CPP(  };
++  return default_feature_name_map;
++}
++
++const PermissionsPolicyFeatureToNameMap& GetPermissionsPolicyFeatureToNameMap() {
++  static const PermissionsPolicyFeatureToNameMap default_feature_to_name_map = {
++)CPP";
++  text += by_feature;
++  text += "  };\n  return default_feature_to_name_map;\n}\n\n}  // namespace blink\n";
++  return text;
++}
++
+ }  // namespace
+
+ void GenerateBlinkNames(const fs::path& output_dir,
+@@ -1381,6 +1447,16 @@ void GeneratePermissionsPolicyFeatures(const fs::path& source,
+   }
+ }
+
++void GeneratePublicPermissionsPolicyNames(const fs::path& source,
++                                          const fs::path& output) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    WriteGeneratedFile(output, RenderPublicPolicyNames(doc));
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
+ void GenerateBlinkLookupTrie(const fs::path& output_dir,
+                              const fs::path& source,
+                              BlinkTrieKind kind) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+index 27ee57e5034901082ba4bb8c50731a20c0857921..019b4e9dafde7e76e81a649d80a2499d24a8e9a8 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -23,6 +23,8 @@ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+                                   const std::filesystem::path& output);
+ void GeneratePermissionsPolicyFeatures(const std::filesystem::path& source,
+                                        const std::filesystem::path& output);
++void GeneratePublicPermissionsPolicyNames(const std::filesystem::path& source,
++                                          const std::filesystem::path& output);
+
+ enum class BlinkTrieKind { kCssUnit, kHtmlTag, kHtmlAttribute };
+
+diff --git a/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn
+index 923dd4eb81c681cdbc78b63c73c9910554ce13f2..bd45e6ba145127040c9c3dda267f5c72b4f7c627 100644
+--- a/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn
+@@ -17,25 +17,41 @@ if (is_android) {
+   import("//build/config/android/rules.gni")
+ }
+
+-blink_python_runner("make_generated_permissions_policy_helper") {
+-  script = "../../renderer/build/scripts/make_policy_helper_public.py"
++_permissions_policy_action = "blink_python_runner"
++_permissions_policy_generator = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _permissions_policy_generator = qt_filc_header_generators
++  if (_permissions_policy_generator != "") {
++    _permissions_policy_action = "action"
++  }
++}
+
+-  inputs = scripts_for_json5_files + [
++target(_permissions_policy_action, "make_generated_permissions_policy_helper") {
++  _source =
++      "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5"
++  outputs = [ "$root_gen_dir/third_party/blink/public/common/permissions_policy/policy_helper_public.cc" ]
++  if (_permissions_policy_generator != "") {
++    script = _permissions_policy_generator
++    run_script_directly = true
++    inputs = [ _source ]
++    args = [ "permissions-policy-public-names" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  } else {
++    script = "../../renderer/build/scripts/make_policy_helper_public.py"
++    inputs = scripts_for_json5_files + [
+              "../../renderer/build/scripts/make_policy_helper_public.py",
+-             "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5",
++             _source,
+              "../../renderer/build/scripts/templates/policy_helper_public.cc.tmpl",
+            ]
+-  outputs = [ "$root_gen_dir/third_party/blink/public/common/permissions_policy/policy_helper_public.cc" ]
+-
+-  args = [
+-    rebase_path(
+-        "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5",
+-        root_build_dir),
+-    "--output_dir",
+-    rebase_path(
+-        "$root_gen_dir/third_party/blink/public/common/permissions_policy",
+-        root_build_dir),
+-  ]
++    args = [
++      rebase_path(_source, root_build_dir),
++      "--output_dir",
++      rebase_path(
++          "$root_gen_dir/third_party/blink/public/common/permissions_policy",
++          root_build_dir),
++    ]
++  }
+ }
+
+ blink_python_runner("make_runtime_feature_state_contexts_headers") {
