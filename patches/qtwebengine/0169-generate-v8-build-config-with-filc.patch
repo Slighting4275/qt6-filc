@@ -1,0 +1,117 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 350fb86793676f8db7ee81b5c393a0b213408d1a..9682147eec5012081e76c1a14ac930f5672464eb 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -936,8 +936,58 @@ void MinifyDevToolsJson(const fs::path& output_dir,
+     qt_filc::WriteGeneratedFile(path, contents);
+   }
+ }
+
++void DumpV8BuildConfig(const fs::path& output, std::span<char* const> settings) {
++  rapidjson::Document config(rapidjson::kObjectType);
++  auto& allocator = config.GetAllocator();
++  for (const std::string_view setting : settings) {
++    const auto separator = setting.find('=');
++    if (separator == setting.npos) {
++      throw std::invalid_argument("Expected key=JSON in the V8 build configuration");
++    }
++    const auto key = setting.substr(0, separator);
++    const auto json = setting.substr(separator + 1);
++    rapidjson::Document value;
++    value.Parse<rapidjson::kParseValidateEncodingFlag |
++                rapidjson::kParseFullPrecisionFlag>(json.data(), json.size());
++    if (value.HasParseError()) {
++      throw std::invalid_argument("Invalid JSON for V8 build setting " +
++                                  std::string(key) + ": " +
++                                  rapidjson::GetParseError_En(value.GetParseError()));
++    }
++    auto name = rapidjson::Value(key.data(), key.size(), allocator);
++    const auto existing = config.FindMember(name);
++    if (existing == config.MemberEnd()) {
++      config.AddMember(name, rapidjson::Value(value, allocator), allocator);
++    } else {
++      existing->value.CopyFrom(value, allocator);
++    }
++  }
++  rapidjson::StringBuffer buffer;
++  rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>,
++                    rapidjson::ASCII<>, rapidjson::CrtAllocator,
++                    rapidjson::kWriteValidateEncodingFlag> writer(buffer);
++  if (!config.Accept(writer)) {
++    throw std::invalid_argument("Invalid text in the V8 build configuration");
++  }
++  const std::string_view compact(buffer.GetString(), buffer.GetSize());
++  std::string formatted;
++  bool in_string = false;
++  for (size_t pos = 0; pos < compact.size(); ++pos) {
++    const char c = compact[pos];
++    formatted += c;
++    if (in_string && c == '\\') {
++      formatted += compact[++pos];
++    } else if (c == '"') {
++      in_string = !in_string;
++    } else if (!in_string && (c == ':' || c == ',')) {
++      formatted += ' ';
++    }
++  }
++  WriteIfChanged(output, formatted);
++}
++
+ void GenerateDevToolsCss(std::time_t timestamp,
+                          bool is_debug,
+                          const fs::path& target,
+                          const fs::path& source_dir,
+@@ -1334,8 +1384,10 @@ int main(int argc, char* argv[]) {
+     } else if (command == "devtools-standalone-bundle" && argc == 4) {
+       qt_filc::GenerateDevToolsStandaloneBundle(argv[2], argv[3]);
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "v8-build-config" && argc >= 4) {
++      DumpV8BuildConfig(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-image-css" && argc >= 5) {
+       qt_filc::GenerateDevToolsImageCss(ParseUnixTimestamp(argv[2]), argv[3],
+                                        argv[4], std::span(argv + 5, argc - 5));
+     } else if (command == "devtools-image-bundle" && argc >= 5) {
+@@ -1451,8 +1503,9 @@ int main(int argc, char* argv[]) {
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
++          "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+diff --git a/src/3rdparty/chromium/v8/BUILD.gn b/src/3rdparty/chromium/v8/BUILD.gn
+index 995dfc1744922bbf158616a350d05b7d27fe04a7..97eb502960edd8f97f328344f39791ad6a532af8 100644
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -2828,9 +2828,16 @@ if (v8_verify_builtins_compatibility) {
+   }
+ }
+
+ action("v8_dump_build_config") {
+-  script = "tools/testrunner/utils/dump_build_config.py"
++  args = []
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    args += [ "v8-build-config" ]
++  } else {
++    script = "tools/testrunner/utils/dump_build_config.py"
++  }
+   outputs = [ "$root_out_dir/v8_build_config.json" ]
+   is_full_debug = v8_enable_debugging_features && !v8_optimized_debug
+
+   arch = v8_target_cpu
+@@ -2861,9 +2868,9 @@ action("v8_dump_build_config") {
+   # Keep only qualifiers that disambiguate the switches from other things.
+   # Examples: has_turbofan disambiguates from the turbofan runtime variant,
+   # is_android disambiguates from the android keyword in status files,
+   # v8_cfi disambiguates from the global cfi flag.
+-  args = [
++  args += [
+     rebase_path("$root_out_dir/v8_build_config.json", root_build_dir),
+     "arch=\"$arch\"",
+     "asan=$is_asan",
+     "atomic_object_field_writes=$v8_enable_atomic_object_field_writes",

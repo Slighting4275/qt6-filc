@@ -5463,6 +5463,47 @@ void blinkFeatureBindings(const TestRun &test, const fs::path &runtimeGn,
     execute({runtime});
 }
 
+void v8BuildConfig(const TestRun &test, const fs::path &gn, const fs::path &target)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() > 3 && fs::path(command[0]).filename() == "qt_filc_header_generators"
+            && command[1] == "v8-build-config" && fs::path(command[2]) == target,
+            "V8 build configuration must invoke Fil-C directly");
+
+    std::string expected = "{";
+    for (size_t index = 3; index < command.size(); ++index) {
+        const auto &setting = command[index];
+        const auto equal = setting.find('=');
+        require(equal != setting.npos, "Expected a key and JSON value from GN");
+        if (index != 3)
+            expected += ", ";
+        expected += '"' + setting.substr(0, equal) + "\": " + setting.substr(equal + 1);
+    }
+    expected += '}';
+    require(readFile(gn / target) == expected, "V8 JSON must preserve every configured flag and its type");
+
+    const auto output = test.out / "configuration with spaces" / "v8_build_config.json";
+    const Args fixture{command[0], command[1], output,
+                       "mode=false", R"(label="a=b, {\"in\":0}")", "mode=true",
+                       R"(extras=[1.25, null, {"flag":"true"}])", R"(snow="\u2603")"};
+    execute(fixture, gn);
+    const std::string fixtureJson =
+            R"({"mode": true, "label": "a=b, {\"in\":0}", "extras": [1.25, null, {"flag": "true"}], "snow": "\u2603"})";
+    require(readFile(output) == fixtureJson, "V8 JSON values, Unicode, or duplicate settings changed");
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(fixture, gn);
+    require(fs::last_write_time(output) == stamp, "Unchanged V8 configuration was rewritten");
+    for (const auto *invalid : {"missing_separator", "invalid=", "invalid=maybe", "invalid=[1,]"}) {
+        auto rejecting = fixture;
+        rejecting.push_back(invalid);
+        require(test.capture(rejecting, gn, true).status != 0 && readFile(output) == fixtureJson
+                && fs::last_write_time(output) == stamp,
+                "Invalid V8 settings must preserve existing JSON");
+    }
+    std::cout << "Verified all " << command.size() - 3 << " V8 build settings\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -6108,6 +6149,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-deprecations GN_DIR\n"
     "       build/qt-filc-test blink-feature-mojom RUNTIME_GN_DIR ORIGIN_GN_DIR\n"
     "       build/qt-filc-test blink-feature-bindings RUNTIME_GN_DIR ORIGIN_GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test v8-build-config GN_DIR [TARGET]\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -6324,6 +6366,9 @@ int main(int argc, char *argv[])
         } else if (argc == 5 && command == "blink-feature-bindings") {
             blinkFeatureBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                                  fs::absolute(arguments[4]));
+        } else if ((argc == 3 || argc == 4) && command == "v8-build-config") {
+            v8BuildConfig(TestRun{}, fs::absolute(arguments[2]),
+                          argc == 4 ? fs::path(arguments[3]) : fs::path("v8_build_config.json"));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
