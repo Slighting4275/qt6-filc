@@ -4416,6 +4416,76 @@ void gritQtBrowserPack(const TestRun &test, const fs::path &gn)
     std::cout << "Qt WebEngine browser HTML, manifests, PNGs, and source dependencies passed\n";
 }
 
+void mojomEnumModules(const TestRun &test, const fs::path &gn)
+{
+    constexpr std::string_view relative = "components/attribution_reporting";
+    const auto generated = gn / "gen" / relative;
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", fs::path("gen") / relative / "source_type.mojom-module"}, gn));
+    const auto group = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", fs::path("gen") / relative / "debug_types.mojom-module"}, gn));
+    require(command.size() >= 12 && group.size() == command.size() &&
+            fs::path(command[0]).filename() == "qt_filc_mojo_files" && group[0] == command[0] &&
+            command[1] == "parse-enum-mojom" && group[1] == command[1] && command[2] == "--input-root",
+            "The attribution enum module actions must use the Fil-C parser");
+    const auto source_dir = gn / command[3] / relative;
+    const auto verifier = test.out / "verify-mojom-enums";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+             test.root / "tests/webengine/mojom-enum-module.cpp", "-o", verifier});
+    for (const auto *name : {"debug_types", "os_registration_error", "registration_eligibility",
+                            "source_registration_error", "source_registration_time_config",
+                            "source_type", "trigger_data_matching", "trigger_registration_error"}) {
+        const auto filename = std::string(name) + ".mojom";
+        execute({verifier, source_dir / filename, generated / (filename + "-module"),
+                 fs::path(relative) / filename, "/"});
+    }
+
+    const auto source_root = test.out / "source directory";
+    const auto nested_root = source_root / "nested";
+    fs::create_directories(nested_root);
+    const auto first = nested_root / "first.mojom";
+    const auto second = nested_root / "second.mojom";
+    const auto list = test.out / "files.rsp";
+    const auto output = test.out / "generated";
+    const auto first_output = output / "first.mojom-module";
+    const auto second_output = output / "second.mojom-module";
+    const std::string fixture = R"MOJOM(module fixture.mojom;
+      enum Values {
+        kNegative = -0x2,
+        kNext,
+        kHex = 0x20,
+        kAfterHex,
+        kDuplicateNumber = 0x20
+      };
+      enum Empty {
+      };
+    )MOJOM";
+    writeFile(first, fixture);
+    writeFile(second, fixture);
+    writeFile(list, first.string() + '\n' + second.string() + '\n');
+    const Args build{command[0], command[1], "--input-root", source_root, "--input-root", nested_root,
+                    "--output-root", output, "--mojom-file-list", list, "--add-module-metadata",
+                    "webui_module_path=/test"};
+    execute(build, gn);
+    execute({verifier, first, first_output, "first.mojom", "/test"});
+    execute({verifier, second, second_output, "second.mojom", "/test"});
+    const auto original = readFile(first_output);
+    const auto other = readFile(second_output);
+    const auto timestamp = fs::last_write_time(first_output);
+    execute(build, gn);
+    require(fs::last_write_time(first_output) == timestamp,
+            "An identical Mojo module must preserve its timestamp");
+    writeFile(first, replace(fixture, "0x20", "0x30"));
+    writeFile(second, "module fixture.mojom; import \"outside.mojom\";");
+    require(test.capture(build, gn, true).status != 0 && readFile(first_output) == original &&
+            readFile(second_output) == other && fs::last_write_time(first_output) == timestamp,
+            "Unsupported Mojom inputs must preserve all previous modules");
+    writeFile(second, replace(fixture, "-0x2", "-128"));
+    require(test.capture(build, gn, true).status != 0 && readFile(first_output) == original &&
+            readFile(second_output) == other, "A reserved enum value must fail before changing outputs");
+    std::cout << "Fil-C Mojom enums, serialized references, and incremental outputs passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5531,6 +5601,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-chrome-locale-packs GN_DIR\n"
     "       build/qt-filc-test grit-components-locale-pack GN_DIR\n"
     "       build/qt-filc-test grit-qt-browser-pak GN_DIR\n"
+    "       build/qt-filc-test mojom-enum-modules GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5717,6 +5788,8 @@ int main(int argc, char *argv[])
             gritComponentsLocalePack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-qt-browser-pak") {
             gritQtBrowserPack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "mojom-enum-modules") {
+            mojomEnumModules(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {

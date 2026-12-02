@@ -1,0 +1,724 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index c01fa71c38102cb881781eee3a34695d63b6c2ea..6040096989e4e51bc6652e8f2b21f2f158a6173c 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -740,7 +740,8 @@ function(add_gn_command)
+         set(filc_mojo_files_target qt_filc_mojo_files)
+         if(NOT TARGET ${filc_mojo_files_target})
+             add_executable(${filc_mojo_files_target} EXCLUDE_FROM_ALL
+-                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc")
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc")
+             target_compile_features(${filc_mojo_files_target} PRIVATE cxx_std_23)
+             set_target_properties(${filc_mojo_files_target} PROPERTIES
+                 AUTOMOC OFF
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+index 14421759d276943e6c402a55db9325e1ed5cafc5..0da6c079eda0bb724bc79a95a8f4e4240b085242 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -13,6 +13,8 @@
+ #include <string_view>
+ #include <system_error>
+
++#include "qt_filc_mojom_enum_parser.h"
++
+ #ifndef __FILC__
+ #error Build this tool with Fil-C.
+ #endif
+@@ -147,10 +149,12 @@ int main(int argc, char* argv[]) {
+       Concatenate(argc, argv, mode == "replace-closure-exports");
+     } else if (mode == "list-validation-data" && argc == 4) {
+       ListValidationData(argv[2], argv[3]);
++    } else if (mode == "parse-enum-mojom") {
++      qt_filc::ParseMojomEnums(argc, argv);
+     } else {
+       throw std::runtime_error(
+-          "Expected concatenate, replace-closure-exports, or "
+-          "list-validation-data with its input directory and output file");
++          "Expected concatenate, replace-closure-exports, "
++          "list-validation-data, or parse-enum-mojom");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_mojo_files: " << error.what() << '\n';
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8bc82b4bcab839638f0d22e72a5d3dee453d0ca
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -0,0 +1,585 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_mojom_enum_parser.h"
++
++#include <algorithm>
++#include <charconv>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <optional>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this parser with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++struct EnumField {
++  std::string name;
++  std::optional<std::string> initializer;
++  int32_t numeric_value;
++};
++
++struct MojomEnum {
++  std::string name;
++  std::vector<EnumField> fields;
++};
++
++struct EnumModule {
++  std::string namespace_name;
++  std::vector<MojomEnum> enums;
++};
++
++bool IsDigit(char c) {
++  return c >= '0' && c <= '9';
++}
++
++bool IsIdentifierStart(char c) {
++  return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
++}
++
++bool IsIdentifierCharacter(char c) {
++  return IsIdentifierStart(c) || IsDigit(c);
++}
++
++class Parser {
++ public:
++  Parser(const fs::path& input, std::string_view source)
++      : input_(input), source_(source) {}
++
++  EnumModule Parse() {
++    Expect("module");
++    EnumModule module{Identifier(), {}};
++    while (Consume(".")) {
++      module.namespace_name += '.';
++      module.namespace_name += Identifier();
++    }
++    Expect(";");
++    std::set<std::string> names;
++    SkipWhitespace();
++    while (cursor_ < source_.size()) {
++      auto definition = ParseEnum();
++      if (!names.insert(definition.name).second) {
++        Error("Duplicate enum " + definition.name);
++      }
++      module.enums.push_back(std::move(definition));
++      SkipWhitespace();
++    }
++    if (module.enums.empty()) {
++      Error("Expected at least one enum definition");
++    }
++    return module;
++  }
++
++ private:
++  [[noreturn]] void Error(std::string message) const {
++    const auto line = 1 + std::ranges::count(source_.substr(0, cursor_), '\n');
++    throw std::runtime_error(input_.string() + ':' + std::to_string(line) +
++                             ": " + message);
++  }
++
++  void SkipWhitespace() {
++    constexpr std::string_view whitespace = " \t\r\n\f\v";
++    while (cursor_ < source_.size()) {
++      if (whitespace.contains(source_[cursor_])) {
++        ++cursor_;
++      } else if (source_.substr(cursor_).starts_with("//")) {
++        cursor_ = source_.find('\n', cursor_);
++        if (cursor_ == source_.npos) {
++          cursor_ = source_.size();
++        }
++      } else if (source_.substr(cursor_).starts_with("/*")) {
++        const auto end = source_.find("*/", cursor_ + 2);
++        if (end == source_.npos) {
++          Error("Unterminated block comment");
++        }
++        cursor_ = end + 2;
++      } else {
++        return;
++      }
++    }
++  }
++
++  bool Consume(std::string_view token) {
++    SkipWhitespace();
++    if (!source_.substr(cursor_).starts_with(token)) {
++      return false;
++    }
++    const auto end = cursor_ + token.size();
++    if (IsIdentifierStart(token.front()) && end < source_.size() &&
++        IsIdentifierCharacter(source_[end])) {
++      return false;
++    }
++    cursor_ = end;
++    return true;
++  }
++
++  void Expect(std::string_view token) {
++    if (!Consume(token)) {
++      Error("Expected '" + std::string(token) + "'");
++    }
++  }
++
++  std::string Identifier() {
++    SkipWhitespace();
++    if (cursor_ == source_.size() || !IsIdentifierStart(source_[cursor_])) {
++      Error("Expected a Mojom identifier");
++    }
++    const auto start = cursor_++;
++    while (cursor_ < source_.size() && IsIdentifierCharacter(source_[cursor_])) {
++      ++cursor_;
++    }
++    return std::string(source_.substr(start, cursor_ - start));
++  }
++
++  std::pair<std::string, int64_t> Integer() {
++    const bool negative = Consume("-");
++    SkipWhitespace();
++    const auto start = cursor_;
++    while (cursor_ < source_.size() && IsIdentifierCharacter(source_[cursor_])) {
++      ++cursor_;
++    }
++    const auto token = source_.substr(start, cursor_ - start);
++    auto digits = token;
++    int base = 10;
++    if (digits.starts_with("0x") || digits.starts_with("0X")) {
++      digits.remove_prefix(2);
++      base = 16;
++    } else if (digits.starts_with('0') && digits.find_first_not_of('0') != digits.npos) {
++      Error("Leading zeros are invalid in a decimal Mojom enum value");
++    }
++    if (digits.empty()) {
++      Error("Expected an integer Mojom enum value");
++    }
++    int64_t magnitude = 0;
++    const auto result = std::from_chars(digits.data(),
++                                        digits.data() + digits.size(), magnitude,
++                                        base);
++    if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
++      Error("Invalid integer Mojom enum value");
++    }
++    return {negative ? "-" + std::string(token) : std::string(token),
++            negative ? -magnitude : magnitude};
++  }
++
++  MojomEnum ParseEnum() {
++    Expect("enum");
++    MojomEnum definition{Identifier(), {}};
++    Expect("{");
++    std::set<std::string> names;
++    int64_t previous = -1;
++    while (!Consume("}")) {
++      auto name = Identifier();
++      if (!names.insert(name).second) {
++        Error("Duplicate Mojom enum field " + name);
++      }
++      std::optional<std::string> initializer;
++      int64_t value = previous + 1;
++      if (Consume("=")) {
++        auto [token, parsed_value] = Integer();
++        initializer = std::move(token);
++        value = parsed_value;
++      }
++      if (value < std::numeric_limits<int32_t>::min() ||
++          value > std::numeric_limits<int32_t>::max() || value == -128 ||
++          value == -127) {
++        Error("Mojom enum value is out of range or reserved");
++      }
++      definition.fields.push_back(
++          {std::move(name), std::move(initializer), static_cast<int32_t>(value)});
++      previous = value;
++      if (!Consume(",")) {
++        Expect("}");
++        break;
++      }
++    }
++    Expect(";");
++    return definition;
++  }
++
++  const fs::path& input_;
++  const std::string_view source_;
++  size_t cursor_ = 0;
++};
++
++// Mojo bindings generators load Module instances from the standard pickle
++// stream. Use protocol 2 and explicit object references to preserve the cycles
++// between a module, its enums, and its named enum values.
++class ModuleWriter {
++ public:
++  using Reference = uint32_t;
++
++  Reference New(std::string_view type) {
++    Global("mojom.generate.module", type);
++    bytes_ += ")\x81";  // EMPTY_TUPLE, NEWOBJ
++    bytes_ += 'r';       // LONG_BINPUT
++    Word(next_reference_);
++    return next_reference_++;
++  }
++
++  void ObjectReference(Reference reference) {
++    bytes_ += 'j';  // LONG_BINGET
++    Word(reference);
++  }
++
++  void Build() { bytes_ += 'b'; }
++  void None() { bytes_ += 'N'; }
++  void Bool(bool value) { bytes_ += value ? '\x88' : '\x89'; }
++  void EmptyList() { bytes_ += ']'; }
++  void EmptyDict() { bytes_ += '}'; }
++  void Append() { bytes_ += 'a'; }
++  void SetItem() { bytes_ += 's'; }
++
++  void OrderedDict() {
++    Global("collections", "OrderedDict");
++    bytes_ += ")R";  // EMPTY_TUPLE, REDUCE
++  }
++
++  void Text(std::string_view value) {
++    if (value.size() > std::numeric_limits<uint32_t>::max()) {
++      throw std::runtime_error("Mojom string exceeds the module format limit");
++    }
++    bytes_ += 'X';  // BINUNICODE
++    Word(static_cast<uint32_t>(value.size()));
++    bytes_ += value;
++  }
++
++  void Number(int32_t value) {
++    bytes_ += 'J';  // BININT
++    Word(static_cast<uint32_t>(value));
++  }
++
++  template <typename Writer>
++  void Property(std::string_view key, const Writer& write_value) {
++    Text(key);
++    write_value();
++    SetItem();
++  }
++
++  void TextProperty(std::string_view key, std::string_view value) {
++    Property(key, [&] { Text(value); });
++  }
++
++  void NoneProperty(std::string_view key) {
++    Property(key, [&] { None(); });
++  }
++
++  void ReferenceProperty(std::string_view key, Reference value) {
++    Property(key, [&] { ObjectReference(value); });
++  }
++
++  std::string Finish() {
++    bytes_ += '.';
++    return std::move(bytes_);
++  }
++
++ private:
++  void Global(std::string_view package, std::string_view name) {
++    bytes_ += 'c';
++    bytes_ += package;
++    bytes_ += '\n';
++    bytes_ += name;
++    bytes_ += '\n';
++  }
++
++  void Word(uint32_t value) {
++    for (size_t index = 0; index < sizeof(value); ++index) {
++      bytes_ += static_cast<char>(value & 0xff);
++      value >>= 8;
++    }
++  }
++
++  std::string bytes_{"\x80\x02", 2};  // PROTO 2
++  Reference next_reference_ = 0;
++};
++
++struct EnumReferences {
++  ModuleWriter::Reference definition;
++  std::vector<ModuleWriter::Reference> fields;
++};
++
++void WriteKindState(ModuleWriter& writer,
++                    std::string_view spec,
++                    std::optional<ModuleWriter::Reference> module) {
++  writer.TextProperty("spec", spec);
++  if (module.has_value()) {
++    writer.ReferenceProperty("module", *module);
++  } else {
++    writer.NoneProperty("module");
++  }
++  writer.NoneProperty("parent_kind");
++  writer.Property("is_nullable", [&] { writer.Bool(spec.starts_with('?')); });
++}
++
++std::string EnumSpec(const EnumModule& module, const MojomEnum& definition) {
++  return "x:" + module.namespace_name + '.' + definition.name;
++}
++
++ModuleWriter::Reference WriteField(ModuleWriter& writer, const EnumField& field) {
++  const auto reference = writer.New("EnumField");
++  writer.EmptyDict();
++  writer.TextProperty("mojom_name", field.name);
++  writer.NoneProperty("name");
++  if (field.initializer) {
++    writer.TextProperty("value", *field.initializer);
++  } else {
++    writer.NoneProperty("value");
++  }
++  writer.NoneProperty("attributes");
++  writer.Property("numeric_value", [&] { writer.Number(field.numeric_value); });
++  writer.Build();
++  return reference;
++}
++
++EnumReferences WriteEnum(ModuleWriter& writer,
++                         const EnumModule& module,
++                         ModuleWriter::Reference module_reference,
++                         const MojomEnum& definition) {
++  EnumReferences references{writer.New("Enum"), {}};
++  writer.EmptyDict();
++  WriteKindState(writer, EnumSpec(module, definition), module_reference);
++  writer.Property("shared_definition", [&] {
++    writer.EmptyDict();
++    writer.TextProperty("mojom_name", definition.name);
++    writer.NoneProperty("name");
++    writer.Property("native_only", [&] { writer.Bool(false); });
++    writer.Property("fields", [&] {
++      writer.EmptyList();
++      for (const auto& field : definition.fields) {
++        references.fields.push_back(WriteField(writer, field));
++        writer.Append();
++      }
++    });
++    writer.NoneProperty("attributes");
++    if (definition.fields.empty()) {
++      writer.NoneProperty("min_value");
++      writer.NoneProperty("max_value");
++    } else {
++      const auto bounds = std::ranges::minmax_element(
++          definition.fields, {}, &EnumField::numeric_value);
++      writer.Property("min_value", [&] { writer.Number(bounds.min->numeric_value); });
++      writer.Property("max_value", [&] { writer.Number(bounds.max->numeric_value); });
++    }
++    writer.NoneProperty("default_field");
++  });
++  writer.Build();
++  return references;
++}
++
++void WriteKinds(ModuleWriter& writer,
++                 const EnumModule& module,
++                 const std::vector<EnumReferences>& enums) {
++  constexpr std::string_view values[]{
++      "b", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f", "d",
++      "?b", "?i8", "?i16", "?i32", "?i64", "?u8", "?u16", "?u32", "?u64",
++      "?f", "?d"};
++  constexpr std::string_view references[]{
++      "s", "h", "h:d:c", "h:d:p", "h:m", "h:s", "h:p",
++      "?s", "?h", "?h:d:c", "?h:d:p", "?h:m", "?h:s", "?h:p"};
++  writer.EmptyDict();
++  const auto primitive = [&](std::string_view spec, std::string_view type) {
++    writer.Property(spec, [&] {
++      writer.New(type);
++      writer.EmptyDict();
++      WriteKindState(writer, spec, std::nullopt);
++      writer.Property("shared_definition", [&] { writer.EmptyDict(); });
++      writer.Build();
++    });
++  };
++  for (const auto spec : values) {
++    primitive(spec, "ValueKind");
++  }
++  for (const auto spec : references) {
++    primitive(spec, "ReferenceKind");
++  }
++  for (size_t index = 0; index < module.enums.size(); ++index) {
++    writer.ReferenceProperty(EnumSpec(module, module.enums[index]),
++                              enums[index].definition);
++  }
++}
++
++void WriteValues(ModuleWriter& writer,
++                  const EnumModule& module,
++                  ModuleWriter::Reference module_reference,
++                  const std::vector<EnumReferences>& enums) {
++  writer.EmptyDict();
++  for (size_t index = 0; index < module.enums.size(); ++index) {
++    const auto& definition = module.enums[index];
++    const auto& references = enums[index];
++    for (size_t field_index = 0; field_index < definition.fields.size(); ++field_index) {
++      const auto& field = definition.fields[field_index];
++      const auto key = module.namespace_name + '.' + definition.name + '.' + field.name;
++      writer.Property(key, [&] {
++        writer.New("EnumValue");
++        writer.EmptyDict();
++        writer.ReferenceProperty("module", module_reference);
++        writer.NoneProperty("parent_kind");
++        writer.TextProperty("mojom_name", field.name);
++        writer.ReferenceProperty("field", references.fields[field_index]);
++        writer.ReferenceProperty("enum", references.definition);
++        writer.Build();
++      });
++    }
++  }
++}
++
++using Metadata = std::map<std::string, std::string>;
++
++std::string WriteModule(const EnumModule& module,
++                        std::string_view module_path,
++                        const Metadata& metadata) {
++  ModuleWriter writer;
++  const auto module_reference = writer.New("Module");
++  writer.EmptyDict();
++  writer.TextProperty("path", module_path);
++  writer.TextProperty("mojom_namespace", module.namespace_name);
++  writer.NoneProperty("namespace");
++  for (const auto* property : {"structs", "unions", "interfaces", "features",
++                               "constants", "imports"}) {
++    writer.Property(property, [&] { writer.EmptyList(); });
++  }
++  std::vector<EnumReferences> enums;
++  writer.Property("enums", [&] {
++    writer.EmptyList();
++    for (const auto& definition : module.enums) {
++      enums.push_back(WriteEnum(writer, module, module_reference, definition));
++      writer.Append();
++    }
++  });
++  writer.Property("kinds", [&] { WriteKinds(writer, module, enums); });
++  writer.NoneProperty("attributes");
++  writer.Property("imported_kinds", [&] { writer.OrderedDict(); });
++  writer.Property("metadata", [&] {
++    writer.EmptyDict();
++    for (const auto& [name, value] : metadata) {
++      writer.TextProperty(name, value);
++    }
++  });
++  writer.Property("values", [&] {
++    WriteValues(writer, module, module_reference, enums);
++  });
++  writer.Build();
++  return writer.Finish();
++}
++
++struct Options {
++  std::vector<fs::path> input_roots;
++  fs::path output_root;
++  fs::path file_list;
++  Metadata metadata;
++};
++
++Options ReadOptions(int argc, char* argv[]) {
++  Options options;
++  for (int index = 2; index < argc; ++index) {
++    const std::string_view flag(argv[index]);
++    if (++index == argc || std::string_view(argv[index]).empty()) {
++      throw std::runtime_error("Missing value for " + std::string(flag));
++    }
++    const std::string_view value(argv[index]);
++    if (flag == "--input-root") {
++      options.input_roots.push_back(fs::absolute(value).lexically_normal());
++    } else if (flag == "--output-root" && options.output_root.empty()) {
++      options.output_root = value;
++    } else if (flag == "--mojom-file-list" && options.file_list.empty()) {
++      options.file_list = value;
++    } else if (flag == "--add-module-metadata") {
++      const auto equal = value.find('=');
++      if (equal == 0 || equal == value.npos ||
++          !options.metadata.emplace(value.substr(0, equal),
++                                    value.substr(equal + 1)).second) {
++        throw std::runtime_error("Invalid or duplicate Mojom module metadata");
++      }
++    } else {
++      throw std::runtime_error("Unexpected Mojom enum option " + std::string(flag));
++    }
++  }
++  if (options.input_roots.empty() || options.output_root.empty() ||
++      options.file_list.empty()) {
++    throw std::runtime_error("Expected Mojom input roots, output root and file list");
++  }
++  std::ranges::sort(options.input_roots, [](const auto& left, const auto& right) {
++    return left.native().size() > right.native().size();
++  });
++  return options;
++}
++
++fs::path ModulePath(const fs::path& source, const std::vector<fs::path>& roots) {
++  const auto absolute = fs::absolute(source).lexically_normal();
++  for (const auto& root : roots) {
++    const auto relative = absolute.lexically_relative(root);
++    if (!relative.empty() && relative != "." && *relative.begin() != "..") {
++      return relative;
++    }
++  }
++  throw std::runtime_error("Mojom source is outside the input roots: " +
++                           source.string());
++}
++
++std::string ReadSource(const fs::path& filename) {
++  std::ifstream input(filename, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read Mojom source " + filename.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++}  // namespace
++
++void ParseMojomEnums(int argc, char* argv[]) {
++  const auto options = ReadOptions(argc, argv);
++  std::ifstream inputs(options.file_list);
++  if (!inputs) {
++    throw std::runtime_error("Cannot read Mojom file list " +
++                             options.file_list.string());
++  }
++  inputs.exceptions(std::ios::badbit);
++  std::map<fs::path, std::string> modules;
++  for (std::string filename; std::getline(inputs, filename);) {
++    if (filename.ends_with('\r')) {
++      filename.pop_back();
++    }
++    if (filename.empty()) {
++      continue;
++    }
++    const fs::path input(filename);
++    if (input.extension() != ".mojom") {
++      throw std::runtime_error("Expected a .mojom source: " + filename);
++    }
++    const auto module_path = ModulePath(input, options.input_roots);
++    auto output = options.output_root / module_path;
++    output += "-module";
++    const auto source = ReadSource(input);
++    auto module = Parser(input, source).Parse();
++    if (!modules.emplace(output, WriteModule(module, module_path.generic_string(),
++                                             options.metadata)).second) {
++      throw std::runtime_error("Repeated Mojom output " + output.string());
++    }
++  }
++  if (modules.empty()) {
++    throw std::runtime_error("The Mojom file list is empty");
++  }
++  for (const auto& [file, data] : modules) {
++    WriteGeneratedFile(file, data);
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..cba65197ab9e3af73ad6613b025c102125d5f902
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -0,0 +1,14 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
++#define BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
++
++namespace qt_filc {
++
++void ParseMojomEnums(int argc, char* argv[]);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_PARSER_H_
+diff --git a/src/3rdparty/chromium/components/attribution_reporting/BUILD.gn b/src/3rdparty/chromium/components/attribution_reporting/BUILD.gn
+index 12d7532590e085f45bfc015f6b18f51e48edd0e2..baf706413728bdd2b293f82a630e7bd36c7de9ea 100644
+--- a/src/3rdparty/chromium/components/attribution_reporting/BUILD.gn
++++ b/src/3rdparty/chromium/components/attribution_reporting/BUILD.gn
+@@ -6,6 +6,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ import("//testing/test.gni")
+
+ mojom("mojom") {
++  filc_enum_parser = true
+   sources = [
+     "debug_types.mojom",
+     "os_registration_error.mojom",
+@@ -474,6 +475,7 @@ component("registration_header_error_mojom_traits") {
+ }
+
+ mojom("source_type_mojom") {
++  filc_enum_parser = true
+   sources = [ "source_type.mojom" ]
+   webui_module_path = "/"
+   disallow_interfaces = true
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index c5bd95cac84cd4953b5a039f38dc0317b843bc05..78d55adf2d1dff6bf938782c95c5d7096967e338 100644
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -776,8 +776,16 @@ template("mojom") {
+     }
+
+     action("${parser_target_name}_action") {
+-      script = mojom_parser_script
+-      inputs = mojom_parser_sources + ply_sources + [ build_metadata_filename ]
++      _filc_enum_parser = defined(invoker.filc_enum_parser) &&
++                          invoker.filc_enum_parser && qt_filc_mojo_files != ""
++      if (_filc_enum_parser) {
++        script = qt_filc_mojo_files
++        run_script_directly = true
++        inputs = [ build_metadata_filename ]
++      } else {
++        script = mojom_parser_script
++        inputs = mojom_parser_sources + ply_sources + [ build_metadata_filename ]
++      }
+       sources = sources_list
+       public_deps = parser_deps
+       outputs = action_outputs
+@@ -823,6 +831,27 @@ template("mojom") {
+         ]
+       }
+
++      if (_filc_enum_parser) {
++        args = []
++        args = [
++          "parse-enum-mojom",
++          "--input-root",
++          rebase_path("//.", root_build_dir),
++          "--input-root",
++          rebase_path(root_gen_dir, root_build_dir),
++          "--output-root",
++          rebase_path(root_gen_dir, root_build_dir),
++          "--mojom-file-list",
++          rebase_path(rsp_file, root_build_dir),
++        ]
++        if (defined(invoker.input_root_override)) {
++          args += [
++            "--input-root",
++            rebase_path(invoker.input_root_override, root_build_dir),
++          ]
++        }
++      }
++
+       if (defined(invoker.webui_module_path)) {
+         args += [
+           "--add-module-metadata",

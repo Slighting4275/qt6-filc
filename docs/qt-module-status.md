@@ -350,6 +350,8 @@ Fil-C C++ builds the open-source Chromium components locale packs using the same
 
 Fil-C C++ builds Qt WebEngine's browser resource pack. The WebEngine Core, Qt PDF, Hangouts-enabled, and analyze profiles verified the original page assets, optional manifests, and assigned resource IDs with Python disabled. Fil-C libpng decoded both packed logos to the original RGBA pixels after GRIT's PNG metadata filtering. Changing the version page CSS in an isolated source tree triggered a Ninja rebuild, and restoring it recovered the original pack. Run `build/qt-filc-test grit-qt-browser-pak GN_DIR`. Logs are in `build/port-tests/webengine-filc-qt-browser-pak`. [Qt WebEngine browser resource patch](../patches/qtwebengine/0160-package-qt-webengine-browser-resources-with-filc.patch)
 
+Fil-C C++ parses eight import-free attribution-reporting Mojom enum modules. WebEngine Core and Qt PDF produced identical module files with Python disabled. An independent Fil++ reader checked each field value, the enum bounds, the WebUI metadata, and shared references between modules, enum definitions, and fields. Editing a Mojom source rebuilt its module, and invalid input preserved the previous outputs. The C++ bindings target still requires the upstream template and bindings generators. Run `build/qt-filc-test mojom-enum-modules GN_DIR`. Logs are in `build/port-tests/webengine-filc-mojom-enums`. [Mojom enum parser patch](../patches/qtwebengine/0161-parse-mojom-enums-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment
