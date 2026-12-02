@@ -2544,6 +2544,55 @@ void devToolsRenderCoordinator(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools render coordinator static literals, mutable state and async overloads passed\n";
 }
 
+void devToolsDomExtension(const TestRun &test, const fs::path &gn)
+{
+    const std::string directory = "gen/third_party/devtools-frontend/src/front_end/core/dom_extension/";
+    const auto action = [&](std::string_view output) {
+        return splitCommand(test.output(
+                {"ninja", "-t", "commands", "-s", directory + std::string(output)}, gn));
+    };
+    const auto compile = action("DOMExtension.js");
+    const auto prebundle = action("dom_extension.prebundle.js");
+    const auto bundle = action("dom_extension.js");
+    require(compile.size() >= 3 && prebundle.size() >= 3 && bundle.size() == 5 &&
+            fs::path(compile[0]).filename() == "qt_filc_header_generators" &&
+            compile[0] == prebundle[0] && compile[0] == bundle[0] &&
+            compile[1] == "devtools-annotated-functions" &&
+            prebundle[1] == "devtools-module-entrypoint" && bundle[1] == "devtools-namespace-bundle",
+            "DevTools DOM extension must compile and package directly with Fil-C");
+    const auto root = test.out / "source files";
+    const auto base = root / "tsconfig.base.json";
+    const auto entry = root / "entry.prebundle.ts";
+    const auto entryJs = root / "entry.prebundle.js";
+    const auto module = root / "extend.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(root);
+    const std::string wrapper = "import './extend.js';\nimport * as Extension from './extend.js';\n"
+                                "export {Extension};\n";
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(entry, wrapper);
+    execute({prebundle[0], prebundle[1], base, "--tsconfig_output_location", root / "config.json",
+             "--front_end_directory", root, "--sources", entry}, gn);
+    require(readFile(root / "entry.prebundle.d.ts") == wrapper && readFile(entryJs).starts_with(wrapper),
+            "The static emitter changed the bare import or its namespace alias");
+    const std::string initialization = "globalThis.fixtureBoot += 1;";
+    writeFile(module, initialization + "\nexport {};\n");
+    writeFile(root / "extend.js.map", R"({"version":3,"sources":["extend.ts"],"mappings":"AAAA"})");
+    const Args generate{bundle[0], bundle[1], entryJs, output, module};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    const auto occurrence = script.find(initialization);
+    require(occurrence != std::string::npos && occurrence == script.rfind(initialization) &&
+            script.contains(" as Extension,") && !script.contains("import './extend.js'") &&
+            map.contains("\"extend.ts\""), "The DOM extension must initialize once and retain its namespace");
+    writeFile(entryJs, "import './missing.js';\n" + wrapper);
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(outputMap) == map, "A missing side-effect import must preserve previous outputs");
+    std::cout << "DevTools DOM extension side-effect imports evaluate once with their namespace\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3781,6 +3830,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-i18n-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-standalone-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-render-coordinator GN_DIR\n"
+    "       build/qt-filc-test devtools-dom-extension GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3909,6 +3959,8 @@ int main(int argc, char *argv[])
             devToolsStandaloneBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-render-coordinator") {
             devToolsRenderCoordinator(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-dom-extension") {
+            devToolsDomExtension(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

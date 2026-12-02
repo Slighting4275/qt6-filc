@@ -1,0 +1,154 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 00809f38cac8c0fe8ffbde6441423d1ba4acc40a..7da1df339972175a3bc69f524b669d4db8cda351 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -802,9 +802,10 @@ void RenderErasedSource(std::string_view source,
+ }
+
+ TSNode ModuleClause(const fs::path& path,
+                     TSNode statement,
+-                    std::string_view clause_kind) {
++                    std::string_view clause_kind,
++                    bool require_clause = true) {
+   const auto source = Field(statement, "source");
+   TSNode clause{};
+   for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
+     const auto child = ts_node_named_child(statement, i);
+@@ -815,9 +816,9 @@ TSNode ModuleClause(const fs::path& path,
+       Unsupported(path, child);
+     }
+     clause = child;
+   }
+-  if ((!clause_kind.empty() && ts_node_is_null(clause)) ||
++  if ((require_clause && !clause_kind.empty() && ts_node_is_null(clause)) ||
+       HasToken(statement, "type")) {
+     Unsupported(path, statement);
+   }
+   return clause;
+@@ -860,23 +861,30 @@ DevToolsTypeScriptOutput EmitModuleEntrypoint(const fs::path& path,
+   std::set<std::string_view> imports;
+   std::set<std::string_view> exports;
+   std::vector<TSNode> local_exports;
+   bool exports_all = false;
++  bool side_effect_import = false;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     const auto statement = ts_node_named_child(root, i);
+     const auto kind = Kind(statement);
+     if (kind == "comment" || kind == "empty_statement") {
+       continue;
+     }
+     if (kind == "import_statement") {
+-      const auto clause = ModuleClause(path, statement, "import_clause");
++      const auto clause = ModuleClause(path, statement, "import_clause", false);
++      if (Kind(Field(statement, "source")) != "string") {
++        Unsupported(path, statement);
++      }
++      if (ts_node_is_null(clause)) {
++        side_effect_import = true;
++        continue;
++      }
+       auto binding = ts_node_named_child(clause, 0);
+       if (Kind(binding) == "namespace_import" &&
+           ts_node_named_child_count(binding) == 1) {
+         binding = ts_node_named_child(binding, 0);
+       }
+-      if (Kind(Field(statement, "source")) != "string" ||
+-          ts_node_named_child_count(clause) != 1 ||
++      if (ts_node_named_child_count(clause) != 1 ||
+           Kind(binding) != "identifier" ||
+           !imports.insert(NodeText(source, binding)).second) {
+         Unsupported(path, statement);
+       }
+@@ -932,9 +940,9 @@ DevToolsTypeScriptOutput EmitModuleEntrypoint(const fs::path& path,
+     } else {
+       Unsupported(path, statement);
+     }
+   }
+-  if (exports.empty() && !exports_all) {
++  if (exports.empty() && !exports_all && !side_effect_import) {
+     Unsupported(path, root);
+   }
+   for (const auto name : local_exports) {
+     if (!imports.contains(NodeText(source, name))) {
+@@ -1083,30 +1091,40 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+   std::map<std::string_view, size_t> imports;
+   std::set<size_t> used_modules;
+   std::set<std::string_view> aliases;
+   bool has_wildcard = false;
++  bool side_effect_import = false;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     const auto statement = ts_node_named_child(root, i);
+     const auto kind = Kind(statement);
+     if (kind == "comment" || kind == "empty_statement") {
+       continue;
+     }
+     if (kind == "import_statement") {
+-      const auto clause = ModuleClause(path, statement, "import_clause");
++      const auto clause =
++          ModuleClause(path, statement, "import_clause", stylesheets);
++      const auto input =
++          paths.find(ResolveBundleModule(path, source, statement));
++      if (input == paths.end()) {
++        Unsupported(path, statement);
++      }
++      if (used_modules.insert(input->second).second) {
++        result.import_order.push_back(input->second);
++      }
++      if (ts_node_is_null(clause)) {
++        side_effect_import = true;
++        continue;
++      }
+       const auto binding = ts_node_named_child(clause, 0);
+       if (ts_node_named_child_count(clause) != 1 ||
+           Kind(binding) != (stylesheets ? "identifier" : "namespace_import")) {
+         Unsupported(path, statement);
+       }
+       const auto name = stylesheets ? binding : ts_node_named_child(binding, 0);
+-      const auto input =
+-          paths.find(ResolveBundleModule(path, source, statement));
+-      if (Kind(name) != "identifier" || input == paths.end() ||
+-          !used_modules.insert(input->second).second ||
++      if (Kind(name) != "identifier" ||
+           !imports.emplace(NodeText(source, name), input->second).second) {
+         Unsupported(path, statement);
+       }
+-      result.import_order.push_back(input->second);
+       continue;
+     }
+     if (kind != "export_statement") {
+       Unsupported(path, statement);
+@@ -1158,9 +1176,10 @@ NamespaceLinks ReadNamespaceLinks(const fs::path& path,
+                                 direct ? member : std::string_view{},
+                                 exported});
+     }
+   }
+-  if (result.exports.empty() || result.import_order.size() != inputs.size()) {
++  if ((result.exports.empty() && !side_effect_import) ||
++      result.import_order.size() != inputs.size()) {
+     Unsupported(path, root);
+   }
+   return result;
+ }
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/dom_extension/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/dom_extension/BUILD.gn
+index 9dab90b28914c6fd6669db28c7ce1406d259cfd7..f487ec93eebaf1d0162d225b0913cde28623e801 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/dom_extension/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/dom_extension/BUILD.gn
+@@ -7,14 +7,18 @@ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+
+ devtools_module("dom_extension") {
+   sources = [ "DOMExtension.ts" ]
++  native_annotated_functions = true
+
+   deps = [ "../../core/platform:bundle" ]
+ }
+
+ devtools_entrypoint("bundle") {
+   entrypoint = "dom_extension.ts"
++  native_module_entrypoint = true
++  namespace_modules = filter_include(get_target_outputs(":dom_extension"),
++                                     [ "*.js" ])
+
+   deps = [ ":dom_extension" ]
+
+   visibility = [
