@@ -2222,6 +2222,45 @@ void blinkTries(const TestRun &test, const fs::path &gn)
     std::cout << "Blink CSS units, HTML tag feature gates, attribute names and incremental outputs passed\n";
 }
 
+void blinkColors(const TestRun &test, const fs::path &gn)
+{
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s",
+             "gen/third_party/blink/renderer/platform/color_data.cc"}, gn));
+    require(command.size() == 4 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "blink-color-data", "Blink named colors must invoke Fil-C directly");
+
+    const auto input = test.out / "named colors.gperf";
+    const auto output = test.out / "generated" / "color_data.cc";
+    const Args generate{command[0], command[1], input, output};
+    writeFile(input, "%readonly-tables\n%%\ngrey, 0xff808080\ntransparent, 0x00000000\n"
+                     " blue , 0xff0000ff \n gray, 0xff808080\n%%\n");
+    execute(generate, gn);
+    const auto result = readFile(output);
+    const auto blue = result.find("{\"blue\", 0xff0000ff}");
+    const auto gray = result.find("{\"gray\", 0xff808080}");
+    const auto grey = result.find("{\"grey\", 0xff808080}");
+    require(blue < gray && gray < grey && grey < result.size() &&
+            result.contains("{\"transparent\", 0x00000000}") &&
+            result.contains("FindColor(std::string_view") &&
+            result.contains("switch (name.size())"), "Blink color names or ARGB values changed");
+
+    const auto stamp = fs::last_write_time(output) - std::chrono::hours(24);
+    fs::last_write_time(output, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(output) == stamp, "Unchanged Blink color table was rewritten");
+    for (const std::string_view invalid : {"%%\nblue, 0xff0000ff\n",
+                                           "%%\nblue, 0x100000000\n%%\n",
+                                           "%%\nblue, 0xff0000ff\nblue, 0xff808080\n%%\n"}) {
+        writeFile(input, invalid);
+        require(test.capture(generate, gn, true).status != 0 &&
+                readFile(output) == result && fs::last_write_time(output) == stamp,
+                "Invalid Blink color input must leave the old table intact");
+    }
+    std::cout << "Blink color dispatch, ARGB aliases, validation, and incremental output passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -2810,6 +2849,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-media-features GN_DIR\n"
     "       build/qt-filc-test blink-atrule-descriptors GN_DIR\n"
     "       build/qt-filc-test blink-tries GN_DIR\n"
+    "       build/qt-filc-test blink-colors GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -2909,6 +2949,8 @@ int main(int argc, char *argv[])
             blinkAtRuleDescriptors(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "blink-tries") {
             blinkTries(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "blink-colors") {
+            blinkColors(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
