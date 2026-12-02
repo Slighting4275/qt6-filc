@@ -1,0 +1,696 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+index 9c7337589c30700e2f03cc845a7dad628aff3adc..f1172c62e37b78baaddda3cf45df07907ffafab1 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -600,6 +600,20 @@ struct BinaryPack {
+   std::vector<BinaryPackResource> resources;
+ };
+
++std::vector<std::string> ReadHeaderPreludes(xmlNode* output) {
++  std::vector<std::string> preludes;
++  for (auto* emit = xmlFirstElementChild(output); emit;
++       emit = xmlNextElementSibling(emit)) {
++    CheckAttributes(emit, {"emit_type"});
++    if (Tag(emit) != "emit" || Attribute(emit, "emit_type") != "prepend" ||
++        xmlFirstElementChild(emit)) {
++      throw std::runtime_error("Unsupported GRIT header prelude");
++    }
++    preludes.push_back(XmlText(emit));
++  }
++  return preludes;
++}
++
+ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+   CheckAttributes(outputs, {});
+   for (auto* node = xmlFirstElementChild(outputs); node;
+@@ -612,15 +626,7 @@ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+     const auto path = LocalPackPath(Attribute(node, "filename"));
+     if (type == "rc_header" && pack.header.empty()) {
+       pack.header = path;
+-      for (auto* emit = xmlFirstElementChild(node); emit;
+-           emit = xmlNextElementSibling(emit)) {
+-        CheckAttributes(emit, {"emit_type"});
+-        if (Tag(emit) != "emit" || Attribute(emit, "emit_type") != "prepend" ||
+-            xmlFirstElementChild(emit)) {
+-          throw std::runtime_error("Unsupported GRIT header prelude");
+-        }
+-        pack.header_preludes.push_back(XmlText(emit));
+-      }
++      pack.header_preludes = ReadHeaderPreludes(node);
+     } else if (type == "data_package" && pack.pack.empty() &&
+                !xmlFirstElementChild(node)) {
+       pack.pack = path;
+@@ -675,22 +681,27 @@ BinaryPackResource ReadPackInclude(xmlNode* node,
+       Attribute(node, "name"), file, {}, default_gzip || compression == "gzip"};
+ }
+
+-std::string PlainMessage(std::string text) {
+-  constexpr std::string_view whitespace = " \t\r\n\v\f";
+-  const auto first = text.find_first_not_of(whitespace);
++constexpr std::string_view kMessageWhitespace = " \t\r\n\v\f";
++
++std::string ReadMessageText(std::string text) {
++  const auto first = text.find_first_not_of(kMessageWhitespace);
+   if (first == text.npos) {
+     return {};
+   }
+-  text = text.substr(first, text.find_last_not_of(whitespace) - first + 1);
++  text = text.substr(first, text.find_last_not_of(kMessageWhitespace) - first + 1);
+   if (text.starts_with("'''")) {
+     text.erase(0, 3);
+   }
+   if (text.ends_with("'''")) {
+     text.resize(text.size() - 3);
+   }
++  return text;
++}
++
++std::string FormatMessage(std::string text, std::string_view locale) {
+   for (size_t pos = 0; (pos = text.find("...", pos)) != text.npos; pos += 3) {
+     if ((pos == 0 || text[pos - 1] != '.') &&
+-        (pos + 3 == text.size() || whitespace.contains(text[pos + 3]))) {
++        (pos + 3 == text.size() || kMessageWhitespace.contains(text[pos + 3]))) {
+       text.replace(pos, 3, "\xe2\x80\xa6");
+     }
+   }
+@@ -700,8 +711,8 @@ std::string PlainMessage(std::string text) {
+   }
+   constexpr std::string_view language = "[GRITLANGCODE]";
+   for (size_t pos = 0; (pos = text.find(language, pos)) != text.npos;) {
+-    text.replace(pos, language.size(), "en");
+-    pos += 2;
++    text.replace(pos, language.size(), locale);
++    pos += locale.size();
+   }
+   return text;
+ }
+@@ -714,7 +725,8 @@ BinaryPackResource ReadPackMessage(xmlNode* node) {
+   }
+   CheckAttributes(
+       node, {"name", "translateable", "desc", "meaning", "use_name_for_id"});
+-  return {Attribute(node, "name"), {}, PlainMessage(XmlText(node)), false};
++  return {Attribute(node, "name"), {},
++          FormatMessage(ReadMessageText(XmlText(node)), "en"), false};
+ }
+
+ BinaryPackResource ReadLottieResource(xmlNode* node,
+@@ -860,18 +872,8 @@ std::string ReadPackPayload(const BinaryPackResource& resource) {
+   return "LOTTIE" + GzipPackEntry(NormalizeNewlines(std::move(bytes)));
+ }
+
+-void BuildBinaryPack(const fs::path& grd,
+-                     const fs::path& directory,
+-                     const fs::path& ids,
+-                     const fs::path& expected,
+-                     const fs::path& depfile,
+-                     const fs::path& generated_root,
+-                     std::optional<bool> use_aura,
+-                     bool allowlist) {
+-  const auto pack = ParseBinaryPack(grd, generated_root, use_aura);
+-  const auto header_path = (directory / pack.header).lexically_normal();
+-  const auto pack_path = (directory / pack.pack).lexically_normal();
+-  const std::set<fs::path> required{header_path, pack_path};
++void CheckPackOutputs(const fs::path& expected,
++                      const std::set<fs::path>& required) {
+   std::set<fs::path> declared;
+   std::istringstream list(NormalizeNewlines(ReadFile(expected)));
+   for (std::string line; std::getline(list, line);) {
+@@ -882,25 +884,73 @@ void BuildBinaryPack(const fs::path& grd,
+   if (declared != required) {
+     FileError("Unexpected GRIT binary pack outputs", expected);
+   }
+-  const auto first_id = FirstPackResourceId(grd, ids, pack.resource_group);
+-  if (first_id <= 0 ||
+-      static_cast<uint64_t>(first_id) + pack.resources.size() - 1 >
+-          std::numeric_limits<uint16_t>::max()) {
+-    FileError("GRIT binary pack resource IDs are out of range", grd);
+-  }
++}
+
++std::string PackHeader(const std::vector<std::string>& preludes,
++                       bool allowlist) {
+   std::string header =
+       "// This file is automatically generated by GRIT. Do not edit.\n\n"
+       "#pragma once\n";
+-  if (pack.header_preludes.empty()) {
++  if (preludes.empty()) {
+     header += "#include <atlres.h>\n\n";
+   }
+-  for (const auto& line : pack.header_preludes) {
++  for (const auto& line : preludes) {
+     header += line + '\n';
+   }
+   if (allowlist) {
+     header += "#include \"ui/base/resource/allowlist.h\"\n";
+   }
++  return header;
++}
++
++void AppendPackDefine(std::string& header,
++                      const std::string& name,
++                      uint16_t id,
++                      bool allowlist) {
++  const auto id_text = std::to_string(id);
++  header += "#define " + name + ' ';
++  header += allowlist ? "(::ui::AllowlistedResource<" + id_text + ">(), " +
++                            id_text + ")\n"
++                      : id_text + '\n';
++}
++
++void WritePackDependencies(const fs::path& depfile,
++                           const std::set<fs::path>& dependencies) {
++  const fs::path stamp(depfile.string() + ".stamp");
++  std::string deps = DepPath(stamp) + ':';
++  for (const auto& dependency : dependencies) {
++    deps += ' ';
++    deps += DepPath(dependency);
++  }
++  deps += '\n';
++  qt_filc::WriteGeneratedFile(depfile, deps);
++  qt_filc::WriteGeneratedFile(stamp, "");
++  fs::last_write_time(stamp, fs::file_time_type::clock::now());
++}
++
++void CheckPackIdRange(const fs::path& grd, int64_t first_id, size_t count) {
++  if (first_id <= 0 || count == 0 ||
++      static_cast<uint64_t>(first_id) + count - 1 >
++          std::numeric_limits<uint16_t>::max()) {
++    FileError("GRIT binary pack resource IDs are out of range", grd);
++  }
++}
++
++void BuildBinaryPack(const fs::path& grd,
++                     const fs::path& directory,
++                     const fs::path& ids,
++                     const fs::path& expected,
++                     const fs::path& depfile,
++                     const fs::path& generated_root,
++                     std::optional<bool> use_aura,
++                     bool allowlist) {
++  const auto pack = ParseBinaryPack(grd, generated_root, use_aura);
++  const auto header_path = (directory / pack.header).lexically_normal();
++  const auto pack_path = (directory / pack.pack).lexically_normal();
++  CheckPackOutputs(expected, {header_path, pack_path});
++  const auto first_id = FirstPackResourceId(grd, ids, pack.resource_group);
++  CheckPackIdRange(grd, first_id, pack.resources.size());
++  auto header = PackHeader(pack.header_preludes, allowlist);
+   std::set<fs::path> dependencies{grd, ids, expected};
+   std::vector<std::string> contents;
+   contents.reserve(pack.resources.size());
+@@ -912,12 +962,9 @@ void BuildBinaryPack(const fs::path& grd,
+       continue;
+     }
+     const auto id = static_cast<uint16_t>(first_id + index);
+-    const auto id_text = std::to_string(id);
+-    header += "#define " + resource.name + ' ';
+-    header += allowlist ? "(::ui::AllowlistedResource<" + id_text + ">(), " +
+-                              id_text + ")\n"
+-                        : id_text + '\n';
+-    info += resource.name + ',' + id_text + ',' + grd.generic_string() + '\n';
++    AppendPackDefine(header, resource.name, id, allowlist);
++    info += resource.name + ',' + std::to_string(id) + ',' +
++            grd.generic_string() + '\n';
+     contents.push_back(ReadPackPayload(resource));
+     payloads.emplace(id, contents.back());
+     if (!resource.file.empty()) {
+@@ -926,25 +973,336 @@ void BuildBinaryPack(const fs::path& grd,
+   }
+   constexpr uint8_t utf8 = 1;
+   const auto data = qt_filc::BuildDataPack(payloads, utf8);
+-  const fs::path stamp(depfile.string() + ".stamp");
+-  std::string deps = DepPath(stamp) + ':';
+-  for (const auto& dependency : dependencies) {
+-    deps += ' ';
+-    deps += DepPath(dependency);
+-  }
+-  deps += '\n';
+   qt_filc::WriteGeneratedFile(header_path, header);
+   qt_filc::WriteGeneratedFile(pack_path, data);
+   qt_filc::WriteGeneratedFile(pack_path.string() + ".info", info);
+-  qt_filc::WriteGeneratedFile(depfile, deps);
+-  qt_filc::WriteGeneratedFile(stamp, "");
+-  fs::last_write_time(stamp, fs::file_time_type::clock::now());
++  WritePackDependencies(depfile, dependencies);
++}
++
++bool LinuxGritCondition(std::string_view expression) {
++  bool matched = false;
++  for (;;) {
++    const auto separator = expression.find(" or ");
++    auto name = expression.substr(0, separator);
++    const bool negate = name.starts_with("not ");
++    if (negate) {
++      name.remove_prefix(4);
++    }
++    constexpr std::string_view platforms[]{
++        "is_linux", "is_android", "is_bsd",   "is_chromeos",
++        "is_fuchsia", "is_ios", "is_macosx", "is_win"};
++    if (std::ranges::find(platforms, name) == std::end(platforms)) {
++      throw std::runtime_error("Unsupported GRIT platform condition: " +
++                               std::string(name));
++    }
++    matched |= (name == "is_linux") != negate;
++    if (separator == expression.npos) {
++      return matched;
++    }
++    expression.remove_prefix(separator + 4);
++  }
++}
++
++template <typename Visitor>
++void VisitLinuxGritChildren(xmlNode* parent, bool active, const Visitor& visit) {
++  for (auto* child = xmlFirstElementChild(parent); child;
++       child = xmlNextElementSibling(child)) {
++    if (Tag(child) == "if") {
++      CheckAttributes(child, {"expr"});
++      const bool enabled = LinuxGritCondition(Attribute(child, "expr"));
++      VisitLinuxGritChildren(child, active && enabled, visit);
++    } else {
++      visit(child, active);
++    }
++  }
++}
++
++struct NamedGritMessage {
++  std::string name;
++  std::string text;
++  size_t id_offset;
++};
++
++struct LocalizedPack {
++  fs::path header;
++  std::vector<std::string> header_preludes;
++  std::map<fs::path, std::string> locales;
++  std::map<std::string, fs::path> translations;
++  std::vector<NamedGritMessage> messages;
++  size_t id_count = 0;
++};
++
++void ReadLocalizedOutputs(xmlNode* outputs, LocalizedPack& pack) {
++  CheckAttributes(outputs, {});
++  VisitLinuxGritChildren(outputs, true, [&](xmlNode* node, bool active) {
++    if (!active) {
++      return;
++    }
++    CheckAttributes(node, {"filename", "type", "lang"});
++    const auto type = Attribute(node, "type");
++    const auto lang = Attribute(node, "lang");
++    const auto path = LocalPackPath(Attribute(node, "filename"));
++    if (Tag(node) == "output" && type == "rc_header" && lang.empty() &&
++        pack.header.empty()) {
++      pack.header = path;
++      pack.header_preludes = ReadHeaderPreludes(node);
++      return;
++    }
++    if (Tag(node) != "output" || type != "data_package" ||
++        path.extension() != ".pak" || lang.empty() ||
++        xmlFirstElementChild(node) || !pack.locales.emplace(path, lang).second) {
++      throw std::runtime_error("Unsupported or repeated GRIT locale output");
++    }
++  });
++}
++
++void ReadNamedGritMessages(xmlNode* group, LocalizedPack& pack) {
++  CheckAttributes(group, {"fallback_to_english"});
++  if (Attribute(group, "fallback_to_english") != "true") {
++    throw std::runtime_error("Named GRIT messages require English fallback");
++  }
++  // GRIT assigns IDs before filtering conditions and reuses IDs for subsequent
++  // declarations of the same GRIT name on other platforms.
++  std::map<std::string, size_t> offsets;
++  std::set<std::string> active_names;
++  VisitLinuxGritChildren(group, true, [&](xmlNode* node, bool active) {
++    CheckAttributes(node, {"name", "desc", "use_name_for_id"});
++    auto name = Attribute(node, "name");
++    if (Tag(node) != "message" || !ResourceIdentifier(name) ||
++        Attribute(node, "use_name_for_id") != "true" ||
++        xmlFirstElementChild(node)) {
++      throw std::runtime_error(
++          "Expected a named GRIT message without placeholders");
++    }
++    const auto offset = offsets.emplace(name, offsets.size()).first->second;
++    if (active) {
++      if (!active_names.insert(name).second) {
++        throw std::runtime_error("Duplicate active GRIT message: " + name);
++      }
++      pack.messages.push_back(
++          {std::move(name), ReadMessageText(XmlText(node)), offset});
++    }
++  });
++  pack.id_count = offsets.size();
++}
++
++LocalizedPack ParseLocalizedPack(const fs::path& path) {
++  const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
++      xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++  auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
++  if (!root || Tag(root) != "grit" || doc->intSubset || doc->extSubset) {
++    FileError("Invalid localized GRIT XML", path);
++  }
++  CheckAttributes(root, {"current_release", "latest_public_release"});
++  LocalizedPack pack;
++  std::set<std::string_view> sections;
++  for (auto* child = xmlFirstElementChild(root); child;
++       child = xmlNextElementSibling(child)) {
++    const auto name = Tag(child);
++    if (!sections.insert(name).second) {
++      FileError("Repeated localized GRIT section", path);
++    }
++    if (name == "outputs") {
++      ReadLocalizedOutputs(child, pack);
++    } else if (name == "translations") {
++      CheckAttributes(child, {});
++      for (auto* file = xmlFirstElementChild(child); file;
++           file = xmlNextElementSibling(file)) {
++        CheckAttributes(file, {"lang", "path"});
++        const auto lang = Attribute(file, "lang");
++        const auto source = path.parent_path() /
++                            LocalPackPath(Attribute(file, "path"));
++        if (Tag(file) != "file" || lang.empty() || xmlFirstElementChild(file) ||
++            !pack.translations.emplace(lang, source.lexically_normal()).second) {
++          FileError("Unsupported or duplicate GRIT translation", path);
++        }
++      }
++    } else if (name == "release") {
++      CheckAttributes(child, {"seq", "allow_pseudo"});
++      auto* messages = xmlFirstElementChild(child);
++      if (Attribute(child, "seq") != Attribute(root, "current_release") ||
++          Attribute(child, "allow_pseudo") != "false" || !messages ||
++          Tag(messages) != "messages" || xmlNextElementSibling(messages)) {
++        FileError("Expected named GRIT messages without pseudotranslation", path);
++      }
++      ReadNamedGritMessages(messages, pack);
++    } else {
++      FileError("Unsupported element in localized GRIT XML", path);
++    }
++  }
++  if (pack.header.empty() || pack.locales.empty() || pack.id_count == 0 ||
++      pack.locales.contains(pack.header)) {
++    FileError("Expected a header, locale packs, and named messages", path);
++  }
++  return pack;
++}
++
++using NamedTranslations = std::map<std::string, std::string>;
++
++NamedTranslations ReadNamedTranslations(const fs::path& path,
++                                        const std::string& lang,
++                                        const LocalizedPack& pack) {
++  const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
++      xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++  auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
++  if (!root || Tag(root) != "translationbundle" || doc->extSubset) {
++    FileError("Invalid GRIT translation bundle", path);
++  }
++  if (const auto* dtd = doc->intSubset;
++      dtd && (dtd->children || dtd->ExternalID || dtd->SystemID ||
++              !xmlStrEqual(dtd->name, root->name))) {
++    FileError("Unexpected GRIT translation bundle DTD", path);
++  }
++  CheckAttributes(root, {"lang"});
++  const auto actual = Attribute(root, "lang");
++  if (actual != lang && !(lang == "he" && actual == "iw") &&
++      !(lang == "nb" && actual == "no")) {
++    FileError("GRIT translation bundle has the wrong language", path);
++  }
++  NamedTranslations translations;
++  VisitLinuxGritChildren(root, true, [&](xmlNode* node, bool active) {
++    if (!active) {
++      return;
++    }
++    CheckAttributes(node, {"id"});
++    const auto id = Attribute(node, "id");
++    if (Tag(node) != "translation" || id.empty()) {
++      FileError("Expected a GRIT translation", path);
++    }
++    // XTB files may retain obsolete messages that no longer have a GRD entry.
++    if (std::ranges::find(pack.messages, id, &NamedGritMessage::name) ==
++        pack.messages.end()) {
++      return;
++    }
++    if (xmlFirstElementChild(node) ||
++        !translations.emplace(id, XmlText(node)).second) {
++      FileError("Unsupported or repeated GRIT named translation", path);
++    }
++  });
++  return translations;
++}
++
++std::string FormatNamedTranslation(const std::string& source,
++                                   const std::string& translation,
++                                   std::string_view lang) {
++  const auto start = source.find_first_not_of(kMessageWhitespace);
++  if (start == source.npos) {
++    return FormatMessage(translation, lang);
++  }
++  const auto end = source.find_last_not_of(kMessageWhitespace) + 1;
++  return source.substr(0, start) + FormatMessage(translation, lang) +
++         source.substr(end);
++}
++
++fs::path GenderPackPath(const fs::path& path, std::string_view gender) {
++  return path.parent_path() /
++         (path.stem().string() + std::string(gender) + ".pak");
++}
++
++void BuildLocalizedPack(const fs::path& grd,
++                        const fs::path& directory,
++                        const fs::path& ids,
++                        const fs::path& expected,
++                        const fs::path& depfile,
++                        bool translate_genders,
++                        bool allowlist) {
++  const auto pack = ParseLocalizedPack(grd);
++  const auto header_path = (directory / pack.header).lexically_normal();
++  const std::string_view gender_suffixes[]{"_MASCULINE", "_FEMININE", "_NEUTER"};
++  std::set<fs::path> outputs{header_path};
++  for (const auto& [file, _] : pack.locales) {
++    outputs.insert((directory / file).lexically_normal());
++    if (translate_genders) {
++      for (const auto suffix : gender_suffixes) {
++        outputs.insert((directory / GenderPackPath(file, suffix)).lexically_normal());
++      }
++    }
++  }
++  CheckPackOutputs(expected, outputs);
++  const auto first_id = FirstPackResourceId(grd, ids, "messages");
++  CheckPackIdRange(grd, first_id, pack.id_count);
++  auto header = PackHeader(pack.header_preludes, allowlist);
++  std::string info;
++  for (const auto& message : pack.messages) {
++    const auto id = static_cast<uint16_t>(first_id + message.id_offset);
++    AppendPackDefine(header, message.name, id, allowlist);
++    info += message.name + ',' + std::to_string(id) + ',' +
++            grd.generic_string() + '\n';
++  }
++  std::set<fs::path> dependencies{grd, ids, expected};
++  std::map<std::string, NamedTranslations> translations;
++  for (const auto& [lang, file] : pack.translations) {
++    dependencies.insert(file);
++    translations.emplace(lang, ReadNamedTranslations(file, lang, pack));
++  }
++  constexpr uint8_t utf8 = 1;
++  const auto empty_pack = qt_filc::BuildDataPack({}, utf8);
++  std::map<fs::path, std::string> localized;
++  for (const auto& [file, lang] : pack.locales) {
++    std::vector<std::string> contents;
++    contents.reserve(pack.messages.size());
++    qt_filc::DataPackResources payloads;
++    const auto bundle = translations.find(lang);
++    for (const auto& message : pack.messages) {
++      const std::string* translation = nullptr;
++      if (bundle != translations.end()) {
++        const auto entry = bundle->second.find(message.name);
++        if (entry != bundle->second.end()) {
++          translation = &entry->second;
++        }
++      }
++      contents.push_back(
++          translation ? FormatNamedTranslation(message.text, *translation, lang)
++                      : FormatMessage(message.text, lang));
++      payloads.emplace(static_cast<uint16_t>(first_id + message.id_offset),
++                       contents.back());
++    }
++    localized.emplace((directory / file).lexically_normal(),
++                      qt_filc::BuildDataPack(payloads, utf8));
++  }
++  qt_filc::WriteGeneratedFile(header_path, header);
++  for (const auto& [file, data] : localized) {
++    qt_filc::WriteGeneratedFile(file, data);
++    qt_filc::WriteGeneratedFile(file.string() + ".info", info);
++    if (translate_genders) {
++      for (const auto suffix : gender_suffixes) {
++        const auto output = GenderPackPath(file, suffix);
++        qt_filc::WriteGeneratedFile(output, empty_pack);
++        qt_filc::WriteGeneratedFile(output.string() + ".info", "");
++      }
++    }
++  }
++  WritePackDependencies(depfile, dependencies);
+ }
+
+ #endif  // defined(QT_FILC_GRIT_PACKS)
+
+ int Run(int argc, char** argv) {
+ #if defined(QT_FILC_GRIT_PACKS)
++  if (argc == 3 && std::string_view(argv[1]) == "--analyze-localized-data-pack") {
++    for (const auto& [_, file] : ParseLocalizedPack(argv[2]).translations) {
++      std::cout << file.generic_string() << '\n';
++    }
++    return 0;
++  }
++  if (argc >= 7 && std::string_view(argv[1]) == "--build-localized-data-pack") {
++    bool translate_genders = false;
++    bool allowlist = false;
++    for (int i = 7; i < argc; ++i) {
++      const std::string_view option = argv[i];
++      if (option == "--translate-genders" && !translate_genders) {
++        translate_genders = true;
++      } else if (option == "--allowlist" && !allowlist) {
++        allowlist = true;
++      } else {
++        throw std::invalid_argument("Invalid localized GRIT option: " +
++                                    std::string(option));
++      }
++    }
++    BuildLocalizedPack(argv[2], argv[3], argv[4], argv[5], argv[6],
++                       translate_genders, allowlist);
++    return 0;
++  }
+   if (argc >= 7 && std::string_view(argv[1]) == "--build-data-pack") {
+     bool allowlist = false;
+     fs::path generated_root;
+@@ -978,7 +1336,10 @@ int Run(int argc, char** argv) {
+ #if defined(QT_FILC_GRIT_PACKS)
+     std::cerr << "       qt_filc_grit_resource_ids --build-data-pack "
+                  "INPUT DIR IDS EXPECTED DEPFILE "
+-                 "[--generated-root DIR] [--use-aura=true|false] [--allowlist]\n";
++                 "[--generated-root DIR] [--use-aura=true|false] [--allowlist]\n"
++                 "       qt_filc_grit_resource_ids --build-localized-data-pack "
++                 "INPUT DIR IDS EXPECTED DEPFILE [--translate-genders] [--allowlist]\n"
++                 "       qt_filc_grit_resource_ids --analyze-localized-data-pack INPUT\n";
+ #endif
+     return 2;
+   }
+diff --git a/src/3rdparty/chromium/tools/grit/grit_rule.gni b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+index a9b4228592e6a250d53e00fb45989de20ee25b7a..2470b277145ab74abcf44150ccb1cc8de71e6aa6 100644
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -159,15 +159,25 @@ template("grit") {
+   }
+
+   _grit_custom_target = target_name + "_grit"
++  _extra_grit_flags = []
++  if (defined(invoker.grit_flags)) {
++    _extra_grit_flags = invoker.grit_flags
++  }
+   _binary_data_pack = defined(invoker.filc_binary_data_pack) &&
+                       invoker.filc_binary_data_pack &&
+-                      _filc_grit_data_pack != "" &&
+-                      !_create_android_resources && !_strip_resource_files &&
+-                      (!defined(invoker.use_brotli) || !invoker.use_brotli) &&
+-                      (!defined(invoker.grit_flags) || invoker.grit_flags == []) &&
+-                      grit_predetermined_resource_ids_file == ""
++                      _extra_grit_flags == []
++  _localized_data_pack =
++      defined(invoker.filc_localized_data_pack) &&
++      invoker.filc_localized_data_pack && is_linux && !is_chromeos &&
++      (_extra_grit_flags == [] || _extra_grit_flags == [ "--translate-genders" ])
++  _native_data_pack =
++      (_binary_data_pack || _localized_data_pack) &&
++      _filc_grit_data_pack != "" && !_create_android_resources &&
++      !_strip_resource_files &&
++      (!defined(invoker.use_brotli) || !invoker.use_brotli) &&
++      grit_predetermined_resource_ids_file == ""
+   action(_grit_custom_target) {
+-    if (_binary_data_pack) {
++    if (_native_data_pack) {
+       script = _filc_grit_data_pack
+       run_script_directly = true
+     } else {
+@@ -195,15 +205,13 @@ template("grit") {
+       }
+     }
+
+-    if (defined(invoker.grit_flags)) {
+-      _grit_flags += invoker.grit_flags
+-    }
++    _grit_flags += _extra_grit_flags
+
+     _rebased_source_path = rebase_path(invoker.source, root_build_dir)
+     _enable_grit_info =
+         !defined(invoker.enable_input_discovery_for_gn_analyze) ||
+         invoker.enable_input_discovery_for_gn_analyze
+-    if (_enable_grit_info && compute_inputs_for_analyze && !_binary_data_pack) {
++    if (_enable_grit_info && compute_inputs_for_analyze && !_native_data_pack) {
+       # Only call exec_script when the user has explicitly opted into greater
+       # precision at the expense of performance.
+       _rel_inputs = exec_script("//tools/grit/grit_info.py",
+@@ -214,6 +222,18 @@ template("grit") {
+                                 "list lines")
+       inputs += rebase_path(_rel_inputs, ".", root_build_dir)
+     }
++    if (_enable_grit_info && compute_inputs_for_analyze && _native_data_pack &&
++        _localized_data_pack) {
++      _pack_inputs = exec_script(script,
++                                  [
++                                    "--analyze-localized-data-pack",
++                                    _rebased_source_path,
++                                  ],
++                                  "list lines",
++                                  [ invoker.source ],
++                                  true)
++      inputs += rebase_path(_pack_inputs, ".", root_build_dir)
++    }
+
+     args = [
+              "-i",
+@@ -314,21 +334,31 @@ template("grit") {
+       ]
+       inputs += [ _css_minifier ]
+     }
+-    if (_binary_data_pack) {
++    if (_native_data_pack) {
+       assert(_resource_ids != "", "Binary data packs require GRIT resource IDs")
++      _mode = "--build-data-pack"
++      if (_localized_data_pack) {
++        _mode = "--build-localized-data-pack"
++      }
+       args = []
+       args = [
+-        "--build-data-pack",
++        _mode,
+         _rebased_source_path,
+         rebase_path(_output_dir, root_build_dir),
+         rebase_path(_resource_ids, root_build_dir),
+         rebase_path(_asserted_list_file, root_build_dir),
+         rebase_path(depfile, root_build_dir),
+-        "--generated-root",
+-        rebase_path(root_gen_dir, root_build_dir),
+       ]
+-      if (defined(invoker.filc_pack_use_aura)) {
+-        args += [ "--use-aura=${invoker.filc_pack_use_aura}" ]
++      if (_localized_data_pack) {
++        args += _extra_grit_flags
++      } else {
++        args += [
++          "--generated-root",
++          rebase_path(root_gen_dir, root_build_dir),
++        ]
++        if (defined(invoker.filc_pack_use_aura)) {
++          args += [ "--use-aura=${invoker.filc_pack_use_aura}" ]
++        }
+       }
+       if (enable_resource_allowlist_generation) {
+         args += [ "--allowlist" ]
+diff --git a/src/3rdparty/chromium/ui/strings/BUILD.gn b/src/3rdparty/chromium/ui/strings/BUILD.gn
+index 39cbe3c097399fa03ba52679414e1cbaf3e9eca5..f2e0e26d2a8859a1baee7b854704d657a7b5fd4d 100644
+--- a/src/3rdparty/chromium/ui/strings/BUILD.gn
++++ b/src/3rdparty/chromium/ui/strings/BUILD.gn
+@@ -33,5 +33,6 @@ grit_strings("ui_strings") {
+
+ grit_strings("app_locale_settings") {
+   source = "app_locale_settings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/app_locale_settings.h" ]
+ }

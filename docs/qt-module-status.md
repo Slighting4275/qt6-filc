@@ -340,6 +340,8 @@ Fil-C C++ packages Chromium's generated tracing descriptor into GRIT resource 44
 
 Fil-C C++ packages Chromium's seven Aura cursor animations into the GRIT Lottie pack. The WebEngine Core and Qt PDF targets produced identical results with Python disabled. The regression recovered each animation byte for byte and verified the empty pack with Aura disabled. Inactive resources retain their assigned ID positions, and Ninja tracks only the animation files enabled by the build. Run `build/qt-filc-test grit-lottie-data-pack GN_DIR` for the payload and conditional resource regression. Logs are in `build/port-tests/webengine-filc-grit-lottie-pack`. [GRIT Aura cursor patch](../patches/qtwebengine/0155-package-grit-aura-cursors-with-filc.patch)
 
+Fil-C C++ builds Chromium's Linux application font settings from the GRD and 52 XTB files. WebEngine Core and Qt PDF produced identical packs for 84 locales and 252 empty gender variants with Python disabled. The build also passed with gender variants disabled. An isolated GN analyze run discovered every XTB input, and changing the Japanese translation rebuilt the pack before the original text was restored. Run `build/qt-filc-test grit-localized-data-pack GN_DIR` for font values, platform-specific IDs, English fallback, and gender variants. Logs are in `build/port-tests/webengine-filc-grit-localized-pack`. [GRIT Linux locale settings patch](../patches/qtwebengine/0156-generate-grit-linux-locale-settings-with-filc.patch)
+
 The full WebEngine build still needs native Qt host tools and upstream Python for some Ninja actions. The optional Mesa build uses its upstream generators. The header generator verification logs are in `build/port-tests/webengine-filc-buildflags`.
 
 ## WebEngine stack-root experiment

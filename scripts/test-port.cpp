@@ -3990,6 +3990,114 @@ void gritLottieDataPack(const TestRun &test, const fs::path &gn)
     std::cout << "GRIT Lottie cursor payloads, conditional IDs, and dependencies passed\n";
 }
 
+void gritLocalizedDataPack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/ui/strings";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", directory / "app_locale_settings_ja.pak"}, gn));
+    require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+            command[1] == "--build-localized-data-pack" && fs::path(command[3]) == directory,
+            "The locale-settings data packs must be generated with Fil-C");
+    const bool genders = std::ranges::find(command, "--translate-genders") != command.end();
+    const auto verify = [](const std::string &bytes, uint16_t first, uint16_t second,
+                           std::string_view family, std::string_view size) {
+        require(readDataPackInteger(bytes, 0, 4) == 5 && readDataPackInteger(bytes, 4, 1) == 1 &&
+                readDataPackInteger(bytes, 8, 2) == 2 && readDataPackInteger(bytes, 10, 2) == 0 &&
+                readDataPackInteger(bytes, 12, 2) == first && readDataPackInteger(bytes, 18, 2) == second &&
+                readDataPackInteger(bytes, 14, 4) == 30 &&
+                readDataPackInteger(bytes, 20, 4) == 30 + family.size() &&
+                readDataPackInteger(bytes, 26, 4) == bytes.size() &&
+                bytes.substr(30, family.size()) == family && bytes.substr(30 + family.size()) == size,
+                "The locale pack must preserve the two assigned values");
+    };
+    const std::pair<std::string_view, std::string_view> expected_families[]{
+        {"ja", "VL PGothic,Sazanami Gothic,Kochi Gothic,sans-serif"},
+        {"bn", "Lohit Bengali"},
+        {"zh-TW", "Noto Sans CJK TC, WenQuanYi Zen Hei, sans-serif"},
+        {"en-US", "Arial, sans-serif"}, {"de", "Arial, sans-serif"}, {"nb", "Arial, sans-serif"},
+        {"he", "Arial, sans-serif"}, {"en-XA", "Arial, sans-serif"}, {"ar-XB", "Arial, sans-serif"},
+    };
+    const auto header = readFile(gn / directory / "grit/app_locale_settings.h");
+    require(header.contains("#define IDS_WEB_FONT_FAMILY 47603") &&
+            header.contains("#define IDS_WEB_FONT_SIZE 47604") &&
+            !header.contains("IDS_UI_FONT_FAMILY"), "Only the Linux font defines may be emitted");
+    for (const auto &[locale, family] : expected_families) {
+        const auto name = "app_locale_settings_" + std::string(locale);
+        const auto output = gn / directory / (name + ".pak");
+        verify(readFile(output), 47603, 47604, family, "75%");
+        const auto info = readFile(output.string() + ".info");
+        require(info.starts_with("IDS_WEB_FONT_FAMILY,47603,") &&
+                info.contains("\nIDS_WEB_FONT_SIZE,47604,"),
+                "The locale inventory must include both Linux font IDs");
+        for (const auto *suffix : {"_MASCULINE", "_FEMININE", "_NEUTER"}) {
+            const auto variant = gn / directory / (name + suffix + ".pak");
+            if (genders) {
+                const auto data = readFile(variant);
+                require(data.size() == 18 && readDataPackInteger(data, 0, 4) == 5 &&
+                        readDataPackInteger(data, 4, 1) == 1 && readDataPackInteger(data, 8, 4) == 0 &&
+                        readDataPackInteger(data, 14, 4) == 18 &&
+                        readFile(variant.string() + ".info").empty(),
+                        "A variant with no gender-specific translations must contain no entries");
+            } else {
+                require(!fs::exists(variant), "Gender files must be omitted when the option is disabled");
+            }
+        }
+    }
+    size_t pack_count = 0;
+    for (const auto &entry : fs::directory_iterator(gn / directory))
+        if (entry.path().filename().string().starts_with("app_locale_settings_") &&
+            entry.path().extension() == ".pak")
+            ++pack_count;
+    require(pack_count == (genders ? 336 : 84), "GN must produce every declared locale pack");
+
+    const auto source = test.out / "locale.grd";
+    const auto xtb = test.out / "source bundle.xtb";
+    const auto ids = test.out / "resource_ids";
+    const auto out = test.out / "generated";
+    const auto expected = test.out / "outputs";
+    const auto dep = test.out / "fixture.d";
+    const std::string fixture = R"GRD(<grit current_release="1">
+      <outputs>
+        <output filename="fixture.h" type="rc_header"><emit emit_type="prepend"/></output>
+        <if expr="not is_ios"><output filename="fixture.pak" type="data_package" lang="he"/></if>
+      </outputs>
+      <translations><file path="source bundle.xtb" lang="he"/></translations>
+      <release seq="1" allow_pseudo="false"><messages fallback_to_english="true">
+        <if expr="is_win">
+          <message use_name_for_id="true" name="IDS_INACTIVE">hidden</message>
+          <message use_name_for_id="true" name="IDS_FIRST">Windows version</message>
+        </if>
+        <if expr="is_linux or is_bsd">
+          <message use_name_for_id="true" name="IDS_FIRST">''' English '''</message>
+        </if>
+        <message use_name_for_id="true" name="IDS_SECOND">Fall back [GRITLANGCODE]</message>
+      </messages></release>
+    </grit>)GRD";
+    const std::string translation = R"XTB(<!DOCTYPE translationbundle>
+      <translationbundle lang="iw">
+        <translation id="OLD_ID">skip this</translation>
+        <if expr="is_win"><translation id="IDS_FIRST">wrong platform</translation></if>
+        <if expr="is_linux"><translation id="IDS_FIRST">שלום &amp; [GRITLANGCODE]...</translation></if>
+      </translationbundle>)XTB";
+    writeFile(source, fixture);
+    writeFile(xtb, translation);
+    writeFile(ids, R"({"SRCDIR":".","locale.grd":{"messages":[900]}})");
+    writeFile(expected, (out / "fixture.h").string() + '\n' + (out / "fixture.pak").string() + '\n');
+    const Args build{command[0], command[1], source, out, ids, expected, dep};
+    execute(build, gn);
+    const auto result = readFile(out / "fixture.pak");
+    verify(result, 901, 902, " שלום & he… ", "Fall back he");
+    const auto dependencies = readFile(dep);
+    require(dependencies.contains("source\\ bundle.xtb") &&
+            test.output({command[0], "--analyze-localized-data-pack", source}, gn) == xtb.string(),
+            "The translated source must appear in build and analysis dependencies");
+    writeFile(xtb, replace(translation, "lang=\"iw\"", "lang=\"de\""));
+    require(test.capture(build, gn, true).status != 0 &&
+            readFile(out / "fixture.pak") == result && readFile(dep) == dependencies,
+            "A mismatched translation language must preserve the existing pack and depfile");
+    std::cout << "GRIT localized font settings, platform IDs, fallback, and gender outputs passed\n";
+}
+
 void gritResourceIds(const TestRun &test, const fs::path &gn)
 {
     const std::string target = "gen/tools/gritsettings/default_resource_ids";
@@ -5101,6 +5209,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-plain-message-pack GN_DIR\n"
     "       build/qt-filc-test grit-generated-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-lottie-data-pack GN_DIR\n"
+    "       build/qt-filc-test grit-localized-data-pack GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
@@ -5279,6 +5388,8 @@ int main(int argc, char *argv[])
             gritGeneratedDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-lottie-data-pack") {
             gritLottieDataPack(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-localized-data-pack") {
+            gritLocalizedDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "angle-commit-id") {
