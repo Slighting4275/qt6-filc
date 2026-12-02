@@ -225,11 +225,27 @@ struct Build
               checksum(webEngineArchive));
         fetch(chromiumArchive, "https://codeload.github.com/qt/qtwebengine-chromium/tar.gz/" + chromiumRevision,
               checksum(chromiumArchive));
+        const std::string treeSitterRevision = "da6fe9beb4f7f67beb75914ca8e0d48ae48d6406";
+        const std::string typescriptRevision = "f975a621f4e7f532fe322e13c4f79495e0a7b2e7";
+        const std::string treeSitter = "tree-sitter-" + treeSitterRevision;
+        const std::string typescript = "tree-sitter-typescript-" + typescriptRevision;
+        const auto treeSitterArchive = treeSitter + ".tar.gz";
+        const auto typescriptArchive = typescript + ".tar.gz";
+        fetch(treeSitterArchive, "https://codeload.github.com/tree-sitter/tree-sitter/tar.gz/" + treeSitterRevision,
+              checksum(treeSitterArchive));
+        fetch(typescriptArchive, "https://codeload.github.com/tree-sitter/tree-sitter-typescript/tar.gz/" + typescriptRevision,
+              checksum(typescriptArchive));
         const TemporaryDirectory scratch(build);
         extract(source / webEngineArchive, scratch.path);
         extract(source / chromiumArchive, scratch.path);
+        extract(source / treeSitterArchive, scratch.path);
+        extract(source / typescriptArchive, scratch.path);
         const auto extracted = scratch.path / webEngine;
         fs::rename(scratch.path / chromium, extracted / "src/3rdparty");
+        const auto parser = extracted / "src/3rdparty/chromium/third_party/qt_filc_tree_sitter";
+        fs::create_directories(parser);
+        fs::rename(scratch.path / treeSitter, parser / "runtime");
+        fs::rename(scratch.path / typescript, parser / "grammar");
         applyPatches(extracted, "qtwebengine");
         fs::rename(extracted, tree);
     }

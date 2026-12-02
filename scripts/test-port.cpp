@@ -1718,6 +1718,51 @@ void devToolsProjectConfig(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools project paths, options, source-list validation, and incremental output passed\n";
 }
 
+void devToolsTypeDeclarations(const TestRun &test, const fs::path &gn)
+{
+    const std::string platform = "gen/third_party/devtools-frontend/src/front_end/core/platform/";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", platform + "Brand.js"}, gn));
+    const auto constructor = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", platform + "Constructor.js"}, gn));
+    require(command.size() >= 3 && constructor == command &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-type-declarations", "DevTools type declarations must invoke Fil-C directly");
+
+    const auto root = test.out / "devtools source";
+    const auto base = root / "config/typescript/tsconfig.base.json";
+    const auto source = root / "Types.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Types.js";
+    const auto map = config.parent_path() / "Types.js.map";
+    const auto declarations = config.parent_path() / "Types.d.ts";
+    fs::create_directories(base.parent_path());
+    writeFile(base, R"({"compilerOptions":{"module":"esnext","sourceMap":true,"inlineSources":true}})");
+    const std::string original =
+            "/* License */\nexport interface Interface<T> { field: T }\n"
+            "export type Alias<T> = Interface<T> | null;\n";
+    writeFile(source, original);
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto sourcemap = readFile(map);
+    require(script == "export {};\n//# sourceMappingURL=Types.js.map\n" &&
+            readFile(declarations) == original && sourcemap.contains("../devtools source/Types.ts") &&
+            sourcemap.contains(R"("mappings":"")") && sourcemap.contains("export interface Interface<T>"),
+            "Type-only modules must emit declarations and a source-mapped empty ES module");
+
+    const auto stamp = fs::last_write_time(js) - std::chrono::hours(24);
+    fs::last_write_time(js, stamp);
+    execute(generate, gn);
+    require(fs::last_write_time(js) == stamp, "Unchanged DevTools type-only script was rewritten");
+    writeFile(source, "export const live = 1;\n");
+    require(test.capture(generate, gn, true).status != 0 &&
+            readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == original,
+            "A DevTools module with runtime statements must preserve prior type-only outputs");
+    std::cout << "DevTools type declarations, ES modules, source maps, and runtime-code rejection passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -2938,6 +2983,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-entrypoints GN_DIR\n"
     "       build/qt-filc-test devtools-tsconfig GN_DIR\n"
     "       build/qt-filc-test devtools-project-config GN_DIR\n"
+    "       build/qt-filc-test devtools-type-declarations GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3031,6 +3077,8 @@ int main(int argc, char *argv[])
             devToolsTsconfig(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-project-config") {
             devToolsProjectConfig(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-type-declarations") {
+            devToolsTypeDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

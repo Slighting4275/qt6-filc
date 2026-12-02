@@ -1,0 +1,423 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 22dd8912915161c193ed5e27e763afcc9aeb1b08..5fb1989d8979ff27514e345c9c8bd781385cb00d 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -570,6 +570,16 @@ function(add_gn_command)
+         set(filc_generator_target qt_filc_header_generators)
+         set(filc_generator_dir "${WEBENGINE_ROOT_BUILD_DIR}/.qt-filc-tools")
+         set(filc_gn_arguments "-DGn_EXECUTABLE=${Gn_EXECUTABLE}")
++        set(filc_tree_sitter_dir
++            "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/qt_filc_tree_sitter")
++        set(filc_tree_sitter_runtime "${filc_tree_sitter_dir}/runtime/lib")
++        set(filc_typescript_grammar "${filc_tree_sitter_dir}/grammar/typescript/src")
++        set(filc_devtools_type_declarations FALSE)
++        if(EXISTS "${filc_tree_sitter_runtime}/src/lib.c"
++            AND EXISTS "${filc_typescript_grammar}/parser.c"
++            AND EXISTS "${filc_typescript_grammar}/scanner.c")
++            set(filc_devtools_type_declarations TRUE)
++        endif()
+         if(NOT TARGET ${filc_generator_target})
+             set(filc_expat_dir "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/expat")
+             set(filc_expat_lib "${filc_expat_dir}/src/expat/lib")
+@@ -612,6 +622,18 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/gn/src")
+             target_include_directories(${filc_generator_target} SYSTEM PRIVATE
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            if(filc_devtools_type_declarations)
++                target_sources(${filc_generator_target} PRIVATE
++                    "${filc_tree_sitter_runtime}/src/lib.c"
++                    "${filc_typescript_grammar}/parser.c"
++                    "${filc_typescript_grammar}/scanner.c")
++                target_include_directories(${filc_generator_target} PRIVATE
++                    "${filc_tree_sitter_runtime}/include"
++                    "${filc_typescript_grammar}")
++                target_compile_definitions(${filc_generator_target} PRIVATE
++                    QT_FILC_DEVTOOLS_TYPE_DECLARATIONS
++                    "$<$<COMPILE_LANGUAGE:C>:_DEFAULT_SOURCE>")
++            endif()
+             set_target_properties(${filc_generator_target} PROPERTIES
+                 AUTOMOC OFF
+                 RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
+@@ -619,6 +641,9 @@ function(add_gn_command)
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_header_generators=\"${filc_generator_dir}/${filc_generator_target}\"")
++        if(filc_devtools_type_declarations)
++            list(APPEND arg_GN_ARGS "qt_filc_devtools_type_declarations=true")
++        endif()
+         set(filc_resource_tool_target qt_filc_resource_tool)
+         if(NOT TARGET ${filc_resource_tool_target})
+             add_executable(${filc_resource_tool_target} EXCLUDE_FROM_ALL
+diff --git a/src/3rdparty/chromium/build/config/filc.gni b/src/3rdparty/chromium/build/config/filc.gni
+index 6bc9bdbcdf886a0ebbc39c865bc42a715496b113..b74ecc6e5d5ad2b82a4f7f01dc3e3a822660934b 100644
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -4,6 +4,7 @@
+ declare_args() {
+   use_filc = false
+   qt_filc_header_generators = ""
++  qt_filc_devtools_type_declarations = false
+   qt_filc_resource_tool = ""
+   qt_filc_pkg_config = ""
+   qt_filc_node_runner = ""
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index c5a3a36dc3fd6870eb7855fcb7ec1a02085ccf91..766eb7a425f758e9dc941f18d2368d9c49066c8e 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1190,6 +1190,9 @@ int main(int argc, char* argv[]) {
+     } else if (command == "devtools-project-config" && argc >= 4) {
+       qt_filc::GenerateDevToolsProjectConfig(argv[2],
+                                             std::span(argv + 3, argc - 3));
++    } else if (command == "devtools-type-declarations" && argc >= 4) {
++      qt_filc::GenerateDevToolsTypeDeclarations(argv[2],
++                                                std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "devtools-image-css" && argc >= 5) {
+@@ -1279,7 +1282,8 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+           "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "devtools-grd, devtools-copy, devtools-html, devtools-workspace, "
+-          "devtools-tsconfig, devtools-project-config, devtools-minify-json, "
++          "devtools-tsconfig, devtools-project-config, devtools-type-declarations, "
++          "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index 4fd456c95d157e1d8f6a2c80577d1ebce698cf3b..eee743017f5f88823f85a3683d7a8814588a602e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -11,11 +11,20 @@
+ #include <rapidjson/prettywriter.h>
+ #include <rapidjson/stringbuffer.h>
+
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++#include <tree_sitter/api.h>
++
++extern "C" const TSLanguage* tree_sitter_typescript();
++#endif
++
+ #include <algorithm>
+ #include <array>
+ #include <ctime>
+ #include <initializer_list>
++#include <limits>
++#include <memory>
+ #include <optional>
++#include <set>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -330,11 +339,8 @@ void WriteProjectJson(ProjectWriter& writer, const Json& value) {
+   }
+ }
+
+-}  // namespace
+-
+-void GenerateDevToolsProjectConfig(const fs::path& base_config,
+-                                   std::span<char* const> args) {
+-  const auto options = ParseProjectConfigArguments(args);
++std::string RenderDevToolsProjectConfig(const fs::path& base_config,
++                                        const ProjectConfigArguments& options) {
+   const auto contents = ReadNormalizedText(base_config);
+   rapidjson::Document config;
+   config.Parse<rapidjson::kParseValidateEncodingFlag>(contents.data(),
+@@ -423,8 +429,170 @@ void GenerateDevToolsProjectConfig(const fs::path& base_config,
+   ProjectWriter writer(buffer);
+   writer.SetIndent(' ', 2);
+   WriteProjectJson(writer, config);
++  return {buffer.GetString(), buffer.GetSize()};
++}
++
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++
++bool IsTypeOnlyModule(TSParser* parser,
++                      const fs::path& path,
++                      std::string_view source) {
++  if (source.size() > std::numeric_limits<uint32_t>::max()) {
++    throw std::invalid_argument("DevTools input is too large: " +
++                                path.string());
++  }
++  const std::unique_ptr<TSTree, decltype(&ts_tree_delete)> tree(
++      ts_parser_parse_string(parser, nullptr, source.data(),
++                             static_cast<uint32_t>(source.size())),
++      ts_tree_delete);
++  if (!tree || ts_node_has_error(ts_tree_root_node(tree.get()))) {
++    throw std::invalid_argument("Cannot parse TypeScript in " + path.string());
++  }
++  const auto root = ts_tree_root_node(tree.get());
++  bool module = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    auto node = ts_node_named_child(root, i);
++    const std::string_view kind(ts_node_type(node));
++    if (kind == "comment" || kind == "empty_statement") {
++      continue;
++    }
++    if (kind == "export_statement") {
++      module = true;
++      constexpr std::string_view field = "declaration";
++      node = ts_node_child_by_field_name(node, field.data(), field.size());
++    }
++    if (!ts_node_is_null(node)) {
++      const std::string_view declaration(ts_node_type(node));
++      if (declaration == "type_alias_declaration" ||
++          declaration == "interface_declaration") {
++        continue;
++      }
++    }
++    throw std::invalid_argument(path.string() +
++                                " contains a non-type declaration (" +
++                                std::string(kind) + ")");
++  }
++  return module;
++}
++
++std::string RenderTypeOnlySourceMap(const fs::path& script,
++                                    const fs::path& source,
++                                    std::string_view contents) {
++  rapidjson::StringBuffer buffer;
++  rapidjson::Writer<rapidjson::StringBuffer, Utf8, Utf8,
++                    rapidjson::CrtAllocator,
++                    rapidjson::kWriteValidateEncodingFlag>
++      writer(buffer);
++  writer.StartObject();
++  writer.Key("version");
++  writer.Int(3);
++  writer.Key("file");
++  WriteJsonPath(writer, script.filename().generic_string());
++  writer.Key("sourceRoot");
++  writer.String("");
++  writer.Key("sources");
++  writer.StartArray();
++  WriteJsonPath(
++      writer, source.lexically_relative(script.parent_path()).generic_string());
++  writer.EndArray();
++  writer.Key("names");
++  writer.StartArray();
++  writer.EndArray();
++  writer.Key("mappings");
++  writer.String("");
++  writer.Key("sourcesContent");
++  writer.StartArray();
++  if (!writer.String(contents.data(), contents.size())) {
++    throw std::invalid_argument("DevTools TypeScript input is not UTF-8: " +
++                                source.string());
++  }
++  writer.EndArray();
++  writer.EndObject();
++  return {buffer.GetString(), buffer.GetSize()};
++}
++
++std::string SourceMapUrl(std::string_view filename) {
++  constexpr std::string_view digits = "0123456789ABCDEF";
++  std::string url;
++  for (const unsigned char c : filename) {
++    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' ||
++        c == '~') {
++      url += static_cast<char>(c);
++    } else {
++      url += '%';
++      url += digits[c >> 4];
++      url += digits[c & 15];
++    }
++  }
++  return url;
++}
++
++#endif  // defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++
++}  // namespace
++
++void GenerateDevToolsProjectConfig(const fs::path& base_config,
++                                   std::span<char* const> args) {
++  const auto options = ParseProjectConfigArguments(args);
+   WriteGeneratedFile(options.output,
+-                     std::string(buffer.GetString(), buffer.GetSize()));
++                     RenderDevToolsProjectConfig(base_config, options));
++}
++
++void GenerateDevToolsTypeDeclarations(const fs::path& base_config,
++                                      std::span<char* const> args) {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++  const auto options = ParseProjectConfigArguments(args);
++  if (options.sources.empty()) {
++    throw std::invalid_argument("Expected DevTools type-only input files");
++  }
++  const auto root = fs::absolute(options.root_dir).lexically_normal();
++  const auto output =
++      fs::absolute(options.output).lexically_normal().parent_path();
++  const std::unique_ptr<TSParser, decltype(&ts_parser_delete)> parser(
++      ts_parser_new(), ts_parser_delete);
++  if (!parser ||
++      !ts_parser_set_language(parser.get(), tree_sitter_typescript())) {
++    throw std::runtime_error("Cannot initialize the Fil-C TypeScript grammar");
++  }
++  std::vector<std::pair<fs::path, std::string>> files;
++  std::set<fs::path> paths;
++  for (const auto& file : options.sources) {
++    const auto source = fs::absolute(file).lexically_normal();
++    auto relative = source.lexically_relative(root);
++    if (relative.empty() || *relative.begin() == ".." ||
++        relative.extension() != ".ts" ||
++        relative.filename().string().ends_with(".d.ts") ||
++        !paths.insert(relative).second) {
++      throw std::invalid_argument("Expected a unique TypeScript module under " +
++                                  root.string() + ": " + file);
++    }
++    auto contents = ReadBinaryFile(source);
++    const bool module = IsTypeOnlyModule(parser.get(), source, contents);
++    const auto script = output / relative.replace_extension(".js");
++    if (!options.declaration_only) {
++      auto map = script;
++      map += ".map";
++      auto javascript = module ? std::string("export {};\n") : std::string{};
++      javascript += "//# sourceMappingURL=" +
++                    SourceMapUrl(map.filename().generic_string()) + "\n";
++      files.emplace_back(script, std::move(javascript));
++      files.emplace_back(map,
++                         RenderTypeOnlySourceMap(script, source, contents));
++    }
++    files.emplace_back(output / relative.replace_extension(".d.ts"),
++                       std::move(contents));
++  }
++  const auto project = RenderDevToolsProjectConfig(base_config, options);
++  for (const auto& [path, contents] : files) {
++    WriteGeneratedFile(path, contents);
++  }
++  WriteGeneratedFile(options.output, project);
++#else
++  (void)base_config;
++  (void)args;
++  throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
++#endif
+ }
+
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+index f0d9cba37bc723a41f72f0499743d2413caf79b1..810fdabcc170370da5f5414e7dab2322400a0c3e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -23,6 +23,8 @@ void GenerateDevToolsTsconfig(const std::filesystem::path& output,
+                               std::span<char* const> dependencies);
+ void GenerateDevToolsProjectConfig(const std::filesystem::path& base_config,
+                                    std::span<char* const> args);
++void GenerateDevToolsTypeDeclarations(const std::filesystem::path& base_config,
++                                       std::span<char* const> args);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const std::filesystem::path& output_dir,
+                               std::string_view target,
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+index 78d33bd03e46f5122c31861c0be5a15c6247b764..779770b12713b9d812a6e226ea235657ddbecf87 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/platform/BUILD.gn
+@@ -8,6 +8,24 @@ import("../../../scripts/build/ninja/devtools_pre_built.gni")
+ import("../../../scripts/build/ninja/vars.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+
++_native_platform_types = false
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _native_platform_types =
++      qt_filc_devtools_type_declarations && qt_filc_header_generators != "" &&
++      !devtools_skip_typecheck
++}
++
++if (_native_platform_types) {
++  ts_library("platform_types") {
++    sources = [
++      "Brand.ts",
++      "Constructor.ts",
++    ]
++    native_type_declarations = true
++  }
++}
++
+ devtools_module("platform") {
+   sources = [
+     "ArrayUtilities.ts",
+@@ -27,6 +45,13 @@ devtools_module("platform") {
+     "UIString.ts",
+     "UserVisibleError.ts",
+   ]
++  if (_native_platform_types) {
++    sources -= [
++      "Brand.ts",
++      "Constructor.ts",
++    ]
++    deps = [ ":platform_types" ]
++  }
+ }
+
+ devtools_entrypoint("bundle") {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+index 89a7ef0898725fe2fad14057a3aa1a3333f87c61..174788025fc4d518c6862d5ae5fb50c73dce4b0c 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -11,9 +11,11 @@ import("//build/toolchain/siso.gni")
+ import("../ninja/vars.gni")
+
+ _filc_project_config_tool = ""
++_filc_type_declarations = false
+ if (path_exists("//build/config/filc.gni")) {
+   import("//build/config/filc.gni")
+   _filc_project_config_tool = qt_filc_header_generators
++  _filc_type_declarations = qt_filc_devtools_type_declarations
+ }
+
+ declare_args() {
+@@ -68,10 +70,15 @@ template("ts_library") {
+         (_tsconfig_only ||
+          (!_verify_lib_check && !defined(invoker.sourceslist) &&
+           (!defined(sources) || sources == [])))
++    _native_type_declarations =
++        _filc_project_config_tool != "" && _filc_type_declarations &&
++        !devtools_skip_typecheck && defined(invoker.native_type_declarations) &&
++        invoker.native_type_declarations
++    _native_project_action = _native_project_config || _native_type_declarations
+     _base_config =
+         devtools_location_prepend + "config/typescript/tsconfig.base.json"
+     inputs += [ _base_config ]
+-    if (_native_project_config) {
++    if (_native_project_action) {
+       script = _filc_project_config_tool
+       run_script_directly = true
+     } else {
+@@ -101,11 +108,13 @@ template("ts_library") {
+     }
+
+     args = []
+-    if (_native_project_config) {
+-      args += [
+-        "devtools-project-config",
+-        rebase_path(_base_config, root_build_dir),
+-      ]
++    if (_native_project_action) {
++      if (_native_type_declarations) {
++        args += [ "devtools-type-declarations" ]
++      } else {
++        args += [ "devtools-project-config" ]
++      }
++      args += [ rebase_path(_base_config, root_build_dir) ]
+     }
+     args += [
+       "--tsconfig_output_location",
+@@ -153,7 +162,7 @@ template("ts_library") {
+     if (_test_only) {
+       args += [ "--test-only" ]
+     }
+-    if (_test_only && !_native_project_config) {
++    if (_test_only && !_native_project_action) {
+       inputs += [
+         devtools_location_prepend + "node_modules/@types/chai/index.d.ts",
+         devtools_location_prepend + "node_modules/@types/mocha/index.d.ts",
+@@ -177,7 +186,7 @@ template("ts_library") {
+         "--sources-list",
+         rebase_path(invoker.sourceslist, root_build_dir),
+       ]
+-      if (_native_project_config) {
++      if (_native_project_action) {
+         inputs += [ invoker.sourceslist ]
+       }
+     }
