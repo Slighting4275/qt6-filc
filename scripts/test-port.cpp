@@ -2314,6 +2314,53 @@ void devToolsImageBundle(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools image paths, SVG bytes, incremental output and invalid inventories passed\n";
 }
 
+void devToolsLitBundle(const TestRun &test, const fs::path &gn)
+{
+    const std::string target = "gen/third_party/devtools-frontend/src/front_end/third_party/lit/lit.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 9 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-namespace-bundle" && command[3] == target,
+            "DevTools Lit bundle must invoke Fil-C with all five modules");
+    const auto root = test.out / "source files";
+    const auto source = root / "entry.prebundle.js";
+    const auto first = root / "lib/first.js";
+    const auto second = root / "lib/second.js";
+    const auto output = root / "entry.js";
+    const auto outputMap = root / "entry.js.map";
+    fs::create_directories(first.parent_path());
+    writeFile(source, "export * from './lib/first.js';\n"
+                      "import * as Second from './lib/second.js';\n"
+                      "export {Second};\n");
+    writeFile(first, "let outer = 42;\n"
+                     "const hidden = 1;\n"
+                     "async function shadow() { let outer = 2; outer++; await outer; }\n"
+                     "export {outer as Public, hidden as default};\n");
+    writeFile(second, "const message = 'lit';\nexport {message as Contents};\n");
+    writeFile(root / "lib/first.js.map",
+              R"({"version":3,"sourceRoot":"../original","sources":["first.ts","https://example.invalid/s.ts"],"names":[],"mappings":"AAAA"})");
+    writeFile(root / "lib/second.js.map",
+              R"({"version":3,"sources":["../original/second.ts"],"names":[],"mappings":"AAAA"})");
+    const Args generate{command[0], command[1], source, output, second, first};
+    execute(generate, gn);
+    const auto script = readFile(output);
+    const auto map = readFile(outputMap);
+    require(script.contains("async function shadow() { let outer = 2; outer++; await outer; }") &&
+            script.contains("\"Public\", () => outer") &&
+            script.contains("\"Contents\", () => message") &&
+            script.contains(" as Public,") && script.contains(" as Second,") &&
+            !script.contains(" as default,") &&
+            map.contains(R"("sources":["original/first.ts","https://example.invalid/s.ts"])") &&
+            map.contains(R"("sources":["original/second.ts"])"),
+            "Lit wildcard bindings or source-map paths changed");
+    writeFile(first, "let outer = 42;\nfunction step() { outer++; }\nexport {outer as Public};\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(outputMap) == map, "Mutable wildcard bindings must preserve the previous bundle");
+    writeFile(first, "await Promise.resolve();\nconst outer = 42;\nexport {outer as Public};\n");
+    require(test.capture(generate, gn, true).status != 0 && readFile(output) == script &&
+            readFile(outputMap) == map, "A top-level await cannot be moved into the bundle's function");
+    std::cout << "DevTools Lit wildcard exports, scoped bindings and rebased maps passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3546,6 +3593,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-platform-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-i18n GN_DIR\n"
     "       build/qt-filc-test devtools-image-bundle GN_DIR\n"
+    "       build/qt-filc-test devtools-lit-bundle GN_DIR\n"
     "       build/qt-filc-test devtools-minify-json GN_DIR\n"
     "       build/qt-filc-test devtools-assets GN_DIR\n"
     "       build/qt-filc-test devtools-css GN_DIR\n"
@@ -3664,6 +3712,8 @@ int main(int argc, char *argv[])
             devToolsI18n(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-image-bundle") {
             devToolsImageBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-lit-bundle") {
+            devToolsLitBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

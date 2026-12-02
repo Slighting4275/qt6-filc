@@ -1,0 +1,368 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+index b314426d4e8b314ec3eca9f9101312372782e03e..ec45c41d45e8485043399e93860d3971b01779b7 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -578,4 +578,55 @@ void GenerateDevToolsLeafBundle(const fs::path& entrypoint,
+ }
+
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++namespace {
++
++bool IsAbsoluteMapPath(std::string_view path) {
++  const auto separator = path.find_first_of("/:");
++  return path.starts_with('/') ||
++         (separator != path.npos && path[separator] == ':');
++}
++
++void RebaseBundleMap(rapidjson::Document& document,
++                     const fs::path& map,
++                     const fs::path& output_dir) {
++  const auto subdirectory = map.parent_path().lexically_relative(output_dir);
++  if (subdirectory == ".") {
++    return;
++  }
++  const auto map_root = document.FindMember("sourceRoot");
++  std::string_view source_root;
++  if (map_root != document.MemberEnd()) {
++    if (!map_root->value.IsString()) {
++      throw std::invalid_argument("Invalid DevTools source root: " +
++                                  map.string());
++    }
++    source_root = {map_root->value.GetString(),
++                   map_root->value.GetStringLength()};
++    if (IsAbsoluteMapPath(source_root)) {
++      return;
++    }
++  }
++  auto& allocator = document.GetAllocator();
++  for (auto& source : document["sources"].GetArray()) {
++    if (!source.IsString()) {
++      throw std::invalid_argument("Invalid DevTools source map path: " +
++                                  map.string());
++    }
++    const std::string_view name(source.GetString(), source.GetStringLength());
++    if (!IsAbsoluteMapPath(name)) {
++      const auto relative = (subdirectory / source_root / name)
++                                .lexically_normal()
++                                .generic_string();
++      source.SetString(relative.data(), relative.size(), allocator);
++    }
++  }
++  if (map_root != document.MemberEnd()) {
++    map_root->value.SetString("");
++  }
++}
++
++}  // namespace
++#endif  // defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++
+ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                                      const fs::path& output,
+@@ -584,4 +635,5 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   const auto entry_path = fs::absolute(entrypoint).lexically_normal();
+   const auto output_path = fs::absolute(output).lexically_normal();
++  const auto output_dir = output_path.parent_path();
+   if (entry_path == output_path) {
+     throw std::invalid_argument("DevTools bundle would overwrite its input");
+@@ -591,7 +643,7 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+   for (const auto* input : modules) {
+     auto path = fs::absolute(input).lexically_normal();
+-    // The included source maps resolve their source paths against this directory.
+-    if (path.parent_path() != output_path.parent_path() || path == output_path) {
+-      throw std::invalid_argument("DevTools bundle module must share the output directory: " +
++    const auto relative = path.lexically_relative(output_dir);
++    if (relative.empty() || *relative.begin() == ".." || path == output_path) {
++      throw std::invalid_argument("DevTools bundle module must be under the output directory: " +
+                                   path.string());
+     }
+@@ -626,4 +678,5 @@ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                                   path.string());
+     }
++    RebaseBundleMap(document, path, output_dir);
+     writer.StartObject();
+     writer.Key("offset");
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index db1782868c0aefba79daa22e74c49c81192c6cb6..a3ed063ebdbf224fe4e469761b2240a3de3b0990 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1049,4 +1049,5 @@ struct BundleExport {
+   std::string_view member;
+   std::string_view alias;
++  bool all = false;
+ };
+
+@@ -1072,4 +1073,5 @@ NamespaceLinks ReadNamespaceLinks(
+   std::set<size_t> used_modules;
+   std::set<std::string_view> aliases;
++  bool has_wildcard = false;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     const auto statement = ts_node_named_child(root, i);
+@@ -1099,4 +1101,18 @@ NamespaceLinks ReadNamespaceLinks(
+       Unsupported(path, statement);
+     }
++    if (HasToken(statement, "*")) {
++      ModuleClause(path, statement, {});
++      const auto from =
++          paths.find(ResolveBundleModule(path, source, statement));
++      if (has_wildcard || from == paths.end()) {
++        Unsupported(path, statement);
++      }
++      has_wildcard = true;
++      if (used_modules.insert(from->second).second) {
++        result.import_order.push_back(from->second);
++      }
++      result.exports.push_back({from->second, {}, {}, true});
++      continue;
++    }
+     const auto clause = ModuleClause(path, statement, "export_clause");
+     const bool direct = !ts_node_is_null(Field(statement, "source"));
+@@ -1139,13 +1155,103 @@ NamespaceLinks ReadNamespaceLinks(
+ }
+
++bool PatternBinds(std::string_view source, TSNode node, std::string_view name) {
++  const auto kind = Kind(node);
++  if (kind == "identifier" || kind == "type_identifier" ||
++      kind == "shorthand_property_identifier_pattern") {
++    return NodeText(source, node) == name;
++  }
++  if (kind == "assignment_pattern") {
++    return PatternBinds(source, Field(node, "left"), name);
++  }
++  if (kind == "pair_pattern") {
++    return PatternBinds(source, Field(node, "value"), name);
++  }
++  if (kind == "required_parameter" || kind == "optional_parameter") {
++    return PatternBinds(source, Field(node, "pattern"), name);
++  }
++  if (kind != "object_pattern" && kind != "array_pattern" &&
++      kind != "rest_pattern" && kind != "formal_parameters") {
++    return false;
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    if (PatternBinds(source, ts_node_named_child(node, i), name)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++bool DeclaresLexicalName(std::string_view source,
++                         TSNode node,
++                         std::string_view name) {
++  const auto kind = Kind(node);
++  if (kind == "class_declaration" || kind == "function_declaration" ||
++      kind == "generator_function_declaration") {
++    return PatternBinds(source, Field(node, "name"), name);
++  }
++  if (kind == "lexical_declaration") {
++    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++      const auto child = ts_node_named_child(node, i);
++      if (PatternBinds(source, Field(child, "name"), name)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++bool IsFunctionScope(std::string_view kind) {
++  return kind == "arrow_function" || kind == "method_definition" ||
++         kind == "function_expression" || kind == "function_declaration" ||
++         kind == "generator_function_declaration" ||
++         kind == "generator_function";
++}
++
++bool HasLocalBinding(std::string_view source,
++                     TSNode node,
++                     std::string_view name) {
++  for (auto scope = ts_node_parent(node);
++       !ts_node_is_null(scope) && Kind(scope) != "program";
++       scope = ts_node_parent(scope)) {
++    const auto kind = Kind(scope);
++    if (kind == "statement_block") {
++      for (uint32_t i = 0; i < ts_node_named_child_count(scope); ++i) {
++        if (DeclaresLexicalName(source, ts_node_named_child(scope, i), name)) {
++          return true;
++        }
++      }
++    } else if (kind == "for_statement") {
++      if (DeclaresLexicalName(source, Field(scope, "initializer"), name)) {
++        return true;
++      }
++    } else if (kind == "for_in_statement") {
++      if ((HasToken(scope, "let") || HasToken(scope, "const")) &&
++          PatternBinds(source, Field(scope, "left"), name)) {
++        return true;
++      }
++    } else if (kind == "catch_clause" || IsFunctionScope(kind)) {
++      if (PatternBinds(source, Field(scope, "parameter"), name) ||
++          PatternBinds(source, Field(scope, "parameters"), name)) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
+ void CollectAssignedNames(std::string_view source,
+                           TSNode node,
+                           std::set<std::string_view>& assigned) {
+-  if (ts_node_is_null(node)) {
++  const auto kind = Kind(node);
++  if (kind.empty() || kind == "member_expression" ||
++      kind == "subscript_expression") {
+     return;
+   }
+-  if (Kind(node) == "identifier" ||
+-      Kind(node) == "shorthand_property_identifier_pattern") {
+-    assigned.insert(NodeText(source, node));
++  if (kind == "identifier" || kind == "shorthand_property_identifier_pattern") {
++    const auto name = NodeText(source, node);
++    if (!HasLocalBinding(source, node, name)) {
++      assigned.insert(name);
++    }
++    return;
+   }
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+@@ -1157,7 +1263,8 @@ void CheckNamespaceModule(const fs::path& path,
+                           std::string_view source,
+                           TSNode node,
+-                          std::set<std::string_view>& assigned) {
++                          std::set<std::string_view>& assigned,
++                          bool inside_function = false) {
+   const auto kind = Kind(node);
+-  if (kind == "await_expression" ||
++  if ((!inside_function && kind == "await_expression") ||
+       (kind == "identifier" && NodeText(source, node) == "eval")) {
+     Unsupported(path, node);
+@@ -1169,6 +1276,10 @@ void CheckNamespaceModule(const fs::path& path,
+     CollectAssignedNames(source, Field(node, "argument"), assigned);
+   }
++  const auto function_body =
++      IsFunctionScope(kind) ? Field(node, "body") : TSNode{};
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+-    CheckNamespaceModule(path, source, ts_node_named_child(node, i), assigned);
++    const auto child = ts_node_named_child(node, i);
++    CheckNamespaceModule(path, source, child, assigned,
++                         inside_function || ts_node_eq(child, function_body));
+   }
+ }
+@@ -1201,5 +1312,5 @@ size_t CountBundleLines(std::string_view text) {
+ struct NamespaceModule {
+   std::string script;
+-  std::set<std::string_view> exports;
++  std::map<std::string_view, std::string_view> exports;
+   std::set<std::string_view> assigned;
+ };
+@@ -1224,12 +1335,34 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
+       continue;
+     }
++    const auto add_export = [&](TSNode name, TSNode alias = TSNode{}) {
++      if ((Kind(name) != "identifier" && Kind(name) != "type_identifier") ||
++          (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
++        Unsupported(path, statement);
++      }
++      const auto local = NodeText(source, name);
++      const auto exposed =
++          ts_node_is_null(alias) ? local : NodeText(source, alias);
++      if (!result.exports.emplace(exposed, local).second) {
++        Unsupported(path, statement);
++      }
++    };
+     const auto declaration = Field(statement, "declaration");
+     const auto declaration_kind = Kind(declaration);
+     if (ts_node_is_null(declaration)) {
+       const auto clause = ModuleClause(path, statement, "export_clause");
+-      if (ts_node_named_child_count(clause) != 0 ||
+-          !ts_node_is_null(Field(statement, "source"))) {
++      if (!ts_node_is_null(Field(statement, "source"))) {
+         Unsupported(path, statement);
+       }
++      for (uint32_t j = 0; j < ts_node_named_child_count(clause); ++j) {
++        const auto specifier = ts_node_named_child(clause, j);
++        if (Kind(specifier) == "comment") {
++          continue;
++        }
++        if (Kind(specifier) != "export_specifier" ||
++            HasToken(specifier, "type")) {
++          Unsupported(path, specifier);
++        }
++        add_export(Field(specifier, "name"), Field(specifier, "alias"));
++      }
+       BlankMappedText(result.script, statement);
+       continue;
+@@ -1238,10 +1371,4 @@ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input) {
+       Unsupported(path, statement);
+     }
+-    const auto add_export = [&](TSNode name) {
+-      if ((Kind(name) != "identifier" && Kind(name) != "type_identifier") ||
+-          !result.exports.insert(NodeText(source, name)).second) {
+-        Unsupported(path, statement);
+-      }
+-    };
+     if (declaration_kind == "function_declaration" ||
+         declaration_kind == "class_declaration") {
+@@ -1391,9 +1518,9 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     }
+     script += "return [\n";
+-    for (const auto name : module.exports) {
++    for (const auto& [name, binding] : module.exports) {
+       script += "  [\"";
+       script += name;
+       script += "\", () => ";
+-      script += name;
++      script += binding;
+       script += "],\n";
+     }
+@@ -1401,12 +1528,31 @@ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     line += CountBundleLines(std::string_view(script).substr(start));
+   }
++  std::set<std::string_view> explicit_names;
++  for (const auto& link : links.exports) {
++    if (!link.all) {
++      explicit_names.insert(link.alias);
++    }
++  }
++  std::vector<BundleExport> exports_to_write;
++  for (const auto& link : links.exports) {
++    if (!link.all) {
++      exports_to_write.push_back(link);
++      continue;
++    }
++    for (const auto& [name, binding] : modules[link.module_index].exports) {
++      if (name != "default" && !explicit_names.contains(name)) {
++        exports_to_write.push_back({link.module_index, name, name});
++      }
++    }
++  }
+   std::string exports = "export {\n";
+-  for (size_t index = 0; index < links.exports.size(); ++index) {
+-    const auto& link = links.exports[index];
++  for (size_t index = 0; index < exports_to_write.size(); ++index) {
++    const auto& link = exports_to_write[index];
+     auto local = namespace_var(link.module_index);
+     if (!link.member.empty()) {
+       const auto& module = modules[link.module_index];
+-      if (!module.exports.contains(link.member) ||
+-          module.assigned.contains(link.member)) {
++      const auto binding = module.exports.find(link.member);
++      if (binding == module.exports.end() ||
++          module.assigned.contains(binding->second)) {
+         throw std::invalid_argument("Expected a stable DevTools export " +
+                                     std::string(link.member) + " in " +
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/lit/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/lit/BUILD.gn
+index c3cc273e6903a976a55ebff5b544bd7826ff208a..ee0060e97f47c120a540c4987827b921ca490b08 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/lit/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/lit/BUILD.gn
+@@ -33,4 +33,11 @@ devtools_entrypoint("bundle") {
+   entrypoint = "lit.ts"
+   native_module_entrypoint = true
++  namespace_modules = [
++    "$target_gen_dir/lib/decorators.js",
++    "$target_gen_dir/lib/directive.js",
++    "$target_gen_dir/lib/directives.js",
++    "$target_gen_dir/lib/lit.js",
++    "$target_gen_dir/lib/static-html.js",
++  ]
+
+   deps = [ ":lit" ]
