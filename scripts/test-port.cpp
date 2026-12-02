@@ -1065,6 +1065,54 @@ int main()
     std::cout << "CT log states, binary keys, retirement order, and operator history passed\n";
 }
 
+void hyphenationZip(const TestRun &test, const fs::path &gn)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", "hyphens-data.zip"}, gn));
+    require(command.size() > 4 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "hyphenation-zip", "The hyphenation ZIP action must invoke Fil-C directly");
+    const auto source = test.out / "dictionary files";
+    fs::create_directories(source / "nested");
+    const auto small = source / "a sample.hyb";
+    const auto large = source / "nested/z.hyb";
+    const auto link = source / "link.hyb";
+    const auto archive = test.out / "build output/dictionaries.zip";
+    const auto binary = std::string("\x00hyb\xff", 5);
+    writeFile(small, binary);
+    writeFile(large, "Dictionary contents\n");
+    fs::permissions(large, fs::perms::owner_exec, fs::perm_options::add);
+    fs::create_symlink("nested//z.hyb", link);
+    const Args generate{command[0], command[1], archive, source, large, link, small};
+    execute(generate, gn);
+    const auto before = readFile(archive);
+    require(test.output({"unzip", "-Z1", archive}) == "a sample.hyb\nlink.hyb\nnested/z.hyb",
+            "ZIP entries must use sorted paths relative to the dictionary directory");
+    const auto extracted = test.capture({"unzip", "-p", archive, "a sample.hyb"});
+    require(extracted.status == 0 && extracted.text == binary,
+            "ZIP extraction must preserve NUL and high bytes");
+    require(test.output({"unzip", "-p", archive, "nested/z.hyb"}) == "Dictionary contents",
+            "ZIP extraction must preserve the nested entry");
+    require(test.output({"unzip", "-p", archive, "link.hyb"}) == "nested//z.hyb",
+            "A ZIP symlink must retain its literal target");
+    const auto central = test.output({"zipinfo", "-T", "-l", archive});
+    require(central.contains("rw-r--r--") && central.contains("rwxr--r--") && central.contains("lrw-r--r--") &&
+            central.contains("stor 20010101.000000"), "ZIP metadata must preserve executable bits and fixed dates");
+
+    fs::last_write_time(small, fs::last_write_time(small) - std::chrono::hours(24));
+    const auto timestamp = fs::last_write_time(archive);
+    execute({command[0], command[1], archive, source, small, large, link}, gn);
+    require(readFile(archive) == before && fs::last_write_time(archive) == timestamp,
+            "Changing input timestamps or argument order rewrote the ZIP");
+    const auto outside = test.out / "outside.hyb";
+    writeFile(outside, "Outside the dictionary directory");
+    for (const auto &bad : {Args{command[0], command[1], archive, source, small, small},
+                            Args{command[0], command[1], archive, source, small, outside},
+                            Args{command[0], command[1], archive, source, small, source / "missing.hyb"}}) {
+        require(test.capture(bad, gn, true).status != 0 && readFile(archive) == before,
+                "An invalid ZIP input replaced the previous archive");
+    }
+    std::cout << "Hyphenation ZIP bytes, entry paths, metadata, and output preservation passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1632,6 +1680,7 @@ constexpr auto usage =
     "       build/qt-filc-test autofill-patterns GN_DIR\n"
     "       build/qt-filc-test permission-strings GN_DIR\n"
     "       build/qt-filc-test ct-log-table GN_DIR\n"
+    "       build/qt-filc-test hyphenation-zip GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1689,6 +1738,8 @@ int main(int argc, char *argv[])
             permissionStrings(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "ct-log-table") {
             ctLogTable(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "hyphenation-zip") {
+            hyphenationZip(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));

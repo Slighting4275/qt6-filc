@@ -1,0 +1,291 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+index 0544e88b5a4405c5fbfe335fec3dc05fa01feb2c..b88059f9fa9cb87d9116c2e5e6f6c377ead52f21 100644
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -582,2 +582,3 @@ function(add_gn_command)
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_gpu_control_lists.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_lookup_tables.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 131c604b366776b56b391fc274a5276576436255..c661610e19380a441c3319133f7caf318533ef89 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -41,2 +41,3 @@
+ #include "toolchain/qt_filc_gpu_control_lists.h"
++#include "toolchain/qt_filc_hyphenation_zip.h"
+ #include "toolchain/qt_filc_lookup_tables.h"
+@@ -951,2 +952,5 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateCtLogTable(argv[2], argv[3]);
++    } else if (command == "hyphenation-zip" && argc >= 5) {
++      qt_filc::GenerateHyphenationZip(argv[2], argv[3],
++                                     std::span(argv + 4, argc - 4));
+     } else if (command == "gpu-workarounds" && argc >= 4) {
+@@ -981,3 +985,3 @@ int main(int argc, char* argv[]) {
+           "html-entity-table, usb-id-table, breadcrumb-actions, geolanguage-data, "
+-          "autofill-patterns, permission-strings, ct-log-table, "
++          "autofill-patterns, permission-strings, ct-log-table, hyphenation-zip, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.cc
+new file mode 100644
+index 0000000000000000000000000000000000000000..56cc77b76d7008b15f1b6464ed13be99cf6387f7
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.cc
+@@ -0,0 +1,200 @@
++// Copyright 2020 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_hyphenation_zip.h"
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <fstream>
++#include <iterator>
++#include <limits>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++constexpr uint32_t kLocalHeader = 0x04034b50;
++constexpr uint32_t kCentralHeader = 0x02014b50;
++constexpr uint32_t kEndOfCentralDirectory = 0x06054b50;
++constexpr uint16_t kVersionNeeded = 20;
++constexpr uint16_t kUnixVersion = (3 << 8) | kVersionNeeded;
++constexpr uint16_t kUtf8FileName = 1 << 11;
++constexpr uint16_t kHermeticDate = (21 << 9) | (1 << 5) | 1;  // 2001-01-01
++
++void Append16(std::string& output, uint16_t value) {
++  output += static_cast<char>(value);
++  output += static_cast<char>(value >> 8);
++}
++
++void Append32(std::string& output, uint32_t value) {
++  Append16(output, static_cast<uint16_t>(value));
++  Append16(output, static_cast<uint16_t>(value >> 16));
++}
++
++uint32_t ZipSize(size_t size) {
++  // The all-ones marker is reserved for an extended ZIP64 size or offset.
++  if (size >= std::numeric_limits<uint32_t>::max()) {
++    throw std::runtime_error(
++        "Hyphenation archive exceeds the ZIP32 size limit");
++  }
++  return static_cast<uint32_t>(size);
++}
++
++constexpr auto kCrcTable = [] {
++  std::array<uint32_t, 256> table{};
++  for (uint32_t byte = 0; byte < table.size(); ++byte) {
++    uint32_t crc = byte;
++    for (int bit = 0; bit != 8; ++bit) {
++      crc = (crc >> 1) ^ ((crc & 1) ? UINT32_C(0xedb88320) : 0);
++    }
++    table[byte] = crc;
++  }
++  return table;
++}();
++
++uint32_t Crc32(std::string_view data) {
++  uint32_t crc = UINT32_C(0xffffffff);
++  for (const unsigned char byte : data) {
++    crc = kCrcTable[(crc ^ byte) & 0xff] ^ (crc >> 8);
++  }
++  return ~crc;
++}
++
++struct Entry {
++  fs::path path;
++  std::string name;
++  uint16_t flags;
++  uint32_t offset = 0;
++  uint32_t size = 0;
++  uint32_t crc = 0;
++  uint32_t mode = 0644;
++};
++
++std::vector<Entry> ReadInventory(const fs::path& base_dir,
++                                 std::span<char* const> inputs) {
++  if (inputs.size() >= std::numeric_limits<uint16_t>::max()) {
++    throw std::runtime_error("Too many files in the hyphenation ZIP");
++  }
++  const auto root = fs::absolute(base_dir).lexically_normal();
++  std::vector<Entry> entries;
++  entries.reserve(inputs.size());
++  for (const auto* input : inputs) {
++    auto path = fs::absolute(input);
++    auto name =
++        path.lexically_normal().lexically_relative(root).generic_string();
++    if (name.empty() || name == "." || name.starts_with("..") ||
++        name.starts_with('/') || name.contains('\\') ||
++        name.size() > std::numeric_limits<uint16_t>::max()) {
++      throw std::runtime_error("Invalid dictionary ZIP path " + path.string());
++    }
++    const bool utf8 =
++        std::ranges::any_of(name, [](unsigned char c) { return c >= 128; });
++    entries.push_back({std::move(path), std::move(name),
++                       static_cast<uint16_t>(utf8 ? kUtf8FileName : 0)});
++  }
++  std::ranges::sort(entries, {}, &Entry::name);
++  const auto duplicate = std::ranges::adjacent_find(entries, {}, &Entry::name);
++  if (duplicate != entries.end()) {
++    throw std::runtime_error("Duplicate dictionary ZIP entry " +
++                             duplicate->name);
++  }
++  return entries;
++}
++
++std::string ReadEntry(Entry& entry) {
++  const auto status = fs::symlink_status(entry.path);
++  if (fs::is_symlink(status)) {
++    entry.mode |= 0120000;
++    return fs::read_symlink(entry.path).string();
++  }
++  if (!fs::is_regular_file(status)) {
++    throw std::runtime_error("Expected a dictionary file " +
++                             entry.path.string());
++  }
++  constexpr auto exec =
++      fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec;
++  entry.mode |= static_cast<uint32_t>(status.permissions() & exec);
++  ZipSize(fs::file_size(entry.path));
++  std::ifstream input(entry.path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot open dictionary " + entry.path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++void AppendEntryFields(std::string& output, const Entry& entry) {
++  Append16(output, kVersionNeeded);
++  Append16(output, entry.flags);
++  Append16(output, 0);  // Stored without compression.
++  Append16(output, 0);  // DOS time, midnight.
++  Append16(output, kHermeticDate);
++  Append32(output, entry.crc);
++  Append32(output, entry.size);
++  Append32(output, entry.size);
++  Append16(output, static_cast<uint16_t>(entry.name.size()));
++  Append16(output, 0);  // Extra field length.
++}
++
++std::string Render(std::vector<Entry> entries) {
++  std::string archive;
++  for (auto& entry : entries) {
++    const auto data = ReadEntry(entry);
++    entry.offset = ZipSize(archive.size());
++    entry.size = ZipSize(data.size());
++    entry.crc = Crc32(data);
++    Append32(archive, kLocalHeader);
++    AppendEntryFields(archive, entry);
++    archive += entry.name;
++    archive += data;
++  }
++
++  const auto central_offset = ZipSize(archive.size());
++  for (const auto& entry : entries) {
++    Append32(archive, kCentralHeader);
++    Append16(archive, kUnixVersion);
++    AppendEntryFields(archive, entry);
++    Append16(archive, 0);  // Comment length.
++    Append16(archive, 0);  // Disk number.
++    Append16(archive, 0);  // Internal attributes.
++    Append32(archive, entry.mode << 16);
++    Append32(archive, entry.offset);
++    archive += entry.name;
++  }
++
++  const auto central_size = ZipSize(archive.size()) - central_offset;
++  const auto count = static_cast<uint16_t>(entries.size());
++  Append32(archive, kEndOfCentralDirectory);
++  Append16(archive, 0);  // Disk number.
++  Append16(archive, 0);  // Central directory disk.
++  Append16(archive, count);
++  Append16(archive, count);
++  Append32(archive, central_size);
++  Append32(archive, central_offset);
++  Append16(archive, 0);  // Archive comment length.
++  return archive;
++}
++
++}  // namespace
++
++void GenerateHyphenationZip(const fs::path& output,
++                            const fs::path& base_dir,
++                            std::span<char* const> files) {
++  WriteGeneratedFile(output, Render(ReadInventory(base_dir, files)));
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.h b/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..150bed150acd1b536475885cad80d9e05a555d19
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_hyphenation_zip.h
+@@ -0,0 +1,19 @@
++// Copyright 2020 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_HYPHENATION_ZIP_H_
++#define BUILD_TOOLCHAIN_QT_FILC_HYPHENATION_ZIP_H_
++
++#include <filesystem>
++#include <span>
++
++namespace qt_filc {
++
++void GenerateHyphenationZip(const std::filesystem::path& output,
++                            const std::filesystem::path& base_dir,
++                            std::span<char* const> files);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_HYPHENATION_ZIP_H_
+diff --git a/src/3rdparty/chromium/third_party/hyphenation-patterns/BUILD.gn b/src/3rdparty/chromium/third_party/hyphenation-patterns/BUILD.gn
+index dcca32183709ab7bc96ab9e8686b2baf92bc94bd..16db22a096e2e4f27b3cdc1ecb38e171613bbd1b 100644
+--- a/src/3rdparty/chromium/third_party/hyphenation-patterns/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/hyphenation-patterns/BUILD.gn
+@@ -4,2 +4,3 @@
+
++import("//build/config/filc.gni")
+ import("//build/config/zip.gni")
+@@ -61,6 +62,20 @@ hyb_files = [
+
+-zip("hyphenation-patterns") {
+-  inputs = hyb_files
+-  output = "$root_build_dir/hyphens-data.zip"
+-  base_dir = "hyb"
++if (qt_filc_header_generators != "") {
++  action("hyphenation-patterns") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = hyb_files
++    outputs = [ "$root_build_dir/hyphens-data.zip" ]
++    args = [
++      "hyphenation-zip",
++      rebase_path(outputs[0], root_build_dir),
++      rebase_path("hyb", root_build_dir),
++    ] + rebase_path(inputs, root_build_dir)
++  }
++} else {
++  zip("hyphenation-patterns") {
++    inputs = hyb_files
++    output = "$root_build_dir/hyphens-data.zip"
++    base_dir = "hyb"
++  }
+ }
