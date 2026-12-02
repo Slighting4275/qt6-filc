@@ -2020,6 +2020,42 @@ void devToolsClasses(const TestRun &test, const fs::path &gn)
     std::cout << "DevTools class fields, interfaces, constructors and private members passed\n";
 }
 
+void devToolsColorUtils(const TestRun &test, const fs::path &gn)
+{
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+            "gen/third_party/devtools-frontend/src/front_end/core/common/ColorUtils.js"}, gn));
+    require(command.size() >= 3 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions", "DevTools ColorUtils must invoke Fil-C directly");
+
+    const auto root = test.out / "source";
+    const auto base = root / "tsconfig.base.json";
+    const auto source = root / "Destructured.ts";
+    const auto config = test.out / "gen/project-tsconfig.json";
+    const auto js = config.parent_path() / "Destructured.js";
+    const auto declarations = config.parent_path() / "Destructured.d.ts";
+    fs::create_directories(root);
+    writeFile(base, R"({"compilerOptions":{"sourceMap":true,"inlineSources":true}})");
+    writeFile(source, "const values: number[] = [2, 5];\n"
+                      "values.reverse();\n"
+                      "export function select([first, , ...rest]: number[]): {sum: number} {\n"
+                      "  return {sum: first + rest.length + values[0]};\n"
+                      "}\n");
+    const Args generate{command[0], command[1], base, "--tsconfig_output_location", config,
+                        "--front_end_directory", root, "--sources", source};
+    execute(generate, gn);
+    const auto script = readFile(js);
+    const auto dts = readFile(declarations);
+    require(script.contains("const values = [2, 5];\nvalues.reverse();") &&
+            script.contains("export function select([first, , ...rest]) {") &&
+            dts == "export declare function select([first, , ...rest]: number[]): {sum: number};\n",
+            "ColorUtils parameter bindings, declaration, or module initialization changed");
+    writeFile(source, "export function select([first = 1]: number[]): number { return first; }\n");
+    require(test.capture(generate, gn, true).status != 0 &&
+            readFile(js) == script && readFile(declarations) == dts,
+            "Unsupported defaulted array elements must preserve prior native outputs");
+    std::cout << "DevTools color utility destructuring and module initialization passed\n";
+}
+
 void devToolsMinifyJson(const TestRun &test, const fs::path &gn)
 {
     const std::string frontend = "gen/third_party/devtools-frontend/src/front_end/";
@@ -3351,6 +3387,8 @@ int main(int argc, char *argv[])
             devToolsEnumsAndOverloads(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-classes") {
             devToolsClasses(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-color-utils") {
+            devToolsColorUtils(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-minify-json") {
             devToolsMinifyJson(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-assets") {

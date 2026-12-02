@@ -1,0 +1,84 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+index 11798379bb3f7d91894a69a77b1caf80427e60b8..66cf61afc7b4ce9629d2fab6c46ab0f10a8bacad 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -238,6 +238,22 @@ std::string_view DefaultParameterType(std::string_view source, TSNode value) {
+   return {};
+ }
+
++bool IsSimpleArrayBinding(TSNode pattern) {
++  if (Kind(pattern) != "array_pattern") {
++    return false;
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(pattern); ++i) {
++    const auto element = ts_node_named_child(pattern, i);
++    const auto kind = Kind(element);
++    if (kind != "identifier" && kind != "comment" &&
++        (kind != "rest_pattern" ||
++         Kind(ts_node_named_child(element, 0)) != "identifier")) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ void AppendDeclarationParameters(const fs::path& path,
+                                  std::string_view source,
+                                  TSNode parameters,
+@@ -266,13 +282,14 @@ void AppendDeclarationParameters(const fs::path& path,
+     const auto value = Field(param, "value");
+     const bool has_default = !ts_node_is_null(value);
+     const bool annotated = Kind(annotation) == "type_annotation";
++    const bool rest = pattern_kind == "rest_pattern" &&
++                      Kind(ts_node_named_child(pattern, 0)) == "identifier";
++    const bool destructured = kind == "required_parameter" && !has_default &&
++                              IsSimpleArrayBinding(pattern);
+     if ((kind != "required_parameter" && kind != "optional_parameter") ||
+-        (pattern_kind != "identifier" &&
+-         (pattern_kind != "rest_pattern" ||
+-          Kind(ts_node_named_child(pattern, 0)) != "identifier")) ||
++        (pattern_kind != "identifier" && !rest && !destructured) ||
+         (!annotated && !has_default) ||
+-        (has_default &&
+-         (kind == "optional_parameter" || pattern_kind == "rest_pattern"))) {
++        (has_default && (kind == "optional_parameter" || rest))) {
+       Unsupported(path, param);
+     }
+     if (!first) {
+@@ -686,6 +703,7 @@ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+       CollectScriptEdits(path, source, declaration, enums, edits);
+       runtime = true;
+     } else if (annotated && (kind == "function_declaration" ||
++                             kind == "expression_statement" ||
+                              (kind == "lexical_declaration" &&
+                               HasToken(statement, "const")))) {
+       CollectScriptEdits(path, source, statement, enums, edits);
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/common/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/common/BUILD.gn
+index abd52ee293113fbe5af1f483d6fff82db210ef07..1387bc01fa8c4344983ada2be440d23399bb4c3d 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/common/BUILD.gn
+@@ -8,6 +8,7 @@ import("../../../scripts/build/typescript/typescript.gni")
+
+ ts_library("ColorUtils") {
+   sources = [ "ColorUtils.ts" ]
++  native_annotated_functions = true
+ }
+
+ devtools_module("common") {
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+index ba5fc52e1c4b4310f617670d7c0422a82a391564..7700b77c564b55bdfbf3b9cee556ecee86f02dc0 100644
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -75,9 +75,9 @@ template("ts_library") {
+     _native_type_declarations = _native_typescript &&
+                                 defined(invoker.native_type_declarations) &&
+                                 invoker.native_type_declarations
+-    _native_annotated_functions = _native_typescript &&
+-                                  defined(invoker.native_annotated_functions) &&
+-                                  invoker.native_annotated_functions
++    _native_annotated_functions = defined(invoker.native_annotated_functions) &&
++                                  invoker.native_annotated_functions &&
++                                  _native_typescript
+     _native_project_action = _native_project_config ||
+                              _native_type_declarations ||
+                              _native_annotated_functions
