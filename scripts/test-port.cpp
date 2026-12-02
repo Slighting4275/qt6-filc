@@ -931,6 +931,57 @@ void autofillPatterns(const TestRun &test, const fs::path &gn)
     std::cout << "Autofill ranking, language fallback, feature annotations, and output preservation passed\n";
 }
 
+void permissionStrings(const TestRun &test, const fs::path &gn)
+{
+    const auto target = "gen/third_party/blink/public/strings/permission_element_generated_strings.grd";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "permission-strings", "The permission strings action must invoke Fil-C directly");
+    const auto source = test.out / "source files";
+    fs::create_directories(source / "translations");
+    const auto base = source / "permission_element_strings.grd";
+    const auto en = source / "translations/permission_element_strings_en-GB.xtb";
+    const auto pt = source / "translations/permission_element_strings_pt-PT.xtb";
+    const auto grd = test.out / "generated files/aggregate.grd";
+    const auto mappings = grd.parent_path() / "ids.cc";
+    const auto dependencies = grd.parent_path() / "aggregate.d";
+    const Args generate{command[0], command[1], base, grd, mappings, dependencies};
+    writeFile(base, R"xml(<grit><translations>
+      <file path="translations/permission_element_strings_pt-PT.xtb" lang="pt-PT"/>
+      <file path="translations/permission_element_strings_en-GB.xtb" lang="en-GB"/>
+    </translations><release><messages>
+      <message name="IDS_TEST_FIRST"> abc </message>
+      <message name="IDS_TEST_SECOND">hello</message>
+    </messages></release></grit>)xml");
+    writeFile(en, R"xml(<translationbundle lang="en-GB">
+      <translation id="1153291594369224624">abc</translation>
+    </translationbundle>)xml");
+    writeFile(pt, R"xml(<translationbundle lang="pt-PT">
+      <translation id="6719722671305337462">segundo</translation>
+      <translation id="1153291594369224624">&#xA0;élan &amp; &lt;abc&gt;&#xA0;</translation>
+    </translationbundle>)xml");
+    execute(generate, gn);
+    const auto translated = readFile(grd);
+    const auto map = readFile(mappings);
+    const auto depfile = readFile(dependencies);
+    require(translated.contains("<message name=\"IDS_TEST_FIRST_en_GB\" translateable=\"false\">abc</message>") &&
+            translated.contains("<message name=\"IDS_TEST_FIRST_pt_PT\" translateable=\"false\">élan &amp; &lt;abc&gt;</message>") &&
+            map.contains("\"enpt\";") && map.contains("{{{0, 2}, IDS_TEST_FIRST}, IDS_TEST_FIRST_en_GB}") &&
+            map.find("IDS_TEST_FIRST_pt_PT") < map.find("IDS_TEST_SECOND_pt_PT") &&
+            depfile.contains("source\\ files/translations/permission_element_strings_pt-PT.xtb") &&
+            depfile.contains("source\\ files/translations/permission_element_strings_en-GB.xtb"),
+            "Permission resource fingerprints, locale aliases, map order, or dependencies are wrong");
+    fs::last_write_time(grd, fs::last_write_time(grd) - std::chrono::seconds(10));
+    const auto timestamp = fs::last_write_time(grd);
+    execute(generate, gn);
+    require(fs::last_write_time(grd) == timestamp, "Unchanged permission strings were rewritten");
+    writeFile(pt, "<translationbundle><translation id=\"42\">unknown</translation></translationbundle>");
+    require(test.capture(generate, gn, true).status != 0 && readFile(grd) == translated &&
+            readFile(mappings) == map && readFile(dependencies) == depfile,
+            "An unknown permission message ID replaced the existing outputs");
+    std::cout << "Permission-string fingerprints, locale aliases, XML escaping, and dependency tracking passed\n";
+}
+
 void googleApiKeyCheck(const TestRun &test, const fs::path &gn,
                        const fs::path &chromium, const fs::path &profile)
 {
@@ -1496,6 +1547,7 @@ constexpr auto usage =
     "       build/qt-filc-test breadcrumb-actions GN_DIR\n"
     "       build/qt-filc-test geolanguage-data GN_DIR\n"
     "       build/qt-filc-test autofill-patterns GN_DIR\n"
+    "       build/qt-filc-test permission-strings GN_DIR\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
@@ -1549,6 +1601,8 @@ int main(int argc, char *argv[])
             geolanguageData(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "autofill-patterns") {
             autofillPatterns(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "permission-strings") {
+            permissionStrings(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
