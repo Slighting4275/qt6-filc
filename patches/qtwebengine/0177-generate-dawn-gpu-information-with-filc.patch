@@ -1,0 +1,394 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -41,6 +41,7 @@
+ #include <unordered_set>
+ 
+ #include "qt_filc_write_generated_file.h"
++#include "qt_filc_dawn_gpu_info.h"
+ 
+ #ifndef __FILC__
+ #error Build this tool with Fil-C.
+@@ -165,9 +166,14 @@
+ 
+ int main(int argc, char* argv[]) {
+   try {
++    if (argc == 5 && std::string_view(argv[1]) == "--gpu-info") {
++      qt_filc::GenerateDawnGpuInfo(ReadArchive(argv[2]), argv[3], argv[4]);
++      return 0;
++    }
+     if (argc != 4 || std::string_view(argv[2]).empty() || std::string_view(argv[3]).empty()) {
+       throw std::invalid_argument(
+-          "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS or --version-header TEMPLATE HEADER");
++          "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS, --version-header TEMPLATE HEADER, "
++          "or --gpu-info JSON HEADER SOURCE");
+     }
+     if (std::string_view(argv[1]) == "--version-header") {
+       WriteVersionHeader(argv[2], argv[3]);
+--- a/src/3rdparty/chromium/third_party/dawn/src/dawn/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/src/dawn/common/BUILD.gn
+@@ -250,16 +250,34 @@
+   }
+ }
+ 
+-dawn_generator("dawn_gpu_info_gen") {
+-  script = "${dawn_root}/generator/dawn_gpu_info_generator.py"
+-  args = [
+-    "--gpu-info-json",
+-    rebase_path("${dawn_root}/src/dawn/gpu_info.json", root_build_dir),
+-  ]
+-  outputs = [
+-    "src/dawn/common/GPUInfo_autogen.h",
+-    "src/dawn/common/GPUInfo_autogen.cpp",
+-  ]
++if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++  action("dawn_gpu_info_gen") {
++    script = qt_filc_dawn_extract
++    run_script_directly = true
++    _json = "${dawn_root}/src/dawn/gpu_info.json"
++    _header = "${dawn_gen_root}/src/dawn/common/GPUInfo_autogen.h"
++    _source = "${dawn_gen_root}/src/dawn/common/GPUInfo_autogen.cpp"
++    inputs = [ _json ]
++    outputs = [ _header, _source ]
++    args = [
++      "--gpu-info",
++      rebase_path(_json, root_build_dir),
++      rebase_path(_header, root_build_dir),
++      rebase_path(_source, root_build_dir),
++    ]
++  }
++} else {
++  dawn_generator("dawn_gpu_info_gen") {
++    script = "${dawn_root}/generator/dawn_gpu_info_generator.py"
++    args = [
++      "--gpu-info-json",
++      rebase_path("${dawn_root}/src/dawn/gpu_info.json", root_build_dir),
++    ]
++    outputs = [
++      "src/dawn/common/GPUInfo_autogen.h",
++      "src/dawn/common/GPUInfo_autogen.cpp",
++    ]
++  }
+ }
+ 
+ group("abseil") {
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_gpu_info.h
+@@ -0,0 +1,318 @@
++// Copyright 2022 The Dawn & Tint Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_GPU_INFO_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_GPU_INFO_H_
++
++#include <rapidjson/document.h>
++
++#include <algorithm>
++#include <charconv>
++#include <cstdint>
++#include <filesystem>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_c_string.h"
++#include "qt_filc_write_generated_file.h"
++
++namespace qt_filc {
++namespace dawn_gpu_info {
++
++struct Name {
++  std::string identifier;
++  std::string web_name;
++};
++
++inline Name ParseName(std::string_view text) {
++  Name name;
++  bool start = true;
++  for (const char character : text) {
++    if (character == ' ') {
++      if (start) {
++        throw std::runtime_error("Empty word in a Dawn GPU name");
++      }
++      start = true;
++      continue;
++    }
++    const bool lower = character >= 'a' && character <= 'z';
++    const bool upper = character >= 'A' && character <= 'Z';
++    if (!lower && !upper && (character < '0' || character > '9') && character != '_') {
++      throw std::runtime_error("Invalid character in Dawn GPU name " + std::string(text));
++    }
++    if (start && !name.web_name.empty() &&
++        (name.web_name.back() < '0' || name.web_name.back() > '9')) {
++      name.web_name += '-';
++    }
++    name.identifier += start && lower ? static_cast<char>(character - 'a' + 'A') : character;
++    name.web_name += upper ? static_cast<char>(character - 'A' + 'a') : character;
++    start = false;
++  }
++  if (start) {
++    throw std::runtime_error("Empty word in a Dawn GPU name");
++  }
++  return name;
++}
++
++inline std::string_view Text(const rapidjson::Value& value) {
++  if (!value.IsString()) {
++    throw std::runtime_error("Expected a Dawn GPU string");
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++inline uint32_t Number(const rapidjson::Value& value) {
++  auto text = Text(value);
++  int base = 10;
++  if (text.starts_with("0x") || text.starts_with("0X")) {
++    base = 16;
++    text.remove_prefix(2);
++  }
++  uint32_t number = 0;
++  const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), number, base);
++  if (error != std::errc{} || end != text.data() + text.size()) {
++    throw std::runtime_error("Invalid Dawn GPU PCI ID or mask");
++  }
++  return number;
++}
++
++inline const rapidjson::Value* Member(const rapidjson::Value& object,
++                                      const char* key,
++                                      rapidjson::Type type) {
++  if (!object.IsObject()) {
++    throw std::runtime_error("Expected a Dawn GPU object");
++  }
++  const auto member = object.FindMember(key);
++  if (member == object.MemberEnd()) {
++    return nullptr;
++  }
++  if (type == rapidjson::kFalseType ? !member->value.IsBool() : member->value.GetType() != type) {
++    throw std::runtime_error("Invalid Dawn GPU property " + std::string(key));
++  }
++  return &member->value;
++}
++
++struct Architecture {
++  Name name;
++  bool internal = false;
++  std::map<uint32_t, std::vector<uint32_t>> device_ids;
++};
++
++struct Vendor {
++  Name name;
++  std::string override_name;
++  uint32_t id;
++  std::vector<Architecture> architectures;
++};
++
++inline Vendor ReadVendor(std::string_view name, const rapidjson::Value& input) {
++  const auto* id = Member(input, "id", rapidjson::kStringType);
++  if (!id) {
++    throw std::runtime_error("Missing Dawn PCI vendor ID");
++  }
++  Vendor vendor{ParseName(name), {}, Number(*id), {}};
++  if (const auto* override_name = Member(input, "name_override", rapidjson::kStringType)) {
++    vendor.override_name = ParseName(Text(*override_name)).web_name;
++  }
++  const auto* devices = Member(input, "devices", rapidjson::kArrayType);
++  if (!devices) {
++    return vendor;
++  }
++  std::set<std::pair<bool, uint32_t>> masks;
++  for (const auto& set : devices->GetArray()) {
++    const auto* flag = Member(set, "internal", rapidjson::kFalseType);
++    const bool internal = flag && flag->GetBool();
++    const auto* mask_value = Member(set, "mask", rapidjson::kStringType);
++    const auto mask = mask_value ? Number(*mask_value) : std::numeric_limits<uint32_t>::max();
++    const auto* entries = Member(set, "architecture", rapidjson::kObjectType);
++    if (!entries) {
++      continue;
++    }
++    if (!masks.emplace(internal, mask).second) {
++      throw std::runtime_error("Repeated Dawn GPU device mask for " + vendor.name.identifier);
++    }
++    for (const auto& entry : entries->GetObject()) {
++      const auto label = Text(entry.name);
++      if (label.starts_with('_')) {
++        continue;
++      }
++      const auto architecture_name = ParseName(label);
++      auto architecture = std::ranges::find_if(vendor.architectures, [&](const auto& existing) {
++        return existing.name.identifier == architecture_name.identifier ||
++               existing.name.web_name == architecture_name.web_name;
++      });
++      if (architecture == vendor.architectures.end()) {
++        vendor.architectures.push_back({architecture_name, internal, {}});
++        architecture = std::prev(vendor.architectures.end());
++      } else if (architecture->internal != internal ||
++                 architecture->name.identifier != architecture_name.identifier) {
++        throw std::runtime_error("Conflicting Dawn GPU architecture " + std::string(label));
++      }
++      if (!entry.value.IsArray() || entry.value.Empty()) {
++        throw std::runtime_error("Expected device IDs for " + std::string(label));
++      }
++      for (const auto& value : entry.value.GetArray()) {
++        const auto device = Number(value);
++        if ((device & mask) != device) {
++          throw std::runtime_error("Dawn GPU device ID has bits outside its mask");
++        }
++        for (const auto& existing : vendor.architectures) {
++          if (existing.internal != internal) {
++            continue;
++          }
++          for (const auto& [other_mask, ids] : existing.device_ids) {
++            const auto combined_mask = mask & other_mask;
++            if (std::ranges::any_of(ids, [&](uint32_t other) {
++                  return (device & combined_mask) == (other & combined_mask);
++                })) {
++              throw std::runtime_error("Overlapping Dawn GPU device IDs for " + vendor.name.identifier);
++            }
++          }
++        }
++        architecture->device_ids[mask].push_back(device);
++      }
++    }
++  }
++  return vendor;
++}
++
++inline std::vector<Vendor> ReadVendors(const rapidjson::Value& document) {
++  const auto* entries = Member(document, "vendors", rapidjson::kObjectType);
++  if (!entries) {
++    throw std::runtime_error("Missing Dawn GPU vendors");
++  }
++  std::vector<Vendor> vendors;
++  std::set<uint32_t> ids;
++  std::set<std::string> identifiers;
++  for (const auto& entry : entries->GetObject()) {
++    const auto label = Text(entry.name);
++    if (label.starts_with('_')) {
++      continue;
++    }
++    auto vendor = ReadVendor(label, entry.value);
++    if (vendor.name.identifier.front() < 'A' || vendor.name.identifier.front() > 'Z' ||
++        !ids.insert(vendor.id).second || !identifiers.insert(vendor.name.identifier).second) {
++      throw std::runtime_error("Invalid or repeated Dawn GPU vendor " + std::string(label));
++    }
++    vendors.push_back(std::move(vendor));
++  }
++  if (vendors.empty()) {
++    throw std::runtime_error("Expected at least one Dawn GPU vendor");
++  }
++  return vendors;
++}
++
++inline std::string Header(const std::vector<Vendor>& vendors) {
++  std::ostringstream header;
++  header << R"(// Generated by the Qt Fil-C Dawn GPU info generator.
++#ifndef SRC_DAWN_COMMON_GPUINFO_AUTOGEN_H_
++#define SRC_DAWN_COMMON_GPUINFO_AUTOGEN_H_
++
++#include <cstdint>
++#include <string>
++
++using PCIVendorID = uint32_t;
++using PCIDeviceID = uint32_t;
++
++namespace dawn::gpu_info {
++)";
++  for (const auto& vendor : vendors) {
++    const auto& name = vendor.name.identifier;
++    header << "static constexpr PCIVendorID kVendorID_" << name << " = " << vendor.id << "u;\n"
++           << "bool Is" << name << "(PCIVendorID vendorId);\n";
++    for (const auto& architecture : vendor.architectures) {
++      header << "bool Is" << name << architecture.name.identifier
++             << "(PCIVendorID vendorId, PCIDeviceID deviceId);\n";
++    }
++  }
++  header << R"(
++std::string GetVendorName(PCIVendorID vendorId);
++std::string GetArchitectureName(PCIVendorID vendorId, PCIDeviceID deviceId);
++
++}  // namespace dawn::gpu_info
++#endif  // SRC_DAWN_COMMON_GPUINFO_AUTOGEN_H_
++)";
++  return header.str();
++}
++
++inline std::string Source(const std::vector<Vendor>& vendors) {
++  std::ostringstream source;
++  source << R"(// Generated by the Qt Fil-C Dawn GPU info generator.
++#include "dawn/common/GPUInfo_autogen.h"
++
++namespace dawn::gpu_info {
++)";
++  for (const auto& vendor : vendors) {
++    const auto& name = vendor.name.identifier;
++    source << "\nbool Is" << name << "(PCIVendorID vendorId) {\n"
++           << "  return vendorId == kVendorID_" << name << ";\n}\n";
++    for (const auto& architecture : vendor.architectures) {
++      source << "\nbool Is" << name << architecture.name.identifier
++             << "(PCIVendorID vendorId, PCIDeviceID deviceId) {\n"
++             << "  if (!Is" << name << "(vendorId)) {\n    return false;\n  }\n";
++      for (const auto& [mask, ids] : architecture.device_ids) {
++        source << "  switch (deviceId & " << mask << "u) {\n";
++        for (const auto device : ids) {
++          source << "    case " << device << "u:\n";
++        }
++        source << "      return true;\n    default:\n      break;\n  }\n";
++      }
++      source << "  return false;\n}\n";
++    }
++  }
++
++  source << "\nstd::string GetVendorName(PCIVendorID vendorId) {\n  switch (vendorId) {\n";
++  for (const auto& vendor : vendors) {
++    source << "    case kVendorID_" << vendor.name.identifier << ": return "
++           << QuoteCString(vendor.override_name.empty() ? vendor.name.web_name : vendor.override_name)
++           << ";\n";
++  }
++  source << "    default: return {};\n  }\n}\n\n"
++         << "std::string GetArchitectureName(PCIVendorID vendorId, [[maybe_unused]] PCIDeviceID deviceId) {\n"
++         << "  switch (vendorId) {\n";
++  for (const auto& vendor : vendors) {
++    if (std::ranges::all_of(vendor.architectures, &Architecture::internal)) {
++      continue;
++    }
++    source << "    case kVendorID_" << vendor.name.identifier << ":\n";
++    for (const auto& architecture : vendor.architectures) {
++      if (!architecture.internal) {
++        source << "      if (Is" << vendor.name.identifier << architecture.name.identifier
++               << "(vendorId, deviceId)) {\n        return " << QuoteCString(architecture.name.web_name)
++               << ";\n      }\n";
++      }
++    }
++    source << "      break;\n";
++  }
++  source << "  }\n  return {};\n}\n\n}  // namespace dawn::gpu_info\n";
++  return source.str();
++}
++
++}  // namespace dawn_gpu_info
++
++inline void GenerateDawnGpuInfo(const rapidjson::Value& input,
++                                const std::filesystem::path& header_path,
++                                const std::filesystem::path& source_path) {
++  if (header_path.empty() || source_path.empty() ||
++      header_path.lexically_normal() == source_path.lexically_normal()) {
++    throw std::invalid_argument("Expected separate Dawn GPU header and source outputs");
++  }
++  const auto vendors = dawn_gpu_info::ReadVendors(input);
++  const auto header = dawn_gpu_info::Header(vendors);
++  const auto source = dawn_gpu_info::Source(vendors);
++  WriteGeneratedFile(header_path, header);
++  WriteGeneratedFile(source_path, source);
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_GPU_INFO_H_

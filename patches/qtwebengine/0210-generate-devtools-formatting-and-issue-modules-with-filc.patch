@@ -1,0 +1,268 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1028,10 +1028,18 @@
+   return NodeText(source, AssertionType(value));
+ }
+ 
++std::string ImportedQualifiedName(
++    std::string_view source,
++    TSNode value,
++    const std::set<std::string_view>& namespaces);
++
++std::vector<TSNode> DataElements(const fs::path& path, TSNode array);
++
+ std::string ObjectConstantType(const fs::path& path,
+                                std::string_view source,
+                                TSNode object,
+                                bool const_assertion,
++                               const std::set<std::string_view>& namespaces = {},
+                                size_t depth = 0) {
+   if (depth == 32) {
+     Unsupported(path, object);
+@@ -1067,14 +1075,39 @@
+     if (inferred_type.empty()) {
+       inferred_type = FactoryCallType(source, value);
+     }
++    if (inferred_type.empty() && Kind(value) == "call_expression" &&
++        !HasToken(value, "optional_chain") &&
++        ts_node_is_null(Field(value, "type_arguments"))) {
++      const auto callee = ImportedQualifiedName(source, Field(value, "function"), namespaces);
++      const auto arguments = Field(value, "arguments");
++      if (callee == "i18n.i18n.lockedLazyString" &&
++          ts_node_named_child_count(arguments) == 1 &&
++          Kind(ts_node_named_child(arguments, 0)) == "string") {
++        inferred_type = "ReturnType<typeof " + callee + ">";
++      }
++    }
+     if (inferred_type.empty() && Kind(value) == "object") {
+-      inferred_type = ObjectConstantType(path, source, value, const_assertion && !shorthand, depth + 1);
++      inferred_type = ObjectConstantType(path, source, value, const_assertion && !shorthand,
++                                         namespaces, depth + 1);
+     }
+     if (inferred_type.empty() && Kind(value) == "array") {
+       if (const_assertion && !shorthand) {
+         inferred_type = ConstTupleType(source, value);
+       } else if (const auto element = PrimitiveArrayElementType(source, value); !element.empty()) {
+         inferred_type = std::string(element) + "[]";
++      } else {
++        std::string element_type;
++        for (const auto element : DataElements(path, value)) {
++          if (Kind(element) != "object") {
++            Unsupported(path, element);
++          }
++          auto candidate = ObjectConstantType(path, source, element, false, namespaces, depth + 1);
++          if (!element_type.empty() && element_type != candidate) {
++            Unsupported(path, element);
++          }
++          element_type = std::move(candidate);
++        }
++        inferred_type = element_type.empty() ? "never[]" : element_type + "[]";
+       }
+     }
+     if (method || Kind(value) == "function_expression" || Kind(value) == "arrow_function") {
+@@ -1262,6 +1295,18 @@
+   return type.empty() ? std::string{} : type + "[]";
+ }
+ 
++bool IsArrayJoinCall(std::string_view source, TSNode call) {
++  const auto method = Field(call, "function");
++  const auto arguments = Field(call, "arguments");
++  return Kind(call) == "call_expression" && Kind(method) == "member_expression" &&
++         Kind(Field(method, "object")) == "array" &&
++         NodeText(source, Field(method, "property")) == "join" &&
++         !HasToken(call, "optional_chain") && !HasToken(method, "optional_chain") &&
++         ts_node_is_null(Field(call, "type_arguments")) &&
++         ts_node_named_child_count(arguments) == 1 &&
++         Kind(ts_node_named_child(arguments, 0)) == "string";
++}
++
+ void AppendConstantDeclaration(const fs::path& path,
+                                std::string_view source,
+                                TSNode variable,
+@@ -1283,6 +1328,10 @@
+   if (const auto annotation = Field(variable, "type");
+       IsTypeAnnotation(Kind(annotation))) {
+     type = TypeText(source, annotation);
++  } else if (IsArrayJoinCall(source, value)) {
++    type = "string";
++  } else if (Kind(value) == "binary_expression" && IsNumericExpression(source, value)) {
++    type = "number";
+   } else if (Kind(value) == "member_expression" ||
+              Kind(value) == "call_expression") {
+     constructed_type = ImportedValueType(source, value, namespaces);
+@@ -1302,8 +1351,7 @@
+   } else if (Kind(value) == "regex") {
+     type = "RegExp";
+   } else if (Kind(initializer) == "object") {
+-    constructed_type =
+-        ObjectConstantType(path, source, initializer, const_assertion);
++    constructed_type = ObjectConstantType(path, source, initializer, const_assertion, namespaces);
+     type = constructed_type;
+   } else if (const_assertion && Kind(initializer) == "array") {
+     constructed_type = ConstTupleType(source, initializer);
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/formatter/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/formatter/BUILD.gn
+@@ -6,8 +6,10 @@
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("formatter") {
++  native_annotated_functions = true
+   sources = [
+     "FormatterWorkerPool.ts",
+     "ScriptFormatter.ts",
+@@ -26,6 +28,12 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "formatter.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules =
++        filter_include(get_target_outputs(":formatter"), [ "*.js" ])
++  }
+ 
+   deps = [
+     ":formatter",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/heap_snapshot_model/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/heap_snapshot_model/BUILD.gn
+@@ -6,8 +6,10 @@
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("heap_snapshot_model") {
++  native_annotated_functions = true
+   sources = [ "HeapSnapshotModel.ts" ]
+ 
+   deps = []
+@@ -15,6 +17,12 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "heap_snapshot_model.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules =
++        filter_include(get_target_outputs(":heap_snapshot_model"), [ "*.js" ])
++  }
+ 
+   deps = [ ":heap_snapshot_model" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/issues_manager/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/issues_manager/BUILD.gn
+@@ -7,8 +7,11 @@
+ import("../../../scripts/build/ninja/devtools_pre_built.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("issues_manager") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "AttributionReportingIssue.ts",
+     "BounceTrackingIssue.ts",
+@@ -260,6 +263,12 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "issues_manager.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules =
++        filter_include(get_target_outputs(":issues_manager"), [ "*.js" ])
++  }
+ 
+   deps = [ ":issues_manager" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/linkifier/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/linkifier/BUILD.gn
+@@ -7,12 +7,14 @@
+ import("../../../../scripts/build/ninja/generate_css.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ generate_css("css_files") {
+   sources = [ "linkifierImpl.css" ]
+ }
+ 
+ devtools_module("linkifier") {
++  native_annotated_functions = true
+   sources = [
+     "LinkifierImpl.ts",
+     "LinkifierUtils.ts",
+@@ -27,6 +29,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "linkifier.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":linkifier") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/settings/components/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/settings/components/BUILD.gn
+@@ -6,12 +6,14 @@
+ import("../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../scripts/build/ninja/generate_css.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
++import("//build/config/filc.gni")
+ 
+ generate_css("css_files") {
+   sources = [ "syncSection.css" ]
+ }
+ 
+ devtools_module("components") {
++  native_annotated_functions = true
+   sources = [ "SyncSection.ts" ]
+ 
+   deps = [
+@@ -28,6 +30,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "components.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":components") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":components",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -116,17 +116,22 @@
+                        [
+                          "front_end/models/bindings/*.js",
+                          "front_end/models/elements/*.js",
++                         "front_end/models/formatter/*.js",
+                          "front_end/models/har/*.js",
++                         "front_end/models/heap_snapshot_model/*.js",
++                         "front_end/models/issues_manager/*.js",
+                          "front_end/models/logs/*.js",
+                          "front_end/models/project_settings/*.js",
+                          "front_end/models/workspace/*.js",
+                          "front_end/panels/network/forward/*.js",
++                         "front_end/panels/settings/components/*.js",
+                          "front_end/ui/components/adorners/*.js",
+                          "front_end/ui/components/buttons/*.js",
+                          "front_end/ui/components/chrome_link/*.js",
+                          "front_end/ui/components/diff_view/*.js",
+                          "front_end/ui/components/expandable_list/*.js",
+                          "front_end/ui/components/icon_button/*.js",
++                         "front_end/ui/components/linkifier/*.js",
+                          "front_end/ui/components/node_text/*.js",
+                          "front_end/ui/components/panel_introduction_steps/*.js",
+                          "front_end/ui/components/report_view/*.js",

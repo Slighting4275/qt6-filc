@@ -1,0 +1,1365 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1468,6 +1468,9 @@
+     } else if (command == "inspector-protocol" && argc >= 5) {
+       qt_filc::GenerateInspectorProtocol(argv[2], argv[3],
+                                          std::span(argv + 4, argc - 4));
++    } else if (command == "v8-inspector-codegen" && argc == 9) {
++      qt_filc::GenerateV8InspectorCode(argv[2], argv[3], argv[4], argv[5],
++                                      argv[6], argv[7], argv[8]);
+     } else if (command == "inspector-compat" && argc >= 5) {
+       qt_filc::ValidateInspectorProtocol(argv[2], argv[3],
+                                          std::span(argv + 4, argc - 4));
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
+@@ -21,6 +21,7 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "toolchain/qt_filc_inspector_codegen.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+ 
+ #ifndef __FILC__
+@@ -370,6 +371,25 @@
+                        std::string(buffer.GetString(), buffer.GetSize()));
+   }
+ 
++  void GenerateV8Code(const fs::path& output,
++                      const fs::path& config,
++                      const fs::path& protocol,
++                      const fs::path& templates,
++                      std::string_view include_directory,
++                      const fs::path& first_output,
++                      const fs::path& depfile) {
++    auto schema = ReadSchema(protocol.lexically_normal());
++    rapidjson::Document json(rapidjson::kObjectType);
++    json.AddMember("version", schema.version, allocator_);
++    json.AddMember("domains", schema.domains, allocator_);
++    const auto files = inspector_codegen::Render(json, config, templates, include_directory, output);
++    Require(files.contains(first_output), "V8 inspector template omitted its first declared output");
++    WriteDependencies(first_output, depfile);
++    for (const auto& [path, contents] : files) {
++      WriteGeneratedFile(path.lexically_normal(), contents);
++    }
++  }
++
+   void Validate(const fs::path& stamp,
+                 const fs::path& depfile,
+                 std::span<char* const> inputs) {
+@@ -681,6 +701,17 @@
+   ProtocolParser().Generate(output, depfile, inputs);
+ }
+ 
++void GenerateV8InspectorCode(const fs::path& output,
++                             const fs::path& config,
++                             const fs::path& protocol,
++                             const fs::path& templates,
++                             std::string_view include_directory,
++                             const fs::path& first_output,
++                             const fs::path& depfile) {
++  ProtocolParser().GenerateV8Code(output, config, protocol, templates, include_directory,
++                                   first_output, depfile);
++}
++
+ void ValidateInspectorProtocol(const fs::path& stamp,
+                                const fs::path& depfile,
+                                std::span<char* const> inputs) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
+@@ -7,12 +7,20 @@
+ 
+ #include <filesystem>
+ #include <span>
++#include <string_view>
+ 
+ namespace qt_filc {
+ 
+ void GenerateInspectorProtocol(const std::filesystem::path& output,
+                                const std::filesystem::path& depfile,
+                                std::span<char* const> inputs);
++void GenerateV8InspectorCode(const std::filesystem::path& output,
++                             const std::filesystem::path& config,
++                             const std::filesystem::path& protocol,
++                             const std::filesystem::path& templates,
++                             std::string_view include_directory,
++                             const std::filesystem::path& first_output,
++                             const std::filesystem::path& depfile);
+ void ValidateInspectorProtocol(const std::filesystem::path& stamp,
+                                const std::filesystem::path& depfile,
+                                std::span<char* const> inputs);
+--- a/src/3rdparty/chromium/v8/src/inspector/BUILD.gn
++++ b/src/3rdparty/chromium/v8/src/inspector/BUILD.gn
+@@ -53,6 +53,7 @@
+   out_dir = target_gen_dir
+   _protocol_path = rebase_path(v8_inspector_js_protocol, root_build_dir)
+   config_values = [ "protocol.path=$_protocol_path" ]
++  filc_protocol_file = v8_inspector_js_protocol
+   config_file = v8_path_prefix + "/src/inspector/inspector_protocol_config.json"
+   inputs = [
+     v8_inspector_js_protocol,
+--- a/src/3rdparty/chromium/v8/third_party/inspector_protocol/inspector_protocol.gni
++++ b/src/3rdparty/chromium/v8/third_party/inspector_protocol/inspector_protocol.gni
+@@ -22,6 +22,10 @@
+ #
+ #   jinja_dir (optional)
+ #       Custom path to jinja (defaults to "//third_party").
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++}
++
+ template("inspector_protocol_generate") {
+   assert(defined(invoker.config_file))
+   assert(defined(invoker.out_dir))
+@@ -31,14 +35,7 @@
+   use_embedder_types =
+       defined(invoker.use_embedder_types) && invoker.use_embedder_types
+ 
+-  if (defined(invoker.jinja_dir)) {
+-    jinja_dir = invoker.jinja_dir
+-  } else {
+-    jinja_dir = "//third_party"
+-  }
+   action(target_name) {
+-    script = "$inspector_protocol_dir/code_generator.py"
+-
+     inputs = [
+       invoker.config_file,
+       "$inspector_protocol_dir/lib/Forward_h.template",
+@@ -58,37 +55,62 @@
+         "$inspector_protocol_dir/lib/Values_h.template",
+         "$inspector_protocol_dir/lib/Object_cpp.template",
+         "$inspector_protocol_dir/lib/Object_h.template",
++        "$inspector_protocol_dir/lib/Protocol_cpp.template",
+       ]
+     }
+ 
+-    args = [
+-      "--jinja_dir",
+-      rebase_path(jinja_dir, root_build_dir),
+-      "--output_base",
+-      rebase_path(invoker.out_dir, root_build_dir),
+-      "--config",
+-      rebase_path(invoker.config_file, root_build_dir),
+-      "--inspector_protocol_dir",
+-      "$inspector_protocol_dir",
+-    ]
+-    if (use_embedder_types) {
+-      args += [
+-        "--config_value",
+-        "use_embedder_types=true",
++    outputs = get_path_info(rebase_path(invoker.outputs, ".", invoker.out_dir),
++                            "abspath")
++    if (defined(invoker.filc_protocol_file) &&
++        defined(qt_filc_header_generators) && qt_filc_header_generators != "" &&
++        !use_embedder_types) {
++      not_needed(invoker, [ "config_values", "jinja_dir" ])
++      script = qt_filc_header_generators
++      run_script_directly = true
++      depfile = "$target_gen_dir/${target_name}.d"
++      args = [
++        "v8-inspector-codegen",
++        rebase_path(invoker.out_dir, root_build_dir),
++        rebase_path(invoker.config_file, root_build_dir),
++        rebase_path(invoker.filc_protocol_file, root_build_dir),
++        rebase_path(inspector_protocol_dir, root_build_dir),
++        inspector_protocol_dir,
++        rebase_path(outputs[0], root_build_dir),
++        rebase_path(depfile, root_build_dir),
+       ]
+-    }
+-    if (defined(invoker.config_values)) {
+-      foreach(value, invoker.config_values) {
++    } else {
++      not_needed(invoker, [ "filc_protocol_file" ])
++      jinja_dir = "//third_party"
++      if (defined(invoker.jinja_dir)) {
++        jinja_dir = invoker.jinja_dir
++      }
++      script = "$inspector_protocol_dir/code_generator.py"
++      args = [
++        "--jinja_dir",
++        rebase_path(jinja_dir, root_build_dir),
++        "--output_base",
++        rebase_path(invoker.out_dir, root_build_dir),
++        "--config",
++        rebase_path(invoker.config_file, root_build_dir),
++        "--inspector_protocol_dir",
++        inspector_protocol_dir,
++      ]
++      if (use_embedder_types) {
+         args += [
+           "--config_value",
+-          value,
++          "use_embedder_types=true",
+         ]
+       }
++      if (defined(invoker.config_values)) {
++        foreach(value, invoker.config_values) {
++          args += [
++            "--config_value",
++            value,
++          ]
++        }
++      }
+     }
+ 
+-    outputs = get_path_info(rebase_path(invoker.outputs, ".", invoker.out_dir),
+-                            "abspath")
+-
+     forward_variables_from(invoker,
+                            [
+                              "visibility",
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen.h
+@@ -0,0 +1,111 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_CODEGEN_H_
++#define BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_CODEGEN_H_
++
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <filesystem>
++#include <fstream>
++#include <initializer_list>
++#include <iterator>
++#include <map>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++#include "qt_filc_inspector_codegen_model.h"
++#include "qt_filc_inspector_template.h"
++#include "qt_filc_write_generated_file.h"
++
++namespace qt_filc::inspector_codegen {
++
++namespace fs = std::filesystem;
++
++inline std::string ReadFile(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++inline rapidjson::Document ReadJson(const fs::path& file) {
++  const auto text = ReadFile(file);
++  rapidjson::Document result;
++  result.Parse(text.data(), text.size());
++  if (result.HasParseError() || !result.IsObject()) {
++    throw std::runtime_error("Invalid inspector configuration " + file.string() + ": " +
++                             rapidjson::GetParseError_En(result.GetParseError()));
++  }
++  return result;
++}
++
++inline std::map<fs::path, std::string> Render(
++    const rapidjson::Document& schema, const fs::path& config_file,
++    const fs::path& templates, std::string_view include_directory, const fs::path& output) {
++  const auto first = include_directory.find_first_not_of('/');
++  if (first == include_directory.npos) {
++    throw std::runtime_error("Expected inspector include directory");
++  }
++  Protocol protocol(ReadConfig(ReadJson(config_file),
++                              std::string(include_directory.substr(first)) + "/crdtp"), schema);
++  const auto config = protocol.Config();
++  const Call invoke = [&](std::string_view name, const Value& receiver, std::span<const Argument> args) {
++    return protocol.Invoke(name, receiver, args);
++  };
++  const auto render = [&](const fs::path& path, const Value& domain = {}) {
++    try {
++      const auto text = ReadFile(templates / path);
++      return RenderTemplate(text, {{"config", config}, {"domain", domain}}, invoke);
++    } catch (const std::exception& error) {
++      throw std::runtime_error(path.string() + ": " + error.what());
++    }
++  };
++  const auto base = output / config.Attribute("protocol").Attribute("output").Text();
++  const auto exports = output / config.Attribute("exported").Attribute("output").Text();
++  const auto library = output / config.Attribute("lib").Attribute("output").Text();
++  const auto prefix = config.Attribute("protocol").Attribute("file_name_prefix").Text();
++  std::map<fs::path, std::string> files;
++  for (const auto& domain : protocol.Domains()) {
++    const auto name = domain.Attribute("domain").Text();
++    if (!protocol.GenerateDomain(name)) {
++      continue;
++    }
++    files.emplace(base / (prefix + name + ".h"), render("templates/TypeBuilder_h.template", domain));
++    files.emplace(base / (prefix + name + ".cpp"), render("templates/TypeBuilder_cpp.template", domain));
++    if (protocol.ExportDomain(name)) {
++      files.emplace(exports / (prefix + name + ".h"), render("templates/Exported_h.template", domain));
++    }
++  }
++  const auto amalgamate = [&](std::initializer_list<const char*> paths) {
++    std::string result;
++    for (const auto* path : paths) {
++      if (!result.empty()) {
++        result += "\n\n";
++      }
++      result += render(fs::path("lib") / path);
++    }
++    return result;
++  };
++  const auto forward = render("lib/Forward_h.template");
++  files.emplace(library / "Forward.h", forward);
++  if (config.Attribute("use_embedder_types").Truth()) {
++    files.emplace(library / "Protocol.h", forward);
++  } else {
++    files.emplace(library / "Protocol.h", amalgamate(
++        {"Values_h.template", "Object_h.template", "ValueConversions_h.template"}));
++    files.emplace(library / "Protocol.cpp", amalgamate(
++        {"Protocol_cpp.template", "Values_cpp.template", "Object_cpp.template", "ValueConversions_cpp.template"}));
++  }
++  return files;
++}
++
++}  // namespace qt_filc::inspector_codegen
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_CODEGEN_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen_model.h
+@@ -0,0 +1,410 @@
++// Copyright 2016 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_CODEGEN_MODEL_H_
++#define BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_CODEGEN_MODEL_H_
++
++#include <rapidjson/document.h>
++
++#include <algorithm>
++#include <map>
++#include <set>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++
++#include "qt_filc_inspector_template_value.h"
++
++namespace qt_filc::inspector_codegen {
++
++inline std::string JsonText(const rapidjson::Value& input) {
++  if (!input.IsString()) {
++    throw std::runtime_error("Expected an inspector JSON string");
++  }
++  return {input.GetString(), input.GetStringLength()};
++}
++
++inline Value ReadValue(const rapidjson::Value& input, std::string_view domain = {}) {
++  if (input.IsObject()) {
++    Value::Object fields;
++    for (const auto& field : input.GetObject()) {
++      auto key = JsonText(field.name);
++      Value value = ReadValue(field.value, domain);
++      if (!domain.empty() && key == "type" && field.value.IsString() && value.Text() == "string") {
++        value = std::string(domain) + ".string";
++      } else if (!domain.empty() && key == "$ref" && value.Text().find('.') == std::string::npos) {
++        value = std::string(domain) + '.' + value.Text();
++      }
++      if (!fields.emplace(std::move(key), std::move(value)).second) {
++        throw std::runtime_error("Duplicate inspector JSON property");
++      }
++    }
++    return fields;
++  }
++  if (input.IsArray()) {
++    Value::Array items;
++    for (const auto& item : input.GetArray()) {
++      items.push_back(ReadValue(item, domain));
++    }
++    return items;
++  }
++  if (input.IsString()) {
++    return JsonText(input);
++  }
++  if (input.IsBool()) {
++    return input.GetBool();
++  }
++  if (input.IsUint()) {
++    return static_cast<size_t>(input.GetUint());
++  }
++  if (input.IsNull()) {
++    return {};
++  }
++  throw std::runtime_error("Unsupported inspector JSON value");
++}
++
++inline bool Includes(const Value& list, std::string_view name) {
++  return std::ranges::any_of(list.Items(), [name](const Value& item) { return item.Text() == name; });
++}
++
++inline std::string TitleCase(std::string text) {
++  if (!text.empty() && text.front() >= 'a' && text.front() <= 'z') {
++    text.front() = static_cast<char>(text.front() - 'a' + 'A');
++  }
++  return text;
++}
++
++inline std::string DashToCamelCase(std::string_view text) {
++  std::string result;
++  if (text.starts_with('-')) {
++    result = "Negative";
++    text.remove_prefix(1);
++  }
++  do {
++    const auto end = text.find('-');
++    const auto piece = text.substr(0, end);
++    result += piece.empty() ? "-" : TitleCase(std::string(piece));
++    if (end == text.npos) {
++      break;
++    }
++    text.remove_prefix(end + 1);
++  } while (true);
++  return result;
++}
++
++inline Value Primitive(std::string name, bool by_reference = false,
++                       std::string default_value = {}) {
++  const auto pass = by_reference ? "const " + name + "&" : name;
++  Value::Object result{{"type", name}, {"pass_type", pass}, {"return_type", name},
++      {"raw_type", name}, {"raw_pass_type", pass}, {"raw_return_type", name},
++      {"to_pass_type", "%s"}, {"to_raw_type", "%s"}, {"to_rvalue", "%s"},
++      {"is_primitive", true}};
++  if (!default_value.empty()) {
++    result.emplace("default_value", std::move(default_value));
++  }
++  return result;
++}
++
++inline Value OwnedType(const std::string& name) {
++  const auto type = "std::unique_ptr<" + name + '>';
++  return Value::Object{{"type", type}, {"pass_type", type}, {"return_type", type},
++      {"raw_type", name}, {"raw_pass_type", name + '*'}, {"raw_return_type", name + '*'},
++      {"to_pass_type", "std::move(%s)"}, {"to_raw_type", "%s.get()"}, {"to_rvalue", "std::move(%s)"}};
++}
++
++inline Value ReadConfig(const rapidjson::Value& input, const std::string& crdtp_directory) {
++  auto config = ReadValue(input).Properties();
++  if (config.contains("imported") && config.at("imported").Truth()) {
++    throw std::runtime_error("The Fil-C V8 inspector generator requires a single protocol input");
++  }
++  if (config.contains("use_snake_file_names") && config.at("use_snake_file_names").Truth()) {
++    throw std::runtime_error("The Fil-C V8 inspector generator requires the V8 file naming rules");
++  }
++  auto crdtp = config["crdtp"].Properties();
++  crdtp.try_emplace("namespace", "crdtp");
++  crdtp.try_emplace("dir", crdtp_directory);
++  config.insert_or_assign("crdtp", std::move(crdtp));
++  return config;
++}
++
++class Protocol {
++ public:
++  Protocol(Value config, const rapidjson::Value& input) : config_(std::move(config)) {
++    if (!input.IsObject() || !input.HasMember("domains") || !input["domains"].IsArray() ||
++        !input.HasMember("version") || !input["version"].IsObject()) {
++      throw std::runtime_error("Expected an inspector protocol with domains and version");
++    }
++    const auto version = ReadValue(input["version"]);
++    const auto version_text = version.Attribute("major").Text() + '.' + version.Attribute("minor").Text();
++    for (const auto& domain : input["domains"].GetArray()) {
++      if (!domain.IsObject() || !domain.HasMember("domain")) {
++        throw std::runtime_error("Expected an inspector domain name");
++      }
++      const auto name = JsonText(domain["domain"]);
++      auto fields = ReadValue(domain, name).Properties();
++      fields.emplace("version", version_text);
++      domains_.emplace_back(std::move(fields));
++    }
++    types_.emplace("number", Primitive("double", false, "0"));
++    types_.emplace("integer", Primitive("int", false, "0"));
++    types_.emplace("boolean", Primitive("bool", false, "false"));
++    types_.emplace("object", OwnedType("protocol::DictionaryValue"));
++    types_.emplace("any", OwnedType("protocol::Value"));
++    types_.emplace("binary", Primitive("Binary", true));
++    for (const auto& domain : domains_) {
++      const auto name = domain.Attribute("domain").Text();
++      types_.emplace(name + ".string", Primitive("String", true));
++      types_.emplace(name + ".binary", Primitive("Binary", true));
++      const auto definitions = domain.Attribute("types");
++      for (const auto& type : definitions.Items()) {
++        const auto identifier = type.Attribute("id").Text();
++        if (!definitions_.emplace(name + '.' + identifier, type).second) {
++          throw std::runtime_error("Duplicate V8 inspector type " + name + '.' + identifier);
++        }
++      }
++    }
++    FindUsedTypes();
++  }
++
++  const Value& Config() const { return config_; }
++  const Value::Array& Domains() const { return domains_; }
++
++  bool GenerateDomain(std::string_view name) const {
++    const auto options = config_.Attribute("protocol").Attribute("options");
++    return !options.Truth() || Option(name).Truth();
++  }
++
++  bool ExportDomain(std::string_view name) const {
++    return Option(name).Contains("exported");
++  }
++
++  Value Invoke(std::string_view name, const Value& receiver, std::span<const Argument> args) {
++    const auto arg = [&](size_t index) -> const Value& {
++      if (index >= args.size()) {
++        throw std::runtime_error("Missing inspector template argument " + std::string(name));
++      }
++      return args[index].value;
++    };
++    if (name == "to_title_case") {
++      return TitleCase(receiver.Text());
++    }
++    if (name == "to_method_case") {
++      return config_.Attribute("use_title_case_methods").Truth() ? TitleCase(receiver.Text()) : receiver;
++    }
++    if (name == "dash_to_camelcase") {
++      return DashToCamelCase(receiver.Text());
++    }
++    if (name == "join") {
++      std::string result;
++      bool first = true;
++      for (const auto& value : arg(0).Items()) {
++        if (!first) {
++          result += receiver.Text();
++        }
++        first = false;
++        result += value.Text();
++      }
++      return result;
++    }
++    if (name == "join_arrays") {
++      Value::Array output;
++      for (const auto& key : arg(1).Items()) {
++        const auto value = arg(0).Attribute(key.Text());
++        output.insert(output.end(), value.Items().begin(), value.Items().end());
++      }
++      return output;
++    }
++    if (name == "rejectattr") {
++      Value::Array output;
++      const auto key = arg(0).Text();
++      for (const auto& value : receiver.Items()) {
++        if (!value.Attribute(key).Truth()) {
++          output.push_back(value);
++        }
++      }
++      return output;
++    }
++    if (name == "sort") {
++      Value::Array output = receiver.Items();
++      const auto attribute = arg(0).Text();
++      std::ranges::stable_sort(output, {}, [&](const Value& element) {
++        return element.Attribute(attribute).Text();
++      });
++      return output;
++    }
++    if (name == "format_include" || name == "format_domain_include") {
++      auto header = arg(0).Text();
++      if (args.size() > 1) {
++        header += '/';
++        if (name == "format_domain_include") {
++          header += config_.Attribute("protocol").Attribute("file_name_prefix").Text();
++        }
++        header += arg(1).Text() + ".h";
++      }
++      return header.starts_with('<') || header.starts_with('"') ? header : '"' + header + '"';
++    }
++    if (name == "protocol.resolve_type") {
++      return ResolveType(arg(0));
++    }
++    if (name == "protocol.type_definition") {
++      return TypeDefinition(arg(0).Text());
++    }
++    if (name == "protocol.optional_type") {
++      const auto type = ResolveType(arg(0));
++      const auto prefix = type.Attribute("is_primitive").Truth() ? "std::optional<" : "std::unique_ptr<";
++      return prefix + type.Attribute("raw_type").Text() + '>';
++    }
++    if (name == "protocol.generate_disable") {
++      const auto selected = arg(0);
++      const auto commands = selected.Attribute("commands");
++      return !Allowed(selected.Attribute("domain").Text(), "disable", "include", "exclude") ||
++             std::ranges::none_of(commands.Items(), [](const Value& command) {
++               return command.Attribute("name").Text() == "disable";
++             });
++    }
++    if (name == "protocol.is_exported_domain") {
++      return ExportDomain(arg(0).Text());
++    }
++    if (name == "protocol.is_imported_dependency") {
++      return GenerateDomain(arg(0).Text());
++    }
++    if (name == "protocol.generate_type") {
++      return used_.contains(arg(0).Text() + '.' + arg(1).Text());
++    }
++    if (name == "protocol.generate_command") {
++      return Allowed(arg(0).Text(), arg(1).Text(), "include", "exclude");
++    }
++    if (name == "protocol.generate_event") {
++      return Allowed(arg(0).Text(), arg(1).Text(), "include_events", "exclude_events");
++    }
++    if (name == "protocol.is_async_command" || name == "protocol.is_exported") {
++      const auto flag = name == "protocol.is_async_command" ? "async" : "exported";
++      return Includes(Option(arg(0).Text()).Attribute(flag), arg(1).Text());
++    }
++    throw std::runtime_error("Unsupported V8 inspector template function " + std::string(name));
++  }
++
++ private:
++  Value Option(std::string_view name) const {
++    const auto options = config_.Attribute("protocol").Attribute("options");
++    for (const auto& option : options.Items()) {
++      if (option.Attribute("domain").Text() == name) {
++        return option;
++      }
++    }
++    return {};
++  }
++
++  bool Allowed(std::string_view domain, std::string_view name,
++               std::string_view include, std::string_view exclude) const {
++    if (!GenerateDomain(domain)) {
++      return false;
++    }
++    const auto option = Option(domain);
++    if (option.Contains(include)) {
++      return Includes(option.Attribute(include), name);
++    }
++    return !Includes(option.Attribute(exclude), name);
++  }
++
++  Value TypeDefinition(const std::string& name) {
++    if (const auto known = types_.find(name); known != types_.end()) {
++      return known->second;
++    }
++    const auto definition = definitions_.find(name);
++    if (definition == definitions_.end()) {
++      throw std::runtime_error("Unknown V8 inspector type " + name);
++    }
++    if (!active_.insert(name).second) {
++      throw std::runtime_error("Circular V8 inspector alias " + name);
++    }
++    Value type;
++    if (definition->second.Attribute("type").Text() == "object") {
++      auto qualified = name;
++      qualified.replace(qualified.find('.'), 1, "::");
++      type = OwnedType("protocol::" + qualified);
++    } else {
++      type = ResolveType(definition->second);
++    }
++    active_.erase(name);
++    return types_.emplace(name, std::move(type)).first->second;
++  }
++
++  Value ResolveType(const Value& source) {
++    if (source.Contains("$ref")) {
++      return TypeDefinition(source.Attribute("$ref").Text());
++    }
++    const auto type = source.Attribute("type").Text();
++    if (type == "array") {
++      const auto element = ResolveType(source.Attribute("items")).Attribute("raw_type").Text();
++      return OwnedType("protocol::Array<" + element + '>');
++    }
++    return TypeDefinition(type);
++  }
++
++  static void References(const Value& node, std::set<std::string>& references) {
++    if (node.Contains("$ref")) {
++      references.insert(node.Attribute("$ref").Text());
++    }
++    for (const auto& [key, child] : node.Properties()) {
++      if (key != "$ref") {
++        References(child, references);
++      }
++    }
++    for (const auto& child : node.Items()) {
++      References(child, references);
++    }
++  }
++
++  void FindUsedTypes() {
++    std::set<std::string> next;
++    for (const auto& domain : domains_) {
++      const auto domain_name = domain.Attribute("domain").Text();
++      const auto dependencies = domain.Attribute("dependencies");
++      for (const auto* kind : {"commands", "events"}) {
++        const auto members = domain.Attribute(kind);
++        for (const auto& member : members.Items()) {
++          const bool event = std::string_view(kind) == "events";
++          if (!Allowed(domain_name, member.Attribute("name").Text(),
++                       event ? "include_events" : "include", event ? "exclude_events" : "exclude")) {
++            continue;
++          }
++          std::set<std::string> references;
++          References(member, references);
++          for (const auto& ref : references) {
++            const auto dependency = ref.substr(0, ref.rfind('.'));
++            if (!member.Contains("redirect") && dependency != domain_name &&
++                !TypeDefinition(ref).Attribute("is_primitive").Truth() &&
++                !Includes(dependencies, dependency)) {
++              throw std::runtime_error(domain_name + " omitted the V8 inspector dependency " + dependency);
++            }
++            next.insert(ref);
++          }
++        }
++      }
++    }
++    while (!next.empty()) {
++      const auto name = next.extract(next.begin()).value();
++      if (!used_.insert(name).second) {
++        continue;
++      }
++      if (const auto type = definitions_.find(name); type != definitions_.end()) {
++        References(type->second, next);
++      }
++    }
++  }
++
++  Value config_;
++  Value::Array domains_;
++  std::map<std::string, Value> definitions_;
++  std::map<std::string, Value> types_;
++  std::set<std::string> active_;
++  std::set<std::string> used_;
++};
++
++}  // namespace qt_filc::inspector_codegen
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_CODEGEN_MODEL_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_template.h
+@@ -0,0 +1,229 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_TEMPLATE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_TEMPLATE_H_
++
++#include <initializer_list>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "qt_filc_inspector_template_value.h"
++
++namespace qt_filc::inspector_codegen {
++
++enum class SegmentKind { kText, kExpression, kCommand };
++struct Segment {
++  SegmentKind kind;
++  std::string_view text;
++};
++
++inline std::vector<Segment> SplitTemplate(std::string_view source) {
++  constexpr std::string_view whitespace = " \t\r\n";
++  std::vector<Segment> segments;
++  size_t start = 0;
++  while (start < source.size()) {
++    size_t open = source.find('{', start);
++    while (open != source.npos && (open + 1 == source.size() ||
++           (source[open + 1] != '{' && source[open + 1] != '%'))) {
++      open = source.find('{', open + 1);
++    }
++    if (open == source.npos) {
++      segments.push_back({SegmentKind::kText, source.substr(start)});
++      break;
++    }
++    const bool command = source[open + 1] == '%';
++    size_t content = open + 2;
++    auto plain = source.substr(start, open - start);
++    if (content < source.size() && source[content] == '-') {
++      ++content;
++      const auto last = plain.find_last_not_of(whitespace);
++      plain = last == plain.npos ? std::string_view{} : plain.substr(0, last + 1);
++    } else if (command) {
++      const auto previous_line = open == 0 ? source.npos : source.rfind('\n', open - 1);
++      const size_t line_start = previous_line == source.npos ? 0 : previous_line + 1;
++      const auto line = source.substr(line_start, open - line_start);
++      if (line.find_first_not_of(" \t\r") == line.npos) {
++        plain.remove_suffix(std::min(plain.size(), line.size()));
++      }
++    }
++    if (!plain.empty()) {
++      segments.push_back({SegmentKind::kText, plain});
++    }
++    auto close = source.find(command ? "%}" : "}}", content);
++    if (close == source.npos) {
++      throw std::runtime_error("Unterminated inspector template tag");
++    }
++    start = close + 2;
++    if (close > content && source[close - 1] == '-') {
++      --close;
++      const auto next = source.find_first_not_of(whitespace, start);
++      start = next == source.npos ? source.size() : next;
++    } else if (command && start < source.size() && source[start] == '\n') {
++      ++start;
++    }
++    segments.push_back({command ? SegmentKind::kCommand : SegmentKind::kExpression,
++                        Trim(source.substr(content, close - content))});
++  }
++  return segments;
++}
++
++inline std::string_view FirstWord(std::string_view text) {
++  return text.substr(0, text.find_first_of(" \r\n\t"));
++}
++
++enum class NodeKind { kText, kExpression, kIf, kFor, kSet, kContinue };
++
++struct Node {
++  NodeKind kind;
++  std::string_view argument;
++  std::string_view binding = {};
++  std::vector<Node> body = {};
++  std::vector<Node> alternate = {};
++};
++
++class TemplateParser {
++ public:
++  explicit TemplateParser(std::string_view source) : segments_(SplitTemplate(source)) {}
++
++  std::vector<Node> Parse() { return Sequence({}); }
++
++ private:
++  std::vector<Node> Sequence(std::initializer_list<std::string_view> stop) {
++    std::vector<Node> result;
++    while (index_ < segments_.size()) {
++      const auto& segment = segments_[index_];
++      if (segment.kind == SegmentKind::kText) {
++        result.push_back({NodeKind::kText, segment.text});
++      } else if (segment.kind == SegmentKind::kExpression) {
++        result.push_back({NodeKind::kExpression, segment.text});
++      } else {
++        const auto keyword = FirstWord(segment.text);
++        if (std::ranges::find(stop, keyword) != stop.end()) {
++          return result;
++        }
++        const auto argument = Trim(segment.text.substr(keyword.size()));
++        if (keyword == "if") {
++          result.push_back(Conditional(argument));
++        } else if (keyword == "for") {
++          auto node = Binding(NodeKind::kFor, argument, " in ");
++          ++index_;
++          node.body = Sequence({"endfor"});
++          Expect("endfor");
++          result.push_back(std::move(node));
++        } else if (keyword == "set") {
++          result.push_back(Binding(NodeKind::kSet, argument, "="));
++        } else if (keyword == "continue") {
++          result.push_back({NodeKind::kContinue, {}});
++        } else {
++          throw std::runtime_error("Unknown inspector template tag " + std::string(segment.text));
++        }
++      }
++      ++index_;
++    }
++    return result;
++  }
++
++  static Node Binding(NodeKind kind, std::string_view argument, std::string_view separator) {
++    const auto split = argument.find(separator);
++    if (split == argument.npos) {
++      throw std::runtime_error("Expected a template variable binding");
++    }
++    return {kind, Trim(argument.substr(split + separator.size())), Trim(argument.substr(0, split))};
++  }
++
++  void Expect(std::string_view directive) const {
++    if (index_ == segments_.size() || segments_[index_].kind != SegmentKind::kCommand ||
++        segments_[index_].text != directive) {
++      throw std::runtime_error("Expected inspector template directive " + std::string(directive));
++    }
++  }
++
++  Node Conditional(std::string_view condition) {
++    Node node{NodeKind::kIf, condition};
++    ++index_;
++    node.body = Sequence({"elif", "else", "endif"});
++    if (index_ < segments_.size()) {
++      const auto text = segments_[index_].text;
++      if (FirstWord(text) == "elif") {
++        node.alternate.push_back(Conditional(Trim(text.substr(4))));
++      } else if (text == "else") {
++        ++index_;
++        node.alternate = Sequence({"endif"});
++      }
++    }
++    Expect("endif");
++    return node;
++  }
++
++  const std::vector<Segment> segments_;
++  size_t index_ = 0;
++};
++
++class Renderer {
++ public:
++  Renderer(Value::Object globals, const Call& call) : scope_(std::move(globals)), call_(call) {}
++
++  std::string Render(const std::vector<Node>& nodes) {
++    if (RenderSequence(nodes)) {
++      throw std::runtime_error("Inspector template used continue outside a loop");
++    }
++    return std::move(output_);
++  }
++
++ private:
++  Value Evaluate(std::string_view expression) const {
++    return Expression(expression, scope_, call_).Evaluate();
++  }
++
++  bool RenderSequence(const std::vector<Node>& nodes) {
++    for (const auto& node : nodes) {
++      switch (node.kind) {
++        case NodeKind::kText:
++          output_ += node.argument;
++          break;
++        case NodeKind::kExpression:
++          output_ += Evaluate(node.argument).Text();
++          break;
++        case NodeKind::kIf:
++          if (RenderSequence(Evaluate(node.argument).Truth() ? node.body : node.alternate)) {
++            return true;
++          }
++          break;
++        case NodeKind::kFor: {
++          const auto sequence = Evaluate(node.argument);
++          const auto& items = sequence.Items();
++          for (size_t index = 0; index < items.size(); ++index) {
++            scope_.Enter();
++            scope_.Assign(node.binding, items[index]);
++            scope_.Assign("loop", Value::Object{{"first", index == 0},
++                {"last", index + 1 == items.size()}, {"index", index + 1}});
++            RenderSequence(node.body);
++            scope_.Leave();
++          }
++          break;
++        }
++        case NodeKind::kSet:
++          scope_.Assign(node.binding, Evaluate(node.argument));
++          break;
++        case NodeKind::kContinue:
++          return true;
++      }
++    }
++    return false;
++  }
++
++  Scope scope_;
++  const Call& call_;
++  std::string output_;
++};
++
++inline std::string RenderTemplate(std::string_view source, Value::Object globals, const Call& call) {
++  return Renderer(std::move(globals), call).Render(TemplateParser(source).Parse());
++}
++
++}  // namespace qt_filc::inspector_codegen
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_TEMPLATE_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_template_value.h
+@@ -0,0 +1,392 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_TEMPLATE_VALUE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_TEMPLATE_VALUE_H_
++
++#include <algorithm>
++#include <functional>
++#include <map>
++#include <memory>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <variant>
++#include <vector>
++
++namespace qt_filc::inspector_codegen {
++
++class Value {
++ public:
++  using Object = std::map<std::string, Value, std::less<>>;
++  using Array = std::vector<Value>;
++
++  Value() = default;
++  Value(bool value) : data_(value) {}
++  Value(size_t value) : data_(value) {}
++  Value(std::string value) : data_(std::move(value)) {}
++  Value(std::string_view value) : data_(std::string(value)) {}
++  Value(const char* value) : data_(std::string(value)) {}
++  Value(Array value) : data_(std::make_shared<const Array>(std::move(value))) {}
++  Value(Object value) : data_(std::make_shared<const Object>(std::move(value))) {}
++
++  const Array& Items() const {
++    static const Array empty;
++    if (const auto* array = std::get_if<std::shared_ptr<const Array>>(&data_)) {
++      return **array;
++    }
++    return empty;
++  }
++
++  const Object& Properties() const {
++    static const Object empty;
++    if (const auto* object = std::get_if<std::shared_ptr<const Object>>(&data_)) {
++      return **object;
++    }
++    return empty;
++  }
++
++  Value Attribute(std::string_view name) const {
++    if (const auto* object = std::get_if<std::shared_ptr<const Object>>(&data_)) {
++      const auto item = (*object)->find(name);
++      if (item != (*object)->end()) {
++        return item->second;
++      }
++    }
++    return {};
++  }
++
++  bool Contains(std::string_view key) const {
++    if (const auto* object = std::get_if<std::shared_ptr<const Object>>(&data_)) {
++      return (*object)->contains(key);
++    }
++    return false;
++  }
++
++  std::string Text() const {
++    if (const auto* text = std::get_if<std::string>(&data_)) {
++      return *text;
++    }
++    if (const auto* number = std::get_if<size_t>(&data_)) {
++      return std::to_string(*number);
++    }
++    if (const auto* boolean = std::get_if<bool>(&data_)) {
++      return *boolean ? "True" : "False";
++    }
++    if (!std::holds_alternative<std::monostate>(data_)) {
++      throw std::runtime_error("Cannot render an inspector template collection as text");
++    }
++    return {};
++  }
++
++  bool Truth() const {
++    if (const auto* boolean = std::get_if<bool>(&data_)) {
++      return *boolean;
++    }
++    if (const auto* text = std::get_if<std::string>(&data_)) {
++      return !text->empty();
++    }
++    if (const auto* number = std::get_if<size_t>(&data_)) {
++      return *number != 0;
++    }
++    if (const auto* array = std::get_if<std::shared_ptr<const Array>>(&data_)) {
++      return !(*array)->empty();
++    }
++    if (const auto* object = std::get_if<std::shared_ptr<const Object>>(&data_)) {
++      return !(*object)->empty();
++    }
++    return false;
++  }
++
++ private:
++  std::variant<std::monostate, bool, size_t, std::string,
++               std::shared_ptr<const Array>, std::shared_ptr<const Object>> data_;
++};
++
++struct Argument {
++  std::string name;
++  Value value;
++};
++
++using Call = std::function<Value(std::string_view, const Value&, std::span<const Argument>)>;
++
++class Scope {
++ public:
++  explicit Scope(Value::Object globals) { scopes_.push_back(std::move(globals)); }
++
++  Value Find(std::string_view name) const {
++    for (auto scope = scopes_.rbegin(); scope != scopes_.rend(); ++scope) {
++      const auto value = scope->find(name);
++      if (value != scope->end()) {
++        return value->second;
++      }
++    }
++    return {};
++  }
++
++  void Assign(std::string_view name, Value value) {
++    scopes_.back().insert_or_assign(std::string(name), std::move(value));
++  }
++
++  void Enter() { scopes_.emplace_back(); }
++  void Leave() { scopes_.pop_back(); }
++
++ private:
++  std::vector<Value::Object> scopes_;
++};
++
++inline std::string_view Trim(std::string_view text) {
++  constexpr std::string_view space = " \r\n\t";
++  const auto first = text.find_first_not_of(space);
++  return first == text.npos ? std::string_view{} :
++      text.substr(first, text.find_last_not_of(space) - first + 1);
++}
++
++class Expression {
++ public:
++  Expression(std::string_view source, const Scope& scope, const Call& call)
++      : source_(source), rest_(source), scope_(scope), call_(call) {
++    Next();
++  }
++
++  Value Evaluate() {
++    auto value = Or(true);
++    if (token_.kind != Kind::kEnd) {
++      Error("Unexpected token");
++    }
++    return value;
++  }
++
++ private:
++  enum class Kind { kName, kString, kMark, kEnd };
++  struct Token {
++    Kind kind = Kind::kEnd;
++    std::string_view text;
++  };
++
++  static bool NameStart(char c) {
++    return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
++  }
++
++  bool Consume(std::string_view value) {
++    if (token_.kind == Kind::kString || token_.text != value) {
++      return false;
++    }
++    Next();
++    return true;
++  }
++
++  void Expect(std::string_view value) {
++    if (!Consume(value)) {
++      Error("Expected " + std::string(value));
++    }
++  }
++
++  std::string_view Name() {
++    if (token_.kind != Kind::kName) {
++      Error("Expected name");
++    }
++    const auto name = token_.text;
++    Next();
++    return name;
++  }
++
++  void Next() {
++    const auto first = rest_.find_first_not_of(" \r\n\t");
++    if (first == rest_.npos) {
++      rest_ = {};
++      token_ = {};
++      return;
++    }
++    rest_.remove_prefix(first);
++    const char lead = rest_.front();
++    if (NameStart(lead)) {
++      size_t end = 1;
++      while (end < rest_.size() &&
++             (NameStart(rest_[end]) || (rest_[end] >= '0' && rest_[end] <= '9'))) {
++        ++end;
++      }
++      token_ = {Kind::kName, rest_.substr(0, end)};
++      rest_.remove_prefix(end);
++    } else if (lead == '\'' || lead == '"') {
++      const auto end = rest_.find(lead, 1);
++      if (end == rest_.npos) {
++        Error("Unterminated template string");
++      }
++      token_ = {Kind::kString, rest_.substr(1, end - 1)};
++      rest_.remove_prefix(end + 1);
++    } else {
++      const auto size = rest_.starts_with("==") || rest_.starts_with("!=") ? 2 : 1;
++      token_ = {Kind::kMark, rest_.substr(0, size)};
++      rest_.remove_prefix(size);
++    }
++  }
++
++  [[noreturn]] void Error(const std::string& why) const {
++    throw std::runtime_error(why + " in inspector template expression '" + std::string(source_) + "'");
++  }
++
++  Value Or(bool active) {
++    auto left = And(active);
++    while (Consume("or")) {
++      auto right = And(active && !left.Truth());
++      if (!left.Truth()) {
++        left = std::move(right);
++      }
++    }
++    return left;
++  }
++
++  Value And(bool active) {
++    auto left = Not(active);
++    while (Consume("and")) {
++      auto right = Not(active && left.Truth());
++      if (left.Truth()) {
++        left = std::move(right);
++      }
++    }
++    return left;
++  }
++
++  Value Not(bool active) {
++    if (Consume("not")) {
++      return !Not(active).Truth();
++    }
++    auto left = Sum(active);
++    if (Consume("==")) {
++      const auto right = Sum(active);
++      return active && left.Text() == right.Text();
++    }
++    if (Consume("!=")) {
++      const auto right = Sum(active);
++      return active && left.Text() != right.Text();
++    }
++    if (Consume("in")) {
++      const auto right = Sum(active);
++      return active && right.Contains(left.Text());
++    }
++    return left;
++  }
++
++  Value Sum(bool active) {
++    auto left = Postfix(active);
++    while (token_.text == "+" || token_.text == "%") {
++      const auto operation = token_.text;
++      Next();
++      const auto right = Postfix(active);
++      if (!active) {
++        continue;
++      }
++      auto text = left.Text();
++      if (operation == "+") {
++        text += right.Text();
++      } else {
++        const auto slot = text.find("%s");
++        if (slot == text.npos) {
++          Error("Expected a string substitution");
++        }
++        text.replace(slot, 2, right.Text());
++      }
++      left = std::move(text);
++    }
++    return left;
++  }
++
++  std::vector<Argument> CallArguments(bool active) {
++    std::vector<Argument> arguments;
++    Expect("(");
++    while (!Consume(")")) {
++      std::string name;
++      if (token_.kind == Kind::kName && Trim(rest_).starts_with('=')) {
++        name = Name();
++        Expect("=");
++      }
++      arguments.push_back({std::move(name), Or(active)});
++      if (Consume(")")) {
++        break;
++      }
++      Expect(",");
++    }
++    return arguments;
++  }
++
++  Value Postfix(bool active) {
++    Value value;
++    std::string path;
++    if (Consume("(")) {
++      value = Or(active);
++      Expect(")");
++    } else if (Consume("[")) {
++      Value::Array items;
++      while (!Consume("]")) {
++        items.push_back(Or(active));
++        if (Consume("]")) {
++          break;
++        }
++        Expect(",");
++      }
++      value = std::move(items);
++    } else if (token_.kind == Kind::kString) {
++      value = token_.text;
++      Next();
++    } else {
++      path = Name();
++      if (path == "True" || path == "true") {
++        value = true;
++      } else if (path == "False" || path == "false") {
++        value = false;
++      } else if (active) {
++        value = scope_.Find(path);
++      }
++    }
++
++    for (;;) {
++      if (Consume(".")) {
++        const auto part = Name();
++        if (!path.empty()) {
++          path += '.';
++        }
++        path += part;
++        if (token_.text == "(") {
++          const auto args = CallArguments(active);
++          if (active) {
++            value = call_(path, value, args);
++          }
++          path.clear();
++        } else if (active) {
++          value = value.Attribute(part);
++        }
++      } else if (token_.text == "(") {
++        const auto args = CallArguments(active);
++        if (active) {
++          value = call_(path, value, args);
++        }
++        path.clear();
++      } else if (Consume("|")) {
++        const auto filter = Name();
++        std::vector<Argument> args;
++        if (token_.text == "(") {
++          args = CallArguments(active);
++        }
++        if (active) {
++          value = call_(filter, value, args);
++        }
++        path.clear();
++      } else {
++        return value;
++      }
++    }
++  }
++
++  const std::string_view source_;
++  std::string_view rest_;
++  const Scope& scope_;
++  const Call& call_;
++  Token token_;
++};
++
++}  // namespace qt_filc::inspector_codegen
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_INSPECTOR_TEMPLATE_VALUE_H_

@@ -1,0 +1,329 @@
+--- a/src/server/speaking.c
++++ b/src/server/speaking.c
+@@ -56,6 +56,13 @@
+ int pause_requested_fd;
+ int pause_requested_uid;
+ int resume_requested;
++static gint speaking_shutdown_requested;
++
++void speaking_request_shutdown(void)
++{
++	g_atomic_int_set(&speaking_shutdown_requested, TRUE);
++	speaking_semaphore_post();
++}
+ 
+ /*
+   Speak() is responsible for getting right text from right
+@@ -70,9 +77,6 @@
+ 	int revents;
+ 	OutputModule *output;
+ 
+-	/* Make interruptible */
+-	set_speaking_thread_parameters();
+-
+ 	/* main_pfd */
+ 	poll_fds[0].fd = speaking_pipe[0];
+ 	poll_fds[0].events = POLLIN;
+@@ -87,6 +91,12 @@
+ 
+ 	while (1) {
+ 		ret = poll(poll_fds, poll_count, -1);
++		if (g_atomic_int_get(&speaking_shutdown_requested))
++			return NULL;
++		if (ret < 0 && errno == EINTR)
++			continue;
++		if (ret < 0)
++			FATAL("Unable to poll speaking pipe: %s", strerror(errno));
+ 		MSG(5,
+ 		    "Poll in speak() returned socket activity, main_pfd revents=%d, poll_pfd revents=%d",
+ 		    poll_fds[0].revents, poll_fds[1].revents);
+--- a/src/server/speaking.h
++++ b/src/server/speaking.h
+@@ -41,6 +41,7 @@
+  * synthetiser. (Note that there can be a big problem with synchronization).
+  * This runs in a separate thread. */
+ void *speak(void *data);
++void speaking_request_shutdown(void);
+ 
+ /* Put this message into queue again, stripping index marks etc. */
+ int reload_message(TSpeechDMessage * msg);
+--- a/src/server/speechd.c
++++ b/src/server/speechd.c
+@@ -1439,17 +1439,8 @@
+ 
+ 	MSG(1, "Terminating...");
+ 
+-	MSG(2, "Closing open connections...");
+-	/* We will browse through all the connections and close them. */
+-	g_hash_table_foreach_remove(fd_settings, speechd_client_terminate,
+-				    NULL);
+-	g_hash_table_destroy(fd_settings);
+-
+ 	MSG(4, "Closing speak() thread...");
+-	ret = pthread_cancel(speak_thread);
+-	if (ret != 0)
+-		FATAL("Speak thread failed to cancel!\n");
+-
++	speaking_request_shutdown();
+ 	ret = pthread_join(speak_thread, NULL);
+ 	if (ret != 0)
+ 		FATAL("Speak thread failed to join!\n");
+@@ -1457,6 +1448,12 @@
+ 	MSG(4, "Closing play() thread...");
+ 	module_speak_queue_terminate();
+ 
++	MSG(2, "Closing open connections...");
++	/* We will browse through all the connections and close them. */
++	g_hash_table_foreach_remove(fd_settings, speechd_client_terminate,
++				    NULL);
++	g_hash_table_destroy(fd_settings);
++
+ 	MSG(2, "Closing open output modules...");
+ 	/*  Call the close() function of each registered output module. */
+ 	g_list_foreach(output_modules, speechd_modules_terminate, NULL);
+--- a/src/modules/dummy.c
++++ b/src/modules/dummy.c
+@@ -27,6 +27,7 @@
+ #include <config.h>
+ #endif
+ 
++#include <errno.h>
+ #include <glib.h>
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -42,7 +43,10 @@
+ DECLARE_DEBUG()
+ 
+ /* Thread and process control */
+-static int dummy_speaking = 0;
++static pthread_mutex_t dummy_mutex = PTHREAD_MUTEX_INITIALIZER;
++static gboolean dummy_speaking;
++static gboolean dummy_stopping;
++static gboolean dummy_closing;
+ 
+ static pthread_t dummy_speak_thread;
+ static pid_t dummy_pid;
+@@ -75,12 +79,19 @@
+ 	char name[64];
+ 	snprintf(name, sizeof(name), "/speechd-modules-dummy-%d", getpid());
+ 	dummy_semaphore = sem_open(name, O_CREAT | O_EXCL, S_IRUSR | S_IWUSR, 0);
++	if (dummy_semaphore == SEM_FAILED) {
++		*status_info = g_strdup("The module couldn't initialize its semaphore");
++		return -1;
++	}
+ 	sem_unlink(name);
+ 
+ 	DBG("Dummy: creating new thread for dummy_speak\n");
+-	dummy_speaking = 0;
++	dummy_speaking = FALSE;
++	dummy_stopping = FALSE;
++	dummy_closing = FALSE;
+ 	ret = spd_pthread_create(&dummy_speak_thread, NULL, _dummy_speak, NULL);
+ 	if (ret != 0) {
++		sem_close(dummy_semaphore);
+ 		DBG("Dummy: thread failed\n");
+ 		*status_info = g_strdup("The module couldn't initialize threads"
+ 					"This can be either an internal problem or an"
+@@ -112,7 +123,9 @@
+ 
+ 	DBG("speak()\n");
+ 
+-	if (dummy_speaking) {
++	pthread_mutex_lock(&dummy_mutex);
++	if (dummy_speaking || dummy_closing) {
++		pthread_mutex_unlock(&dummy_mutex);
+ 		DBG("Speaking when requested to write");
+ 		return 0;
+ 	}
+@@ -120,30 +133,37 @@
+ 	DBG("Requested data: |%s|\n", data);
+ 
+ 	/* Send semaphore signal to the speaking thread */
+-	dummy_speaking = 1;
++	dummy_speaking = TRUE;
+ 	sem_post(dummy_semaphore);
++	pthread_mutex_unlock(&dummy_mutex);
+ 
+ 	DBG("Dummy: leaving write() normally\n\r");
+ 	return 1;
+ }
+ 
+-int module_stop(void)
++static void dummy_stop_locked(void)
+ {
+-	DBG("dummy: stop(), dummy_speaking=%d, dummy_pid=%d\n", dummy_speaking,
+-	    dummy_pid);
+-
+-	if (dummy_speaking && dummy_pid) {
+-		DBG("dummy: stopping process group pid %d\n", dummy_pid);
++	if (dummy_speaking)
++		dummy_stopping = TRUE;
++	if (dummy_pid > 0)
+ 		kill(-dummy_pid, SIGKILL);
+-	}
+-	DBG("Already stopped, no action");
++}
++
++int module_stop(void)
++{
++	pthread_mutex_lock(&dummy_mutex);
++	dummy_stop_locked();
++	pthread_mutex_unlock(&dummy_mutex);
+ 	return 0;
+ }
+ 
+ size_t module_pause(void)
+ {
+ 	DBG("pause requested\n");
+-	if (dummy_speaking) {
++	pthread_mutex_lock(&dummy_mutex);
++	gboolean speaking = dummy_speaking;
++	pthread_mutex_unlock(&dummy_mutex);
++	if (speaking) {
+ 		DBG("Dummy module can't pause\n");
+ 		return 0;
+ 	} else {
+@@ -163,11 +183,13 @@
+ 	if (!initialized)
+ 		return 0;
+ 
+-	if (dummy_speaking) {
+-		module_stop();
+-	}
++	pthread_mutex_lock(&dummy_mutex);
++	dummy_closing = TRUE;
++	dummy_stop_locked();
++	sem_post(dummy_semaphore);
++	pthread_mutex_unlock(&dummy_mutex);
+ 
+-	if (module_terminate_thread(dummy_speak_thread) != 0)
++	if (pthread_join(dummy_speak_thread, NULL) != 0)
+ 		return -1;
+ 
+ 	sem_close(dummy_semaphore);
+@@ -180,64 +202,78 @@
+ 
+ void *_dummy_speak(void *nothing)
+ {
+-	int status;
+-
+ 	DBG("dummy: speaking thread starting.......\n");
+ 
+-	/* Make interruptible */
+-	set_speaking_thread_parameters();
+-
+ 	while (1) {
+-		sem_wait(dummy_semaphore);
+-		DBG("Semaphore on\n");
+-		module_report_event_begin();
+-
+-		/* Create a new process so that we could send it signals */
+-		dummy_pid = fork();
++		int ret;
++		do {
++			ret = sem_wait(dummy_semaphore);
++		} while (ret < 0 && errno == EINTR);
++		if (ret < 0)
++			return NULL;
++
++		pthread_mutex_lock(&dummy_mutex);
++		if (dummy_closing) {
++			pthread_mutex_unlock(&dummy_mutex);
++			break;
++		}
++		if (dummy_stopping) {
++			dummy_stopping = FALSE;
++			dummy_speaking = FALSE;
++			pthread_mutex_unlock(&dummy_mutex);
++			module_report_event_stop();
++			continue;
++		}
+ 
+-		switch (dummy_pid) {
+-		case -1:
+-			DBG("Can't say the message. fork() failed!\n");
+-			dummy_speaking = 0;
++		module_report_event_begin();
++		pid_t child = fork();
++		if (child == 0) {
++			setpgid(0, 0);
++			_dummy_child();
++			_exit(1);
++		}
++		if (child < 0) {
++			dummy_speaking = FALSE;
++			pthread_mutex_unlock(&dummy_mutex);
++			module_report_event_stop();
+ 			continue;
++		}
+ 
+-		case 0:{
++		/* Establish the group before publishing the PID to the stop path. */
++		setpgid(child, child);
++		dummy_pid = child;
++		pthread_mutex_unlock(&dummy_mutex);
++
++		/* Leave the child unreaped until the stop path can no longer use its PID. */
++		siginfo_t info;
++		do {
++			ret = waitid(P_PID, child, &info, WEXITED | WNOWAIT);
++		} while (ret < 0 && errno == EINTR);
++		pthread_mutex_lock(&dummy_mutex);
++		int status;
++		pid_t reaped = -1;
++		if (ret == 0) {
++			do {
++				reaped = waitpid(child, &status, 0);
++			} while (reaped < 0 && errno == EINTR);
++		}
++		dummy_pid = 0;
++		dummy_speaking = FALSE;
++		gboolean stopped = dummy_stopping || reaped < 0 || WIFSIGNALED(status);
++		gboolean closing = dummy_closing;
++		dummy_stopping = FALSE;
++		pthread_mutex_unlock(&dummy_mutex);
+ 
+-				/* Set this process as a process group leader (so that SIGKILL
+-				   is also delivered to the child processes created by system()) */
+-				if (setpgid(0, 0) == -1)
+-					DBG("Can't set myself as project group leader!");
+-
+-				DBG("Starting child...\n");
+-				_dummy_child();
+-			}
++		if (closing)
+ 			break;
+-
+-		default:
+-			/* This is the parent. Send data to the child. */
+-
+-			DBG("Waiting for child...");
+-			waitpid(dummy_pid, &status, 0);
+-			dummy_speaking = 0;
+-
+-			DBG("Child exited");
+-
+-			// Report CANCEL if the process was signal-terminated
+-			// and END if it terminated normally
+-			if (WIFSIGNALED(status))
+-				module_report_event_stop();
+-			else
+-				module_report_event_end();
+-
+-			DBG("child terminated -: status:%d signal?:%d signal number:%d.\n", WIFEXITED(status), WIFSIGNALED(status), WTERMSIG(status));
+-		}
++		if (stopped)
++			module_report_event_stop();
++		else
++			module_report_event_end();
+ 	}
+ 
+-	dummy_speaking = 0;
+-
+ 	DBG("dummy: speaking thread ended.......\n");
+-
+-	pthread_exit(NULL);
++	return NULL;
+ }
+ 
+ void _dummy_child()

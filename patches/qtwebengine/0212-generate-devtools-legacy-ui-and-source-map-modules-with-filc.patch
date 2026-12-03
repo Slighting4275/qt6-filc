@@ -1,0 +1,268 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -726,6 +726,15 @@
+   return result;
+ }
+ 
++std::string ObjectConstantType(const fs::path& path,
++                               std::string_view source,
++                               TSNode object,
++                               bool const_assertion,
++                               const std::set<std::string_view>& namespaces = {},
++                               size_t depth = 0);
++
++TSNode TopLevelConstant(std::string_view source, TSNode node, std::string_view name);
++
+ void AppendDeclarationParameters(const fs::path& path,
+                                  std::string_view source,
+                                  TSNode parameters,
+@@ -780,11 +789,21 @@
+       }
+       continue;
+     }
+-    auto type = annotated ? TypeText(source, annotation)
+-                          : DefaultParameterType(source, value);
++    std::string type(annotated ? TypeText(source, annotation)
++                               : DefaultParameterType(source, value));
+     if (!annotated && type.empty()) {
+       type = LocalEnumType(source, value);
+     }
++    if (type.empty() && Kind(value) == "object") {
++      type = ObjectConstantType(path, source, value, false);
++    }
++    if (type.empty() && Kind(value) == "identifier") {
++      const auto binding = TopLevelConstant(source, value, NodeText(source, value));
++      const auto binding_type = Field(binding, "type");
++      if (IsTypeAnnotation(Kind(binding_type))) {
++        type = TypeText(source, binding_type);
++      }
++    }
+     if (type.empty()) {
+       Unsupported(path, param);
+     }
+@@ -840,7 +859,8 @@
+   }
+   const auto name = NodeText(source, constructor);
+   const auto arguments = Field(value, "type_arguments");
+-  if (Kind(arguments) == "type_arguments" && (name == "Set" || name == "Map")) {
++  if (Kind(arguments) == "type_arguments" &&
++      (name == "Set" || name == "Map" || name == "WeakMap")) {
+     return std::string(name) + std::string(NodeText(source, arguments));
+   }
+   if (!ts_node_is_null(arguments)) {
+@@ -1039,8 +1059,8 @@
+                                std::string_view source,
+                                TSNode object,
+                                bool const_assertion,
+-                               const std::set<std::string_view>& namespaces = {},
+-                               size_t depth = 0) {
++                               const std::set<std::string_view>& namespaces,
++                               size_t depth) {
+   if (depth == 32) {
+     Unsupported(path, object);
+   }
+@@ -1075,6 +1095,9 @@
+     if (inferred_type.empty()) {
+       inferred_type = FactoryCallType(source, value);
+     }
++    if (Kind(value) == "regex") {
++      inferred_type = "RegExp";
++    }
+     if (inferred_type.empty() && Kind(value) == "call_expression" &&
+         !HasToken(value, "optional_chain") &&
+         ts_node_is_null(Field(value, "type_arguments"))) {
+@@ -1335,6 +1358,11 @@
+   } else if (Kind(value) == "member_expression" ||
+              Kind(value) == "call_expression") {
+     constructed_type = ImportedValueType(source, value, namespaces);
++    const auto callee = Field(value, "function");
++    if (Kind(callee) == "identifier" && NodeText(source, callee) == "html" &&
++        Kind(Field(value, "arguments")) == "template_string") {
++      constructed_type = "ReturnType<typeof html>";
++    }
+     type = constructed_type.empty() ? AnnotatedLocalCallType(source, value) :
+                                       std::string_view(constructed_type);
+   } else if (Kind(value) == "new_expression") {
+@@ -1350,6 +1378,10 @@
+     type = constructed_type;
+   } else if (Kind(value) == "regex") {
+     type = "RegExp";
++  } else if (Kind(value) == "identifier") {
++    const auto binding = TopLevelConstant(source, value, NodeText(source, value));
++    constructed_type = ConstructedType(source, Field(binding, "value"));
++    type = constructed_type;
+   } else if (Kind(initializer) == "object") {
+     constructed_type = ObjectConstantType(path, source, initializer, const_assertion, namespaces);
+     type = constructed_type;
+@@ -1429,6 +1461,10 @@
+   return {};
+ }
+ 
++std::string InferredArrowType(const fs::path& path,
++                             std::string_view source,
++                             TSNode arrow);
++
+ void AppendClassDeclaration(const fs::path& path,
+                             std::string_view source,
+                             TSNode statement,
+@@ -1506,7 +1542,10 @@
+       }
+       continue;
+     }
+-    if (Kind(member_name) != "property_identifier") {
++    const bool iterator = Kind(member_name) == "computed_property_name" &&
++                          ts_node_named_child_count(member_name) == 1 &&
++                          NodeText(source, ts_node_named_child(member_name, 0)) == "Symbol.iterator";
++    if (Kind(member_name) != "property_identifier" && !iterator) {
+       Unsupported(path, member);
+     }
+     const auto start = ts_node_start_byte(member);
+@@ -1548,6 +1587,11 @@
+         if (value_type.empty()) {
+           value_type = FactoryCallType(source, value);
+         }
++        if (value_kind == "regex") {
++          value_type = "RegExp";
++        } else if (value_kind == "arrow_function") {
++          value_type = InferredArrowType(path, source, value);
++        }
+         if (value_type.empty() && Kind(value) == "as_expression" &&
+             HasToken(value, "const")) {
+           const auto initializer = ts_node_named_child(value, 0);
+@@ -1824,8 +1868,9 @@
+       declarations += ";\n";
+       return;
+     }
+-    if (Kind(function) != "arrow_function" &&
+-        Kind(function) != "function_expression") {
++    if (IsTypeAnnotation(Kind(Field(variable, "type"))) ||
++        (Kind(function) != "arrow_function" &&
++         Kind(function) != "function_expression")) {
+       AppendConstantDeclaration(path, source, variable, namespaces,
+                                 declarations, ambient_namespace);
+       return;
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/BUILD.gn
+@@ -7,6 +7,7 @@
+ import("../../../scripts/build/ninja/generate_css.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("./visibility.gni")
++import("//build/config/filc.gni")
+ 
+ generate_css("css_files") {
+   sources = [
+@@ -48,6 +49,8 @@
+ }
+ 
+ devtools_module("ui") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "ARIAUtils.ts",
+     "ActionRegistration.ts",
+@@ -126,6 +129,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "legacy.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":ui") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/source_map_scopes/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/source_map_scopes/BUILD.gn
+@@ -6,8 +6,11 @@
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("source_map_scopes") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "NamesResolver.ts",
+     "ScopeChainModel.ts",
+@@ -26,6 +29,12 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "source_map_scopes.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules =
++        filter_include(get_target_outputs(":source_map_scopes"), [ "*.js" ])
++  }
+ 
+   deps = [ ":source_map_scopes" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/issue_counter/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/issue_counter/BUILD.gn
+@@ -7,6 +7,7 @@
+ import("../../../../scripts/build/ninja/generate_css.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ generate_css("css_files") {
+   sources = [
+@@ -16,6 +17,8 @@
+ }
+ 
+ devtools_module("issue_counter") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "IssueCounter.ts",
+     "IssueLinkIcon.ts",
+@@ -34,6 +37,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "issue_counter.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":issue_counter") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -122,6 +122,7 @@
+                          "front_end/models/issues_manager/*.js",
+                          "front_end/models/logs/*.js",
+                          "front_end/models/project_settings/*.js",
++                         "front_end/models/source_map_scopes/*.js",
+                          "front_end/models/workspace/*.js",
+                          "front_end/panels/network/forward/*.js",
+                          "front_end/panels/settings/components/*.js",
+@@ -133,6 +134,7 @@
+                          "front_end/ui/components/diff_view/*.js",
+                          "front_end/ui/components/expandable_list/*.js",
+                          "front_end/ui/components/icon_button/*.js",
++                         "front_end/ui/components/issue_counter/*.js",
+                          "front_end/ui/components/linkifier/*.js",
+                          "front_end/ui/components/node_text/*.js",
+                          "front_end/ui/components/panel_introduction_steps/*.js",
+@@ -144,6 +146,13 @@
+                          "front_end/ui/components/switch/*.js",
+                          "front_end/ui/components/text_prompt/*.js",
+                        ])
++    _expected_grd_files += filter_exclude(
++        filter_include(grd_files_unbundled_sources,
++                       [ "front_end/ui/legacy/*.js" ]),
++        [
++          "front_end/ui/legacy/components/*",
++          "front_end/ui/legacy/theme_support/*",
++        ])
+     _expected_grd_files +=
+         [ "front_end/generated/SupportedCSSProperties.js",
+           "front_end/generated/protocol.js" ] +

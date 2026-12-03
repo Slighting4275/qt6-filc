@@ -1,0 +1,276 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -51,6 +51,9 @@
+ }
+ 
+ std::string_view NodeText(std::string_view source, TSNode node) {
++  if (ts_node_is_null(node)) {
++    return {};
++  }
+   const auto begin = ts_node_start_byte(node);
+   return source.substr(begin, ts_node_end_byte(node) - begin);
+ }
+@@ -523,9 +526,16 @@
+   return start == text.npos ? std::string_view{} : text.substr(start);
+ }
+ 
++bool IsNumericLiteral(TSNode value) {
++  return Kind(value) == "number" ||
++         (Kind(value) == "unary_expression" &&
++          Kind(Field(value, "operator")) == "-" &&
++          Kind(Field(value, "argument")) == "number");
++}
++
+ std::string_view DefaultParameterType(std::string_view source, TSNode value) {
+   const auto kind = Kind(value);
+-  if (kind == "number") {
++  if (IsNumericLiteral(value)) {
+     return NodeText(source, value).ends_with('n') ? "bigint" : "number";
+   }
+   if (kind == "string") {
+@@ -908,6 +918,19 @@
+   return "ReturnType<typeof " + std::string(NodeText(source, method)) + ">";
+ }
+ 
++std::string_view AssertedType(std::string_view source, TSNode value) {
++  if (Kind(value) != "as_expression" || HasToken(value, "const")) {
++    return {};
++  }
++  for (auto i = ts_node_named_child_count(value); i > 1; --i) {
++    const auto child = ts_node_named_child(value, i - 1);
++    if (Kind(child) != "comment") {
++      return NodeText(source, child);
++    }
++  }
++  return {};
++}
++
+ std::string ObjectConstantType(const fs::path& path,
+                                std::string_view source,
+                                TSNode object,
+@@ -923,14 +946,16 @@
+     if (Kind(member) == "comment") {
+       continue;
+     }
+-    const bool shorthand = Kind(member) == "shorthand_property_identifier";
+-    const auto key = shorthand ? member : Field(member, "key");
++    const auto member_kind = Kind(member);
++    const bool shorthand = member_kind == "shorthand_property_identifier";
++    const bool method = member_kind == "method_definition";
++    const auto key = shorthand ? member : Field(member, method ? "name" : "key");
+     const auto name = NodeText(source, key);
+     const auto value = shorthand ? Field(TopLevelConstant(source, member, name), "value")
+-                                 : Field(member, "value");
++                                 : (method ? member : Field(member, "value"));
+     const auto key_kind = Kind(key);
+     if ((!shorthand &&
+-         (Kind(member) != "pair" ||
++         ((!method && member_kind != "pair") ||
+           (key_kind != "property_identifier" && key_kind != "string"))) ||
+         ts_node_is_null(value) || !keys.insert(name).second) {
+       Unsupported(path, member);
+@@ -945,12 +970,27 @@
+     if (inferred_type.empty() && Kind(value) == "object") {
+       inferred_type = ObjectConstantType(path, source, value, const_assertion && !shorthand, depth + 1);
+     }
++    if (method || Kind(value) == "function_expression" || Kind(value) == "arrow_function") {
++      const auto parameters = Field(value, "parameters");
++      const auto result = Field(value, "return_type");
++      if (Kind(parameters) == "formal_parameters" && IsTypeAnnotation(Kind(result)) &&
++          !HasToken(value, "async") && !HasToken(value, "*") &&
++          !HasToken(value, "get") && !HasToken(value, "set")) {
++        inferred_type = NodeText(source, Field(value, "type_parameters"));
++        AppendDeclarationParameters(path, source, parameters, inferred_type);
++        inferred_type += " => ";
++        inferred_type += TypeText(source, result);
++      }
++    }
+     std::string_view property_type = inferred_type.empty()
+                                          ? DefaultParameterType(source, value)
+                                          : std::string_view(inferred_type);
+     if (const_assertion && !shorthand && inferred_type.empty() && !property_type.empty()) {
+       property_type = NodeText(source, value);
+     }
++    if (property_type.empty()) {
++      property_type = AssertedType(source, value);
++    }
+     if (property_type.empty() && IsNumericExpression(source, value)) {
+       property_type = "number";
+     }
+@@ -1084,17 +1124,10 @@
+     constructed_type = ConstTupleType(source, initializer);
+     type = constructed_type;
+   } else if (Kind(value) == "as_expression" && !HasToken(value, "const")) {
+-    const auto count = ts_node_named_child_count(value);
+-    for (auto i = count; i > 1; --i) {
+-      const auto child = ts_node_named_child(value, i - 1);
+-      if (Kind(child) != "comment") {
+-        type = NodeText(source, child);
+-        break;
+-      }
+-    }
++    type = AssertedType(source, value);
+   } else {
+     const auto kind = Kind(initializer);
+-    if (kind == "string" || kind == "number") {
++    if (kind == "string" || IsNumericLiteral(initializer)) {
+       literal = NodeText(source, initializer);
+     } else if (kind == "true" || kind == "false" || kind == "null") {
+       type = NodeText(source, initializer);
+@@ -1568,6 +1601,9 @@
+     Unsupported(path, statement);
+   }
+   const auto binding = ts_node_named_child(clause, 0);
++  if (Kind(binding) == "identifier") {
++    return binding;
++  }
+   if (Kind(binding) == "namespace_import" &&
+       ts_node_named_child_count(binding) == 1 &&
+       Kind(ts_node_named_child(binding, 0)) == "identifier") {
+@@ -1667,7 +1703,15 @@
+   for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
+     const auto clause = ts_node_named_child(statement, i);
+     const auto bindings = ts_node_named_child(clause, 0);
+-    if (Kind(clause) != "import_clause" || Kind(bindings) != "named_imports") {
++    if (Kind(clause) != "import_clause") {
++      continue;
++    }
++    if (ts_node_named_child_count(clause) == 1 && Kind(bindings) == "identifier") {
++      auto& names = type_only ? types : values;
++      names.insert(NodeText(source, bindings));
++      continue;
++    }
++    if (Kind(bindings) != "named_imports") {
+       continue;
+     }
+     for (uint32_t j = 0; j < ts_node_named_child_count(bindings); ++j) {
+@@ -2493,6 +2537,8 @@
+       if (Kind(binding) == "namespace_import") {
+         result.dependencies.push_back(
+             {module, {}, NodeText(source, ts_node_named_child(binding, 0))});
++      } else if (Kind(binding) == "identifier") {
++        result.dependencies.push_back({module, "default", NodeText(source, binding)});
+       } else {
+         const auto first_import = result.dependencies.size();
+         for (uint32_t j = 0; j < ts_node_named_child_count(binding); ++j) {
+@@ -3643,7 +3689,9 @@
+       result.declarations += '\n';
+       edits.push_back(RemoveNode(statement));
+     } else if (type_import || declaration_kind == "type_alias_declaration" ||
+-        declaration_kind == "interface_declaration") {
++        declaration_kind == "interface_declaration" ||
++        (annotated && declaration_kind == "ambient_declaration" &&
++         HasToken(declaration, "global"))) {
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+       edits.push_back(RemoveNode(statement));
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/protocol_client/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/protocol_client/BUILD.gn
+@@ -5,8 +5,10 @@
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("protocol_client") {
++  native_annotated_functions = true
+   sources = [
+     "InspectorBackend.ts",
+     "NodeURL.ts",
+@@ -22,6 +24,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "protocol_client.ts"
++  native_annotated_functions = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
++    # Keep the generated protocol command registry's live exports.
++    unbundled_modules = filter_include(get_target_outputs(":protocol_client"),
++                                       [ "*.js" ]) +
++                        [ "$target_gen_dir/../../generated/InspectorBackendCommands.js" ]
++  }
+ 
+   deps = [
+     ":protocol_client",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/text_utils/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/text_utils/BUILD.gn
+@@ -8,6 +8,7 @@
+ import("../visibility.gni")
+ 
+ devtools_module("text_utils") {
++  native_annotated_functions = true
+   sources = [
+     "CodeMirrorUtils.ts",
+     "ContentData.ts",
+@@ -31,6 +32,9 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "text_utils.ts"
++  native_module_entrypoint = true
++  namespace_modules =
++      filter_include(get_target_outputs(":text_utils"), [ "*.js" ])
+ 
+   deps = [ ":text_utils" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/diff/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/diff/BUILD.gn
+@@ -4,19 +4,40 @@
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
++import("../../../scripts/build/ninja/devtools_pre_built.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
++
++_filc_diff = qt_filc_header_generators != "" && qt_filc_devtools_type_declarations
++if (_filc_diff) {
++  devtools_pre_built("diff_vendor") {
++    sources_are_release = false
++    sources = [ "diff_match_patch.js" ]
++  }
++}
+ 
+ devtools_module("diff") {
+-  sources = [
+-    "DiffWrapper.ts",
+-    "diff_match_patch.js",
+-  ]
++  native_annotated_functions = true
++  sources = [ "DiffWrapper.ts" ]
+ 
+   deps = [ "../../core/common:bundle" ]
++  if (_filc_diff) {
++    deps += [ ":diff_vendor" ]
++  } else {
++    sources += [ "diff_match_patch.js" ]
++  }
+ }
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "diff.ts"
++  native_module_entrypoint = true
++  if (_filc_diff) {
++    namespace_modules =
++        filter_include(get_target_outputs(":diff") +
++                           get_target_outputs(":diff_vendor"),
++                       [ "*.js" ])
++    generate_source_maps = true
++  }
+ 
+   deps = [ ":diff" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -97,7 +97,12 @@
+   _expected_grd_files += grd_files_unbundled_sources
+ } else if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
+   _expected_grd_files +=
+-      filter_include(grd_files_unbundled_sources, [ "front_end/core/host/*.js" ])
++      filter_include(grd_files_unbundled_sources,
++                     [
++                       "front_end/core/host/*.js",
++                       "front_end/core/protocol_client/*.js",
++                       "front_end/generated/InspectorBackendCommands.js",
++                     ])
+ }
+ 
+ generated_file("expected_grd_files") {

@@ -1,0 +1,574 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -159,14 +159,19 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kSharedStructCpp);
+     } else if (mode == "generate-variant-enum-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantCpp);
++    } else if (mode == "generate-variant-geometry-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantGeometryCpp);
+     } else if (mode == "generate-enum-message-ids") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kMessageIds);
++    } else if (mode == "generate-struct-message-ids") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kStructMessageIds);
+     } else {
+       throw std::runtime_error(
+           "Expected concatenate, replace-closure-exports, "
+           "list-validation-data, parse-enum-mojom, parse-struct-mojom, "
+           "generate-shared-enum-mojom, generate-shared-struct-mojom, "
+-          "generate-variant-enum-mojom, or generate-enum-message-ids");
++          "generate-variant-enum-mojom, generate-variant-geometry-mojom, "
++          "generate-enum-message-ids, or generate-struct-message-ids");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_mojo_files: " << error.what() << '\n';
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1034,12 +1034,18 @@
+   out << "};\n";
+ }
+ 
+-void WriteStructSerializer(std::ostream& out, const MojomStruct& structure, std::string_view cpp_namespace) {
++void WriteStructSerializer(std::ostream& out, const MojomStruct& structure,
++                           std::string_view cpp_namespace, bool send_validation = false) {
+   const auto view = "::" + std::string(cpp_namespace) + "::" + structure.name + "DataView";
+   const auto data = "::" + std::string(cpp_namespace) + "::internal::" + structure.name + "_Data";
+-  out << "\ntemplate <typename MaybeConstUserType>\n"
+-         "struct Serializer<" << view << ", MaybeConstUserType> {\n"
+-         "  using UserType = std::remove_const_t<MaybeConstUserType>;\n"
++  if (send_validation) {
++    out << "\ntemplate <typename MaybeConstUserType, SendValidation send_validation>\n"
++           "struct SendValidationSerializer<" << view << ", MaybeConstUserType, send_validation> {\n";
++  } else {
++    out << "\ntemplate <typename MaybeConstUserType>\n"
++           "struct Serializer<" << view << ", MaybeConstUserType> {\n";
++  }
++  out << "  using UserType = std::remove_const_t<MaybeConstUserType>;\n"
+          "  using Traits = StructTraits<" << view << ", UserType>;\n"
+          "  static void Serialize(MaybeConstUserType& input, MessageFragment<" << data << ">& fragment) {\n"
+          "    if (CallIsNullIfExists<Traits>(input))\n"
+@@ -1054,20 +1060,25 @@
+     out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n"
+            "    MessageFragment<typename decltype(fragment->" << name << ")::BaseType> "
+         << name << "_fragment(fragment.message());\n"
+-           "    mojo::internal::Serialize<::" << cpp_namespace << "::" << field.cpp_type << "DataView>(in_"
++           "    mojo::internal::Serialize<::" << cpp_namespace << "::" << field.cpp_type << "DataView"
++        << (send_validation ? ", send_validation" : "") << ">(in_"
+         << name << ", " << name << "_fragment);\n"
+            "    fragment->" << name << ".Set(" << name << "_fragment.is_null() ? nullptr : "
+         << name << "_fragment.data());\n"
+-           "    MOJO_INTERNAL_CHECK_SERIALIZATION(SendValidation::kDefault, !fragment->" << name << ".is_null(),\n"
++           "    MOJO_INTERNAL_CHECK_SERIALIZATION("
++        << (send_validation ? "send_validation" : "SendValidation::kDefault")
++        << ", !fragment->" << name << ".is_null(),\n"
+            "        VALIDATION_ERROR_UNEXPECTED_NULL_POINTER, \"null " << name << " in " << structure.name << " struct\");\n";
+   }
+-  out << "  }\n"
+-         "  static bool Deserialize(" << data << "* input, UserType* output, Message* message) {\n"
+-         "    if (!input)\n"
+-         "      return CallSetToNullIfExists<Traits>(output);\n"
+-         "    return Traits::Read(" << view << "(input, message), output);\n"
+-         "  }\n"
+-         "};\n";
++  out << "  }\n";
++  if (!send_validation) {
++    out << "  static bool Deserialize(" << data << "* input, UserType* output, Message* message) {\n"
++           "    if (!input)\n"
++           "      return CallSetToNullIfExists<Traits>(output);\n"
++           "    return Traits::Read(" << view << "(input, message), output);\n"
++           "  }\n";
++  }
++  out << "};\n";
+ }
+ 
+ void WriteStructValidation(std::ostream& out, const MojomStruct& structure, const StructLayout& layout) {
+@@ -1138,11 +1149,16 @@
+   source << include("-shared.h")
+          << "#include \"mojo/public/cpp/bindings/lib/validation_util.h\"\n"
+             "\nnamespace " << cpp_namespace << "::internal {\n";
++  std::ostringstream validation;
++  validation << include("-data-view.h")
++             << "#include \"mojo/public/cpp/bindings/lib/send_validation.h\"\n"
++                "\nnamespace mojo::internal {\n";
+   for (const auto& structure : module.structs) {
+     const auto layout = PackFields(structure.fields);
+     WriteStructData(internal, structure, layout, exports);
+     WriteStructView(view_definitions, structure);
+     WriteStructSerializer(shared, structure, cpp_namespace);
++    WriteStructSerializer(validation, structure, cpp_namespace, true);
+     WriteStructValidation(source, structure, layout);
+   }
+   internal << "\n#pragma pack(pop)\n";
+@@ -1190,17 +1206,277 @@
+   }
+   shared << "\n}  // namespace " << cpp_namespace << "\n";
+   source << "\n}  // namespace " << cpp_namespace << "::internal\n";
++  validation << "\n}  // namespace mojo::internal\n";
+   return {
+       {"-data-view.h", MojomCppHeader(path, "-data-view.h", view.str())},
+       {"-features.h", MojomCppHeader(path, "-features.h", {})},
+       {"-params-data.h", MojomCppHeader(path, "-params-data.h", include("-shared-internal.h"))},
+-      {"-send-validation.h", MojomCppHeader(path, "-send-validation.h", {})},
++      {"-send-validation.h", MojomCppHeader(path, "-send-validation.h", validation.str())},
+       {"-shared-internal.h", MojomCppHeader(path, "-shared-internal.h", internal.str())},
+       {"-shared.h", MojomCppHeader(path, "-shared.h", shared.str())},
+       {"-shared.cc", "// Generated from Mojom. Do not edit.\n\n" + source.str()},
+   };
+ }
+ 
++void WriteGeometryWrapper(std::ostream& header, std::ostream& source,
++                          const MojomStruct& structure,
++                          const MojomCppExport& exports, bool blink) {
++  const auto& name = structure.name;
++  const std::string pointer = name + "Ptr";
++  const auto bytes = blink ? "::blink::Vector<uint8_t>" : "std::vector<uint8_t>";
++  std::ostringstream parameters;
++  std::ostringstream initializers;
++  std::ostringstream clones;
++  for (const auto& field : structure.fields) {
++    if (parameters.tellp() > 0) {
++      parameters << ", ";
++      initializers << ", ";
++      clones << ", ";
++    }
++    if (field.reference) {
++      parameters << "const ::gfx::" << field.cpp_type << "& ";
++    } else {
++      parameters << field.cpp_type << ' ';
++    }
++    parameters << field.name << "_in";
++    initializers << field.name << '(' << field.name << "_in)";
++    clones << "mojo::Clone(" << field.name << ')';
++  }
++  header << "\nclass " << exports.attribute << ' ' << name << " {\n"
++         << "  using Self = " << name << ";\n"
++         << "  using Bytes = " << bytes << ";\n"
++            " public:\n"
++            "  template <typename T>\n"
++            "  using EnableIfSame = std::enable_if_t<std::is_same_v<Self, T>>;\n"
++         << "  using DataView = " << name << "DataView;\n"
++         << "  using Data_ = internal::" << name << "_Data;\n\n"
++         << "  " << name << "();\n"
++         << "  " << (structure.fields.size() == 1 ? "explicit " : "") << name
++         << '(' << parameters.str() << ");\n"
++         << "  ~" << name << "();\n\n"
++         << "  template <typename... Args>\n"
++         << "  static " << pointer << " New(Args&&... args) {\n"
++         << "    return " << pointer << "(std::in_place, std::forward<Args>(args)...);\n"
++            "  }\n"
++            "  template <typename U>\n"
++         << "  static " << pointer << " From(const U& value) {\n"
++         << "    return mojo::TypeConverter<" << pointer << ", U>::Convert(value);\n"
++            "  }\n"
++            "  template <typename U>\n"
++            "  U To() const { return mojo::TypeConverter<U, Self>::Convert(*this); }\n\n"
++         << "  template <typename StructPtrType = " << pointer << ">\n"
++         << "  " << pointer << " Clone() const { return New(" << clones.str() << "); }\n"
++            "  template <typename T, EnableIfSame<T>* = nullptr>\n"
++            "  bool Equals(const T& other) const {\n";
++  for (const auto& field : structure.fields) {
++    header << "    if (!mojo::Equals(" << field.name << ", other." << field.name << "))\n"
++              "      return false;\n";
++  }
++  header << R"(
++    return true;
++  }
++  template <typename T, EnableIfSame<T>* = nullptr>
++  bool operator==(const T& other) const { return Equals(other); }
++  template <typename T, EnableIfSame<T>* = nullptr>
++  bool operator!=(const T& other) const { return !Equals(other); }
++
++  template <mojo::internal::SendValidation validation, typename UserType>
++  static Bytes Serialize(UserType* input) {
++    return mojo::internal::SerializeImpl<DataView, Bytes, validation>(input);
++  }
++  template <typename UserType>
++  static Bytes Serialize(UserType* input) {
++    return mojo::internal::SerializeImpl<DataView, Bytes>(input);
++  }
++  template <typename UserType>
++  static mojo::Message SerializeAsMessage(UserType* input) {
++    return mojo::internal::SerializeAsMessageImpl<DataView>(input);
++  }
++  template <typename UserType>
++  static mojo::Message WrapAsMessage(UserType input) {
++    return mojo::Message(std::make_unique<UnserializedContext<UserType>>(
++        0, 0, std::move(input)), MOJO_CREATE_MESSAGE_FLAG_NONE);
++  }
++  template <typename UserType>
++  static bool Deserialize(const void* data, size_t size, UserType* output) {
++    mojo::Message message;
++    return mojo::internal::DeserializeImpl<DataView>(message, data, size, output, Data_::Validate);
++  }
++  template <typename UserType>
++  static bool Deserialize(base::span<const uint8_t> input, UserType* output) {
++    return Deserialize(input.empty() ? nullptr : input.data(), input.size(), output);
++  }
++  template <typename UserType>
++  static bool DeserializeFromMessage(mojo::Message input, UserType* output) {
++    auto context = input.TakeUnserializedContext<UnserializedContext<UserType>>();
++    if (context) {
++      *output = std::move(context->TakeData());
++      return true;
++    }
++    input.SerializeIfNecessary();
++    return mojo::internal::DeserializeImpl<DataView>(
++        input, input.payload(), input.payload_num_bytes(), output, Data_::Validate);
++  }
++
++)";
++  for (const auto& field : structure.fields) {
++    header << "  " << (field.reference ? "::gfx::" : "") << field.cpp_type
++           << ' ' << field.name << "{};\n";
++  }
++  header << "\n  void WriteIntoTrace(perfetto::TracedValue traced_context) const;\n"
++            "\n private:\n"
++            "  template <typename UserType>\n"
++         << "  using UnserializedContext = internal::" << name
++         << "_UnserializedMessageContext<UserType, DataView>;\n"
++            "};\n\n"
++            "template <typename T, " << name << "::EnableIfSame<T>* = nullptr>\n"
++            "bool operator<(const T& lhs, const T& rhs) {\n";
++  for (const auto& field : structure.fields) {
++    const auto& value = field.name;
++    header << "  if (lhs." << value << " < rhs." << value << ")\n"
++              "    return true;\n"
++              "  if (rhs." << value << " < lhs." << value << ")\n"
++              "    return false;\n";
++  }
++  header << "  return false;\n}\n";
++  for (const auto& [operation, expression] : {
++           std::pair{"<=", "!(rhs < lhs)"}, {">", "rhs < lhs"}, {">=", "!(lhs < rhs)"}}) {
++    header << "template <typename T, " << name << "::EnableIfSame<T>* = nullptr>\n"
++           << "bool operator" << operation << "(const T& lhs, const T& rhs) { return "
++           << expression << "; }\n";
++  }
++  source << '\n' << name << "::" << name << "() = default;\n"
++         << name << "::" << name << '(' << parameters.str() << ")\n"
++         << "    : " << initializers.str() << " {}\n"
++         << name << "::~" << name << "() = default;\n"
++         << "void " << name << "::WriteIntoTrace(perfetto::TracedValue context) const {\n"
++            "  auto dict = std::move(context).WriteDictionary();\n";
++  for (const auto& field : structure.fields) {
++    source << "  perfetto::WriteIntoTracedValueWithFallback(dict.AddItem(\"" << field.name
++           << "\"), " << field.name << ",\n"
++              "#if BUILDFLAG(MOJO_TRACE_ENABLED)\n"
++              "      \"<value of type " << (field.reference ? "const ::gfx::" : "")
++           << field.cpp_type << (field.reference ? "&" : "") << ">\"\n"
++              "#else\n"
++              "      \"<value>\"\n"
++              "#endif\n"
++              "  );\n";
++  }
++  source << "}\n";
++}
++
++void WriteGeometryTraits(std::ostream& header, std::ostream& definitions,
++                         const MojomStruct& structure, std::string_view cpp_namespace,
++                         const MojomCppExport& exports) {
++  const std::string type = "::" + std::string(cpp_namespace) + "::" + structure.name;
++  const std::string traits = "StructTraits<" + type + "::DataView, " + type + "Ptr>";
++  header << "\ntemplate <>\nstruct " << exports.attribute << ' ' << traits << " {\n"
++         << "  static bool IsNull(const " << type << "Ptr& input) { return !input; }\n"
++         << "  static void SetToNull(" << type << "Ptr* output) { output->reset(); }\n";
++  for (const auto& field : structure.fields) {
++    header << "  static " << (field.reference ? "const " : "") << "decltype("
++           << type << "::" << field.name << ')' << (field.reference ? "&" : "")
++           << ' ' << field.name << "(const " << type << "Ptr& input) {\n"
++           << "    return input->" << field.name << ";\n  }\n";
++  }
++  header << "  static bool Read(" << type << "::DataView input, " << type << "Ptr* output);\n};\n";
++  definitions << "\nbool " << traits << "::Read(" << type << "::DataView input, "
++              << type << "Ptr* output) {\n  auto result = " << type << "::New();\n";
++  const bool can_fail = std::ranges::any_of(structure.fields, &StructField::reference);
++  if (can_fail) {
++    definitions << "  bool success = true;\n";
++  }
++  for (const auto& field : structure.fields) {
++    if (field.reference) {
++      definitions << "  if (success && !input.Read" << MojomAccessorSuffix(field.name)
++                  << "(&result->" << field.name << "))\n    success = false;\n";
++    } else {
++      if (can_fail) {
++        definitions << "  if (success)\n  ";
++      }
++      definitions << "  result->" << field.name << " = input." << field.name << "();\n";
++    }
++  }
++  definitions << "  *output = std::move(result);\n  return "
++              << (can_fail ? "success" : "true") << ";\n}\n";
++}
++
++std::map<std::string, std::string> WriteGeometryVariantBindings(
++    const StructModule& module, std::string_view path, const MojomCppExport& exports,
++    bool blink) {
++  constexpr std::string_view geometry = "ui/gfx/geometry/mojom/geometry.mojom";
++  if (path != geometry || module.namespace_name != "gfx.mojom") {
++    throw std::runtime_error("The geometry C++ emitter requires " + std::string(geometry));
++  }
++  if (!exports.header.empty()) {
++    CheckBindingPath(exports.header);
++  }
++  const std::string variant = blink ? "-blink" : "";
++  const std::string cpp_namespace = blink ? "gfx::mojom::blink" : "gfx::mojom";
++  const auto include = [path](std::string_view suffix) {
++    return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
++  };
++  std::ostringstream forward;
++  forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
++  if (!blink) {
++    forward << "namespace gfx::mojom {\n";
++    for (const auto& structure : module.structs) {
++      forward << "class " << structure.name << "DataView;\n";
++    }
++    forward << "}  // namespace gfx::mojom\n\n";
++  }
++  forward << "namespace " << cpp_namespace << " {\n";
++  for (const auto& structure : module.structs) {
++    const bool inlined = structure.fields.size() <= 4 &&
++                         std::ranges::none_of(structure.fields, &StructField::reference);
++    forward << "class " << structure.name << ";\nusing " << structure.name << "Ptr = mojo::"
++            << (inlined ? "InlinedStructPtr" : "StructPtr") << '<' << structure.name << ">;\n";
++  }
++  forward << "}  // namespace " << cpp_namespace << "\n";
++
++  std::ostringstream header;
++  header << "#include <memory>\n#include <type_traits>\n#include <utility>\n#include <vector>\n"
++            "#include \"mojo/public/cpp/bindings/clone_traits.h\"\n"
++            "#include \"mojo/public/cpp/bindings/equals_traits.h\"\n"
++            "#include \"mojo/public/cpp/bindings/lib/send_validation_serialization.h\"\n"
++            "#include \"mojo/public/cpp/bindings/struct_ptr.h\"\n"
++            "#include \"ui/gfx/geometry/mojom/geometry_mojom_traits.h\"\n"
++         << include("-features.h") << include("-shared.h") << include("-send-validation.h")
++         << include(variant + "-forward.h");
++  if (!exports.header.empty()) {
++    header << "#include \"" << exports.header << "\"\n";
++  }
++  if (blink) {
++    header << "#include \"mojo/public/cpp/bindings/lib/wtf_clone_equals_util.h\"\n"
++              "#include \"mojo/public/cpp/bindings/lib/wtf_hash_util.h\"\n"
++              "\n#if !BLINK_MOJO_IMPL && !INSIDE_BLINK\n"
++              "#error \"File must only be imported inside blink\"\n#endif\n";
++  }
++  std::ostringstream source;
++  source << "// Generated from Mojom. Do not edit.\n\n" << include(variant + ".h")
++         << "#include \"mojo/public/cpp/bindings/mojo_buildflags.h\"\n"
++            "#include \"third_party/perfetto/include/perfetto/tracing/traced_value.h\"\n"
++         << "\nnamespace " << cpp_namespace << " {\n";
++  header << "\nnamespace " << cpp_namespace << " {\n";
++  for (const auto& structure : module.structs) {
++    WriteGeometryWrapper(header, source, structure, exports, blink);
++  }
++  header << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
++  source << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
++  for (const auto& structure : module.structs) {
++    WriteGeometryTraits(header, source, structure, cpp_namespace, exports);
++  }
++  header << "\n}  // namespace mojo\n";
++  source << "\n}  // namespace mojo\n";
++  return {
++      {variant + "-forward.h", MojomCppHeader(path, variant + "-forward.h", forward.str())},
++      {variant + "-import-headers.h", MojomCppHeader(path, variant + "-import-headers.h", {})},
++      {variant + "-test-utils.h", MojomCppHeader(path, variant + "-test-utils.h", include(variant + ".h"))},
++      {variant + ".cc", source.str()},
++      {variant + ".h", MojomCppHeader(path, variant + ".h", header.str())},
++  };
++}
++
+ struct Options {
+   std::vector<fs::path> input_roots;
+   fs::path output_root;
+@@ -1286,7 +1562,8 @@
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
+-  if (options.blink && output_kind != MojomOutput::kVariantCpp) {
++  if (options.blink && output_kind != MojomOutput::kVariantCpp &&
++      output_kind != MojomOutput::kVariantGeometryCpp) {
+     throw std::runtime_error("Only variant bindings accept the Blink option");
+   }
+   const auto& exports = options.exports;
+@@ -1296,7 +1573,8 @@
+     }
+     if (output_kind != MojomOutput::kSharedCpp &&
+         output_kind != MojomOutput::kSharedStructCpp &&
+-        output_kind != MojomOutput::kVariantCpp) {
++        output_kind != MojomOutput::kVariantCpp &&
++        output_kind != MojomOutput::kVariantGeometryCpp) {
+       throw std::runtime_error("Only C++ bindings accept Mojom exports");
+     }
+   }
+@@ -1340,10 +1618,24 @@
+       }
+       continue;
+     }
++    if (output_kind == MojomOutput::kVariantGeometryCpp) {
++      for (auto& [suffix, contents] :
++           WriteGeometryVariantBindings(parser.ParseStructs(), relative, exports, options.blink)) {
++        append(suffix, std::move(contents));
++      }
++      continue;
++    }
++    if (output_kind == MojomOutput::kStructMessageIds) {
++      append("-shared-message-ids.h",
++             WriteEmptyMessageIds(parser.ParseStructs().namespace_name, relative));
++      continue;
++    }
+     const auto module = parser.Parse();
+     switch (output_kind) {
+       case MojomOutput::kStructModule:
+       case MojomOutput::kSharedStructCpp:
++      case MojomOutput::kVariantGeometryCpp:
++      case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+       case MojomOutput::kEnumModule:
+         append("-module", WriteModule(module, relative, options.metadata));
+@@ -1361,7 +1653,7 @@
+         }
+         break;
+       case MojomOutput::kMessageIds:
+-        append("-shared-message-ids.h", WriteEnumMessageIds(module, relative));
++        append("-shared-message-ids.h", WriteEmptyMessageIds(module.namespace_name, relative));
+         break;
+     }
+   }
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -42,7 +42,9 @@
+   kSharedCpp,
+   kSharedStructCpp,
+   kVariantCpp,
++  kVariantGeometryCpp,
+   kMessageIds,
++  kStructMessageIds,
+ };
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -408,10 +408,10 @@
+   };
+ }
+ 
+-std::string WriteEnumMessageIds(const EnumModule& module,
+-                                std::string_view path) {
++std::string WriteEmptyMessageIds(std::string_view namespace_name,
++                                 std::string_view path) {
+   CheckBindingPath(path);
+-  const auto cpp_namespace = CppNamespace(module.namespace_name) + "::messages";
++  const auto cpp_namespace = CppNamespace(namespace_name) + "::messages";
+   return MojomCppHeader(path, kMessageIds,
+                 "#include <stdint.h>\n\nnamespace " + cpp_namespace +
+                     " {\n}  // namespace " + cpp_namespace + "\n");
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+@@ -34,8 +34,8 @@
+     bool blink,
+     const MojomCppExport& exports);
+ 
+-std::string WriteEnumMessageIds(const EnumModule& module,
+-                                std::string_view path);
++std::string WriteEmptyMessageIds(std::string_view namespace_name,
++                                 std::string_view path);
+ 
+ }  // namespace qt_filc
+ 
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -955,12 +955,15 @@
+     }
+ 
+     action(generator_cpp_message_ids_target_name) {
+-      _filc_enum_ids = defined(invoker.filc_enum_parser) &&
+-                       invoker.filc_enum_parser && qt_filc_mojo_files != "" &&
+-                       !defined(invoker.input_root_override)
++      _filc_struct_ids = defined(invoker.filc_struct_parser) &&
++                         invoker.filc_struct_parser
++      _filc_ids = (_filc_struct_ids ||
++                   (defined(invoker.filc_enum_parser) &&
++                    invoker.filc_enum_parser)) && qt_filc_mojo_files != "" &&
++                  !defined(invoker.input_root_override)
+       sources = sources_list
+       deps = [ ":$parser_target_name" ]
+-      if (_filc_enum_ids) {
++      if (_filc_ids) {
+         script = qt_filc_mojo_files
+         run_script_directly = true
+         inputs = []
+@@ -999,10 +1002,14 @@
+         "c++",
+       ]
+ 
+-      if (_filc_enum_ids) {
++      if (_filc_ids) {
++        _filc_command = "generate-enum-message-ids"
++        if (_filc_struct_ids) {
++          _filc_command = "generate-struct-message-ids"
++        }
+         args = []
+         args = [
+-          "generate-enum-message-ids",
++          _filc_command,
+           "--input-root",
+           rebase_path("//.", root_build_dir),
+           "--input-root",
+@@ -1482,18 +1489,22 @@
+       # TODO(crbug.com/40758345): Investigate nondeterminism in Py3 builds.
+       action(generator_target_name) {
+         visibility = [ ":*" ]
++        _filc_geometry_variant = defined(invoker.filc_geometry_variants) &&
++                                 invoker.filc_geometry_variants
+         _filc_enum_variant =
+             defined(invoker.filc_enum_parser) && invoker.filc_enum_parser &&
++            !defined(invoker.cpp_typemaps) && !defined(invoker.blink_cpp_typemaps)
++        _filc_variant =
++            (_filc_enum_variant || _filc_geometry_variant) &&
+             qt_filc_mojo_files != "" &&
+             !enable_kythe_annotations && !defined(invoker.input_root_override) &&
+             !defined(invoker.extra_cpp_template_paths) &&
+-            !defined(invoker.cpp_typemaps) && !defined(invoker.blink_cpp_typemaps) &&
+             (!defined(bindings_configuration.variant) ||
+              bindings_configuration.variant == "blink") &&
+             (!generate_mojolpm_fuzzing || defined(bindings_configuration.variant))
+         sources = sources_list
+         deps = [ ":$parser_target_name" ]
+-        if (_filc_enum_variant) {
++        if (_filc_variant) {
+           script = qt_filc_mojo_files
+           run_script_directly = true
+           inputs = []
+@@ -1582,7 +1593,7 @@
+           args += [ "--enable_kythe_annotations" ]
+         }
+ 
+-        if (!_filc_enum_variant &&
++        if (!_filc_variant &&
+             (!defined(invoker.scramble_message_ids) ||
+              invoker.scramble_message_ids)) {
+           inputs += message_scrambling_inputs
+@@ -1606,10 +1617,14 @@
+             }
+           }
+         }
+-        if (_filc_enum_variant) {
++        if (_filc_variant) {
++          _filc_command = "generate-variant-enum-mojom"
++          if (_filc_geometry_variant) {
++            _filc_command = "generate-variant-geometry-mojom"
++          }
+           args = []
+           args = [
+-            "generate-variant-enum-mojom",
++            _filc_command,
+             "--input-root",
+             rebase_path("//.", root_build_dir),
+             "--input-root",
+--- a/src/3rdparty/chromium/ui/gfx/geometry/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/gfx/geometry/mojom/BUILD.gn
+@@ -9,6 +9,7 @@
+ mojom("mojom") {
+   generate_java = true
+   filc_struct_parser = true
++  filc_geometry_variants = true
+   sources = [ "geometry.mojom" ]
+ 
+   check_includes_blink = false

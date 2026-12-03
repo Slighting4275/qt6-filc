@@ -1,0 +1,288 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -161,6 +161,8 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantCpp);
+     } else if (mode == "generate-variant-geometry-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantGeometryCpp);
++    } else if (mode == "generate-variant-scalar-struct-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantScalarStructCpp);
+     } else if (mode == "generate-webui-enum-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kEnumWebUi);
+     } else if (mode == "generate-enum-message-ids") {
+@@ -173,6 +175,7 @@
+           "list-validation-data, parse-enum-mojom, parse-struct-mojom, "
+           "generate-shared-enum-mojom, generate-shared-struct-mojom, "
+           "generate-variant-enum-mojom, generate-variant-geometry-mojom, "
++          "generate-variant-scalar-struct-mojom, "
+           "generate-webui-enum-mojom, "
+           "generate-enum-message-ids, or generate-struct-message-ids");
+     }
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -17,6 +17,7 @@
+ #include <map>
+ #include <optional>
+ #include <set>
++#include <span>
+ #include <sstream>
+ #include <stdexcept>
+ #include <string>
+@@ -1221,7 +1222,7 @@
+   };
+ }
+ 
+-void WriteGeometryWrapper(std::ostream& header, std::ostream& source,
++void WriteStructWrapper(std::ostream& header, std::ostream& source,
+                           const MojomStruct& structure,
+                           const MojomCppExport& exports, bool blink) {
+   const auto& name = structure.name;
+@@ -1368,7 +1369,7 @@
+   source << "}\n";
+ }
+ 
+-void WriteGeometryTraits(std::ostream& header, std::ostream& definitions,
++void WriteStructTraits(std::ostream& header, std::ostream& definitions,
+                          const MojomStruct& structure, std::string_view cpp_namespace,
+                          const MojomCppExport& exports) {
+   const std::string type = "::" + std::string(cpp_namespace) + "::" + structure.name;
+@@ -1404,29 +1405,26 @@
+               << (can_fail ? "success" : "true") << ";\n}\n";
+ }
+ 
+-std::map<std::string, std::string> WriteGeometryVariantBindings(
++std::map<std::string, std::string> WriteStructVariantBindings(
+     const StructModule& module, std::string_view path, const MojomCppExport& exports,
+-    bool blink) {
+-  constexpr std::string_view geometry = "ui/gfx/geometry/mojom/geometry.mojom";
+-  if (path != geometry || module.namespace_name != "gfx.mojom") {
+-    throw std::runtime_error("The geometry C++ emitter requires " + std::string(geometry));
+-  }
++    bool blink, std::span<const std::string> public_headers) {
+   if (!exports.header.empty()) {
+     CheckBindingPath(exports.header);
+   }
+   const std::string variant = blink ? "-blink" : "";
+-  const std::string cpp_namespace = blink ? "gfx::mojom::blink" : "gfx::mojom";
++  const std::string shared_namespace = CppNamespace(module.namespace_name);
++  const std::string cpp_namespace = shared_namespace + (blink ? "::blink" : "");
+   const auto include = [path](std::string_view suffix) {
+     return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
+   };
+   std::ostringstream forward;
+   forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
+   if (!blink) {
+-    forward << "namespace gfx::mojom {\n";
++    forward << "namespace " << shared_namespace << " {\n";
+     for (const auto& structure : module.structs) {
+       forward << "class " << structure.name << "DataView;\n";
+     }
+-    forward << "}  // namespace gfx::mojom\n\n";
++    forward << "}  // namespace " << shared_namespace << "\n\n";
+   }
+   forward << "namespace " << cpp_namespace << " {\n";
+   for (const auto& structure : module.structs) {
+@@ -1442,9 +1440,12 @@
+             "#include \"mojo/public/cpp/bindings/clone_traits.h\"\n"
+             "#include \"mojo/public/cpp/bindings/equals_traits.h\"\n"
+             "#include \"mojo/public/cpp/bindings/lib/send_validation_serialization.h\"\n"
+-            "#include \"mojo/public/cpp/bindings/struct_ptr.h\"\n"
+-            "#include \"ui/gfx/geometry/mojom/geometry_mojom_traits.h\"\n"
+-         << include("-features.h") << include("-shared.h") << include("-send-validation.h")
++            "#include \"mojo/public/cpp/bindings/struct_ptr.h\"\n";
++  for (const auto& public_header : public_headers) {
++    CheckBindingPath(public_header);
++    header << "#include \"" << public_header << "\"\n";
++  }
++  header << include("-features.h") << include("-shared.h") << include("-send-validation.h")
+          << include(variant + "-forward.h");
+   if (!exports.header.empty()) {
+     header << "#include \"" << exports.header << "\"\n";
+@@ -1462,12 +1463,12 @@
+          << "\nnamespace " << cpp_namespace << " {\n";
+   header << "\nnamespace " << cpp_namespace << " {\n";
+   for (const auto& structure : module.structs) {
+-    WriteGeometryWrapper(header, source, structure, exports, blink);
++    WriteStructWrapper(header, source, structure, exports, blink);
+   }
+   header << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   source << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   for (const auto& structure : module.structs) {
+-    WriteGeometryTraits(header, source, structure, cpp_namespace, exports);
++    WriteStructTraits(header, source, structure, cpp_namespace, exports);
+   }
+   header << "\n}  // namespace mojo\n";
+   source << "\n}  // namespace mojo\n";
+@@ -1578,15 +1579,17 @@
+   return document;
+ }
+ 
+-std::vector<std::string> EnumPublicHeaders(const EnumModule& module,
+-                                           const rapidjson::Document& typemap) {
++template <typename Definitions>
++std::vector<std::string> TypemapPublicHeaders(std::string_view mojom_namespace,
++                                              const Definitions& definitions,
++                                              const rapidjson::Document& typemap) {
+   if (typemap.IsNull()) {
+     return {};
+   }
+   const auto& mappings = typemap["c++"];
+   std::set<std::string> headers;
+-  for (const auto& definition : module.enums) {
+-    const auto name = module.namespace_name + '.' + definition.name;
++  for (const auto& definition : definitions) {
++    const auto name = std::string(mojom_namespace) + '.' + definition.name;
+     const auto mapping = mappings.FindMember(name.c_str());
+     if (mapping == mappings.MemberEnd()) {
+       continue;
+@@ -1640,15 +1643,18 @@
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
+-  if (!options.typemap.empty() && output_kind != MojomOutput::kVariantCpp) {
+-    throw std::runtime_error("Only enum variant bindings accept a C++ typemap");
++  const bool scalar_struct_variant = output_kind == MojomOutput::kVariantScalarStructCpp;
++  const bool geometry_variant = output_kind == MojomOutput::kVariantGeometryCpp;
++  const bool variant_bindings = output_kind == MojomOutput::kVariantCpp ||
++                                scalar_struct_variant || geometry_variant;
++  if (!options.typemap.empty() && (!variant_bindings || geometry_variant)) {
++    throw std::runtime_error("Only enum and scalar struct variants accept a C++ typemap");
+   }
+   if (output_kind == MojomOutput::kEnumWebUi && !options.metadata.contains("webui_module_path")) {
+     throw std::runtime_error("WebUI enum bindings require a Mojom WebUI module path");
+   }
+   const auto typemap = ReadTypemap(options.typemap);
+-  if (options.blink && output_kind != MojomOutput::kVariantCpp &&
+-      output_kind != MojomOutput::kVariantGeometryCpp) {
++  if (options.blink && !variant_bindings) {
+     throw std::runtime_error("Only variant bindings accept the Blink option");
+   }
+   const auto& exports = options.exports;
+@@ -1658,8 +1664,7 @@
+     }
+     if (output_kind != MojomOutput::kSharedCpp &&
+         output_kind != MojomOutput::kSharedStructCpp &&
+-        output_kind != MojomOutput::kVariantCpp &&
+-        output_kind != MojomOutput::kVariantGeometryCpp) {
++        !variant_bindings) {
+       throw std::runtime_error("Only C++ bindings accept Mojom exports");
+     }
+   }
+@@ -1703,9 +1708,26 @@
+       }
+       continue;
+     }
+-    if (output_kind == MojomOutput::kVariantGeometryCpp) {
++    if (geometry_variant || scalar_struct_variant) {
++      const auto module = parser.ParseStructs();
++      std::vector<std::string> headers;
++      if (geometry_variant) {
++        constexpr std::string_view geometry = "ui/gfx/geometry/mojom/geometry.mojom";
++        if (relative != geometry || module.namespace_name != "gfx.mojom") {
++          throw std::runtime_error("The geometry C++ emitter requires " + std::string(geometry));
++        }
++        headers = {"ui/gfx/geometry/mojom/geometry_mojom_traits.h"};
++      } else {
++        for (const auto& structure : module.structs) {
++          if (structure.fields.empty() ||
++              std::ranges::any_of(structure.fields, &StructField::reference)) {
++            throw std::runtime_error(relative + ": expected a nonempty struct with scalar fields");
++          }
++        }
++        headers = TypemapPublicHeaders(module.namespace_name, module.structs, typemap);
++      }
+       for (auto& [suffix, contents] :
+-           WriteGeometryVariantBindings(parser.ParseStructs(), relative, exports, options.blink)) {
++           WriteStructVariantBindings(module, relative, exports, options.blink, headers)) {
+         append(suffix, std::move(contents));
+       }
+       continue;
+@@ -1720,6 +1742,7 @@
+       case MojomOutput::kStructModule:
+       case MojomOutput::kSharedStructCpp:
+       case MojomOutput::kVariantGeometryCpp:
++      case MojomOutput::kVariantScalarStructCpp:
+       case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+       case MojomOutput::kEnumModule:
+@@ -1734,7 +1757,7 @@
+       case MojomOutput::kVariantCpp:
+         for (auto& [suffix, contents] :
+              WriteEnumVariantBindings(module, relative, options.blink, exports,
+-                                      EnumPublicHeaders(module, typemap))) {
++                                      TypemapPublicHeaders(module.namespace_name, module.enums, typemap))) {
+           append(suffix, std::move(contents));
+         }
+         break;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -43,6 +43,7 @@
+   kSharedStructCpp,
+   kVariantCpp,
+   kVariantGeometryCpp,
++  kVariantScalarStructCpp,
+   kEnumWebUi,
+   kMessageIds,
+   kStructMessageIds,
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -1507,10 +1507,13 @@
+         visibility = [ ":*" ]
+         _filc_geometry_variant = defined(invoker.filc_geometry_variants) &&
+                                  invoker.filc_geometry_variants
++        _filc_scalar_struct_variant = defined(invoker.filc_scalar_struct_variants) &&
++                                       invoker.filc_scalar_struct_variants
+         _filc_enum_variant =
+             defined(invoker.filc_enum_parser) && invoker.filc_enum_parser
+         _filc_variant =
+-            (_filc_enum_variant || _filc_geometry_variant) &&
++            (_filc_enum_variant || _filc_geometry_variant ||
++             _filc_scalar_struct_variant) &&
+             qt_filc_mojo_files != "" &&
+             !enable_kythe_annotations && !defined(invoker.input_root_override) &&
+             !defined(invoker.extra_cpp_template_paths) &&
+@@ -1518,12 +1521,15 @@
+              bindings_configuration.variant == "blink") &&
+             (!generate_mojolpm_fuzzing || defined(bindings_configuration.variant))
+         sources = sources_list
++        _filc_cpp_typemap = (_filc_enum_variant || _filc_scalar_struct_variant) &&
++                            cpp_typemap_configs != []
++        not_needed([ "_filc_cpp_typemap" ])
+         if (_filc_variant) {
+           script = qt_filc_mojo_files
+           run_script_directly = true
+           inputs = []
+           deps = [ ":${parser_target_name}_action" ]
+-          if (_filc_enum_variant && cpp_typemap_configs != []) {
++          if (_filc_cpp_typemap) {
+             inputs += [ type_mappings_path ]
+             deps += [ ":$type_mappings_target_name" ]
+           }
+@@ -1641,6 +1647,8 @@
+           _filc_command = "generate-variant-enum-mojom"
+           if (_filc_geometry_variant) {
+             _filc_command = "generate-variant-geometry-mojom"
++          } else if (_filc_scalar_struct_variant) {
++            _filc_command = "generate-variant-scalar-struct-mojom"
+           }
+           args = []
+           args = [
+@@ -1654,7 +1662,7 @@
+             "--mojom-file-list",
+             rebase_path(rsp_file, root_build_dir),
+           ] + export_args
+-          if (_filc_enum_variant && cpp_typemap_configs != []) {
++          if (_filc_cpp_typemap) {
+             args += [ "--typemap", rebase_path(type_mappings_path, root_build_dir) ]
+           }
+           if (defined(bindings_configuration.variant)) {
+--- a/src/3rdparty/chromium/ui/gfx/range/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/gfx/range/mojom/BUILD.gn
+@@ -7,6 +7,8 @@
+ # This target does NOT depend on skia. One can depend on this target to avoid
+ # picking up a dependency on skia.
+ mojom("mojom") {
++  filc_struct_parser = true
++  filc_scalar_struct_variants = true
+   generate_java = true
+   sources = [ "range.mojom" ]
+ 

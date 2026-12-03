@@ -1,0 +1,388 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -769,6 +769,24 @@
+   return {};
+ }
+ 
++bool IsNumericExpression(std::string_view source, TSNode value, size_t depth = 0) {
++  if (depth == 32) {
++    return false;
++  }
++  if (Kind(value) == "identifier") {
++    const auto binding = TopLevelConstant(source, value, NodeText(source, value));
++    return IsNumericExpression(source, Field(binding, "value"), depth + 1);
++  }
++  if (Kind(value) == "binary_expression") {
++    const auto op = Kind(Field(value, "operator"));
++    return (op == "+" || op == "-" || op == "*" || op == "/" || op == "%" ||
++            op == "**") &&
++           IsNumericExpression(source, Field(value, "left"), depth + 1) &&
++           IsNumericExpression(source, Field(value, "right"), depth + 1);
++  }
++  return DefaultParameterType(source, value) == "number";
++}
++
+ std::string MapEntryType(std::string_view source, TSNode entry) {
+   if (const auto primitive = DefaultParameterType(source, entry); !primitive.empty()) {
+     return std::string(primitive);
+@@ -880,7 +898,11 @@
+ std::string ObjectConstantType(const fs::path& path,
+                                std::string_view source,
+                                TSNode object,
+-                               bool const_assertion) {
++                               bool const_assertion,
++                               size_t depth = 0) {
++  if (depth == 32) {
++    Unsupported(path, object);
++  }
+   std::string type = "{\n";
+   std::set<std::string_view> keys;
+   for (uint32_t i = 0; i < ts_node_named_child_count(object); ++i) {
+@@ -888,12 +910,16 @@
+     if (Kind(member) == "comment") {
+       continue;
+     }
+-    const auto key = Field(member, "key");
+-    const auto value = Field(member, "value");
++    const bool shorthand = Kind(member) == "shorthand_property_identifier";
++    const auto key = shorthand ? member : Field(member, "key");
++    const auto name = NodeText(source, key);
++    const auto value = shorthand ? Field(TopLevelConstant(source, member, name), "value")
++                                 : Field(member, "value");
+     const auto key_kind = Kind(key);
+-    if (Kind(member) != "pair" ||
+-        (key_kind != "property_identifier" && key_kind != "string") ||
+-        !keys.insert(NodeText(source, key)).second) {
++    if ((!shorthand &&
++         (Kind(member) != "pair" ||
++          (key_kind != "property_identifier" && key_kind != "string"))) ||
++        ts_node_is_null(value) || !keys.insert(name).second) {
+       Unsupported(path, member);
+     }
+     auto inferred_type = ConstructedType(source, value);
+@@ -903,12 +929,18 @@
+     if (inferred_type.empty()) {
+       inferred_type = FactoryCallType(source, value);
+     }
++    if (inferred_type.empty() && Kind(value) == "object") {
++      inferred_type = ObjectConstantType(path, source, value, const_assertion && !shorthand, depth + 1);
++    }
+     std::string_view property_type = inferred_type.empty()
+                                          ? DefaultParameterType(source, value)
+                                          : std::string_view(inferred_type);
+-    if (const_assertion && inferred_type.empty() && !property_type.empty()) {
++    if (const_assertion && !shorthand && inferred_type.empty() && !property_type.empty()) {
+       property_type = NodeText(source, value);
+     }
++    if (property_type.empty() && IsNumericExpression(source, value)) {
++      property_type = "number";
++    }
+     if (Kind(value) == "arrow_function" && !HasToken(value, "async")) {
+       const auto parameters = Field(value, "parameters");
+       const auto result = Field(value, "body");
+@@ -927,7 +959,7 @@
+     if (const_assertion) {
+       type += "readonly ";
+     }
+-    type += NodeText(source, key);
++    type += name;
+     type += ": ";
+     type += property_type;
+     type += ";\n";
+@@ -1058,7 +1090,7 @@
+   if (type.empty() && literal.empty()) {
+     Unsupported(path, variable);
+   }
+-  declarations += "export declare const ";
++  declarations += "declare const ";
+   declarations += NodeText(source, name);
+   declarations += type.empty() ? " = " : ": ";
+   declarations += type.empty() ? literal : type;
+@@ -1228,6 +1260,9 @@
+             value_type = ObjectConstantType(path, source, initializer, true);
+           }
+         }
++        if (value_type.empty() && IsNumericExpression(source, value)) {
++          value_type = "number";
++        }
+         const auto inferred = ConstructorFieldType(
+             source, class_constructor, NodeText(source, member_name));
+         if (value_type.empty() &&
+@@ -1333,7 +1368,11 @@
+   if (HasToken(statement, "default")) {
+     Unsupported(path, statement);
+   }
+-  const auto declaration = Field(statement, "declaration");
++  const bool exported = Kind(statement) == "export_statement";
++  const auto declaration = exported ? Field(statement, "declaration") : statement;
++  if (exported) {
++    declarations += "export ";
++  }
+   const bool named = Kind(declaration) == "function_declaration" ||
+                      Kind(declaration) == "function_signature";
+   TSNode function = declaration;
+@@ -1353,7 +1392,7 @@
+       if (Kind(name) != "identifier" || Kind(type) != "type_annotation") {
+         Unsupported(path, variable);
+       }
+-      declarations += "export declare let ";
++      declarations += "declare let ";
+       declarations += NodeText(source, name);
+       declarations += NodeText(source, type);
+       declarations += ";\n";
+@@ -1375,7 +1414,7 @@
+       (!IsTypeAnnotation(Kind(result)) && inferred_result.empty())) {
+     Unsupported(path, function);
+   }
+-  declarations += named ? "export declare function " : "export declare const ";
++  declarations += named ? "declare function " : "declare const ";
+   declarations += NodeText(source, name);
+   if (!named) {
+     declarations += ": ";
+@@ -2484,6 +2523,27 @@
+       BlankMappedText(result.script, statement);
+       continue;
+     }
++    TSNode namespace_export{};
++    if (reexport) {
++      for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++        const auto child = ts_node_named_child(statement, j);
++        if (Kind(child) == "namespace_export") {
++          namespace_export = child;
++          break;
++        }
++      }
++    }
++    if (!ts_node_is_null(namespace_export)) {
++      const auto clause = ModuleClause(path, statement, "namespace_export");
++      const auto name = ts_node_named_child(clause, 0);
++      if (ts_node_named_child_count(clause) != 1 || Kind(name) != "identifier") {
++        Unsupported(path, clause);
++      }
++      result.dependencies.push_back(
++          {ResolveBundleModule(path, source, statement, true), {}, NodeText(source, name), true});
++      BlankMappedText(result.script, statement);
++      continue;
++    }
+     const auto add_export = [&](TSNode name, TSNode alias = TSNode{}) {
+       if ((Kind(name) != "identifier" && Kind(name) != "type_identifier") ||
+           (!ts_node_is_null(alias) && Kind(alias) != "identifier")) {
+@@ -2912,16 +2972,16 @@
+                       Binding{origin, module.assigned.contains(local), {}});
+     }
+     for (const auto& link : module.dependencies) {
+-      if (!link.reexport || link.member.empty()) {
++      if (!link.reexport || (link.member.empty() && link.binding.empty())) {
+         continue;
+       }
+       const auto from = module_paths.at(link.module);
+-      const auto* binding = find_export(from, link.member);
+-      if (!binding || !exports
+-                           .emplace(link.binding,
+-                                    Binding{binding->origin, binding->modified,
+-                                            std::pair{from, link.member}})
+-                           .second) {
++      const auto* binding = link.member.empty() ? nullptr : find_export(from, link.member);
++      const auto origin = binding ? binding->origin : std::pair{from, std::string_view{}};
++      if ((!link.member.empty() && !binding) ||
++          !exports.emplace(link.binding,
++                           Binding{origin, binding && binding->modified,
++                                   std::pair{from, link.member}}).second) {
+         throw std::invalid_argument("Invalid DevTools re-export " +
+                                     std::string(link.binding) + " from " +
+                                     link.module.string());
+@@ -2933,7 +2993,7 @@
+     }
+     auto& ambiguous = ambiguous_exports[index];
+     for (const auto& link : module.dependencies) {
+-      if (!link.reexport || !link.member.empty()) {
++      if (!link.reexport || !link.member.empty() || !link.binding.empty()) {
+         continue;
+       }
+       const auto from = module_paths.at(link.module);
+@@ -2982,9 +3042,12 @@
+       script += "\", () => ";
+       if (binding.reference) {
+         const auto& [dependency, member] = *binding.reference;
+-        script += namespace_var(dependency) + "[\"";
+-        script += member;
+-        script += "\"]";
++        script += namespace_var(dependency);
++        if (!member.empty()) {
++          script += "[\"";
++          script += member;
++          script += "\"]";
++        }
+       } else {
+         script += module.exports.at(name);
+       }
+@@ -3453,7 +3516,7 @@
+   std::set<std::string_view> namespaces;
+   std::set<std::string_view> type_bindings;
+   std::set<std::string_view> value_bindings;
+-  std::map<std::string_view, TSNode> local_classes;
++  std::map<std::string_view, TSNode> local_declarations;
+   std::vector<std::string_view> exported_bases;
+   if (annotated) {
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+@@ -3477,8 +3540,10 @@
+         if (exported) {
+           exported_bases.push_back(ClassBaseName(source, declaration));
+         } else {
+-          local_classes.emplace(NodeText(source, Field(declaration, "name")), declaration);
++          local_declarations.emplace(NodeText(source, Field(declaration, "name")), declaration);
+         }
++      } else if (!exported && Kind(declaration) == "function_declaration") {
++        local_declarations.emplace(NodeText(source, Field(declaration, "name")), declaration);
+       }
+       if (Kind(declaration) == "enum_declaration" &&
+           HasToken(declaration, "const") &&
+@@ -3487,8 +3552,8 @@
+       }
+     }
+   }
+-  std::set<std::string_view> required_local_classes;
+-  if (!local_classes.empty()) {
++  std::set<std::string_view> required_local_declarations;
++  if (annotated) {
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       const auto statement = ts_node_named_child(root, i);
+       if (Kind(statement) != "export_statement" ||
+@@ -3504,14 +3569,17 @@
+         for (uint32_t k = 0; k < ts_node_named_child_count(clause); ++k) {
+           const auto specifier = ts_node_named_child(clause, k);
+           const auto name = NodeText(source, Field(specifier, "name"));
+-          const auto local = local_classes.find(name);
+-          if (local == local_classes.end()) {
++          const auto local = local_declarations.find(name);
++          if (Kind(specifier) != "export_specifier" ||
++              (local == local_declarations.end() &&
++               ts_node_is_null(TopLevelConstant(source, statement, name)))) {
+             continue;
+           }
+           if (!HasToken(statement, "type") && !HasToken(specifier, "type")) {
+             value_bindings.insert(name);
+           }
+-          if (required_local_classes.insert(name).second) {
++          if (required_local_declarations.insert(name).second &&
++              local != local_declarations.end() && IsClassDeclaration(Kind(local->second))) {
+             exported_bases.push_back(ClassBaseName(source, local->second));
+           }
+         }
+@@ -3519,9 +3587,9 @@
+     }
+   }
+   for (auto base : exported_bases) {
+-    for (auto local = local_classes.find(base);
+-         local != local_classes.end() && required_local_classes.insert(base).second;
+-         local = local_classes.find(base)) {
++    for (auto local = local_declarations.find(base);
++         local != local_declarations.end() && required_local_declarations.insert(base).second;
++         local = local_declarations.find(base)) {
+       base = ClassBaseName(source, local->second);
+     }
+   }
+@@ -3589,7 +3657,7 @@
+       edits.push_back(std::move(edit));
+     } else if (annotated && IsClassDeclaration(declaration_kind)) {
+       if (exported ||
+-          required_local_classes.contains(NodeText(source, Field(declaration, "name")))) {
++          required_local_declarations.contains(NodeText(source, Field(declaration, "name")))) {
+         AppendClassDeclaration(path, source, statement, declaration,
+                                result.declarations);
+       }
+@@ -3617,6 +3685,19 @@
+                              (kind == "lexical_declaration" &&
+                               (HasToken(statement, "const") ||
+                                HasToken(statement, "let"))))) {
++      if (kind == "function_declaration" &&
++          required_local_declarations.contains(NodeText(source, Field(statement, "name")))) {
++        AppendExportDeclaration(path, source, statement, namespaces, result.declarations);
++      }
++      if (kind == "lexical_declaration" && HasToken(statement, "const")) {
++        for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++          const auto variable = ts_node_named_child(statement, j);
++          if (Kind(variable) == "variable_declarator" &&
++              required_local_declarations.contains(NodeText(source, Field(variable, "name")))) {
++            AppendConstantDeclaration(path, source, variable, namespaces, result.declarations);
++          }
++        }
++      }
+       CollectScriptEdits(path, source, statement, enums, edits);
+       runtime = true;
+     } else {
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/lantern/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/lantern/BUILD.gn
+@@ -19,6 +19,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "lantern.ts"
++  native_module_entrypoint = true
++  native_unbundled_entrypoint = true
+   deps = [ ":lantern" ]
+   visibility = [
+     ":*",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/lantern/simulation/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/lantern/simulation/BUILD.gn
+@@ -8,6 +8,7 @@
+ import("../../../visibility.gni")
+ 
+ devtools_module("simulation") {
++  native_annotated_functions = true
+   sources = [
+     "ConnectionPool.ts",
+     "Constants.ts",
+@@ -26,6 +27,10 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "simulation.ts"
++  native_module_entrypoint = true
++  namespace_modules =
++      filter_include(get_target_outputs(":simulation"), [ "*.js" ])
++  bundle_entrypoint_as_module = true
+   deps = [ ":simulation" ]
+   visibility = [
+     ":*",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/lantern/metrics/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/lantern/metrics/BUILD.gn
+@@ -8,6 +8,7 @@
+ import("../../../visibility.gni")
+ 
+ devtools_module("metrics") {
++  native_annotated_functions = true
+   sources = [
+     "FirstContentfulPaint.ts",
+     "Interactive.ts",
+@@ -29,6 +30,9 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "metrics.ts"
++  native_module_entrypoint = true
++  namespace_modules = filter_include(get_target_outputs(":metrics"), [ "*.js" ])
++  bundle_entrypoint_as_module = true
+   deps = [ ":metrics" ]
+   visibility = [
+     ":*",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -41,15 +41,19 @@
+   _is_web_worker = defined(invoker.is_web_worker) && invoker.is_web_worker
+   _native_module_entrypoint =
+       defined(invoker.native_module_entrypoint) && invoker.native_module_entrypoint
++  not_needed(invoker, [ "native_unbundled_entrypoint" ])
+   _unbundled_modules = []
+   if (defined(invoker.unbundled_modules)) {
+     _unbundled_modules = invoker.unbundled_modules
+   }
++  not_needed([ "_unbundled_modules" ])
+ 
+   # If we don't bundle, the entrypoint is kept as-is. This means we only
+   # need to compile with TypeScript/esbuild, which means it will fetch all
+   # of its files as separate network requests.
+-  if (!devtools_bundle || _unbundled_modules != []) {
++  if (!devtools_bundle || _unbundled_modules != [] ||
++      (_filc_entrypoint_tool != "" && defined(invoker.native_unbundled_entrypoint) &&
++       invoker.native_unbundled_entrypoint)) {
+     not_needed(invoker, [
+                  "leaf_es_module",
+                  "namespace_modules",

@@ -1,0 +1,296 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -744,6 +744,8 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc")
+             target_compile_features(${filc_mojo_files_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_mojo_files_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             set_target_properties(${filc_mojo_files_target} PROPERTIES
+                 AUTOMOC OFF
+                 RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "qt_filc_mojom_enum_parser.h"
+ 
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++
+ #include <algorithm>
+ #include <charconv>
+ #include <cstdint>
+@@ -1481,6 +1484,7 @@
+   std::vector<fs::path> input_roots;
+   fs::path output_root;
+   fs::path file_list;
++  fs::path typemap;
+   Metadata metadata;
+   MojomCppExport exports;
+   bool blink = false;
+@@ -1510,6 +1514,8 @@
+       options.output_root = value;
+     } else if (flag == "--mojom-file-list" && options.file_list.empty()) {
+       options.file_list = value;
++    } else if (flag == "--typemap" && options.typemap.empty()) {
++      options.typemap = value;
+     } else if (flag == "--variant" && value == "blink" && !options.blink) {
+       options.blink = true;
+     } else if (flag == "--export_attribute" && options.exports.attribute.empty()) {
+@@ -1558,10 +1564,61 @@
+   return {std::istreambuf_iterator<char>(input), {}};
+ }
+ 
++rapidjson::Document ReadTypemap(const fs::path& filename) {
++  rapidjson::Document document;
++  if (filename.empty()) {
++    return document;
++  }
++  const auto json = ReadSource(filename);
++  document.Parse(json.data(), json.size());
++  if (json.contains('\0') || document.HasParseError() || !document.IsObject() ||
++      !document.HasMember("c++") || !document["c++"].IsObject()) {
++    throw std::runtime_error(filename.string() + ": expected a C++ Mojom typemap object");
++  }
++  return document;
++}
++
++std::vector<std::string> EnumPublicHeaders(const EnumModule& module,
++                                           const rapidjson::Document& typemap) {
++  if (typemap.IsNull()) {
++    return {};
++  }
++  const auto& mappings = typemap["c++"];
++  std::set<std::string> headers;
++  for (const auto& definition : module.enums) {
++    const auto name = module.namespace_name + '.' + definition.name;
++    const auto mapping = mappings.FindMember(name.c_str());
++    if (mapping == mappings.MemberEnd()) {
++      continue;
++    }
++    if (!mapping->value.IsObject()) {
++      throw std::runtime_error(name + ": expected a Mojom typemap object");
++    }
++    const auto includes = mapping->value.FindMember("public_headers");
++    if (includes == mapping->value.MemberEnd()) {
++      continue;
++    }
++    if (!includes->value.IsArray()) {
++      throw std::runtime_error(name + ": expected a public_headers array");
++    }
++    for (const auto& header : includes->value.GetArray()) {
++      if (!header.IsString()) {
++        throw std::runtime_error(name + ": expected a public header path");
++      }
++      headers.emplace(header.GetString(), header.GetStringLength());
++    }
++  }
++  return {headers.begin(), headers.end()};
++}
++
+ }  // namespace
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
++  if (!options.typemap.empty() && output_kind != MojomOutput::kVariantCpp) {
++    throw std::runtime_error("Only enum variant bindings accept a C++ typemap");
++  }
++  const auto typemap = ReadTypemap(options.typemap);
+   if (options.blink && output_kind != MojomOutput::kVariantCpp &&
+       output_kind != MojomOutput::kVariantGeometryCpp) {
+     throw std::runtime_error("Only variant bindings accept the Blink option");
+@@ -1648,7 +1705,8 @@
+         break;
+       case MojomOutput::kVariantCpp:
+         for (auto& [suffix, contents] :
+-             WriteEnumVariantBindings(module, relative, options.blink, exports)) {
++             WriteEnumVariantBindings(module, relative, options.blink, exports,
++                                      EnumPublicHeaders(module, typemap))) {
+           append(suffix, std::move(contents));
+         }
+         break;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -356,7 +356,8 @@
+     const EnumModule& module,
+     std::string_view path,
+     bool blink,
+-    const MojomCppExport& exports) {
++    const MojomCppExport& exports,
++    std::span<const std::string> public_headers) {
+   CheckBindingPath(path);
+   if (!exports.header.empty()) {
+     CheckBindingPath(exports.header);
+@@ -397,6 +398,10 @@
+   public_header << "#include \"" << path << kFeatures << "\"  // IWYU pragma: export\n"
+                    "#include \"" << path << kShared << "\"  // IWYU pragma: export\n"
+                    "#include \"" << filename << "-forward.h\"  // IWYU pragma: export\n";
++  for (const auto& header : public_headers) {
++    CheckBindingPath(header);
++    public_header << "#include \"" << header << "\"\n";
++  }
+ 
+   const std::string include = "#include \"" + filename + ".h\"\n";
+   return {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+@@ -6,6 +6,7 @@
+ #define BUILD_TOOLCHAIN_QT_FILC_MOJOM_ENUM_BINDINGS_H_
+ 
+ #include <map>
++#include <span>
+ #include <string>
+ #include <string_view>
+ 
+@@ -32,7 +33,8 @@
+     const EnumModule& module,
+     std::string_view path,
+     bool blink,
+-    const MojomCppExport& exports);
++    const MojomCppExport& exports,
++    std::span<const std::string> public_headers);
+ 
+ std::string WriteEmptyMessageIds(std::string_view namespace_name,
+                                  std::string_view path);
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -775,23 +775,29 @@
+       action_outputs += [ "$root_gen_dir/$dirname/${filename}-module" ]
+     }
+ 
++    _filc_enum_parser = defined(invoker.filc_enum_parser) &&
++                        invoker.filc_enum_parser
++    _filc_struct_parser = defined(invoker.filc_struct_parser) &&
++                          invoker.filc_struct_parser
++    _filc_parser = qt_filc_mojo_files != "" &&
++                   (_filc_enum_parser || _filc_struct_parser)
+     action("${parser_target_name}_action") {
+-      _filc_enum_parser = defined(invoker.filc_enum_parser) &&
+-                          invoker.filc_enum_parser
+-      _filc_struct_parser = defined(invoker.filc_struct_parser) &&
+-                            invoker.filc_struct_parser
+-      _filc_parser = qt_filc_mojo_files != "" &&
+-                     (_filc_enum_parser || _filc_struct_parser)
+       if (_filc_parser) {
+         script = qt_filc_mojo_files
+         run_script_directly = true
+         inputs = [ build_metadata_filename ]
++        # These native parsers accept import-free schemas. Keep explicit
++        # parser dependencies for generated sources.
++        public_deps = [ ":$build_metadata_target_name" ]
++        if (defined(invoker.parser_deps)) {
++          public_deps += invoker.parser_deps
++        }
+       } else {
+         script = mojom_parser_script
+         inputs = mojom_parser_sources + ply_sources + [ build_metadata_filename ]
++        public_deps = parser_deps
+       }
+       sources = sources_list
+-      public_deps = parser_deps
+       outputs = action_outputs
+ 
+       filelist = []
+@@ -877,6 +883,10 @@
+     group(parser_target_name) {
+       public_configs = [ ":${parser_target_name}_outputs" ]
+       public_deps = [ ":${parser_target_name}_action" ]
++      if (_filc_parser) {
++        # Consumers can import schemas through this target's public deps.
++        public_deps += parser_deps
++      }
+     }
+   }
+ 
+@@ -962,16 +972,19 @@
+                     invoker.filc_enum_parser)) && qt_filc_mojo_files != "" &&
+                   !defined(invoker.input_root_override)
+       sources = sources_list
+-      deps = [ ":$parser_target_name" ]
+       if (_filc_ids) {
+         script = qt_filc_mojo_files
+         run_script_directly = true
+         inputs = []
++        deps = [ ":${parser_target_name}_action" ]
+       } else {
+         script = mojom_generator_script
+         inputs = mojom_generator_sources + jinja2_sources
+         sources += [ "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip" ]
+-        deps += [ "//mojo/public/tools/bindings:precompile_templates" ]
++        deps = [
++          ":$parser_target_name",
++          "//mojo/public/tools/bindings:precompile_templates",
++        ]
+       }
+       if (defined(invoker.parser_deps)) {
+         deps += invoker.parser_deps
+@@ -1039,16 +1052,19 @@
+                         !defined(invoker.input_root_override) &&
+                         !enable_kythe_annotations
+       sources = sources_list
+-      deps = [ ":$parser_target_name" ]
+       if (_filc_generator) {
+         script = qt_filc_mojo_files
+         run_script_directly = true
+         inputs = []
++        deps = [ ":${parser_target_name}_action" ]
+       } else {
+         script = mojom_generator_script
+         inputs = mojom_generator_sources + jinja2_sources
+         sources += [ "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip" ]
+-        deps += [ "//mojo/public/tools/bindings:precompile_templates" ]
++        deps = [
++          ":$parser_target_name",
++          "//mojo/public/tools/bindings:precompile_templates",
++        ]
+       }
+       if (defined(invoker.parser_deps)) {
+         deps += invoker.parser_deps
+@@ -1492,8 +1508,7 @@
+         _filc_geometry_variant = defined(invoker.filc_geometry_variants) &&
+                                  invoker.filc_geometry_variants
+         _filc_enum_variant =
+-            defined(invoker.filc_enum_parser) && invoker.filc_enum_parser &&
+-            !defined(invoker.cpp_typemaps) && !defined(invoker.blink_cpp_typemaps)
++            defined(invoker.filc_enum_parser) && invoker.filc_enum_parser
+         _filc_variant =
+             (_filc_enum_variant || _filc_geometry_variant) &&
+             qt_filc_mojo_files != "" &&
+@@ -1503,11 +1518,15 @@
+              bindings_configuration.variant == "blink") &&
+             (!generate_mojolpm_fuzzing || defined(bindings_configuration.variant))
+         sources = sources_list
+-        deps = [ ":$parser_target_name" ]
+         if (_filc_variant) {
+           script = qt_filc_mojo_files
+           run_script_directly = true
+           inputs = []
++          deps = [ ":${parser_target_name}_action" ]
++          if (_filc_enum_variant && cpp_typemap_configs != []) {
++            inputs += [ type_mappings_path ]
++            deps += [ ":$type_mappings_target_name" ]
++          }
+         } else {
+           script = mojom_generator_script
+           inputs = mojom_generator_sources + jinja2_sources
+@@ -1515,7 +1534,8 @@
+             "$root_gen_dir/mojo/public/tools/bindings/cpp_templates.zip",
+             type_mappings_path,
+           ]
+-          deps += [
++          deps = [
++            ":$parser_target_name",
+             ":$type_mappings_target_name",
+             "//mojo/public/tools/bindings:precompile_templates",
+           ]
+@@ -1634,6 +1654,9 @@
+             "--mojom-file-list",
+             rebase_path(rsp_file, root_build_dir),
+           ] + export_args
++          if (_filc_enum_variant && cpp_typemap_configs != []) {
++            args += [ "--typemap", rebase_path(type_mappings_path, root_build_dir) ]
++          }
+           if (defined(bindings_configuration.variant)) {
+             args += [
+               "--variant",

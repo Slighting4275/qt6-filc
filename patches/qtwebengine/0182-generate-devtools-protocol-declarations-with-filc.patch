@@ -1,0 +1,97 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -2711,6 +2711,34 @@
+   return messages;
+ }
+ 
++namespace {
++
++void CheckTypeOnlyNamespace(const fs::path& path, TSNode declaration) {
++  if (Kind(Field(declaration, "name")) != "identifier") {
++    Unsupported(path, declaration);
++  }
++  const auto body = Field(declaration, "body");
++  if (Kind(body) != "statement_block") {
++    Unsupported(path, declaration);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    auto child = ts_node_named_child(body, i);
++    if (Kind(child) == "export_statement") {
++      child = Field(child, "declaration");
++    }
++    const auto kind = Kind(child);
++    if (kind == "internal_module") {
++      CheckTypeOnlyNamespace(path, child);
++    } else if (kind != "comment" && kind != "empty_statement" &&
++               kind != "type_alias_declaration" && kind != "interface_declaration" &&
++               !(kind == "enum_declaration" && HasToken(child, "const"))) {
++      Unsupported(path, child);
++    }
++  }
++}
++
++}  // namespace
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+                                                 std::string_view source,
+                                                 DevToolsTypeScriptMode mode) {
+@@ -2780,7 +2808,10 @@
+       }
+     }
+     module |= exported || kind == "import_statement";
+-    if (type_import || declaration_kind == "type_alias_declaration" ||
++    if (!annotated && declaration_kind == "internal_module") {
++      CheckTypeOnlyNamespace(path, declaration);
++      edits.push_back(RemoveNode(statement));
++    } else if (type_import || declaration_kind == "type_alias_declaration" ||
+         declaration_kind == "interface_declaration") {
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
+@@ -6,19 +6,23 @@
+ import("../../scripts/build/ninja/devtools_pre_built.gni")
+ import("../../scripts/build/typescript/typescript.gni")
+ 
+-_native_deprecations = false
++_native_declarations = false
+ if (path_exists("//build/config/filc.gni")) {
+   import("//build/config/filc.gni")
+-  _native_deprecations =
++  _native_declarations =
+       qt_filc_devtools_type_declarations && qt_filc_header_generators != "" &&
+       !devtools_skip_typecheck
+ }
+ 
+-if (_native_deprecations) {
++if (_native_declarations) {
+   ts_library("deprecation") {
+     sources = [ "Deprecation.ts" ]
+     native_annotated_functions = true
+   }
++  ts_library("protocol_declarations") {
++    sources = [ "protocol.ts" ]
++    native_type_declarations = true
++  }
+ }
+ 
+ devtools_module("generated") {
+@@ -31,9 +35,15 @@
+   ]
+ 
+   deps = []
+-  if (_native_deprecations) {
+-    sources -= [ "Deprecation.ts" ]
+-    deps += [ ":deprecation" ]
++  if (_native_declarations) {
++    sources -= [
++      "Deprecation.ts",
++      "protocol.ts",
++    ]
++    deps += [
++      ":deprecation",
++      ":protocol_declarations",
++    ]
+   }
+ 
+   visibility = [

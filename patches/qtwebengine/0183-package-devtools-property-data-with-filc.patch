@@ -1,0 +1,296 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1352,7 +1352,8 @@
+     } else if ((command == "devtools-type-declarations" ||
+                 command == "devtools-annotated-functions" ||
+                 command == "devtools-annotated-functions-with-const-enums" ||
+-                command == "devtools-module-entrypoint") && argc >= 4) {
++                command == "devtools-module-entrypoint" ||
++                command == "devtools-data-module") && argc >= 4) {
+       auto mode = qt_filc::DevToolsTypeScriptMode::kDeclarations;
+       if (command == "devtools-annotated-functions") {
+         mode = qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctions;
+@@ -1361,6 +1362,8 @@
+             qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctionsWithConstEnums;
+       } else if (command == "devtools-module-entrypoint") {
+         mode = qt_filc::DevToolsTypeScriptMode::kModuleEntrypoint;
++      } else if (command == "devtools-data-module") {
++        mode = qt_filc::DevToolsTypeScriptMode::kDataModule;
+       }
+       qt_filc::GenerateDevToolsTypeScript(argv[2], std::span(argv + 3, argc - 3),
+                                           mode);
+@@ -1511,6 +1514,7 @@
+           "devtools-tsconfig, devtools-project-config, devtools-type-declarations, "
+           "devtools-annotated-functions, "
+           "devtools-annotated-functions-with-const-enums, devtools-module-entrypoint, "
++          "devtools-data-module, "
+           "devtools-leaf-bundle, devtools-namespace-bundle, "
+           "devtools-image-bundle, devtools-stylesheet-bundle, "
+           "devtools-standalone-bundle, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -2713,6 +2713,159 @@
+ 
+ namespace {
+ 
++std::string DataType(const fs::path& path, std::string_view source,
++                     std::span<const TSNode> values);
++
++std::string DataObjectType(const fs::path& path, std::string_view source,
++                           std::span<const TSNode> objects) {
++  std::map<std::string_view, std::vector<TSNode>> properties;
++  for (const auto& object : objects) {
++    std::set<std::string_view> keys;
++    for (uint32_t i = 0; i < ts_node_named_child_count(object); ++i) {
++      const auto member = ts_node_named_child(object, i);
++      if (Kind(member) == "comment") {
++        continue;
++      }
++      const auto key = Field(member, "key");
++      if (Kind(member) != "pair" ||
++          (Kind(key) != "property_identifier" && Kind(key) != "string") ||
++          !keys.insert(NodeText(source, key)).second) {
++        Unsupported(path, member);
++      }
++      properties[NodeText(source, key)].push_back(Field(member, "value"));
++    }
++  }
++  std::string type = "{";
++  for (const auto& [key, values] : properties) {
++    type += ' ';
++    type += key;
++    type += values.size() == objects.size() ? ": " : "?: ";
++    type += DataType(path, source, values);
++    type += ';';
++  }
++  return type + " }";
++}
++
++std::vector<TSNode> DataElements(const fs::path& path, TSNode array) {
++  if (Kind(array) != "array") {
++    Unsupported(path, array);
++  }
++  std::vector<TSNode> elements;
++  bool expecting_value = true;
++  for (uint32_t i = 0; i < ts_node_child_count(array); ++i) {
++    const auto child = ts_node_child(array, i);
++    if (Kind(child) == "comment") {
++      continue;
++    }
++    if (Kind(child) == ",") {
++      if (expecting_value) {
++        Unsupported(path, child);
++      }
++      expecting_value = true;
++    } else if (ts_node_is_named(child)) {
++      elements.push_back(child);
++      expecting_value = false;
++    }
++  }
++  return elements;
++}
++
++std::string DataType(const fs::path& path, std::string_view source,
++                     std::span<const TSNode> values) {
++  std::set<std::string> types;
++  std::vector<TSNode> objects;
++  std::vector<TSNode> elements;
++  bool has_array = false;
++  for (const auto& value : values) {
++    const auto kind = Kind(value);
++    if (kind == "array") {
++      has_array = true;
++      auto array = DataElements(path, value);
++      elements.insert(elements.end(), array.begin(), array.end());
++    } else if (kind == "object") {
++      objects.push_back(value);
++    } else if (kind == "null") {
++      types.insert("null");
++    } else if (kind == "number" || kind == "string" || kind == "true" || kind == "false") {
++      types.emplace(DefaultParameterType(source, value));
++    } else if (kind == "unary_expression" &&
++               NodeText(source, value).starts_with('-') &&
++               Kind(Field(value, "argument")) == "number") {
++      types.emplace(DefaultParameterType(source, Field(value, "argument")));
++    } else {
++      Unsupported(path, value);
++    }
++  }
++  if (!objects.empty()) {
++    types.insert(DataObjectType(path, source, objects));
++  }
++  if (has_array) {
++    types.insert("Array<" + DataType(path, source, elements) + ">");
++  }
++  if (types.empty()) {
++    return "never";
++  }
++  std::string type;
++  for (const auto& entry : types) {
++    if (!type.empty()) {
++      type += " | ";
++    }
++    type += entry;
++  }
++  return type;
++}
++
++std::string DataBindingType(const fs::path& path, std::string_view source, TSNode value) {
++  if (Kind(value) != "new_expression") {
++    return DataType(path, source, std::span(&value, 1));
++  }
++  const auto constructor = Field(value, "constructor");
++  const auto arguments = Field(value, "arguments");
++  if (Kind(constructor) != "identifier" || NodeText(source, constructor) != "Map" ||
++      ts_node_named_child_count(arguments) != 1) {
++    Unsupported(path, value);
++  }
++  std::vector<TSNode> keys, entries;
++  for (const auto& entry : DataElements(path, ts_node_named_child(arguments, 0))) {
++    const auto pair = DataElements(path, entry);
++    if (pair.size() != 2) {
++      Unsupported(path, entry);
++    }
++    keys.push_back(pair[0]);
++    entries.push_back(pair[1]);
++  }
++  return "Map<" + DataType(path, source, keys) + ", " + DataType(path, source, entries) + ">";
++}
++
++DevToolsTypeScriptOutput EmitDataModule(const fs::path& path,
++                                       std::string_view source, TSNode root) {
++  DevToolsTypeScriptOutput result;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) == "comment") {
++      continue;
++    }
++    const auto declaration = Field(statement, "declaration");
++    if (Kind(statement) != "export_statement" ||
++        Kind(declaration) != "lexical_declaration" || !HasToken(declaration, "const")) {
++      Unsupported(path, statement);
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(declaration); ++j) {
++      const auto variable = ts_node_named_child(declaration, j);
++      const auto name = Field(variable, "name");
++      if (Kind(variable) != "variable_declarator" || Kind(name) != "identifier") {
++        Unsupported(path, variable);
++      }
++      result.declarations += "export declare const ";
++      result.declarations += NodeText(source, name);
++      result.declarations += ": " + DataBindingType(path, source, Field(variable, "value")) + ";\n";
++    }
++  }
++  std::vector<SourceEdit> edits;
++  RenderErasedSource(source, edits, result);
++  return result;
++}
++
+ void CheckTypeOnlyNamespace(const fs::path& path, TSNode declaration) {
+   if (Kind(Field(declaration, "name")) != "identifier") {
+     Unsupported(path, declaration);
+@@ -2747,6 +2900,9 @@
+   if (mode == DevToolsTypeScriptMode::kModuleEntrypoint) {
+     return EmitModuleEntrypoint(path, source, root);
+   }
++  if (mode == DevToolsTypeScriptMode::kDataModule) {
++    return EmitDataModule(path, source, root);
++  }
+   DevToolsTypeScriptOutput result;
+   const bool preserve_const_enums =
+       mode == DevToolsTypeScriptMode::kAnnotatedFunctionsWithConstEnums;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -18,6 +18,7 @@
+   kAnnotatedFunctions,
+   kAnnotatedFunctionsWithConstEnums,
+   kModuleEntrypoint,
++  kDataModule,
+ };
+ 
+ struct DevToolsTypeScriptOutput {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -507,16 +507,21 @@
+   for (const auto& file : options.sources) {
+     const auto source = fs::absolute(file).lexically_normal();
+     auto relative = source.lexically_relative(root);
++    const auto extension = mode == DevToolsTypeScriptMode::kDataModule ? ".js" : ".ts";
+     if (relative.empty() || *relative.begin() == ".." ||
+-        relative.extension() != ".ts" ||
++        relative.extension() != extension ||
+         relative.filename().string().ends_with(".d.ts") ||
+         !paths.insert(relative).second) {
+-      throw std::invalid_argument("Expected a unique TypeScript module under " +
+-                                  root.string() + ": " + file);
++      throw std::invalid_argument("Expected a unique " + std::string(extension) +
++                                  " module under " + root.string() + ": " + file);
+     }
+     const auto contents = ReadBinaryFile(source);
+     auto emitted = EmitDevToolsTypeScript(source, contents, mode);
+     const auto script = output / relative.replace_extension(".js");
++    if (!options.declaration_only &&
++        (script == source || (fs::exists(script) && fs::equivalent(script, source)))) {
++      throw std::invalid_argument("DevTools output would overwrite its input: " + file);
++    }
+     if (!options.declaration_only) {
+       auto map = script;
+       map += ".map";
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -82,10 +82,12 @@
+     _native_module_entrypoint = defined(invoker.native_module_entrypoint) &&
+                                 invoker.native_module_entrypoint &&
+                                 _native_typescript
++    _native_data_module = defined(invoker.native_data_module) &&
++                          invoker.native_data_module && _native_typescript
+     _native_project_action = _native_project_config ||
+                              _native_type_declarations ||
+                              _native_annotated_functions ||
+-                             _native_module_entrypoint
++                             _native_module_entrypoint || _native_data_module
+     _base_config =
+         devtools_location_prepend + "config/typescript/tsconfig.base.json"
+     inputs += [ _base_config ]
+@@ -120,7 +122,9 @@
+ 
+     args = []
+     if (_native_project_action) {
+-      if (_native_module_entrypoint) {
++      if (_native_data_module) {
++        args += [ "devtools-data-module" ]
++      } else if (_native_module_entrypoint) {
+         args += [ "devtools-module-entrypoint" ]
+       } else if (_native_annotated_functions) {
+         if (defined(invoker.native_preserve_const_enums) &&
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
+@@ -23,6 +23,13 @@
+     sources = [ "protocol.ts" ]
+     native_type_declarations = true
+   }
++  ts_library("property_data") {
++    sources = [
++      "ARIAProperties.js",
++      "SupportedCSSProperties.js",
++    ]
++    native_data_module = true
++  }
+ }
+ 
+ devtools_module("generated") {
+@@ -37,11 +44,14 @@
+   deps = []
+   if (_native_declarations) {
+     sources -= [
++      "ARIAProperties.js",
+       "Deprecation.ts",
++      "SupportedCSSProperties.js",
+       "protocol.ts",
+     ]
+     deps += [
+       ":deprecation",
++      ":property_data",
+       ":protocol_declarations",
+     ]
+   }

@@ -1,0 +1,275 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -52,6 +52,7 @@
+ #include "toolchain/qt_filc_glslang_headers.h"
+ #include "toolchain/qt_filc_gpu_control_lists.h"
+ #include "toolchain/qt_filc_hyphenation_zip.h"
++#include "toolchain/qt_filc_library_loader.h"
+ #include "toolchain/qt_filc_inspector_protocol.h"
+ #include "toolchain/qt_filc_lookup_tables.h"
+ #include "toolchain/qt_filc_permission_strings.h"
+@@ -1493,6 +1494,8 @@
+       qt_filc::GenerateGlslangBuildInfo(argv[2], argv[3], argv[4]);
+     } else if (command == "glslang-intrinsics" && argc >= 3) {
+       qt_filc::GenerateGlslangIntrinsics(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "library-loader") {
++      qt_filc::GenerateLibraryLoader(std::span(argv + 2, argc - 2));
+     } else {
+       throw std::invalid_argument(
+           "Expected buildflags, partition-buildflags, "
+@@ -1525,7 +1528,8 @@
+           "inspector-protocol, inspector-compat, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+-          "spirv-generator-registry, glslang-build-info, or glslang-intrinsics");
++          "spirv-generator-registry, glslang-build-info, glslang-intrinsics, "
++          "or library-loader");
+     }
+   } catch (const std::exception& error) {
+     std::cerr << "Qt Fil-C header generator: " << error.what() << '\n';
+--- a/src/3rdparty/chromium/tools/generate_library_loader/generate_library_loader.gni
++++ b/src/3rdparty/chromium/tools/generate_library_loader/generate_library_loader.gni
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ # This template makes a stub for a Linux system library that dynamically loads
+ # it at runtime.
+ 
+@@ -19,14 +21,21 @@
+   action("${target_name}_loader") {
+     visibility = action_visibility
+ 
+-    script = "//tools/generate_library_loader/generate_library_loader.py"
++    args = []
++    if (qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args += [ "library-loader" ]
++    } else {
++      script = "//tools/generate_library_loader/generate_library_loader.py"
++    }
+ 
+     outputs = [
+       output_h,
+       output_cc,
+     ]
+ 
+-    args = [
++    args += [
+       "--name",
+       invoker.name,
+       "--output-h",
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_library_loader.h
+@@ -0,0 +1,208 @@
++// Copyright 2012 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_LIBRARY_LOADER_H_
++#define BUILD_TOOLCHAIN_QT_FILC_LIBRARY_LOADER_H_
++
++#include <algorithm>
++#include <filesystem>
++#include <set>
++#include <span>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "qt_filc_c_string.h"
++#include "qt_filc_write_generated_file.h"
++
++namespace qt_filc {
++namespace library_loader {
++
++inline bool IsLetter(char value) {
++  return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
++}
++
++inline bool IsNameCharacter(char value) {
++  return IsLetter(value) || (value >= '0' && value <= '9') || value == '_';
++}
++
++inline bool IsIdentifier(std::string_view value) {
++  return !value.empty() && (IsLetter(value.front()) || value.front() == '_') &&
++         std::ranges::all_of(value, IsNameCharacter);
++}
++
++struct Options {
++  std::string name;
++  std::filesystem::path header_output;
++  std::filesystem::path source_output;
++  std::string header;
++  std::string bundled_header;
++  std::vector<std::string> functions;
++  bool link_directly = false;
++  bool use_extern_c = false;
++};
++
++inline bool IsInclude(std::string_view value) {
++  if (value.size() < 3 || value.find_first_of("\n\r") != value.npos ||
++      value.contains('\0')) {
++    return false;
++  }
++  const auto inner = value.substr(1, value.size() - 2);
++  return (value.front() == '<' && value.back() == '>' && !inner.contains('>')) ||
++         (value.front() == '"' && value.back() == '"' && !inner.contains('"'));
++}
++
++inline Options Parse(std::span<char*> arguments) {
++  Options options;
++  std::set<std::string_view> symbols;
++  for (size_t index = 0; index < arguments.size(); ++index) {
++    const std::string_view argument(arguments[index]);
++    if (!argument.starts_with("--")) {
++      if (!IsIdentifier(argument) || !symbols.insert(argument).second) {
++        throw std::invalid_argument("Invalid or repeated loader symbol " +
++                                    std::string(argument));
++      }
++      options.functions.emplace_back(argument);
++      continue;
++    }
++    if (argument == "--use-extern-c") {
++      options.use_extern_c = true;
++      continue;
++    }
++    const auto equals = argument.find('=');
++    const auto key = argument.substr(0, equals);
++    if (equals == argument.npos && index + 1 == arguments.size()) {
++      throw std::invalid_argument("Missing value for " + std::string(key));
++    }
++    const std::string_view value = equals == argument.npos
++        ? std::string_view(arguments[++index]) : argument.substr(equals + 1);
++    if (key == "--name") {
++      options.name = value;
++    } else if (key == "--output-h") {
++      options.header_output = value;
++    } else if (key == "--output-cc") {
++      options.source_output = value;
++    } else if (key == "--header") {
++      options.header = value;
++    } else if (key == "--bundled-header") {
++      options.bundled_header = value;
++    } else if (key == "--link-directly" && (value == "0" || value == "1")) {
++      options.link_directly = value == "1";
++    } else {
++      throw std::invalid_argument("Invalid loader option " + std::string(key));
++    }
++  }
++  if (!IsIdentifier(options.name) || !IsInclude(options.header) ||
++      (!options.bundled_header.empty() && !IsInclude(options.bundled_header)) ||
++      options.functions.empty() || !options.source_output.has_filename() ||
++      !options.header_output.has_filename() ||
++      options.header_output.lexically_normal() == options.source_output.lexically_normal() ||
++      options.header_output.parent_path() != options.source_output.parent_path()) {
++    throw std::invalid_argument(
++        "Expected a loader name, two distinct outputs in the same directory, "
++        "a library header and function names");
++  }
++  return options;
++}
++
++inline std::string HeaderGuard(const std::filesystem::path& filename) {
++  std::string guard = "LIBRARY_LOADER_";
++  for (const char character : filename.string()) {
++    if (character >= 'a' && character <= 'z') {
++      guard += static_cast<char>(character - 'a' + 'A');
++    } else {
++      guard += IsNameCharacter(character) ? character : '_';
++    }
++  }
++  return guard;
++}
++
++inline std::string Header(const Options& options) {
++  const auto guard = HeaderGuard(options.header_output.filename());
++  std::ostringstream output;
++  output << "// Generated by build/toolchain/qt_filc_library_loader.h.\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n";
++  if (options.use_extern_c) {
++    output << "extern \"C\" {\n";
++  }
++  output << "#include " << (options.link_directly || options.bundled_header.empty()
++                               ? options.header : options.bundled_header) << '\n';
++  if (options.use_extern_c) {
++    output << "}\n";
++  }
++  output << "\n#include <string>\n\n"
++         << "class " << options.name << " {\n"
++         << " public:\n"
++         << "  " << options.name << "() = default;\n"
++         << "  ~" << options.name << "();\n"
++         << "  " << options.name << "(const " << options.name << "&) = delete;\n"
++         << "  " << options.name << "& operator=(const " << options.name << "&) = delete;\n"
++         << "  [[nodiscard]] bool Load(const std::string& library_name);\n"
++         << "  bool loaded() const { return loaded_; }\n\n";
++  for (const auto& name : options.functions) {
++    output << "  decltype(&::" << name << ") " << name << " = nullptr;\n";
++  }
++  output << "\n private:\n  void CleanUp();\n";
++  if (!options.link_directly) {
++    output << "  void* library_ = nullptr;\n";
++  }
++  output << "  bool loaded_ = false;\n};\n\n#endif  // " << guard << '\n';
++  return output.str();
++}
++
++inline std::string Source(const Options& options) {
++  const auto& type = options.name;
++  std::ostringstream output;
++  output << "// Generated by build/toolchain/qt_filc_library_loader.h.\n"
++         << "#include " << QuoteCString(options.header_output.filename().string()) << "\n\n";
++  if (!options.link_directly) {
++    output << "#include <dlfcn.h>\n\n";
++  }
++  output << type << "::~" << type << "() { CleanUp(); }\n\n"
++         << "bool " << type << "::Load(const std::string& "
++         << (options.link_directly ? "/*library_name*/" : "library_name")
++         << ") {\n"
++         << "  if (loaded_)\n    return false;\n\n";
++  if (!options.link_directly) {
++    output << "  library_ = dlopen(library_name.c_str(), RTLD_LAZY);\n"
++           << "  if (!library_)\n    return false;\n\n";
++  }
++  for (const auto& name : options.functions) {
++    if (options.link_directly) {
++      output << "  " << name << " = &::" << name << ";\n";
++    } else {
++      output << "  " << name << " = reinterpret_cast<decltype(" << name
++             << ")>(dlsym(library_, " << QuoteCString(name) << "));\n"
++             << "  if (!" << name << ") {\n"
++             << "    CleanUp();\n    return false;\n  }\n";
++    }
++  }
++  output << "  loaded_ = true;\n  return true;\n}\n\n"
++         << "void " << type << "::CleanUp() {\n";
++  if (!options.link_directly) {
++    output << "  if (library_) {\n    dlclose(library_);\n"
++           << "    library_ = nullptr;\n  }\n";
++  }
++  for (const auto& name : options.functions) {
++    output << "  " << name << " = nullptr;\n";
++  }
++  output << "  loaded_ = false;\n}\n";
++  return output.str();
++}
++
++}  // namespace library_loader
++
++inline void GenerateLibraryLoader(std::span<char*> arguments) {
++  const auto options = library_loader::Parse(arguments);
++  const auto header = library_loader::Header(options);
++  const auto source = library_loader::Source(options);
++  WriteGeneratedFile(options.header_output, header);
++  WriteGeneratedFile(options.source_output, source);
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_LIBRARY_LOADER_H_

@@ -1,0 +1,328 @@
+--- a/src/api/c/libspeechd.c
++++ b/src/api/c/libspeechd.c
+@@ -86,7 +86,8 @@
+ 	pthread_cond_t cond_reply_ready;
+ 	pthread_mutex_t mutex_reply_ready;
+ 	pthread_cond_t cond_reply_ack;
+-	pthread_mutex_t mutex_reply_ack;
++	int closing;
++	int reader_done;
+ };
+ 
+ /*
+@@ -578,24 +579,32 @@
+ 	if (mode == SPD_MODE_THREADED) {
+ 		SPD_DBG
+ 		    ("Initializing threads, condition variables and mutexes...");
+-		connection->td = malloc(sizeof(*connection->td));
++		connection->td = calloc(1, sizeof(*connection->td));
++		if (!connection->td) {
++			*error_result = strdup("Out of memory allocating thread state");
++			spd_close(connection);
++			connection = NULL;
++			goto out;
++		}
+ 		pthread_cond_init(&connection->td->cond_reply_ready, NULL);
+ 		pthread_mutex_init(&connection->td->mutex_reply_ready, NULL);
+ 		pthread_cond_init(&connection->td->cond_reply_ack, NULL);
+-		pthread_mutex_init(&connection->td->mutex_reply_ack, NULL);
++		connection->reply = NULL;
+ 		ret =
+ 		    pthread_create(&connection->td->events_thread, NULL,
+ 				   spd_events_handler, connection);
+ 		if (ret != 0) {
+ 			*error_result = strdup("Thread initialization failed");
+ 			SPD_DBG(*error_result);
+-			close(connection->socket);
+-			free(connection->buf);
+-			free(connection);
++			pthread_cond_destroy(&connection->td->cond_reply_ready);
++			pthread_cond_destroy(&connection->td->cond_reply_ack);
++			pthread_mutex_destroy(&connection->td->mutex_reply_ready);
++			free(connection->td);
++			connection->td = NULL;
++			spd_close(connection);
+ 			connection = NULL;
+ 			goto out;
+ 		}
+-		connection->reply = NULL;
+ 	}
+ 
+ 	/* By now, the connection is created and operational */
+@@ -614,6 +623,12 @@
+ 
+ int spd_fd(SPDConnection * connection)
+ {
++	if (connection->mode == SPD_MODE_THREADED) {
++		pthread_mutex_lock(&connection->td->mutex_reply_ready);
++		int fd = connection->td->reader_done ? -1 : connection->socket;
++		pthread_mutex_unlock(&connection->td->mutex_reply_ready);
++		return fd;
++	}
+ 	return connection->socket;
+ }
+ 
+@@ -641,15 +656,20 @@
+ 
+ 	pthread_mutex_lock(&connection->ssip_mutex);
+ 
+-	if (connection->mode == SPD_MODE_THREADED) {
+-		pthread_cancel(connection->td->events_thread);
+-		pthread_mutex_destroy(&connection->td->mutex_reply_ready);
+-		pthread_mutex_destroy(&connection->td->mutex_reply_ack);
+-		pthread_cond_destroy(&connection->td->cond_reply_ready);
+-		pthread_cond_destroy(&connection->td->cond_reply_ack);
+-		pthread_join(connection->td->events_thread, NULL);
+-		connection->mode = SPD_MODE_SINGLE;
+-		free(connection->td);
++	if (connection->mode == SPD_MODE_THREADED && connection->td) {
++		struct SPDConnection_threaddata *td = connection->td;
++		pthread_mutex_lock(&td->mutex_reply_ready);
++		td->closing = 1;
++		pthread_cond_signal(&td->cond_reply_ack);
++		pthread_mutex_unlock(&td->mutex_reply_ready);
++		/* Wake a reader blocked in recv before joining and freeing its state. */
++		shutdown(connection->socket, SHUT_RDWR);
++		pthread_join(td->events_thread, NULL);
++		pthread_cond_destroy(&td->cond_reply_ready);
++		pthread_cond_destroy(&td->cond_reply_ack);
++		pthread_mutex_destroy(&td->mutex_reply_ready);
++		free(connection->reply);
++		free(td);
+ 	}
+ 
+ 	/* close the socket */
+@@ -1720,83 +1740,55 @@
+ 	return reply;
+ }
+ 
+-char *spd_send_data_wo_mutex(SPDConnection * connection, const char *message,
+-			     int wfr)
++static int send_message(int socket, const char *message)
+ {
++	size_t remaining = strlen(message);
+ 
+-	char *reply;
+-	int bytes;
+-
+-	SPD_DBG("Inside spd_send_data_wo_mutex");
++	while (remaining) {
++#ifdef MSG_NOSIGNAL
++		ssize_t sent = send(socket, message, remaining, MSG_NOSIGNAL);
++#else
++		ssize_t sent = write(socket, message, remaining);
++#endif
++		if (sent < 0 && errno == EINTR)
++			continue;
++		if (sent <= 0)
++			return -1;
++		message += sent;
++		remaining -= sent;
++	}
++	return 0;
++}
+ 
++char *spd_send_data_wo_mutex(SPDConnection * connection, const char *message,
++			     int wfr)
++{
+ 	if (connection->socket < 0)
+ 		return NULL;
+ 
+-	if (connection->mode == SPD_MODE_THREADED) {
+-		/* Make sure we don't get the cond_reply_ready signal before we are in
+-		   cond_wait() */
+-		pthread_mutex_lock(&connection->td->mutex_reply_ready);
+-	}
+-	/* write message to the socket */
+-	SPD_DBG("Writing to socket");
+-	if (!write(connection->socket, message, strlen(message))) {
+-		SPD_DBG("Can't write to socket: %s", strerror(errno));
+-		if (connection->mode == SPD_MODE_THREADED)
+-			pthread_mutex_unlock(&connection->td->mutex_reply_ready);
+-		return NULL;
+-	}
+-	SPD_DBG("Written to socket");
+ 	SPD_DBG(">> : |%s|", message);
++	if (connection->mode != SPD_MODE_THREADED) {
++		if (send_message(connection->socket, message) < 0)
++			return NULL;
++		return wfr ? get_reply(connection) : strdup("NO REPLY");
++	}
+ 
+-	/* read reply to the buffer */
+-	if (wfr) {
+-		if (connection->mode == SPD_MODE_THREADED) {
+-			/* Wait until the reply is ready */
+-			SPD_DBG
+-			    ("Waiting for cond_reply_ready in spd_send_data_wo_mutex");
+-			pthread_cond_wait(&connection->td->cond_reply_ready,
+-					  &connection->td->mutex_reply_ready);
+-			SPD_DBG("Condition for cond_reply_ready satisfied");
+-			pthread_mutex_unlock(&connection->td->mutex_reply_ready);
+-			SPD_DBG
+-			    ("Reading the reply in spd_send_data_wo_mutex threaded mode");
+-			/* Read the reply */
+-			pthread_mutex_lock(&connection->td->mutex_reply_ack);
+-			if (connection->reply != NULL) {
+-				reply = connection->reply;
+-				connection->reply = NULL;
+-			} else {
+-				SPD_DBG
+-				    ("Error: Can't read reply, broken socket in spd_send_data.");
+-				pthread_mutex_unlock(&connection->td->mutex_reply_ack);
+-				return NULL;
+-			}
+-			/* Signal the reply has been read */
+-			pthread_cond_signal(&connection->td->cond_reply_ack);
+-			pthread_mutex_unlock(&connection->td->mutex_reply_ack);
+-			bytes = strlen(reply);
+-			if (bytes == 0) {
+-				free(reply);
+-				SPD_DBG("Error: Empty reply, broken socket.");
+-				return NULL;
+-			}
++	char *reply = NULL;
++	struct SPDConnection_threaddata *td = connection->td;
++	pthread_mutex_lock(&td->mutex_reply_ready);
++	if (!td->closing && !td->reader_done &&
++	    send_message(connection->socket, message) == 0) {
++		if (wfr) {
++			while (!connection->reply && !td->reader_done)
++				pthread_cond_wait(&td->cond_reply_ready, &td->mutex_reply_ready);
++			reply = connection->reply;
++			connection->reply = NULL;
++			pthread_cond_signal(&td->cond_reply_ack);
+ 		} else {
+-			reply = get_reply(connection);
++			reply = strdup("NO REPLY");
+ 		}
+-		if (reply != NULL)
+-			SPD_DBG("<< : |%s|\n", reply);
+-	} else {
+-		if (connection->mode == SPD_MODE_THREADED)
+-			pthread_mutex_unlock(&connection->td->mutex_reply_ready);
+-		SPD_DBG("<< : no reply expected");
+-		return strdup("NO REPLY");
+ 	}
+-
+-	if (reply == NULL)
+-		SPD_DBG
+-		    ("Reply from get_reply is NULL in spd_send_data_wo_mutex");
+-
+-	SPD_DBG("Returning from spd_send_data_wo_mutex");
++	pthread_mutex_unlock(&td->mutex_reply_ready);
+ 	return reply;
+ }
+ 
+@@ -1861,7 +1853,7 @@
+ 		if (line == NULL) {
+ 			SPD_DBG
+ 			    ("Error: Can't read reply, broken socket in get_reply!");
+-			if (connection->socket >= 0) {
++			if (connection->mode != SPD_MODE_THREADED && connection->socket >= 0) {
+ 				close(connection->socket);
+ 				connection->socket = -1;
+ 				connection->stream = NULL;
+@@ -1893,6 +1885,7 @@
+ 	char *reply;
+ 	int reply_code;
+ 	SPDConnection *connection = conn;
++	struct SPDConnection_threaddata *td = connection->td;
+ 
+ 	while (1) {
+ 
+@@ -1901,11 +1894,10 @@
+ 		reply = get_reply(connection);
+ 		if (reply == NULL) {
+ 			SPD_DBG("ERROR: BROKEN SOCKET");
+-			reply_code = -1;
+-		} else {
+-			SPD_DBG("<< : |%s|\n", reply);
+-			reply_code = get_err_code(reply);
++			break;
+ 		}
++		SPD_DBG("<< : |%s|\n", reply);
++		reply_code = get_err_code(reply);
+ 
+ 		if ((reply_code >= 700) && (reply_code < 800)) {
+ 			int msg_id;
+@@ -1971,41 +1963,24 @@
+ 
+ 		} else {
+ 			/* This is a protocol reply */
+-			pthread_mutex_lock(&connection->td->mutex_reply_ready);
+-			/* Prepare the reply to the reply buffer in connection */
+-			if (reply != NULL) {
+-				connection->reply = reply;
+-			} else {
+-				SPD_DBG("Connection reply is NULL");
+-				connection->reply = NULL;
+-				pthread_mutex_unlock(&connection->td->mutex_reply_ready);
++			pthread_mutex_lock(&td->mutex_reply_ready);
++			if (td->closing) {
++				pthread_mutex_unlock(&td->mutex_reply_ready);
++				free(reply);
+ 				break;
+ 			}
+-			/* Signal the reply is available on the condition variable */
+-			/* this order is correct and necessary */
+-			pthread_cond_signal(&connection->td->cond_reply_ready);
+-			pthread_mutex_lock(&connection->td->mutex_reply_ack);
+-			pthread_mutex_unlock(&connection->td->mutex_reply_ready);
+-			/* Wait until it has been read */
+-			while (connection->reply)
+-				pthread_cond_wait(&connection->td->cond_reply_ack,
+-						  &connection->td->mutex_reply_ack);
+-			pthread_mutex_unlock(&connection->td->mutex_reply_ack);
+-			/* Continue */
+-		}
+-	}
+-	/* In case of broken socket, we must still signal reply ready */
+-	if (connection->reply == NULL) {
+-		SPD_DBG("Signalling reply ready after communication failure");
+-		if (connection->socket >= 0) {
+-			close(connection->socket);
+-			connection->socket = -1;
+-			connection->stream = NULL;
++			connection->reply = reply;
++			pthread_cond_signal(&td->cond_reply_ready);
++			while (connection->reply && !td->closing)
++				pthread_cond_wait(&td->cond_reply_ack, &td->mutex_reply_ready);
++			pthread_mutex_unlock(&td->mutex_reply_ready);
+ 		}
+-		pthread_cond_signal(&connection->td->cond_reply_ready);
+-		pthread_exit(0);
+ 	}
+-	return 0;		/* to please gcc */
++	pthread_mutex_lock(&td->mutex_reply_ready);
++	td->reader_done = 1;
++	pthread_cond_signal(&td->cond_reply_ready);
++	pthread_mutex_unlock(&td->mutex_reply_ready);
++	return NULL;
+ }
+ 
+ static int ret_ok(char *reply)
+--- a/src/modules/flite.c
++++ b/src/modules/flite.c
+@@ -82,11 +82,21 @@
+ 	flite_init();
+ 
+ #ifdef HAVE_REGISTER_CMU_US_KAL16
++#ifdef __FILC__
++	cst_voice *register_cmu_us_kal16(const char *voxdir);
++	flite_voice = register_cmu_us_kal16(NULL);
++#else
+ 	cst_voice *register_cmu_us_kal16();	/* This isn't declared in any headers. */
+ 	flite_voice = register_cmu_us_kal16();
++#endif
++#else
++#ifdef __FILC__
++	cst_voice *register_cmu_us_kal(const char *voxdir);
++	flite_voice = register_cmu_us_kal(NULL);
+ #else
+ 	cst_voice *register_cmu_us_kal();
+ 	flite_voice = register_cmu_us_kal();
++#endif
+ #endif /* HAVE_REGISTER_CMU_US_KAL16 */
+ 
+ 	if (flite_voice == NULL) {

@@ -1,0 +1,170 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -15,6 +15,7 @@
+ 
+ enum class DevToolsTypeScriptMode {
+   kDeclarations,
++  kDeclarationsWithConstEnumNamespaces,
+   kAnnotatedFunctions,
+   kAnnotatedFunctionsWithConstEnums,
+   kModuleEntrypoint,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -3692,6 +3692,76 @@
+   }
+ }
+ 
++std::string RenderConstEnumNamespace(const fs::path& path,
++                                     std::string_view source,
++                                     TSNode declaration) {
++  std::string definitions;
++  std::string exports;
++  const auto body = Field(declaration, "body");
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto statement = ts_node_named_child(body, i);
++    if (Kind(statement) != "export_statement") {
++      continue;
++    }
++    const auto member = Field(statement, "declaration");
++    const auto name = NodeText(source, Field(member, "name"));
++    if (Kind(member) == "enum_declaration") {
++      definitions += RenderRuntimeEnum(path, source, member, false, true);
++    } else if (Kind(member) == "internal_module") {
++      const auto inner = RenderConstEnumNamespace(path, source, member);
++      if (inner.empty()) {
++        continue;
++      }
++      definitions += "const " + std::string(name) + " = " + inner + ';';
++    } else {
++      continue;
++    }
++    if (!exports.empty()) {
++      exports += ", ";
++    }
++    exports += name;
++  }
++  if (exports.empty()) {
++    return {};
++  }
++  return "(() => { " + definitions + " return { " + exports + " }; })()";
++}
++
++DevToolsTypeScriptOutput EmitConstEnumDeclarations(const fs::path& path,
++                                                    std::string_view source,
++                                                    TSNode root) {
++  DevToolsTypeScriptOutput result;
++  result.declarations = source;
++  std::vector<SourceEdit> edits;
++  bool runtime = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    const bool exported = Kind(statement) == "export_statement";
++    const auto declaration = exported ? Field(statement, "declaration") : statement;
++    auto edit = RemoveNode(statement);
++    if (exported && Kind(declaration) == "internal_module") {
++      CheckTypeOnlyNamespace(path, declaration);
++      const auto definition = RenderConstEnumNamespace(path, source, declaration);
++      if (!definition.empty()) {
++        edit.replacement = "export const " + std::string(NodeText(source, Field(declaration, "name"))) +
++                           " = " + definition + ';';
++        runtime = true;
++      }
++    } else if (Kind(declaration) != "comment" && Kind(declaration) != "empty_statement" &&
++               Kind(declaration) != "type_alias_declaration" &&
++               Kind(declaration) != "interface_declaration") {
++      Unsupported(path, statement);
++    }
++    edits.push_back(std::move(edit));
++  }
++  if (runtime) {
++    RenderErasedSource(source, edits, result);
++  } else {
++    result.script = "export {};\n";
++  }
++  return result;
++}
++
+ }  // namespace
+ 
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+@@ -3699,6 +3769,9 @@
+                                                 DevToolsTypeScriptMode mode) {
+   const auto tree = ParseSource(path, source);
+   const auto root = ts_tree_root_node(tree.get());
++  if (mode == DevToolsTypeScriptMode::kDeclarationsWithConstEnumNamespaces) {
++    return EmitConstEnumDeclarations(path, source, root);
++  }
+   if (mode == DevToolsTypeScriptMode::kModuleEntrypoint) {
+     return EmitModuleEntrypoint(path, source, root);
+   }
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1350,12 +1350,15 @@
+       qt_filc::GenerateDevToolsProjectConfig(argv[2],
+                                             std::span(argv + 3, argc - 3));
+     } else if ((command == "devtools-type-declarations" ||
++                command == "devtools-const-enum-namespaces" ||
+                 command == "devtools-annotated-functions" ||
+                 command == "devtools-annotated-functions-with-const-enums" ||
+                 command == "devtools-module-entrypoint" ||
+                 command == "devtools-data-module") && argc >= 4) {
+       auto mode = qt_filc::DevToolsTypeScriptMode::kDeclarations;
+-      if (command == "devtools-annotated-functions") {
++      if (command == "devtools-const-enum-namespaces") {
++        mode = qt_filc::DevToolsTypeScriptMode::kDeclarationsWithConstEnumNamespaces;
++      } else if (command == "devtools-annotated-functions") {
+         mode = qt_filc::DevToolsTypeScriptMode::kAnnotatedFunctions;
+       } else if (command == "devtools-annotated-functions-with-const-enums") {
+         mode =
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
+@@ -22,6 +22,7 @@
+   ts_library("protocol_declarations") {
+     sources = [ "protocol.ts" ]
+     native_type_declarations = true
++    native_preserve_const_enums = true
+   }
+   ts_library("property_data") {
+     sources = [
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/typescript/typescript.gni
+@@ -75,6 +75,9 @@
+     _native_type_declarations = _native_typescript &&
+                                 defined(invoker.native_type_declarations) &&
+                                 invoker.native_type_declarations
++    _native_const_enum_namespaces = _native_type_declarations &&
++                                    defined(invoker.native_preserve_const_enums) &&
++                                    invoker.native_preserve_const_enums
+     _native_annotated_functions = defined(invoker.native_annotated_functions) &&
+                                   invoker.native_annotated_functions &&
+                                   _native_typescript
+@@ -133,6 +136,8 @@
+         } else {
+           args += [ "devtools-annotated-functions" ]
+         }
++      } else if (_native_const_enum_namespaces) {
++        args += [ "devtools-const-enum-namespaces" ]
+       } else if (_native_type_declarations) {
+         args += [ "devtools-type-declarations" ]
+       } else {
+@@ -309,7 +314,7 @@
+                              ])
+     }
+ 
+-    if (!devtools_bundle) {
++    if (!devtools_bundle || _native_const_enum_namespaces) {
+       metadata.grd_files = _javascript_implementation_files
+     }
+   }
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -110,6 +110,9 @@
+                        "front_end/ui/components/spinners/*.js",
+                        "front_end/ui/visual_logging/*.js",
+                      ])
++  if (!devtools_skip_typecheck) {
++    _expected_grd_files += [ "front_end/generated/protocol.js" ]
++  }
+ }
+ 
+ generated_file("expected_grd_files") {

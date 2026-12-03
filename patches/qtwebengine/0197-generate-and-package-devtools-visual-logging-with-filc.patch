@@ -1,0 +1,238 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -376,28 +376,29 @@
+   return output;
+ }
+ 
+-TSNode UnparenthesizedQualifiedAssertionValue(TSNode node) {
+-  while (Kind(node) == "member_expression" &&
+-         Kind(Field(node, "property")) == "property_identifier" &&
+-         !HasToken(node, "optional_chain")) {
+-    node = Field(node, "object");
+-  }
+-  if (Kind(node) == "as_expression") {
+-    // The pinned grammar can attach the final type qualifiers as member
+-    // expressions outside an unparenthesized assertion.
++TSNode AssertionType(TSNode node) {
++  if (Kind(node) == "as_expression" && !HasToken(node, "const")) {
+     for (auto i = ts_node_named_child_count(node); i > 1; --i) {
+-      const auto type = Kind(ts_node_named_child(node, i - 1));
+-      if (type != "comment") {
+-        if (type == "nested_type_identifier") {
+-          return ts_node_named_child(node, 0);
+-        }
+-        break;
++      const auto type = ts_node_named_child(node, i - 1);
++      if (Kind(type) != "comment") {
++        return type;
+       }
+     }
+   }
+   return {};
+ }
+ 
++TSNode UnparenthesizedQualifiedAssertion(TSNode node) {
++  while (Kind(node) == "member_expression" &&
++         Kind(Field(node, "property")) == "property_identifier" &&
++         !HasToken(node, "optional_chain")) {
++    node = Field(node, "object");
++  }
++  // The pinned grammar can attach the final type qualifiers as member
++  // expressions outside an unparenthesized assertion.
++  return Kind(AssertionType(node)) == "nested_type_identifier" ? node : TSNode{};
++}
++
+ void CollectScriptEdits(const fs::path& path,
+                         std::string_view source,
+                         TSNode node,
+@@ -450,8 +451,9 @@
+     return;
+   }
+   if (kind == "member_expression") {
+-    if (const auto value = UnparenthesizedQualifiedAssertionValue(node);
+-        !ts_node_is_null(value)) {
++    if (const auto assertion = UnparenthesizedQualifiedAssertion(node);
++        !ts_node_is_null(assertion)) {
++      const auto value = ts_node_named_child(assertion, 0);
+       CollectScriptEdits(path, source, value, enums, edits);
+       edits.push_back({ts_node_end_byte(value), ts_node_end_byte(node), {}});
+       return;
+@@ -955,16 +957,14 @@
+ }
+ 
+ std::string_view AssertedType(std::string_view source, TSNode value) {
+-  if (Kind(value) != "as_expression" || HasToken(value, "const")) {
+-    return {};
+-  }
+-  for (auto i = ts_node_named_child_count(value); i > 1; --i) {
+-    const auto child = ts_node_named_child(value, i - 1);
+-    if (Kind(child) != "comment") {
+-      return NodeText(source, child);
++  if (Kind(value) == "member_expression") {
++    const auto type = AssertionType(UnparenthesizedQualifiedAssertion(value));
++    if (!ts_node_is_null(type)) {
++      const auto begin = ts_node_start_byte(type);
++      return source.substr(begin, ts_node_end_byte(value) - begin);
+     }
+   }
+-  return {};
++  return NodeText(source, AssertionType(value));
+ }
+ 
+ std::string ObjectConstantType(const fs::path& path,
+@@ -1100,13 +1100,21 @@
+       Kind(method) != "member_expression" ||
+       HasToken(value, "optional_chain") ||
+       HasToken(function, "optional_chain") ||
+-      NodeText(source, Field(function, "property")) != "bind" ||
+-      ts_node_named_child_count(arguments) != 1) {
++      NodeText(source, Field(function, "property")) != "bind") {
++    return {};
++  }
++  const auto member = ImportedQualifiedName(source, method, namespaces);
++  if (!member.empty() && ts_node_named_child_count(arguments) == 2 &&
++      Kind(ts_node_named_child(arguments, 0)) == "null") {
++    return "(...args: Parameters<typeof " + member +
++           "> extends [unknown, ...infer Rest] ? Rest : never) => ReturnType<typeof " +
++           member + ">";
++  }
++  if (ts_node_named_child_count(arguments) != 1) {
+     return {};
+   }
+   const auto receiver =
+       ImportedQualifiedName(source, Field(method, "object"), namespaces);
+-  const auto member = ImportedQualifiedName(source, method, namespaces);
+   if (receiver.empty() || member.empty() ||
+       receiver != ImportedQualifiedName(
+                       source, ts_node_named_child(arguments, 0), namespaces)) {
+@@ -1448,6 +1456,49 @@
+          base_text + "> & " + std::string(NodeText(source, interface)) + ") & " + base_text;
+ }
+ 
++bool HasValueReturn(TSNode statement) {
++  const auto kind = Kind(statement);
++  if (kind == "arrow_function" || kind == "function_declaration" ||
++      kind == "function_expression" || kind == "method_definition" ||
++      kind == "generator_function" || kind == "generator_function_declaration" ||
++      IsClassDeclaration(kind) || kind == "class") {
++    return false;
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++    const auto child = ts_node_named_child(statement, i);
++    if (Kind(child) != "comment" &&
++        (kind == "return_statement" || HasValueReturn(child))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::string InferredArrowType(const fs::path& path,
++                             std::string_view source,
++                             TSNode arrow) {
++  const auto parameters = Field(arrow, "parameters");
++  if (Kind(parameters) != "formal_parameters") {
++    return {};
++  }
++  const auto annotation = Field(arrow, "return_type");
++  const auto body = Field(arrow, "body");
++  std::string result;
++  if (IsTypeAnnotation(Kind(annotation))) {
++    result = TypeText(source, annotation);
++  } else if (Kind(body) == "arrow_function" && !HasToken(arrow, "async")) {
++    result = InferredArrowType(path, source, body);
++  } else if (Kind(body) == "statement_block" && !HasValueReturn(body)) {
++    result = HasToken(arrow, "async") ? "Promise<void>" : "void";
++  }
++  if (result.empty()) {
++    return {};
++  }
++  std::string type(NodeText(source, Field(arrow, "type_parameters")));
++  AppendDeclarationParameters(path, source, parameters, type);
++  return type + " => " + result;
++}
++
+ void AppendExportDeclaration(const fs::path& path,
+                              std::string_view source,
+                              TSNode statement,
+@@ -1477,12 +1528,23 @@
+     name = Field(variable, "name");
+     if (!constant) {
+       const auto type = Field(variable, "type");
+-      if (Kind(name) != "identifier" || Kind(type) != "type_annotation") {
++      std::string_view inferred;
++      if (Kind(function) == "identifier") {
++        const auto binding = TopLevelConstant(source, function, NodeText(source, function));
++        inferred = AssertedType(source, Field(binding, "value"));
++      }
++      if (Kind(name) != "identifier" ||
++          (Kind(type) != "type_annotation" && inferred.empty())) {
+         Unsupported(path, variable);
+       }
+       declarations += "declare let ";
+       declarations += NodeText(source, name);
+-      declarations += NodeText(source, type);
++      if (Kind(type) == "type_annotation") {
++        declarations += NodeText(source, type);
++      } else {
++        declarations += ": ";
++        declarations += inferred;
++      }
+       declarations += ";\n";
+       return;
+     }
+@@ -1495,9 +1557,16 @@
+   }
+   const auto params = Field(function, "parameters");
+   const auto result = Field(function, "return_type");
+-  const auto inferred_result = named && ts_node_is_null(result)
+-                                   ? MixinReturnType(source, function)
+-                                   : std::string();
++  std::string inferred_result;
++  if (ts_node_is_null(result)) {
++    if (named) {
++      inferred_result = MixinReturnType(source, function);
++    } else if (Kind(function) == "arrow_function" &&
++               Kind(Field(function, "body")) == "arrow_function" &&
++               !HasToken(function, "async")) {
++      inferred_result = InferredArrowType(path, source, Field(function, "body"));
++    }
++  }
+   if (Kind(name) != "identifier" || Kind(params) != "formal_parameters" ||
+       (!IsTypeAnnotation(Kind(result)) && inferred_result.empty())) {
+     Unsupported(path, function);
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/visual_logging/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/visual_logging/BUILD.gn
+@@ -5,8 +5,10 @@
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("visual_logging") {
++  native_annotated_functions = true
+   sources = [
+     "Debugging.ts",
+     "DomState.ts",
+@@ -28,6 +30,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "visual_logging.ts"
++  native_annotated_functions = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
++    unbundled_modules =
++        filter_include(get_target_outputs(":visual_logging"), [ "*.js" ])
++  }
+ 
+   deps = [ ":visual_logging" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -104,6 +104,7 @@
+                        "front_end/generated/InspectorBackendCommands.js",
+                        "front_end/ui/components/cards/*.js",
+                        "front_end/ui/components/spinners/*.js",
++                       "front_end/ui/visual_logging/*.js",
+                      ])
+ }
+ 

@@ -1,0 +1,227 @@
+--- a/include/clang/AST/DeclarationName.h
++++ b/include/clang/AST/DeclarationName.h
+@@ -13,6 +13,10 @@
+ #ifndef LLVM_CLANG_AST_DECLARATIONNAME_H
+ #define LLVM_CLANG_AST_DECLARATIONNAME_H
+ 
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
++
+ #include "clang/AST/Type.h"
+ #include "clang/Basic/Diagnostic.h"
+ #include "clang/Basic/IdentifierTable.h"
+@@ -260,13 +264,24 @@
+   ///   DeclarationNameExtra structure, whose first value will tell us
+   ///   whether this is an Objective-C selector, C++ deduction guide,
+   ///   C++ literal operator, or C++ using directive.
++#ifdef __FILC__
++  void *Ptr = nullptr;
++#else
+   uintptr_t Ptr = 0;
++#endif
+ 
+   StoredNameKind getStoredNameKind() const {
+-    return static_cast<StoredNameKind>(Ptr & PtrMask);
++    return static_cast<StoredNameKind>(getAsOpaqueInteger() & PtrMask);
+   }
+ 
+-  void *getPtr() const { return reinterpret_cast<void *>(Ptr & ~PtrMask); }
++  void *getPtr() const {
++    const uintptr_t Address = getAsOpaqueInteger() & ~uintptr_t(PtrMask);
++#ifdef __FILC__
++    return zmkptr(Ptr, Address);
++#else
++    return reinterpret_cast<void *>(Address);
++#endif
++  }
+ 
+   void setPtrAndKind(const void *P, StoredNameKind Kind) {
+     uintptr_t PAsInteger = reinterpret_cast<uintptr_t>(P);
+@@ -274,7 +289,11 @@
+            "Invalid StoredNameKind in setPtrAndKind!");
+     assert((PAsInteger & PtrMask) == 0 &&
+            "Improperly aligned pointer in setPtrAndKind!");
++#ifdef __FILC__
++    Ptr = zmkptr(const_cast<void *>(P), PAsInteger | Kind);
++#else
+     Ptr = PAsInteger | Kind;
++#endif
+   }
+ 
+   /// Construct a declaration name from a DeclarationNameExtra.
+@@ -363,7 +382,7 @@
+ 
+   /// Construct a declaration name from an Objective-C selector.
+   DeclarationName(Selector Sel)
+-      : Ptr(reinterpret_cast<uintptr_t>(Sel.InfoPtr.getOpaqueValue())) {}
++      : DeclarationName(getFromOpaquePtr(Sel.InfoPtr.getOpaqueValue())) {}
+ 
+   /// Returns the name for all C++ using-directives.
+   static DeclarationName getUsingDirectiveName() {
+@@ -424,7 +443,9 @@
+   }
+ 
+   /// Get the representation of this declaration name as an opaque integer.
+-  uintptr_t getAsOpaqueInteger() const { return Ptr; }
++  uintptr_t getAsOpaqueInteger() const {
++    return reinterpret_cast<uintptr_t>(Ptr);
++  }
+ 
+   /// Get the representation of this declaration name as an opaque pointer.
+   void *getAsOpaquePtr() const { return reinterpret_cast<void *>(Ptr); }
+@@ -432,16 +453,18 @@
+   /// Get a declaration name from an opaque pointer returned by getAsOpaquePtr.
+   static DeclarationName getFromOpaquePtr(void *P) {
+     DeclarationName N;
++#ifdef __FILC__
++    N.Ptr = P;
++#else
+     N.Ptr = reinterpret_cast<uintptr_t>(P);
++#endif
+     return N;
+   }
+ 
+   /// Get a declaration name from an opaque integer
+   /// returned by getAsOpaqueInteger.
+   static DeclarationName getFromOpaqueInteger(uintptr_t P) {
+-    DeclarationName N;
+-    N.Ptr = P;
+-    return N;
++    return getFromOpaquePtr(reinterpret_cast<void *>(P));
+   }
+ 
+   /// If this name is one of the C++ names (of a constructor, destructor,
+@@ -493,7 +516,9 @@
+             getNameKind() == ObjCOneArgSelector ||
+             getNameKind() == ObjCMultiArgSelector || !getPtr()) &&
+            "Not a selector!");
+-    return Selector(Ptr);
++    Selector Result;
++    Result.InfoPtr.setFromOpaqueValue(getAsOpaquePtr());
++    return Result;
+   }
+ 
+   /// Get and set FETokenInfo. The language front-end is allowed to associate
+@@ -525,15 +550,11 @@
+   }
+ 
+   static DeclarationName getEmptyMarker() {
+-    DeclarationName Name;
+-    Name.Ptr = uintptr_t(-1);
+-    return Name;
++    return getFromOpaqueInteger(uintptr_t(-1));
+   }
+ 
+   static DeclarationName getTombstoneMarker() {
+-    DeclarationName Name;
+-    Name.Ptr = uintptr_t(-2);
+-    return Name;
++    return getFromOpaqueInteger(uintptr_t(-2));
+   }
+ 
+   static int compare(DeclarationName LHS, DeclarationName RHS);
+--- a/include/clang/Sema/IdentifierResolver.h
++++ b/include/clang/Sema/IdentifierResolver.h
+@@ -15,6 +15,7 @@
+ #define LLVM_CLANG_SEMA_IDENTIFIERRESOLVER_H
+ 
+ #include "clang/Basic/LLVM.h"
++#include "llvm/ADT/PointerIntPair.h"
+ #include "llvm/ADT/SmallVector.h"
+ #include <cassert>
+ #include <cstddef>
+@@ -77,29 +78,24 @@
+     using difference_type = std::ptrdiff_t;
+ 
+     /// Ptr - There are 2 forms that 'Ptr' represents:
+-    /// 1) A single NamedDecl. (Ptr & 0x1 == 0)
++    /// 1) A single NamedDecl. (tag clear)
+     /// 2) A IdDeclInfo::DeclsTy::iterator that traverses only the decls of the
+-    ///    same declaration context. (Ptr & 0x1 == 0x1)
+-    uintptr_t Ptr = 0;
++    ///    same declaration context. (tag set)
++    llvm::PointerIntPair<void *, 1, bool> Ptr;
+     using BaseIter = IdDeclInfo::DeclsTy::iterator;
+ 
+     /// A single NamedDecl. (Ptr & 0x1 == 0)
+-    iterator(NamedDecl *D) {
+-      Ptr = reinterpret_cast<uintptr_t>(D);
+-      assert((Ptr & 0x1) == 0 && "Invalid Ptr!");
+-    }
++    iterator(NamedDecl *D) : Ptr(D, false) {}
+ 
+     /// A IdDeclInfo::DeclsTy::iterator that walks or not the parent declaration
+     /// contexts depending on 'LookInParentCtx'.
+-    iterator(BaseIter I) {
+-      Ptr = reinterpret_cast<uintptr_t>(I) | 0x1;
+-    }
++    iterator(BaseIter I) : Ptr(I, true) {}
+ 
+-    bool isIterator() const { return (Ptr & 0x1); }
++    bool isIterator() const { return Ptr.getInt(); }
+ 
+     BaseIter getIterator() const {
+       assert(isIterator() && "Ptr not an iterator!");
+-      return reinterpret_cast<BaseIter>(Ptr & ~0x1);
++      return static_cast<BaseIter>(Ptr.getPointer());
+     }
+ 
+     void incrementSlowCase();
+@@ -111,7 +107,7 @@
+       if (isIterator())
+         return *getIterator();
+       else
+-        return reinterpret_cast<NamedDecl*>(Ptr);
++        return static_cast<NamedDecl *>(Ptr.getPointer());
+     }
+ 
+     bool operator==(const iterator &RHS) const {
+@@ -124,7 +120,7 @@
+     // Preincrement.
+     iterator& operator++() {
+       if (!isIterator()) // common case.
+-        Ptr = 0;
++        Ptr.setPointer(nullptr);
+       else
+         incrementSlowCase();
+       return *this;
+@@ -190,17 +186,18 @@
+   void updatingIdentifier(IdentifierInfo &II);
+   void readingIdentifier(IdentifierInfo &II);
+ 
+-  /// FETokenInfo contains a Decl pointer if lower bit == 0.
++  using TokenInfo = llvm::PointerIntPair<void *, 1, bool>;
++
++  /// FETokenInfo contains a Decl pointer when its tag is clear.
+   static inline bool isDeclPtr(void *Ptr) {
+-    return (reinterpret_cast<uintptr_t>(Ptr) & 0x1) == 0;
++    return !TokenInfo::getFromOpaqueValue(Ptr).getInt();
+   }
+ 
+-  /// FETokenInfo contains a IdDeclInfo pointer if lower bit == 1.
++  /// FETokenInfo contains an IdDeclInfo pointer when its tag is set.
+   static inline IdDeclInfo *toIdDeclInfo(void *Ptr) {
+-    assert((reinterpret_cast<uintptr_t>(Ptr) & 0x1) == 1
+-          && "Ptr not a IdDeclInfo* !");
+-    return reinterpret_cast<IdDeclInfo*>(
+-                    reinterpret_cast<uintptr_t>(Ptr) & ~0x1);
++    const auto Info = TokenInfo::getFromOpaqueValue(Ptr);
++    assert(Info.getInt() && "Ptr not an IdDeclInfo pointer!");
++    return static_cast<IdDeclInfo *>(Info.getPointer());
+   }
+ };
+ 
+--- a/lib/Sema/IdentifierResolver.cpp
++++ b/lib/Sema/IdentifierResolver.cpp
+@@ -419,9 +419,7 @@
+     CurIndex = 0;
+   }
+   IdDeclInfo *IDI = &CurPool->Pool[CurIndex];
+-  Name.setFETokenInfo(reinterpret_cast<void*>(
+-                              reinterpret_cast<uintptr_t>(IDI) | 0x1)
+-                                                                     );
++  Name.setFETokenInfo(TokenInfo(IDI, true).getOpaqueValue());
+   ++CurIndex;
+   return *IDI;
+ }

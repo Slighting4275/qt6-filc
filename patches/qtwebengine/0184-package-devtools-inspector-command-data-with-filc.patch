@@ -1,0 +1,154 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -2866,6 +2866,114 @@
+   return result;
+ }
+ 
++DevToolsTypeScriptOutput EmitInspectorBackendCommands(
++    const fs::path& path, std::string_view source, TSNode root) {
++  TSNode function{};
++  bool found_typedef = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) == "comment") {
++      continue;
++    }
++    const auto declaration = Field(statement, "declaration");
++    if (Kind(statement) != "export_statement") {
++      Unsupported(path, statement);
++    }
++    if (Kind(declaration) == "lexical_declaration" &&
++        HasToken(declaration, "let") && !found_typedef &&
++        ts_node_named_child_count(declaration) == 1) {
++      const auto variable = ts_node_named_child(declaration, 0);
++      if (NodeText(source, Field(variable, "name")) != "InspectorBackendAPI" ||
++          !ts_node_is_null(Field(variable, "value"))) {
++        Unsupported(path, declaration);
++      }
++      found_typedef = true;
++    } else if (Kind(declaration) == "function_declaration" &&
++               NodeText(source, Field(declaration, "name")) == "registerCommands" &&
++               ts_node_is_null(function)) {
++      function = declaration;
++    } else {
++      Unsupported(path, declaration);
++    }
++  }
++  if (!found_typedef || ts_node_is_null(function)) {
++    Unsupported(path, root);
++  }
++  const auto parameters = Field(function, "parameters");
++  if (ts_node_named_child_count(parameters) != 1 ||
++      NodeText(source, ts_node_named_child(parameters, 0)) != "inspectorBackend") {
++    Unsupported(path, parameters);
++  }
++
++  using Arguments = std::vector<std::vector<TSNode>>;
++  std::map<std::string_view, Arguments> methods{
++      {"registerCommand", Arguments(4)}, {"registerEnum", Arguments(2)},
++      {"registerEvent", Arguments(2)}, {"registerType", Arguments(2)}};
++  const auto body = Field(function, "body");
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto statement = ts_node_named_child(body, i);
++    if (Kind(statement) == "comment") {
++      continue;
++    }
++    const auto call = ts_node_named_child(statement, 0);
++    const auto receiver = Field(call, "function");
++    const auto method = methods.find(NodeText(source, Field(receiver, "property")));
++    const auto arguments = Field(call, "arguments");
++    const auto count = ts_node_named_child_count(arguments);
++    if (Kind(statement) != "expression_statement" || Kind(call) != "call_expression" ||
++        Kind(receiver) != "member_expression" ||
++        NodeText(source, Field(receiver, "object")) != "inspectorBackend" ||
++        method == methods.end() || count != method->second.size() ||
++        Kind(ts_node_named_child(arguments, 0)) != "string") {
++      Unsupported(path, statement);
++    }
++    for (uint32_t j = 0; j < count; ++j) {
++      method->second[j].push_back(ts_node_named_child(arguments, j));
++    }
++  }
++
++  DevToolsTypeScriptOutput result;
++  result.declarations = "export declare let InspectorBackendAPI: any;\n"
++                        "export type InspectorBackendAPI = {\n";
++  for (const auto& [method, arguments] : methods) {
++    if (arguments.front().empty()) {
++      Unsupported(path, body);
++    }
++    result.declarations += "  ";
++    result.declarations += method;
++    // The upstream JSDoc accepts any qualified command, event or type name.
++    result.declarations += ": (arg0: string & any";
++    for (size_t i = 1; i < arguments.size(); ++i) {
++      result.declarations += ", arg" + std::to_string(i) + ": ";
++      if (method == "registerEnum") {
++        std::vector<TSNode> enum_values;
++        for (const auto& object : arguments[i]) {
++          if (Kind(object) != "object") {
++            Unsupported(path, object);
++          }
++          for (uint32_t j = 0; j < ts_node_named_child_count(object); ++j) {
++            const auto member = ts_node_named_child(object, j);
++            if (Kind(member) != "pair" || Kind(Field(member, "value")) != "string") {
++              Unsupported(path, member);
++            }
++            enum_values.push_back(Field(member, "value"));
++          }
++        }
++        result.declarations += "{[name: string]: " + DataType(path, source, enum_values) + '}';
++      } else {
++        result.declarations += DataType(path, source, arguments[i]);
++      }
++    }
++    result.declarations += ") => void;\n";
++  }
++  result.declarations += "};\n"
++                         "export declare function registerCommands("
++                         "inspectorBackend: InspectorBackendAPI): void;\n";
++  std::vector<SourceEdit> edits;
++  RenderErasedSource(source, edits, result);
++  return result;
++}
++
+ void CheckTypeOnlyNamespace(const fs::path& path, TSNode declaration) {
+   if (Kind(Field(declaration, "name")) != "identifier") {
+     Unsupported(path, declaration);
+@@ -2901,6 +3009,9 @@
+     return EmitModuleEntrypoint(path, source, root);
+   }
+   if (mode == DevToolsTypeScriptMode::kDataModule) {
++    if (path.filename() == "InspectorBackendCommands.js") {
++      return EmitInspectorBackendCommands(path, source, root);
++    }
+     return EmitDataModule(path, source, root);
+   }
+   DevToolsTypeScriptOutput result;
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/generated/BUILD.gn
+@@ -30,6 +30,10 @@
+     ]
+     native_data_module = true
+   }
++  ts_library("inspector_commands") {
++    sources = [ "InspectorBackendCommands.js" ]
++    native_data_module = true
++  }
+ }
+ 
+ devtools_module("generated") {
+@@ -46,11 +50,13 @@
+     sources -= [
+       "ARIAProperties.js",
+       "Deprecation.ts",
++      "InspectorBackendCommands.js",
+       "SupportedCSSProperties.js",
+       "protocol.ts",
+     ]
+     deps += [
+       ":deprecation",
++      ":inspector_commands",
+       ":property_data",
+       ":protocol_declarations",
+     ]

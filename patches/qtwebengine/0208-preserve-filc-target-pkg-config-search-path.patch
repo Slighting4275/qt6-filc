@@ -1,0 +1,147 @@
+--- a/cmake/QtToolchainHelpers.cmake
++++ b/cmake/QtToolchainHelpers.cmake
+@@ -714,6 +714,33 @@
+     set(${output} "${args}" PARENT_SCOPE)
+ endfunction()
+ 
++function(qt_webengine_filc_pkg_config_libdir result)
++    cmake_path(CONVERT "$ENV{PKG_CONFIG_PATH}" TO_CMAKE_PATH_LIST directories)
++    if(NOT DEFINED PKG_CONFIG_USE_CMAKE_PREFIX_PATH OR PKG_CONFIG_USE_CMAKE_PREFIX_PATH)
++        cmake_path(CONVERT "$ENV{CMAKE_PREFIX_PATH}" TO_CMAKE_PATH_LIST env_prefixes)
++        set(pkg_suffixes lib/pkgconfig share/pkgconfig)
++        if(CMAKE_LIBRARY_ARCHITECTURE)
++            list(PREPEND pkg_suffixes "lib/${CMAKE_LIBRARY_ARCHITECTURE}/pkgconfig")
++        endif()
++        get_property(use_lib64 GLOBAL PROPERTY FIND_LIBRARY_USE_LIB64_PATHS)
++        if(use_lib64)
++            list(PREPEND pkg_suffixes lib64/pkgconfig)
++        endif()
++        foreach(prefix IN LISTS CMAKE_PREFIX_PATH env_prefixes)
++            foreach(suffix IN LISTS pkg_suffixes)
++                if(IS_DIRECTORY "${prefix}/${suffix}")
++                    list(APPEND directories "${prefix}/${suffix}")
++                endif()
++            endforeach()
++        endforeach()
++    endif()
++    cmake_path(CONVERT "$ENV{PKG_CONFIG_LIBDIR}" TO_CMAKE_PATH_LIST default_directories)
++    list(APPEND directories ${default_directories})
++    list(REMOVE_DUPLICATES directories)
++    list(JOIN directories ":" libdir)
++    set(${result} "${libdir}" PARENT_SCOPE)
++endfunction()
++
+ macro(append_pkg_config_setup)
+     if(PkgConfig_FOUND)
+         qt_webengine_append_pkg_config_executables(gnArgArg)
+@@ -725,6 +752,12 @@
+                 system_libdir="$ENV{PKG_CONFIG_LIBDIR}"
+             )
+         endif()
++        if((QT_FILC_WEBENGINE OR QT_FILC_PDF) AND NOT "$ENV{PKG_CONFIG_LIBDIR}" STREQUAL "")
++            qt_webengine_filc_pkg_config_libdir(qt_filc_target_pkg_config_libdir)
++            list(APPEND gnArgArg
++                qt_filc_pkg_config_libdir="${qt_filc_target_pkg_config_libdir}")
++            unset(qt_filc_target_pkg_config_libdir)
++        endif()
+     endif()
+ endmacro()
+ 
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -7,6 +7,7 @@
+   qt_filc_devtools_type_declarations = false
+   qt_filc_resource_tool = ""
+   qt_filc_pkg_config = ""
++  qt_filc_pkg_config_libdir = ""
+   qt_filc_node_runner = ""
+   qt_filc_v8_tool_runner = ""
+   qt_filc_protoc_wrapper = ""
+--- a/src/3rdparty/chromium/build/config/linux/pkg_config.gni
++++ b/src/3rdparty/chromium/build/config/linux/pkg_config.gni
+@@ -111,6 +111,13 @@
+   }
+ }
+ 
++if (pkg_config_run_directly && qt_filc_pkg_config_libdir != "") {
++  pkg_config_args += [
++    "--pkg-config-libdir",
++    qt_filc_pkg_config_libdir,
++  ]
++}
++
+ # Only use the custom libdir when building with the target sysroot.
+ if (target_sysroot != "" && sysroot == target_sysroot) {
+   pkg_config_args += [
+--- a/src/3rdparty/chromium/build/config/linux/qt_filc_pkg_config.cc
++++ b/src/3rdparty/chromium/build/config/linux/qt_filc_pkg_config.cc
+@@ -31,6 +31,7 @@
+ struct Options {
+   std::string pkg_config = "pkg-config";
+   std::string personality;
++  std::string pkg_config_libdir;
+   std::string sysroot;
+   std::string arch;
+   std::string system_libdir = "lib";
+@@ -53,6 +54,7 @@
+     kDriverdir,
+     kHostPkgConfig,
+     kPersonality,
++    kPkgConfigLibdir,
+   };
+   constexpr option long_options[] = {
+       {"debug", no_argument, nullptr, 'd'},
+@@ -63,6 +65,7 @@
+       {"dridriverdir", no_argument, nullptr, kDriverdir},
+       {"host-pkg-config", required_argument, nullptr, kHostPkgConfig},
+       {"pkg-config-personality", required_argument, nullptr, kPersonality},
++      {"pkg-config-libdir", required_argument, nullptr, kPkgConfigLibdir},
+       {},
+   };
+ 
+@@ -90,6 +93,9 @@
+       case kPersonality:
+         options.personality = optarg;
+         break;
++      case kPkgConfigLibdir:
++        options.pkg_config_libdir = optarg;
++        break;
+       case 's':
+         options.sysroot = optarg;
+         break;
+@@ -131,18 +137,23 @@
+         qt_filc::Check(errno, name);
+       }
+     }
+-  } else if (!options.sysroot.empty()) {
+-    const std::string libdir =
+-        options.system_libdir.find_first_of("/:") != std::string::npos
+-            ? options.system_libdir
+-            : options.sysroot + "/usr/" + options.system_libdir +
+-                  "/pkgconfig:" + options.sysroot + "/usr/share/pkgconfig";
+-    if (setenv("PKG_CONFIG_LIBDIR", libdir.c_str(), 1) == -1) {
+-      qt_filc::Check(errno, "PKG_CONFIG_LIBDIR");
+-    }
+-    if (options.debug) {
+-      std::cerr << "PKG_CONFIG_LIBDIR=" << libdir << '\n';
+-    }
++    return;
++  }
++  auto libdir = options.pkg_config_libdir;
++  if (libdir.empty() && !options.sysroot.empty()) {
++    libdir = options.system_libdir.find_first_of("/:") != std::string::npos
++                 ? options.system_libdir
++                 : options.sysroot + "/usr/" + options.system_libdir +
++                       "/pkgconfig:" + options.sysroot + "/usr/share/pkgconfig";
++  }
++  if (libdir.empty()) {
++    return;
++  }
++  if (setenv("PKG_CONFIG_LIBDIR", libdir.c_str(), 1) == -1) {
++    qt_filc::Check(errno, "PKG_CONFIG_LIBDIR");
++  }
++  if (options.debug) {
++    std::cerr << "PKG_CONFIG_LIBDIR=" << libdir << '\n';
+   }
+ }
+ 

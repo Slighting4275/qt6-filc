@@ -1,0 +1,220 @@
+--- a/include/llvm/ADT/PointerIntPair.h
++++ b/include/llvm/ADT/PointerIntPair.h
+@@ -22,9 +22,44 @@
+ #include <cstring>
+ #include <limits>
+ 
++#ifdef __FILC__
++#include <stdfil.h>
++#endif
++
+ namespace llvm {
+ 
+ namespace detail {
++#ifdef __FILC__
++using PointerIntPairWord = void *;
++#else
++using PointerIntPairWord = intptr_t;
++#endif
++
++inline intptr_t pointerIntPairBits(PointerIntPairWord Word) {
++#ifdef __FILC__
++  return reinterpret_cast<intptr_t>(Word);
++#else
++  return Word;
++#endif
++}
++
++inline void *pointerIntPairAsPointer(PointerIntPairWord Word) {
++  return reinterpret_cast<void *>(Word);
++}
++
++inline PointerIntPairWord pointerIntPairFromPointer(const void *Pointer) {
++  return reinterpret_cast<PointerIntPairWord>(const_cast<void *>(Pointer));
++}
++
++inline PointerIntPairWord replacePointerIntPairBits(PointerIntPairWord Original,
++                                                   uintptr_t Bits) {
++#ifdef __FILC__
++  return zmkptr(Original, Bits);
++#else
++  return static_cast<intptr_t>(Bits);
++#endif
++}
++
+ template <typename Ptr> struct PunnedPointer {
+   static_assert(sizeof(Ptr) == sizeof(intptr_t), "");
+ 
+@@ -34,26 +69,44 @@
+   static_assert(std::is_trivially_copy_constructible<Ptr>::value, "");
+   static_assert(std::is_trivially_move_constructible<Ptr>::value, "");
+ 
+-  explicit constexpr PunnedPointer(intptr_t i = 0) { *this = i; }
+-
+-  constexpr intptr_t asInt() const {
+-    intptr_t R = 0;
+-    std::memcpy(&R, Data, sizeof(R));
+-    return R;
++  explicit constexpr PunnedPointer(PointerIntPairWord Word = {}) {
++    *this = Word;
+   }
+-
+-  constexpr operator intptr_t() const { return asInt(); }
+-
+-  constexpr PunnedPointer &operator=(intptr_t V) {
+-    std::memcpy(Data, &V, sizeof(Data));
++  constexpr PointerIntPairWord asWord() const {
++#ifdef __FILC__
++    return Data;
++#else
++    PointerIntPairWord Word{};
++    std::memcpy(&Word, Data, sizeof(Word));
++    return Word;
++#endif
++  }
++
++  constexpr operator PointerIntPairWord() const { return asWord(); }
++
++  constexpr PunnedPointer &operator=(PointerIntPairWord Word) {
++#ifdef __FILC__
++    Data = Word;
++#else
++    std::memcpy(Data, &Word, sizeof(Data));
++#endif
+     return *this;
+   }
+ 
+-  Ptr *getPointerAddress() { return reinterpret_cast<Ptr *>(Data); }
+-  const Ptr *getPointerAddress() const { return reinterpret_cast<Ptr *>(Data); }
++  intptr_t asInt() const { return pointerIntPairBits(asWord()); }
++
++  Ptr *getPointerAddress() { return reinterpret_cast<Ptr *>(&Data); }
++  const Ptr *getPointerAddress() const {
++    return reinterpret_cast<const Ptr *>(&Data);
++  }
+ 
+ private:
++#ifdef __FILC__
++  // Keep the capability in the C++ calling convention for values and returns.
++  alignas(Ptr) PointerIntPairWord Data;
++#else
+   alignas(Ptr) unsigned char Data[sizeof(Ptr)];
++#endif
+ };
+ } // namespace detail
+ 
+@@ -104,11 +157,11 @@
+   }
+ 
+   void initWithPointer(PointerTy PtrVal) & {
+-    Value = Info::updatePointer(0, PtrVal);
++    Value = Info::updatePointer({}, PtrVal);
+   }
+ 
+   void setPointerAndInt(PointerTy PtrVal, IntType IntVal) & {
+-    Value = Info::updateInt(Info::updatePointer(0, PtrVal),
++    Value = Info::updateInt(Info::updatePointer({}, PtrVal),
+                             static_cast<intptr_t>(IntVal));
+   }
+ 
+@@ -117,18 +170,18 @@
+   }
+ 
+   PointerTy *getAddrOfPointer() {
+-    assert(Value == reinterpret_cast<intptr_t>(getPointer()) &&
++    assert(Value.asInt() == reinterpret_cast<intptr_t>(getPointer()) &&
+            "Can only return the address if IntBits is cleared and "
+            "PtrTraits doesn't change the pointer");
+     return Value.getPointerAddress();
+   }
+ 
+   void *getOpaqueValue() const {
+-    return reinterpret_cast<void *>(Value.asInt());
++    return detail::pointerIntPairAsPointer(Value);
+   }
+ 
+   void setFromOpaqueValue(void *Val) & {
+-    Value = reinterpret_cast<intptr_t>(Val);
++    Value = detail::pointerIntPairFromPointer(Val);
+   }
+ 
+   static PointerIntPair getFromOpaqueValue(void *V) {
+@@ -152,20 +205,26 @@
+     return Value != RHS.Value;
+   }
+ 
+-  bool operator<(const PointerIntPair &RHS) const { return Value < RHS.Value; }
+-  bool operator>(const PointerIntPair &RHS) const { return Value > RHS.Value; }
++  bool operator<(const PointerIntPair &RHS) const {
++    return Value.asInt() < RHS.Value.asInt();
++  }
++  bool operator>(const PointerIntPair &RHS) const {
++    return Value.asInt() > RHS.Value.asInt();
++  }
+ 
+   bool operator<=(const PointerIntPair &RHS) const {
+-    return Value <= RHS.Value;
++    return Value.asInt() <= RHS.Value.asInt();
+   }
+ 
+   bool operator>=(const PointerIntPair &RHS) const {
+-    return Value >= RHS.Value;
++    return Value.asInt() >= RHS.Value.asInt();
+   }
+ };
+ 
+ template <typename PointerT, unsigned IntBits, typename PtrTraits>
+ struct PointerIntPairInfo {
++  using Word = detail::PointerIntPairWord;
++
+   static_assert(PtrTraits::NumLowBitsAvailable <
+                     std::numeric_limits<uintptr_t>::digits,
+                 "cannot use a pointer type that has all bits free");
+@@ -187,30 +246,35 @@
+     ShiftedIntMask = (uintptr_t)(IntMask << IntShift)
+   };
+ 
+-  static PointerT getPointer(intptr_t Value) {
+-    return PtrTraits::getFromVoidPointer(
+-        reinterpret_cast<void *>(Value & PointerBitMask));
++  static PointerT getPointer(Word Value) {
++    const auto Bits = detail::pointerIntPairBits(Value) & PointerBitMask;
++    return PtrTraits::getFromVoidPointer(detail::pointerIntPairAsPointer(
++        detail::replacePointerIntPairBits(Value, Bits)));
+   }
+ 
+-  static intptr_t getInt(intptr_t Value) {
+-    return (Value >> IntShift) & IntMask;
++  static intptr_t getInt(Word Value) {
++    return (detail::pointerIntPairBits(Value) >> IntShift) & IntMask;
+   }
+ 
+-  static intptr_t updatePointer(intptr_t OrigValue, PointerT Ptr) {
+-    intptr_t PtrWord =
+-        reinterpret_cast<intptr_t>(PtrTraits::getAsVoidPointer(Ptr));
+-    assert((PtrWord & ~PointerBitMask) == 0 &&
++  static Word updatePointer(Word OrigValue, PointerT Ptr) {
++    const auto Pointer =
++        detail::pointerIntPairFromPointer(PtrTraits::getAsVoidPointer(Ptr));
++    const auto Bits = detail::pointerIntPairBits(Pointer);
++    assert((Bits & ~PointerBitMask) == 0 &&
+            "Pointer is not sufficiently aligned");
+     // Preserve all low bits, just update the pointer.
+-    return PtrWord | (OrigValue & ~PointerBitMask);
++    return detail::replacePointerIntPairBits(
++        Pointer, Bits | (detail::pointerIntPairBits(OrigValue) & ~PointerBitMask));
+   }
+ 
+-  static intptr_t updateInt(intptr_t OrigValue, intptr_t Int) {
++  static Word updateInt(Word OrigValue, intptr_t Int) {
+     intptr_t IntWord = static_cast<intptr_t>(Int);
+     assert((IntWord & ~IntMask) == 0 && "Integer too large for field");
+ 
+     // Preserve all bits other than the ones we are updating.
+-    return (OrigValue & ~ShiftedIntMask) | IntWord << IntShift;
++    const auto Bits = detail::pointerIntPairBits(OrigValue);
++    return detail::replacePointerIntPairBits(
++        OrigValue, (Bits & ~ShiftedIntMask) | IntWord << IntShift);
+   }
+ };
+ 

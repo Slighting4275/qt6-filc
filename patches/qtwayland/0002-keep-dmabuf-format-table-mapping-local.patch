@@ -1,0 +1,100 @@
+--- a/src/hardwareintegration/compositor/linux-dmabuf-v1/linuxdmabuf.cpp
++++ b/src/hardwareintegration/compositor/linux-dmabuf-v1/linuxdmabuf.cpp
+@@ -16,7 +16,6 @@
+ #include <sys/stat.h>
+ 
+ #include <fcntl.h>
+-#include <sys/mman.h>
+ 
+ #ifdef Q_OS_LINUX
+ #  include <sys/syscall.h>
+@@ -126,12 +125,6 @@
+     sendFeedback(resource());
+ }
+ 
+-LinuxDmabufFeedback::~LinuxDmabufFeedback()
+-{
+-    if (m_data)
+-        munmap(m_data, m_size);
+-}
+-
+ void LinuxDmabufFeedback::zwp_linux_dmabuf_feedback_v1_destroy(Resource *resource)
+ {
+     wl_resource_destroy(resource->handle);
+@@ -186,20 +179,27 @@
+         auto file = std::make_unique<QFile>();
+         if (file->open(fd, QIODevice::ReadWrite | QIODevice::Unbuffered, QFile::AutoCloseHandle))
+             filePointer = std::move(file);
++        else
++            close(fd);
+     }
+ 
+-    m_size = formatModifierPairs.size() * 16;
+-    if (!filePointer || !filePointer->resize(m_size)) {
+-        qCWarning(qLcWaylandCompositorHardwareIntegration)
+-            << "LinuxDmabufFeedback: failed: " << filePointer->errorString();
++    if (!filePointer) {
++        qCWarning(qLcWaylandCompositorHardwareIntegration) << "LinuxDmabufFeedback: failed to open format table";
++        return QByteArray{};
++    }
++    const qsizetype tableSize = formatModifierPairs.size() * 16;
++    if (!filePointer->resize(tableSize)) {
++        qCWarning(qLcWaylandCompositorHardwareIntegration) << "LinuxDmabufFeedback: failed:"
++                                                         << filePointer->errorString();
+         return QByteArray{};
+     }
+ 
+-    fd = filePointer->handle();
+-
+-    if (m_data)
+-        munmap(m_data, m_size);
+-    m_data = (uchar *) mmap(nullptr, m_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    uchar *entryBytes = filePointer->map(0, tableSize);
++    if (!entryBytes) {
++        qCWarning(qLcWaylandCompositorHardwareIntegration) << "LinuxDmabufFeedback: failed to map format table:"
++                                                         << filePointer->errorString();
++        return QByteArray{};
++    }
+ 
+     QByteArray indicesArray;
+     indicesArray.resize(formatModifierPairs.size() * 2); // Each index is 2 bytes
+@@ -213,16 +213,12 @@
+         const auto &formatModifierPair = formatModifierPairs.at(i);
+         uint32_t format = formatModifierPair.first;
+         uint64_t modifiers = formatModifierPair.second;
+-        memcpy(m_data, &format, 4);
+-        m_data += 4;
+-
+-        m_data += 4; // Padding
+-
+-        memcpy(m_data, &modifiers, 8);
+-        m_data += 8;
++        memcpy(entryBytes, &format, 4);
++        memcpy(entryBytes + 8, &modifiers, 8);
++        entryBytes += 16;
+     }
+ 
+-    send_format_table(fd, m_size);
++    send_format_table(filePointer->handle(), tableSize);
+ 
+     // Returns indices for convenience
+     return indicesArray;
+--- a/src/hardwareintegration/compositor/linux-dmabuf-v1/linuxdmabuf.h
++++ b/src/hardwareintegration/compositor/linux-dmabuf-v1/linuxdmabuf.h
+@@ -90,7 +90,6 @@
+ public:
+     explicit LinuxDmabufFeedback(QHash<uint32_t, QList<uint64_t>> modifiers, const char *drmDevice,
+                                  wl_resource *resource);
+-    ~LinuxDmabufFeedback() override;
+ 
+ protected:
+     void zwp_linux_dmabuf_feedback_v1_bind_resource(Resource *resource) override;
+@@ -102,8 +101,6 @@
+     void sendFeedback(Resource *resource);
+     QHash<uint32_t, QList<uint64_t>> m_modifiers;
+     const char *m_drmDevice;
+-    uchar *m_data = nullptr;
+-    qsizetype m_size = 0;
+ };
+ 
+ class LinuxDmabufParams : public QtWaylandServer::zwp_linux_buffer_params_v1

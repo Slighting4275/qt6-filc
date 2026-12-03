@@ -167,7 +167,7 @@ QTBASE_BUILD_DIR="$PWD/build/qt-desktop-build" \
   build/qt-filc test-declarative
 ```
 
-Add `--quick` to render and animate the C++ Qt Quick scene. Add `--aot` to run the upstream `funcWithParams.qml` test fixture and verify that `qmlcachegen` emits C++ for its binding and typed function. Set `QTDECLARATIVE_SOURCE_DIR` to the Qt Declarative 6.12.1 source tree if it was extracted outside the default build directory. The test driver uses the installed shared Qt stage by default.
+Add `--quick` to render and animate the C++ Qt Quick scene. Add `--aot` to run the upstream `funcWithParams.qml` test fixture and verify that `qmlcachegen` emits C++ for its binding and typed function. Add `--modules` to check Quick Widgets, Qt Quick Controls, Layouts, Shapes, Vector Image, Quick Test, QML networking, FolderListModel, and QtCore. Set `QTDECLARATIVE_SOURCE_DIR` to the Qt Declarative 6.12.1 source tree if it was extracted outside the default build directory. The test driver uses the installed shared Qt stage by default.
 
 ## Qt add-ons
 
@@ -207,6 +207,18 @@ build/qt-filc build-addon qtvirtualkeyboard
 build/qt-filc test-virtualkeyboard-panel
 ```
 
+Build Qt Virtual Keyboard with `-DINPUT_vkb_handwriting=example-hwr` to exercise the open-source demonstration plugin. Run `build/qt-filc test-virtualkeyboard-handwriting` to check canceled and completed pen traces. The demonstration plugin generates sample characters for testing.
+
+Run `build/qt-filc test-wayland-gl` against the shared graphics stage to test a nested Qt Quick Wayland compositor under Xvfb. A separate Qt Wayland OpenGL client renders a frame, and the parent checks its pixels. After `build-intel-mesa`, run `build/qt-filc test-wayland-gl --iris` from a hardware-backed X11 session to verify both legacy EGL and Linux DMA-BUF buffer import on Intel Iris.
+
+QDoc uses LLVM and Clang from `FILC_SOURCE_DIR`. Set `LLVM_TABLEGEN` and `CLANG_TABLEGEN` if the matching host TableGen tools are outside that checkout's `build/bin`. Install Qt Declarative in the shared stage before building Qt Tools.
+
+```bash
+build/qt-filc build-qdoc-clang
+build/qt-filc build-addon qttools --tools
+build/qt-filc test-qdoc
+```
+
 Qt gRPC's generators use the Abseil 20260107.1 port from the Fil-C source checkout and patched Protobuf 36.1. Set `FILC_SOURCE_DIR` if the checkout is outside `~/src/fil-c`. Build the dependencies and install Qt Declarative in the shared Qt stage before building Qt gRPC.
 
 ```bash
@@ -233,9 +245,20 @@ build/qt-filc build-addon qtspeech
 build/qt-filc test-addon qtspeech
 ```
 
+For the Speech Dispatcher plugin, install Autoconf, Automake, and Libtool. After building Flite and the media dependencies, build Speech Dispatcher and rebuild Qt Speech. The driver stages the Fil-C daemon, client, Flite module, and PulseAudio plugin under `build/qt-addons/speech-dispatcher-stage`. It checks the pinned Speech Dispatcher and Dotconf archives before building. [Speech Dispatcher 0.12.1](https://github.com/brailcom/speechd/releases/tag/0.12.1) · [Dotconf revision](https://github.com/williamh/dotconf/commit/7c3e0515c29efce45de6aae29befb2ab4396bd60)
+
+```bash
+build/qt-filc build-speech-dispatcher
+build/qt-filc build-addon qtspeech
+```
+
+With the staged daemon running with the Flite output module and a working PulseAudio server or PipeWire PulseAudio socket, set `SPEECHD_ADDRESS` to the daemon's address and run `build/qt-filc test-addon qtspeech --speech-dispatcher`. The test requires a voice and observes the start and completion of an utterance.
+
 ## Qt PDF and experimental WebEngine
 
 The experimental Qt PDF build verified JPEG pixel readback, document loading through Qt Widgets, and page counts through Qt Quick. `build/qt-filc prepare-webengine` verifies the pinned Qt WebEngine and Chromium archives, then extracts and patches them under `build/qtwebengine-source`. This source identifies itself as Qt 6.12.0 alpha. The PDF configuration uses `FEATURE_qtwebengine_build=OFF`, `QT_FILC_PDF=ON`, and `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR=ON`. After installing Qt PDF in the shared Qt stage, run `build/qt-filc test-addon qtpdf` for the PDF smoke check. [Module status](docs/qt-module-status.md)
+
+Run `build/qt-filc prepare-webengine --check` to verify that the full patch series applies to fresh sources. The driver runs one preparation at a time and removes the check's temporary source tree when it finishes. Redirect its output to a log outside the temporary tree to keep the patch transcript.
 
 On Linux, the patched `src/gn` build compiles GN directly with Fil-C. Run these commands after preparing the WebEngine source.
 

@@ -1,0 +1,125 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1086,6 +1086,23 @@
+   return name;
+ }
+ 
++std::string_view DirectiveClass(std::string_view source, TSNode call,
++                                std::string_view qualified_name) {
++  if (Kind(call) != "call_expression" ||
++      !qualified_name.ends_with(".Directive.directive") ||
++      !ts_node_is_null(Field(call, "type_arguments")) ||
++      HasToken(call, "optional_chain")) {
++    return {};
++  }
++  const auto arguments = Field(call, "arguments");
++  const auto argument = ts_node_named_child(arguments, 0);
++  if (ts_node_named_child_count(arguments) != 1 || Kind(argument) != "identifier") {
++    return {};
++  }
++  const auto name = NodeText(source, argument);
++  return HasLocalClass(source, call, name) ? name : std::string_view{};
++}
++
+ std::string ImportedValueType(std::string_view source,
+                               TSNode value,
+                               const std::set<std::string_view>& namespaces) {
+@@ -1094,6 +1111,10 @@
+     return member.empty() ? std::string{} : "typeof " + member;
+   }
+   const auto function = Field(value, "function");
++  const auto callee = ImportedQualifiedName(source, function, namespaces);
++  if (const auto directive = DirectiveClass(source, value, callee); !directive.empty()) {
++    return "ReturnType<typeof " + callee + "<typeof " + std::string(directive) + ">>";
++  }
+   const auto method = Field(function, "object");
+   const auto arguments = Field(value, "arguments");
+   if (Kind(function) != "member_expression" ||
+@@ -3726,9 +3747,22 @@
+   if (annotated) {
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       const auto statement = ts_node_named_child(root, i);
++      const auto declaration = Field(statement, "declaration");
++      if (Kind(statement) == "export_statement" &&
++          Kind(declaration) == "lexical_declaration") {
++        const auto variable = ts_node_named_child(declaration, 0);
++        const auto value = Field(variable, "value");
++        const auto callee = ImportedQualifiedName(source, Field(value, "function"), namespaces);
++        const auto directive = DirectiveClass(source, value, callee);
++        const auto local = local_declarations.find(directive);
++        if (local != local_declarations.end() &&
++            required_local_declarations.insert(directive).second) {
++          exported_bases.push_back(ClassBaseName(source, local->second));
++        }
++      }
+       if (Kind(statement) != "export_statement" ||
+           !ts_node_is_null(Field(statement, "source")) ||
+-          !ts_node_is_null(Field(statement, "declaration"))) {
++          !ts_node_is_null(declaration)) {
+         continue;
+       }
+       for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/helpers/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/helpers/BUILD.gn
+@@ -7,8 +7,10 @@
+ import("../../../../scripts/build/ninja/devtools_pre_built.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("helpers") {
++  native_annotated_functions = true
+   sources = [
+     "component-server-setup.ts",
+     "directives.ts",
+@@ -28,6 +30,10 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "helpers.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
++    unbundled_modules = filter_include(get_target_outputs(":helpers"), [ "*.js" ])
++  }
+ 
+   deps = [ ":helpers" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/highlighting/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/highlighting/BUILD.gn
+@@ -7,18 +7,26 @@
+ import("../../../../scripts/build/ninja/generate_css.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ generate_css("css_files") {
+   sources = [ "highlighting.css" ]
+ }
+ 
+ devtools_module("highlighting") {
++  native_annotated_functions = true
+   sources = [ "HighlightManager.ts" ]
+   deps = [ "../../../models/text_utils:bundle" ]
+ }
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "highlighting.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
++    unbundled_modules =
++        filter_include(get_target_outputs(":highlighting") + get_target_outputs(":css_files"),
++                       [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -103,6 +103,8 @@
+                        "front_end/core/protocol_client/*.js",
+                        "front_end/generated/InspectorBackendCommands.js",
+                        "front_end/ui/components/cards/*.js",
++                       "front_end/ui/components/helpers/*.js",
++                       "front_end/ui/components/highlighting/*.js",
+                        "front_end/ui/components/spinners/*.js",
+                        "front_end/ui/visual_logging/*.js",
+                      ])

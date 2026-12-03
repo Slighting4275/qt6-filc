@@ -1,0 +1,443 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1055,6 +1055,44 @@
+ 
+ std::vector<TSNode> DataElements(const fs::path& path, TSNode array);
+ 
++std::string_view SpreadMapKeyType(std::string_view source, TSNode element) {
++  if (Kind(element) != "spread_element" || ts_node_named_child_count(element) != 1) {
++    return {};
++  }
++  const auto call = ts_node_named_child(element, 0);
++  const auto method = Field(call, "function");
++  const auto object = Field(method, "object");
++  if (Kind(call) != "call_expression" || Kind(method) != "member_expression" ||
++      Kind(object) != "identifier" || NodeText(source, Field(method, "property")) != "keys" ||
++      HasToken(call, "optional_chain") || HasToken(method, "optional_chain") ||
++      ts_node_named_child_count(Field(call, "arguments")) != 0) {
++    return {};
++  }
++  const auto binding = TopLevelConstant(source, object, NodeText(source, object));
++  const auto map = Field(binding, "value");
++  const auto arguments = Field(map, "arguments");
++  const auto entries = ts_node_named_child(arguments, 0);
++  if (Kind(map) != "new_expression" || NodeText(source, Field(map, "constructor")) != "Map" ||
++      !ts_node_is_null(Field(map, "type_arguments")) ||
++      ts_node_named_child_count(arguments) != 1 || Kind(entries) != "array") {
++    return {};
++  }
++  std::string_view key_type;
++  for (uint32_t i = 0; i < ts_node_named_child_count(entries); ++i) {
++    const auto pair = ts_node_named_child(entries, i);
++    if (Kind(pair) == "comment") {
++      continue;
++    }
++    const auto key = DefaultParameterType(source, ts_node_named_child(pair, 0));
++    if (Kind(pair) != "array" || ts_node_named_child_count(pair) != 2 ||
++        key.empty() || (!key_type.empty() && key != key_type)) {
++      return {};
++    }
++    key_type = key;
++  }
++  return key_type;
++}
++
+ std::string ObjectConstantType(const fs::path& path,
+                                std::string_view source,
+                                TSNode object,
+@@ -1119,16 +1157,22 @@
+       } else if (const auto element = PrimitiveArrayElementType(source, value); !element.empty()) {
+         inferred_type = std::string(element) + "[]";
+       } else {
++        const auto elements = DataElements(path, value);
+         std::string element_type;
+-        for (const auto element : DataElements(path, value)) {
+-          if (Kind(element) != "object") {
+-            Unsupported(path, element);
+-          }
+-          auto candidate = ObjectConstantType(path, source, element, false, namespaces, depth + 1);
+-          if (!element_type.empty() && element_type != candidate) {
+-            Unsupported(path, element);
++        if (elements.size() == 1) {
++          element_type = SpreadMapKeyType(source, elements.front());
++        }
++        if (element_type.empty()) {
++          for (const auto element : elements) {
++            if (Kind(element) != "object") {
++              Unsupported(path, element);
++            }
++            auto candidate = ObjectConstantType(path, source, element, false, namespaces, depth + 1);
++            if (!element_type.empty() && element_type != candidate) {
++              Unsupported(path, element);
++            }
++            element_type = std::move(candidate);
+           }
+-          element_type = std::move(candidate);
+         }
+         inferred_type = element_type.empty() ? "never[]" : element_type + "[]";
+       }
+@@ -1566,8 +1610,12 @@
+         const auto end = ts_node_end_byte(end_node);
+         for (uint32_t j = 0; j < ts_node_child_count(member); ++j) {
+           const auto token = ts_node_child(member, j);
++          const auto token_start = ts_node_start_byte(token);
++          if (token_start >= end) {
++            break;
++          }
+           if (Kind(token) == "declare" || Kind(token) == "!") {
+-            declarations += source.substr(cursor, ts_node_start_byte(token) - cursor);
++            declarations += source.substr(cursor, token_start - cursor);
+             cursor = ts_node_end_byte(token);
+             while (cursor < end && source[cursor] == ' ') {
+               ++cursor;
+@@ -4010,7 +4058,8 @@
+ std::optional<std::string> AppendRuntimeNamespace(
+     const fs::path& path, std::string_view source, TSNode statement,
+     TSNode declaration, const ConstEnums& enums,
+-    const std::set<std::string_view>& namespaces, std::string& declarations) {
++    const std::set<std::string_view>& namespaces, std::string& declarations,
++    bool nested = false) {
+   const auto name_node = Field(declaration, "name");
+   const auto name = NodeText(source, name_node);
+   if (Kind(statement) != "export_statement" || Kind(name_node) != "identifier") {
+@@ -4036,11 +4085,12 @@
+     has_function |= Kind(member) == "function_declaration" ||
+                     Kind(member) == "generator_function_declaration";
+   }
+-  if (!has_class && !has_function) {
++  if (!has_class && !has_function && !nested) {
+     return std::nullopt;
+   }
+   std::string script;
+-  declarations += "export declare namespace " + std::string(name) + " {\n";
++  declarations += nested ? "export namespace " : "export declare namespace ";
++  declarations += std::string(name) + " {\n";
+   for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
+     const auto child = ts_node_named_child(body, i);
+     if (Kind(child) == "comment" || Kind(child) == "empty_statement") {
+@@ -4080,6 +4130,16 @@
+       DevToolsTypeScriptOutput generated;
+       RenderErasedSource(NodeText(source, member), member_edits, generated);
+       script += generated.script;
++    } else if (Kind(member) == "internal_module") {
++      const auto inner = AppendRuntimeNamespace(path, source, child, member, enums,
++                                                namespaces, declarations, true);
++      if (!inner) {
++        Unsupported(path, member);
++      }
++      if (inner->empty()) {
++        continue;
++      }
++      script += *inner;
+     } else if (Kind(member) == "type_alias_declaration" ||
+                Kind(member) == "interface_declaration") {
+       declarations += NodeText(source, child);
+@@ -4096,10 +4156,18 @@
+   declarations += "}\n";
+   if (!script.empty()) {
+     const std::string binding(name);
+-    const auto initializer = has_class ? binding : binding + " || (" + binding + " = {})";
+-    script = '(' + binding + " => { " + script + "})(" + initializer + ");";
+-    if (!has_class) {
+-      script.insert(0, "export var " + binding + "; ");
++    if (nested) {
++      if (has_class) {
++        Unsupported(path, declaration);
++      }
++      script = "const " + binding + " = (" + binding + " => { " + script +
++               "return " + binding + "; })({}); ";
++    } else {
++      const auto initializer = has_class ? binding : binding + " || (" + binding + " = {})";
++      script = '(' + binding + " => { " + script + "})(" + initializer + ");";
++      if (!has_class) {
++        script.insert(0, "export var " + binding + "; ");
++      }
+     }
+   }
+   return script;
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/emulation/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/emulation/BUILD.gn
+@@ -7,7 +7,11 @@
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ devtools_module("emulation") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "DeviceModeModel.ts",
+     "EmulatedDevices.ts",
+@@ -27,6 +31,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "emulation.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(get_target_outputs(":emulation"), [ "*.js" ])
++  }
+ 
+   deps = [ ":emulation" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/breakpoints/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/breakpoints/BUILD.gn
+@@ -7,7 +7,11 @@
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ devtools_module("breakpoints") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [ "BreakpointManager.ts" ]
+ 
+   deps = [
+@@ -27,6 +31,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "breakpoints.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(get_target_outputs(":breakpoints"), [ "*.js" ])
++  }
+ 
+   deps = [ ":breakpoints" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/services/window_bounds/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/services/window_bounds/BUILD.gn
+@@ -5,7 +5,10 @@
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ 
++import("//build/config/filc.gni")
++
+ devtools_module("window_bounds") {
++  native_annotated_functions = true
+   sources = [ "WindowBoundsService.ts" ]
+ 
+   deps = [ "../../ui/legacy:bundle" ]
+@@ -13,6 +16,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "window_bounds.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(get_target_outputs(":window_bounds"), [ "*.js" ])
++  }
+ 
+   deps = [ ":window_bounds" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/data_grid/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/data_grid/BUILD.gn
+@@ -7,11 +7,15 @@
+ import("../../../../../scripts/build/ninja/generate_css.gni")
+ import("../../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ generate_css("css_files") {
+   sources = [ "dataGrid.css" ]
+ }
+ 
+ devtools_module("data_grid") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "DataGrid.ts",
+     "DataGridElement.ts",
+@@ -30,6 +34,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "data_grid.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":data_grid") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/panel_feedback/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/panel_feedback/BUILD.gn
+@@ -8,6 +8,8 @@
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ generate_css("css_files") {
+   sources = [
+     "panelFeedback.css",
+@@ -16,6 +18,7 @@
+ }
+ 
+ devtools_module("panel_feedback") {
++  native_annotated_functions = true
+   sources = [
+     "FeedbackButton.ts",
+     "PanelFeedback.ts",
+@@ -36,6 +39,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "panel_feedback.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":panel_feedback") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/snackbars/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/snackbars/BUILD.gn
+@@ -8,11 +8,14 @@
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ generate_css("css_files") {
+   sources = [ "snackbar.css" ]
+ }
+ 
+ devtools_module("snackbar") {
++  native_annotated_functions = true
+   sources = [ "Snackbar.ts" ]
+ 
+   deps = [
+@@ -25,6 +28,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "snackbars.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":snackbar") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/color_picker/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/color_picker/BUILD.gn
+@@ -8,11 +8,15 @@
+ import("../../../../../scripts/build/typescript/typescript.gni")
+ import("../../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ generate_css("css_files") {
+   sources = [ "spectrum.css" ]
+ }
+ 
+ devtools_module("color_picker") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "ColorFormatSpec.ts",
+     "ContrastDetails.ts",
+@@ -37,6 +41,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "color_picker.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":color_picker") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":color_picker",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/quick_open/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/quick_open/BUILD.gn
+@@ -8,11 +8,15 @@
+ import("../../../../../scripts/build/typescript/typescript.gni")
+ import("../../visibility.gni")
+ 
++import("//build/config/filc.gni")
++
+ generate_css("css_files") {
+   sources = [ "filteredListWidget.css" ]
+ }
+ 
+ devtools_module("quick_open") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "CommandMenu.ts",
+     "FilteredListWidget.ts",
+@@ -34,6 +38,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "quick_open.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":quick_open") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+@@ -53,6 +64,8 @@
+ 
+ devtools_entrypoint("meta") {
+   entrypoint = "quick_open-meta.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = [
+     ":bundle",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -115,7 +115,9 @@
+         filter_include(grd_files_unbundled_sources,
+                        [
+                          "front_end/models/bindings/*.js",
++                         "front_end/models/breakpoints/*.js",
+                          "front_end/models/elements/*.js",
++                         "front_end/models/emulation/*.js",
+                          "front_end/models/formatter/*.js",
+                          "front_end/models/har/*.js",
+                          "front_end/models/heap_snapshot_model/*.js",
+@@ -126,6 +128,7 @@
+                          "front_end/models/workspace/*.js",
+                          "front_end/panels/network/forward/*.js",
+                          "front_end/panels/settings/components/*.js",
++                         "front_end/services/window_bounds/*.js",
+                          "front_end/third_party/puppeteer/package/*.js",
+                          "front_end/third_party/puppeteer-replay/package/*.js",
+                          "front_end/ui/components/adorners/*.js",
+@@ -137,14 +140,19 @@
+                          "front_end/ui/components/issue_counter/*.js",
+                          "front_end/ui/components/linkifier/*.js",
+                          "front_end/ui/components/node_text/*.js",
++                         "front_end/ui/components/panel_feedback/*.js",
+                          "front_end/ui/components/panel_introduction_steps/*.js",
+                          "front_end/ui/components/report_view/*.js",
+                          "front_end/ui/components/request_link_icon/*.js",
+                          "front_end/ui/components/settings/*.js",
++                         "front_end/ui/components/snackbars/*.js",
+                          "front_end/ui/components/srgb_overlay/*.js",
+                          "front_end/ui/components/survey_link/*.js",
+                          "front_end/ui/components/switch/*.js",
+                          "front_end/ui/components/text_prompt/*.js",
++                         "front_end/ui/legacy/components/color_picker/*.js",
++                         "front_end/ui/legacy/components/data_grid/*.js",
++                         "front_end/ui/legacy/components/quick_open/*.js",
+                        ])
+     _expected_grd_files += filter_exclude(
+         filter_include(grd_files_unbundled_sources,

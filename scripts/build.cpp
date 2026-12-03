@@ -6,7 +6,9 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -17,6 +19,7 @@
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,6 +44,8 @@ struct Build
     const fs::path iris = build / "mesa-intel-24.3.4/iris-support/stage";
     const fs::path media = env("QT_FILC_MEDIA_DEPS_PREFIX", build / "qt-media-deps/stage");
     const fs::path flite = build / "qt-addons/flite-stage";
+    const fs::path speechDispatcher = build / "qt-addons/speech-dispatcher-stage";
+    const fs::path qdocClang = env("QT_FILC_QDOC_CLANG_BUILD", build / "qt-addons/qdoc-clang");
     const fs::path grpcDeps = build / "qt-grpc-deps/stage";
     const fs::path stage = env("QT_FILC_DESKTOP_INSTALL_PREFIX", build / "qt-desktop-stage");
     const fs::path filSource = env("FILC_SOURCE_DIR", fs::path(env("HOME")) / "src/fil-c");
@@ -209,12 +214,35 @@ struct Build
         fs::rename(extracted, tree);
     }
 
-    void prepareWebEngine() const
+    void prepareWebEngine(bool checkOnly) const
     {
+        struct PreparationLock {
+            explicit PreparationLock(const fs::path &path)
+            {
+                // Keep the lock held by tar or patch if this process is interrupted.
+                fd = open(path.c_str(), O_CREAT | O_RDWR, 0666);
+                if (fd < 0)
+                    check(errno, path.string());
+                while (flock(fd, LOCK_EX) == -1) {
+                    if (errno == EINTR)
+                        continue;
+                    const int error = errno;
+                    close(fd);
+                    check(error, path.string());
+                }
+            }
+
+            ~PreparationLock() { close(fd); }
+            PreparationLock(const PreparationLock &) = delete;
+            PreparationLock &operator=(const PreparationLock &) = delete;
+            int fd;
+        };
+        const PreparationLock lock(build / ".qtwebengine-prepare.lock");
+
         const std::string webEngineRevision = "d4735ce2f841ffbe7cbac9ee7fd954f00514825f";
         const std::string chromiumRevision = "71a2fa55e2e2f5a5d6567aac93bda8775fc7b084";
         const fs::path tree = build / "qtwebengine-source";
-        if (fs::exists(tree))
+        if (!checkOnly && fs::exists(tree))
             throw std::runtime_error(tree.string() + " already exists. Move it aside to prepare a fresh tree");
 
         const std::string webEngine = "qtwebengine-" + webEngineRevision;
@@ -235,7 +263,9 @@ struct Build
               checksum(treeSitterArchive));
         fetch(typescriptArchive, "https://codeload.github.com/tree-sitter/tree-sitter-typescript/tar.gz/" + typescriptRevision,
               checksum(typescriptArchive));
-        const TemporaryDirectory scratch(build);
+        const fs::path scratchParent = build / ".qtwebengine-prepare";
+        fs::remove_all(scratchParent);
+        const TemporaryDirectory scratch(scratchParent);
         extract(source / webEngineArchive, scratch.path);
         extract(source / chromiumArchive, scratch.path);
         extract(source / treeSitterArchive, scratch.path);
@@ -247,7 +277,10 @@ struct Build
         fs::rename(scratch.path / treeSitter, parser / "runtime");
         fs::rename(scratch.path / typescript, parser / "grammar");
         applyPatches(extracted, "qtwebengine");
-        fs::rename(extracted, tree);
+        if (checkOnly)
+            fs::remove_all(scratch.path);
+        else
+            fs::rename(extracted, tree);
     }
 
     void buildAddon(const std::string &module, const Args &overrides) const
@@ -258,6 +291,8 @@ struct Build
         const fs::path tree = build / (module + "-everywhere-src-" + qtVersion);
         if (!fs::is_directory(tree))
             prepareQt(module);
+        else if (module == "qtwayland" || module == "qttools")
+            applyPatches(tree, module, true);
         if (!fs::is_regular_file(stage / "lib/cmake/Qt6/Qt6Config.cmake"))
             throw std::runtime_error("Install shared QtBase in " + stage.string() + " first");
         const bool buildTools = std::find(overrides.begin(), overrides.end(), "--tools") != overrides.end();
@@ -266,6 +301,21 @@ struct Build
         Args features;
         if (module == "qtquick3d")
             packages += ";" + deps.string();
+        if (module == "qttools" && buildTools &&
+            fs::is_regular_file(qdocClang / "lib/libclang.so") &&
+            fs::is_regular_file(qdocClang / "lib/libclangTooling.a")) {
+            packages += ";" + qdocClang.string();
+            features = {"-DFEATURE_clang=ON", "-DFEATURE_qdoc=ON",
+                        "-DQT_FILC_QDOC_CLANG=ON",
+                        "-DLLVM_INSTALL_DIR=" + qdocClang.string(),
+                        "-DCMAKE_INSTALL_RPATH=" + (qdocClang / "lib").string()};
+            const auto clangOverlay = qdocClang / "clang-source-overlay.json";
+            if (fs::is_regular_file(clangOverlay)) {
+                std::ostringstream flags;
+                flags << "-DCMAKE_CXX_FLAGS=-g1 -ivfsoverlay " << std::quoted(clangOverlay.string());
+                features.push_back(flags.str());
+            }
+        }
         if (module == "qtgrpc" && fs::is_regular_file(grpcDeps / "bin/protoc")) {
             packages += ";" + grpcDeps.string();
             features = {"-D__WrapProtoc_protoc_imported_location=" + (grpcDeps / "bin/protoc").string(),
@@ -278,10 +328,23 @@ struct Build
             features = {"-DFFMPEG_DIR=" + media.string(), "-DFEATURE_ffmpeg=ON", "-DFEATURE_pulseaudio=ON",
                         "-DCMAKE_INSTALL_RPATH=" + (media / "lib").string()};
         }
-        if (module == "qtspeech" && fs::is_regular_file(flite / "lib/libflite.so")) {
-            packages += ";" + flite.string() + ";" + media.string();
-            features = {"-DFEATURE_flite=ON",
-                        "-DCMAKE_INSTALL_RPATH=" + (flite / "lib").string() + ";" + (media / "lib").string()};
+        if (module == "qtspeech") {
+            std::string rpath;
+            if (fs::is_regular_file(flite / "lib/libflite.so")) {
+                packages += ";" + flite.string() + ";" + media.string();
+                features.push_back("-DFEATURE_flite=ON");
+                rpath = (flite / "lib").string() + ";" + (media / "lib").string();
+            }
+            if (fs::is_regular_file(speechDispatcher / "lib/pkgconfig/speech-dispatcher.pc")) {
+                packages += ";" + speechDispatcher.string();
+                features.push_back("-DFEATURE_speechd=ON");
+                if (!rpath.empty())
+                    rpath += ";";
+                rpath += (speechDispatcher / "lib").string();
+                setEnv("PKG_CONFIG_LIBDIR", pkgConfig(speechDispatcher) + ":" + env("PKG_CONFIG_LIBDIR"));
+            }
+            if (!rpath.empty())
+                features.push_back("-DCMAKE_INSTALL_RPATH=" + rpath);
         }
         Args args{"cmake", "-S", tree, "-B", objects, "-G", "Ninja", cmakeToolchain(true, buildTools),
                   "-DQT_HOST_PATH=" + host.string(), "-DCMAKE_INSTALL_PREFIX=" + stage.string(),
@@ -367,6 +430,8 @@ struct Build
     void buildDesktop() const;
     void buildMediaDependencies() const;
     void buildFlite() const;
+    void buildSpeechDispatcher() const;
+    void buildQDocClang() const;
     void buildGrpcDependencies() const;
     void buildNspr() const;
     void buildNss() const;
@@ -389,9 +454,12 @@ struct Build
     void testDeclarative(const Args &options) const;
     void testGlx(bool qt) const;
     void testVulkan() const;
-    void testAddon(const std::string &module) const;
+    void testQDoc() const;
+    void testWaylandGl(const Args &options) const;
+    void testAddon(const std::string &module, const Args &options) const;
     void test3DRender(bool quick, const Args &options) const;
     void testVirtualKeyboardPanel() const;
+    void testVirtualKeyboardHandwriting() const;
     void testGrpcCodegen() const;
     void testOpcUaLoopback() const;
 };
@@ -651,14 +719,17 @@ void Build::testDeclarative(const Args &options) const
 {
     const bool quick = std::find(options.begin(), options.end(), "--quick") != options.end();
     const bool aot = std::find(options.begin(), options.end(), "--aot") != options.end();
+    const bool testModules = std::find(options.begin(), options.end(), "--modules") != options.end();
     for (const auto &option : options) {
-        if (option != "--quick" && option != "--aot")
+        if (option != "--quick" && option != "--aot" && option != "--modules")
             throw std::runtime_error("Unknown test-declarative option: " + option);
     }
     const fs::path qt = env("QTBASE_BUILD_DIR", stage.string());
     const fs::path declarative = env("QTDECLARATIVE_BUILD_DIR", stage.string());
     const std::vector<fs::path> qtRoots{declarative, qt};
     const fs::path sourceRoot = root / "tests/declarative";
+    const fs::path qtSource = env("QTDECLARATIVE_SOURCE_DIR",
+                                   (build / ("qtdeclarative-everywhere-src-" + qtVersion)).string());
     const fs::path output = build / "port-tests/declarative-cpp";
     fs::create_directories(output);
     setEnv("QML_IMPORT_PATH", (declarative / "qml").string());
@@ -669,8 +740,6 @@ void Build::testDeclarative(const Args &options) const
     execute({hostQtTool("moc"), binding, "-o", output / "qmlbinding.moc"});
     execute({compileExample(output / "tst_qmlbinding", {binding}, qtRoots, modules)});
     if (aot) {
-        const fs::path qtSource = env("QTDECLARATIVE_SOURCE_DIR",
-                                       (build / ("qtdeclarative-everywhere-src-" + qtVersion)).string());
         const fs::path fixture = qtSource / "tests/auto/qml/qmlcppcodegen/data/funcWithParams.qml";
         fs::copy_file(fixture, output / "funcWithParams.qml", fs::copy_options::overwrite_existing);
         const fs::path resource = output / "aot.qrc";
@@ -701,6 +770,17 @@ void Build::testDeclarative(const Args &options) const
                                                qtRoots, {"QtQuick", "QtGui", "QtQml", "QtNetwork", "QtCore"});
         execute({"env", "QT_QPA_PLATFORM=offscreen", "QT_QUICK_BACKEND=software", executable});
     }
+    if (testModules) {
+        const auto executable = compileExample(output / "tst_modules", {sourceRoot / "modules.cpp"}, qtRoots,
+                                               {"QtQuickWidgets", "QtWidgets", "QtQuick", "QtGui", "QtQml",
+                                                "QtNetwork", "QtCore"});
+        execute({"timeout", "25s", "env", "QT_QPA_PLATFORM=offscreen", "QT_QUICK_BACKEND=software",
+                 executable, qtSource});
+        const auto quickTest = compileExample(output / "tst_quicktest", {sourceRoot / "quicktest.cpp"},
+                                              qtRoots, {"QtQuickTest", "QtTest", "QtCore"});
+        execute({"timeout", "25s", "env", "QT_QPA_PLATFORM=offscreen", "QT_QUICK_BACKEND=software",
+                 quickTest, "-input", qtSource / "tests/auto/qmltest/selftests/tst_compare.qml"});
+    }
 }
 
 void Build::testGlx(bool qt) const
@@ -719,6 +799,47 @@ void Build::testGlx(bool qt) const
     }
 }
 
+void Build::testWaylandGl(const Args &options) const
+{
+    const bool hardware = options == Args{"--iris"};
+    if (!options.empty() && !hardware)
+        throw std::runtime_error("The Wayland GL test accepts only --iris");
+    if (hardware && !fs::is_regular_file(iris / "lib/dri/iris_dri.so"))
+        throw std::runtime_error("Run build-intel-mesa before testing with --iris");
+
+    const auto executable = compileExample(build / "port-tests/wayland-egl/wayland-gl",
+                                           {root / "tests/addons/wayland-gl.cpp"}, {stage},
+                                           {"QtWaylandCompositor", "QtOpenGL", "QtQuick", "QtQml",
+                                            "QtNetwork", "QtGui", "QtCore"});
+    std::vector<fs::path> runtimeRoots{stage, desktop, prefix, deps, fil};
+    Args command{"timeout", "25s"};
+    if (hardware)
+        runtimeRoots.insert(runtimeRoots.begin(), iris);
+    else
+        command.insert(command.end(), {"xvfb-run", "-a"});
+    command.insert(command.end(), {"env", "-u", "QT_QUICK_BACKEND", "-u", "LIBGL_ALWAYS_SOFTWARE",
+                   "-u", "GALLIUM_DRIVER", "-u", "MESA_LOADER_DRIVER_OVERRIDE", "-u", "INTEL_DEBUG",
+                   "QT_QPA_PLATFORM=xcb", "QT_XCB_GL_INTEGRATION=xcb_egl", "QSG_RENDER_LOOP=basic",
+                   "QT_PLUGIN_PATH=" + (stage / "plugins").string(),
+                   "LD_LIBRARY_PATH=" + runtimePath(runtimeRoots)});
+    if (!hardware) {
+        command.insert(command.end(), {"LIBGL_ALWAYS_SOFTWARE=1", "GALLIUM_DRIVER=softpipe",
+                                       "QT_WAYLAND_HARDWARE_INTEGRATION=wayland-egl", executable});
+        execute(command);
+        return;
+    }
+    for (const std::string integration : {"wayland-egl", "linux-dmabuf-v1"}) {
+        const auto plugin = stage / "plugins/wayland-graphics-integration-server" /
+                            ("libqt-wayland-compositor-" + integration + ".so");
+        if (!fs::is_regular_file(plugin))
+            throw std::runtime_error("Install the Qt Wayland compositor integration " + integration);
+        Args test = command;
+        test.insert(test.end(), {"MESA_LOADER_DRIVER_OVERRIDE=iris",
+                                 "QT_WAYLAND_HARDWARE_INTEGRATION=" + integration, executable, "--iris"});
+        execute(test);
+    }
+}
+
 void Build::testVulkan() const
 {
     const fs::path vulkan = env("QT_FILC_VULKAN_PREFIX", (build / "vulkan-deps").string());
@@ -731,8 +852,54 @@ void Build::testVulkan() const
     execute({"env", "VK_DRIVER_FILES=" + drivers.string(), "VK_LOADER_LAYERS_DISABLE=~all~", executable});
 }
 
-void Build::testAddon(const std::string &module) const
+void Build::testQDoc() const
 {
+    const fs::path qdoc = stage / "bin/qdoc";
+    const fs::path fixture = build / ("qttools-everywhere-src-" + qtVersion) /
+            "src/qdoc/qdoc/tests/validateqdocoutputfiles/testdata/frienddeclarations";
+    if (!fs::is_regular_file(qdoc) || !fs::is_regular_file(fixture / "frienddeclarations.qdocconf"))
+        throw std::runtime_error("Build Qt Tools with QDoc before running test-qdoc");
+
+    const TemporaryDirectory output(build / "port-tests");
+    const fs::path allocator = output.path / "bump-allocator";
+    const fs::path llvm = filSource / "llvm";
+    execute({tool("fil++"), "-std=c++23", "-O0", "-DNDEBUG", "-pthread",
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/llvm/bump-allocator.cpp", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-o", allocator});
+    execute({allocator});
+
+    const fs::path declarationName = output.path / "declaration-name";
+    const fs::path clang = filSource / "clang";
+    execute({tool("fil++"), "-std=c++23", "-O0", "-DNDEBUG", "-pthread",
+             "-I" + (qdocClang / "source-overrides/clang/include").string(),
+             "-I" + (clang / "include").string(), "-I" + (qdocClang / "tools/clang/include").string(),
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/clang/declaration-name.cpp", "-Wl,--start-group",
+             qdocClang / "lib/libclangBasic.a", qdocClang / "lib/libLLVMOption.a",
+             qdocClang / "lib/libLLVMTargetParser.a", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-Wl,--end-group", "-o", declarationName});
+    execute({declarationName});
+    execute({"timeout", "60s", qdoc, "-outputdir", output.path,
+             fixture / "frienddeclarations.qdocconf"});
+    std::ifstream webxml(output.path / "webxml/friendclass.webxml");
+    const std::string contents{std::istreambuf_iterator<char>(webxml), {}};
+    if (contents.find("<function name=\"operator==\"") == std::string::npos ||
+        contents.find("hidden-friend=\"true\"") == std::string::npos ||
+        contents.find("<function name=\"operator!=\"") != std::string::npos ||
+        !fs::is_regular_file(output.path / "html/friendclass.html"))
+        throw std::runtime_error("QDoc did not document the C++ hidden friend in WebXML and HTML");
+    std::cout << "QDoc generated the friend declarations fixture in WebXML and HTML\n";
+}
+
+void Build::testAddon(const std::string &module, const Args &options) const
+{
+    const bool useSpeechDispatcher = module == "qtspeech" && options == Args{"--speech-dispatcher"};
+    if (!options.empty() && !useSpeechDispatcher)
+        throw std::runtime_error("Only test-addon qtspeech accepts --speech-dispatcher");
+    if (useSpeechDispatcher && env("SPEECHD_ADDRESS").empty())
+        throw std::runtime_error("Set SPEECHD_ADDRESS to the running Speech Dispatcher instance");
+
     struct Test {
         std::string_view module;
         Args libraries;
@@ -796,6 +963,11 @@ void Build::testAddon(const std::string &module) const
     if (module == "qtmultimedia")
         setEnv("QT_MEDIA_BACKEND", "ffmpeg");
     Args command{"env", "QT_QPA_PLATFORM=offscreen", plugins, "QML_IMPORT_PATH=" + (stage / "qml").string(), executable};
+    if (useSpeechDispatcher) {
+        command.push_back("speechd");
+        execute(command);
+        return;
+    }
     execute(command);
     if (module == "qtspeech" && fs::is_regular_file(stage / "plugins/texttospeech/libqtexttospeech_flite.so")) {
         setEnv("LD_LIBRARY_PATH", (flite / "lib").string() + ":" + env("LD_LIBRARY_PATH"));
@@ -867,7 +1039,18 @@ void Build::testVirtualKeyboardPanel() const
              "XDG_DATA_HOME=" + (output.path / "data").string(), runnable, "-input", fixtures,
              "tst_plugin::test_focusShowKeyboard", "tst_plugin::test_keyPress",
              "tst_plugin::test_keyPressNoPreviewForPasswordField", "tst_plugin::test_toggleShift",
-             "tst_plugin::test_symbolMode"});
+             "tst_plugin::test_symbolMode", "tst_plugin::test_inputLocale",
+             "tst_plugin::test_availableLocales", "tst_plugin::test_activeLocales"});
+}
+
+void Build::testVirtualKeyboardHandwriting() const
+{
+    const auto executable = compileExample(build / "port-tests/virtualkeyboard-handwriting/handwriting",
+                                           {root / "tests/addons/virtualkeyboard-handwriting.cpp"}, {stage},
+                                           {"QtVirtualKeyboard", "QtQml", "QtGui", "QtCore"});
+    execute({"timeout", "12s", "env", "QT_QPA_PLATFORM=offscreen",
+             "QML_IMPORT_PATH=" + (stage / "qml").string(),
+             "QT_PLUGIN_PATH=" + (stage / "plugins").string(), executable});
 }
 
 void Build::testGrpcCodegen() const
@@ -1085,6 +1268,166 @@ void Build::buildFlite() const
     }
 }
 
+void Build::buildQDocClang() const
+{
+    const fs::path llvm = filSource / "llvm";
+    const fs::path clang = filSource / "clang";
+    const fs::path llvmTablegen = env("LLVM_TABLEGEN", filSource / "build/bin/llvm-tblgen");
+    const fs::path clangTablegen = env("CLANG_TABLEGEN", filSource / "build/bin/clang-tblgen");
+    if (!fs::is_regular_file(llvm / "CMakeLists.txt") ||
+        !fs::is_regular_file(clang / "CMakeLists.txt"))
+        throw std::runtime_error("Set FILC_SOURCE_DIR to the Fil-C source checkout with LLVM and Clang");
+    if (!fs::is_regular_file(llvmTablegen) || !fs::is_regular_file(clangTablegen))
+        throw std::runtime_error("Set LLVM_TABLEGEN and CLANG_TABLEGEN to the matching host TableGen tools");
+
+    const TemporaryDirectory scratch(qdocClang);
+    const std::vector<fs::path> headers{
+        "include/llvm/ADT/STLFunctionalExtras.h",
+        "include/llvm/ADT/PointerIntPair.h",
+        "include/llvm/Support/FileSystem.h",
+        "include/llvm/Support/Allocator.h",
+    };
+    const fs::path pathImplementation = "lib/Support/Unix/Path.inc";
+    const std::vector<fs::path> clangSources{
+        "include/clang/AST/DeclarationName.h",
+        "include/clang/Sema/IdentifierResolver.h",
+        "lib/Sema/IdentifierResolver.cpp",
+    };
+    const fs::path clangScratch = scratch.path / "clang";
+    auto copySource = [](const fs::path &original, const fs::path &copy) {
+        fs::create_directories(copy.parent_path());
+        fs::copy_file(original, copy);
+    };
+    for (const auto &header : headers)
+        copySource(llvm / header, scratch.path / header);
+    copySource(llvm / pathImplementation, scratch.path / pathImplementation);
+    applyPatches(scratch.path, "llvm", true);
+    for (const auto &file : clangSources)
+        copySource(clang / file, clangScratch / file);
+    applyPatches(clangScratch, "clang", true);
+
+    auto publish = [](const fs::path &source, const fs::path &destination) {
+        std::ifstream current(destination), replacement(source);
+        if (!current || !std::equal(std::istreambuf_iterator<char>(current), {},
+                                    std::istreambuf_iterator<char>(replacement), {})) {
+            fs::create_directories(destination.parent_path());
+            fs::rename(source, destination);
+        }
+    };
+    // LLVM searches its generated include directory before its source headers.
+    for (const auto &header : headers)
+        publish(scratch.path / header, qdocClang / header);
+    const fs::path pathOverride = qdocClang / "source-overrides" / pathImplementation;
+    publish(scratch.path / pathImplementation, pathOverride);
+    const fs::path overlay = qdocClang / "llvm-source-overlay.json";
+    {
+        std::ofstream file(scratch.path / overlay.filename());
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file << "{\"version\":0,\"use-external-names\":false,\"roots\":[{\"type\":\"file\",\"name\":"
+             << std::quoted((llvm / pathImplementation).string()) << ",\"external-contents\":"
+             << std::quoted(pathOverride.string()) << "}]}\n";
+        file.close();
+    }
+    publish(scratch.path / overlay.filename(), overlay);
+    const fs::path clangOverrides = qdocClang / "source-overrides/clang";
+    const fs::path clangOverlay = qdocClang / "clang-source-overlay.json";
+    {
+        std::ofstream file(scratch.path / clangOverlay.filename());
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file << "{\"version\":0,\"roots\":[";
+        std::string_view separator;
+        for (const auto &source : clangSources) {
+            const auto replacement = clangOverrides / source;
+            publish(clangScratch / source, replacement);
+            file << separator << "{\"type\":\"file\",\"name\":" << std::quoted((clang / source).string())
+                 << ",\"external-contents\":" << std::quoted(replacement.string()) << '}';
+            separator = ",";
+        }
+        file << "]}\n";
+        file.close();
+    }
+    publish(scratch.path / clangOverlay.filename(), clangOverlay);
+    std::ostringstream compilerFlags;
+    compilerFlags << "-DCMAKE_CXX_FLAGS=-ivfsoverlay " << std::quoted(overlay.string())
+                  << " -ivfsoverlay " << std::quoted(clangOverlay.string());
+
+    const fs::path launcher = qdocClang / "link-libclang";
+    execute({tool("fil++"), "-std=c++23", "-O2", root / "scripts/link-libclang.cpp",
+             "-o", scratch.path / "link-libclang"});
+    fs::rename(scratch.path / "link-libclang", launcher);
+    // LLVM's ELF backtrace symbolizer needs dl_iterate_phdr, which Fil-C does not export.
+    execute({"cmake", "-S", llvm, "-B", qdocClang, "-G", "Ninja",
+             "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=" + tool("filcc"),
+             "-DCMAKE_CXX_COMPILER=" + tool("fil++"), "-DCMAKE_CXX_LINKER_LAUNCHER=" + launcher.string(),
+             "-DCMAKE_C_FLAGS_RELEASE=-O1 -DNDEBUG", "-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG",
+             compilerFlags.str(),
+             "-DLLVM_ENABLE_PROJECTS=clang", "-DLLVM_TARGETS_TO_BUILD=X86",
+             "-DLLVM_TABLEGEN=" + llvmTablegen.string(), "-DCLANG_TABLEGEN=" + clangTablegen.string(),
+             "-DLLVM_INCLUDE_TESTS=OFF", "-DCLANG_INCLUDE_TESTS=OFF", "-DCLANG_ENABLE_STATIC_ANALYZER=OFF",
+             "-DLLVM_ENABLE_DUMP=ON", "-DLLVM_ENABLE_BACKTRACES=OFF",
+             "-DLLVM_DISABLE_ASSEMBLY_FILES=ON", "-DLLVM_ENABLE_ZLIB=OFF",
+             "-DLLVM_ENABLE_ZSTD=OFF", "-DLLVM_ENABLE_LIBXML2=OFF"});
+    execute({"cmake", "--build", qdocClang, "--parallel", jobs, "--target", "libclang", "clangTooling"});
+}
+
+void Build::buildSpeechDispatcher() const
+{
+    if (!fs::is_regular_file(flite / "lib/libflite.so") ||
+        !fs::is_regular_file(media / "lib/pkgconfig/libpulse.pc"))
+        throw std::runtime_error("Run build-flite and build-media-deps before building Speech Dispatcher");
+
+    const fs::path work = build / "qt-addons/speech-dispatcher";
+    const std::string dotconfRevision = "7c3e0515c29efce45de6aae29befb2ab4396bd60";
+    const std::string dotconfName = "dotconf-" + dotconfRevision;
+    const std::string speechName = "speech-dispatcher-0.12.1";
+    const std::string dotconfArchive = dotconfName + ".tar.gz";
+    const std::string speechArchive = speechName + ".tar.gz";
+    fetch(dotconfArchive, "https://codeload.github.com/williamh/dotconf/tar.gz/" + dotconfRevision,
+          checksum(dotconfArchive));
+    fetch(speechArchive, "https://github.com/brailcom/speechd/releases/download/0.12.1/" + speechArchive,
+          checksum(speechArchive));
+
+    const fs::path dotconf = work / dotconfName;
+    const fs::path speech = work / speechName;
+    if (!fs::is_directory(dotconf)) {
+        const TemporaryDirectory scratch(work);
+        extract(source / dotconfArchive, scratch.path);
+        execute({"autoreconf", "-fi"}, scratch.path / dotconfName);
+        fs::rename(scratch.path / dotconfName, dotconf);
+    }
+    if (!fs::is_directory(speech)) {
+        const TemporaryDirectory scratch(work);
+        extract(source / speechArchive, scratch.path);
+        applyPatches(scratch.path / speechName, "speech-dispatcher");
+        fs::rename(scratch.path / speechName, speech);
+    } else {
+        applyPatches(speech, "speech-dispatcher", true);
+    }
+
+    const std::vector<fs::path> dependencies{speechDispatcher, flite, media, deps, fil};
+    const std::string link = "-Wl,-rpath," + runtimePath(dependencies);
+    const std::string linkFlags = link + " -L" + (flite / "lib").string() + " " + env("LDFLAGS");
+    setEnv("LDFLAGS", linkFlags);
+    setEnv("PKG_CONFIG_LIBDIR", pkgConfig(speechDispatcher) + ":" + pkgConfig(media) + ":" +
+           env("PKG_CONFIG_LIBDIR"));
+    setEnv("CPPFLAGS", "-I" + (speechDispatcher / "include").string() + " -I" +
+           (flite / "include").string() + " -I" + (media / "include").string() + " " + env("CPPFLAGS"));
+    setEnv("CFLAGS", "-O2 -g1");
+
+    const std::string installPrefix = "--prefix=" + speechDispatcher.string();
+    const std::string installLibdir = "--libdir=" + (speechDispatcher / "lib").string();
+    execute({tool("bash"), "./configure", installPrefix, installLibdir, "--disable-static"}, dotconf);
+    execute({tool("make"), "-j", jobs}, dotconf);
+    execute({tool("make"), "install"}, dotconf);
+    execute({tool("bash"), "./configure", installPrefix, installLibdir, "--disable-static",
+             "--disable-ltdl", "--disable-python", "--disable-doc", "--with-flite", "--with-pulse",
+             "--without-pipewire", "--without-libao", "--without-alsa", "--without-oss",
+             "--without-nas", "--without-espeak", "--without-espeak-ng"}, speech);
+    // The upstream module Makefile resets LDFLAGS in its makefile body.
+    execute({tool("make"), "-j", jobs, "LDFLAGS=" + linkFlags}, speech);
+    execute({tool("make"), "install", "LDFLAGS=" + linkFlags}, speech);
+}
+
 void Build::buildNspr() const
 {
     const std::string name = "nspr-4.41";
@@ -1142,7 +1485,8 @@ void Build::buildNss() const
     }
     const fs::path tree = sourceTree / "nss";
     for (const auto *name : {"0001-experimental-filc-freebl-and-exports.patch",
-                             "0002-use-filc-safe-x86-feature-detection.patch"})
+                             "0002-use-filc-safe-x86-feature-detection.patch",
+                             "0003-preserve-arena-zeroing-capabilities.patch"})
         patch(tree, root / "patches/nss" / name, true);
 
     setEnv("AR", tool("ar"));
@@ -1157,7 +1501,8 @@ void Build::buildNss() const
 void Build::testNss() const
 {
     const fs::path work = build / "qt-addons";
-    const fs::path nss = work / "webengine-tool-sources/nss-3.134/dist";
+    const fs::path sourceTree = work / "webengine-tool-sources/nss-3.134";
+    const fs::path nss = sourceTree / "dist";
     const fs::path nspr = work / "webengine-deps";
     const fs::path output = build / "port-tests/nss";
     const auto nssLib = (nss / "Release/lib").string();
@@ -1172,6 +1517,14 @@ void Build::testNss() const
     execute({"env", "-u", "NSS_DISABLE_HW_AES", "-u", "NSS_DISABLE_PCLMUL",
              "LD_LIBRARY_PATH=" + libraries, executable});
     execute({"env", "NSS_DISABLE_HW_AES=1", "NSS_DISABLE_PCLMUL=1", "LD_LIBRARY_PATH=" + libraries, executable});
+
+    const fs::path nssSource = sourceTree / "nss";
+    const fs::path arenaTest = output / "arena-regression";
+    execute({tool("filcc"), "-std=c11", "-O2", "-DUSE_UTIL_DIRECTLY", root / "tests/nss/arena.c",
+             "-I" + (nssSource / "lib/util").string(), "-I" + (nss / "public/nss").string(),
+             "-I" + (nspr / "include/nspr").string(), "-L" + nsprLib,
+             nssSource / "out/Release/libnssutil.a", "-lplds4", "-lplc4", "-lnspr4", "-o", arenaTest});
+    execute({"env", "LD_LIBRARY_PATH=" + nsprLib, arenaTest});
 
     const TemporaryDirectory database(output);
     const fs::path certutil = nss / "Release/bin/certutil";
@@ -1418,6 +1771,9 @@ void Build::buildIntelMesa() const
             patch(tree, patches / filename);
         fs::rename(tree, mesaTree);
     }
+    for (const auto *filename : {"0007-use-linear-buffers-for-legacy-wayland.patch",
+                                "0008-decode-egl-device-handles-by-capability.patch"})
+        patch(mesaTree, patches / filename, true);
 
     const fs::path objects = work / "build";
     setupMeson(mesaTree, objects, install, {
@@ -1500,12 +1856,15 @@ int main(int argc, char *argv[])
                          "          configure-qt, configure-desktop-qt, configure-qtdeclarative,\n"
                          "          build-desktop-deps, build-intel-mesa, build-vulkan-loader, make-patch,\n"
                          "          cmake <configure arguments>, build-smoke, test-core,\n"
-                         "          test-declarative [--quick] [--aot], test-glx [--qt], test-vulkan,\n"
-                         "          build-addon <module> [--tools] [configure options], prepare-webengine,\n"
-                         "          test-addon <module>, test-qt3d-render [--iris], test-quick3d-render [--iris],\n"
-                         "          test-virtualkeyboard-panel,\n"
+                         "          test-declarative [--quick] [--aot] [--modules], test-glx [--qt], test-vulkan,\n"
+                         "          build-addon <module> [--tools] [configure options], prepare-webengine [--check],\n"
+                         "          test-addon <module> [--speech-dispatcher for qtspeech],\n"
+                         "          test-qt3d-render [--iris], test-quick3d-render [--iris],\n"
+                         "          test-virtualkeyboard-panel, test-virtualkeyboard-handwriting, test-wayland-gl [--iris],\n"
                          "          test-opcua-loopback, test-grpc-codegen,\n"
-                         "          build-media-deps, build-flite, build-grpc-deps, build-nspr, build-nss, test-nss\n";
+                         "          build-media-deps, build-flite, build-speech-dispatcher, build-grpc-deps,\n"
+                         "          build-qdoc-clang, test-qdoc,\n"
+                         "          build-nspr, build-nss, test-nss\n";
             return 0;
         }
         const Args arguments(argv + 2, argv + argc);
@@ -1520,8 +1879,11 @@ int main(int argc, char *argv[])
             project.fetchQt(arguments.front());
         else if (command == "build-addon" && !arguments.empty())
             project.buildAddon(arguments.front(), Args(arguments.begin() + 1, arguments.end()));
-        else if (command == "test-addon" && arguments.size() == 1)
-            project.testAddon(arguments.front());
+        else if (command == "test-addon" && !arguments.empty())
+            project.testAddon(arguments.front(), Args(arguments.begin() + 1, arguments.end()));
+        else if (command == "prepare-webengine" &&
+                 (arguments.empty() || arguments == Args{"--check"}))
+            project.prepareWebEngine(!arguments.empty());
         else if (command == "cmake") {
             Args args{"cmake", project.cmakeToolchain(!env("QT_FILC_DESKTOP_DEPS_PREFIX").empty()),
                       "-DQT_HOST_PATH=" + project.host.string()};
@@ -1531,14 +1893,14 @@ int main(int argc, char *argv[])
             project.testDeclarative(arguments);
         else if (command == "test-qt3d-render" || command == "test-quick3d-render")
             project.test3DRender(command == "test-quick3d-render", arguments);
+        else if (command == "test-wayland-gl")
+            project.testWaylandGl(arguments);
         else if (command == "test-glx" && (arguments.empty() || arguments == Args{"--qt"}))
             project.testGlx(!arguments.empty());
         else if (!arguments.empty())
             throw std::runtime_error("Unexpected arguments for " + std::string(command));
         else if (command == "fetch-sources")
             project.fetchSources();
-        else if (command == "prepare-webengine")
-            project.prepareWebEngine();
         else if (command == "build-deps")
             project.buildDependencies();
         else if (command == "build-desktop-deps")
@@ -1547,6 +1909,8 @@ int main(int argc, char *argv[])
             project.buildMediaDependencies();
         else if (command == "build-flite")
             project.buildFlite();
+        else if (command == "build-speech-dispatcher")
+            project.buildSpeechDispatcher();
         else if (command == "build-grpc-deps")
             project.buildGrpcDependencies();
         else if (command == "build-nspr")
@@ -1557,6 +1921,10 @@ int main(int argc, char *argv[])
             project.testNss();
         else if (command == "build-intel-mesa")
             project.buildIntelMesa();
+        else if (command == "build-qdoc-clang")
+            project.buildQDocClang();
+        else if (command == "test-qdoc")
+            project.testQDoc();
         else if (command == "build-vulkan-loader")
             project.buildVulkan();
         else if (command == "build-smoke")
@@ -1569,6 +1937,8 @@ int main(int argc, char *argv[])
             project.testOpcUaLoopback();
         else if (command == "test-virtualkeyboard-panel")
             project.testVirtualKeyboardPanel();
+        else if (command == "test-virtualkeyboard-handwriting")
+            project.testVirtualKeyboardHandwriting();
         else if (command == "test-grpc-codegen")
             project.testGrpcCodegen();
         else if (command == "make-patch")

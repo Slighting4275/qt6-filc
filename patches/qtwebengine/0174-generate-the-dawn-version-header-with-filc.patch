@@ -1,0 +1,98 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -59,6 +59,20 @@
+   return input;
+ }
+ 
++void WriteVersionHeader(const fs::path& template_path, const fs::path& output) {
++  auto input = Open(template_path);
++  std::string text(std::istreambuf_iterator<char>(input), {});
++  constexpr std::string_view token = "{{get_version()}}";
++  const auto start = text.find(token);
++  if (start == text.npos || text.find(token, start + token.size()) != text.npos) {
++    throw std::runtime_error("Expected one Dawn version placeholder");
++  }
++  // Qt's pinned Dawn generator supplies an empty version, which disables
++  // caching that requires a recorded source revision.
++  text.erase(start, token.size());
++  qt_filc::WriteGeneratedFile(output, text);
++}
++
+ std::unordered_set<std::string> ReadExpectedOutputs(const fs::path& path) {
+   std::unordered_set<std::string> names;
+   auto input = Open(path);
+@@ -151,10 +165,15 @@
+ 
+ int main(int argc, char* argv[]) {
+   try {
+-    if (argc != 4 || std::string_view(argv[2]).empty()) {
+-      throw std::invalid_argument("Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS");
++    if (argc != 4 || std::string_view(argv[2]).empty() || std::string_view(argv[3]).empty()) {
++      throw std::invalid_argument(
++          "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS or --version-header TEMPLATE HEADER");
++    }
++    if (std::string_view(argv[1]) == "--version-header") {
++      WriteVersionHeader(argv[2], argv[3]);
++    } else {
++      Extract(argv[1], argv[2], argv[3]);
+     }
+-    Extract(argv[1], argv[2], argv[3]);
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_dawn_extract: " << error.what() << '\n';
+     return 1;
+--- a/src/3rdparty/chromium/third_party/dawn/src/dawn/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/src/dawn/common/BUILD.gn
+@@ -215,23 +215,39 @@
+ # Common dawn library
+ ###############################################################################
+ 
+-dawn_generator("dawn_version_gen") {
+-  script = "${dawn_root}/generator/dawn_version_generator.py"
+-  args = [
+-    "--dawn-dir",
+-    rebase_path("${dawn_root}", root_build_dir),
+-  ]
+-
+-  # We can use the explicit version file if it is generated instead of relying
+-  # on the existence of git.
+-  if (dawn_version_file != "") {
+-    args += [
+-      "--version-file",
+-      rebase_path(dawn_version_file, root_build_dir),
++if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++  action("dawn_version_gen") {
++    script = qt_filc_dawn_extract
++    run_script_directly = true
++    _template = "${dawn_root}/generator/templates/dawn/common/Version.h"
++    _header = "${dawn_gen_root}/src/dawn/common/Version_autogen.h"
++    inputs = [ _template ]
++    outputs = [ _header ]
++    args = [
++      "--version-header",
++      rebase_path(_template, root_build_dir),
++      rebase_path(_header, root_build_dir),
+     ]
+   }
++} else {
++  dawn_generator("dawn_version_gen") {
++    script = "${dawn_root}/generator/dawn_version_generator.py"
++    args = [
++      "--dawn-dir",
++      rebase_path("${dawn_root}", root_build_dir),
++    ]
+ 
+-  outputs = [ "src/dawn/common/Version_autogen.h" ]
++    # We can use the explicit version file if it is generated instead of relying
++    # on the existence of git.
++    if (dawn_version_file != "") {
++      args += [
++        "--version-file",
++        rebase_path(dawn_version_file, root_build_dir),
++      ]
++    }
++
++    outputs = [ "src/dawn/common/Version_autogen.h" ]
++  }
+ }
+ 
+ dawn_generator("dawn_gpu_info_gen") {

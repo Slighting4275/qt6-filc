@@ -1,9 +1,46 @@
 #include <QAudioFormat>
 #include <QCoreApplication>
+#include <QDebug>
+#include <QLocale>
 #include <QTextToSpeech>
 #include <QTimer>
 
 #include <algorithm>
+
+namespace {
+
+int testDispatcher(QCoreApplication &app, const QString &engine)
+{
+    QLocale::setDefault(QLocale(QLocale::English, QLocale::UnitedStates));
+    QTextToSpeech speech(engine);
+    if (speech.state() != QTextToSpeech::Ready || speech.availableVoices().isEmpty()) {
+        qCritical() << "Speech Dispatcher did not initialize a voice" << speech.errorString();
+        return 2;
+    }
+
+    bool speaking = false;
+    QObject::connect(&speech, &QTextToSpeech::stateChanged, &app, [&](QTextToSpeech::State state) {
+        if (state == QTextToSpeech::Speaking)
+            speaking = true;
+        else if (state == QTextToSpeech::Ready && speaking)
+            app.exit(0);
+        else if (state == QTextToSpeech::Error) {
+            qCritical() << "Speech Dispatcher reported an error" << speech.errorString();
+            app.exit(3);
+        }
+    });
+    QTimer::singleShot(10'000, &app, [&] {
+        qCritical() << "Timed out waiting for Speech Dispatcher to finish an utterance";
+        app.exit(4);
+    });
+    QTimer::singleShot(0, &app, [&] { speech.say(QStringLiteral("Testing Fil C speech output.")); });
+    const auto result = app.exec();
+    if (!result)
+        qInfo() << "Speech Dispatcher found voices and reported speech start and completion";
+    return result;
+}
+
+} // namespace
 
 int main(int argc, char **argv)
 {
@@ -12,6 +49,8 @@ int main(int argc, char **argv)
     const bool mock = engine == QStringLiteral("mock");
     if (!QTextToSpeech::availableEngines().contains(engine))
         return 1;
+    if (engine == QStringLiteral("speechd"))
+        return testDispatcher(app, engine);
 
     QTextToSpeech speech(engine);
     if (speech.state() != QTextToSpeech::Ready || speech.availableVoices().isEmpty())

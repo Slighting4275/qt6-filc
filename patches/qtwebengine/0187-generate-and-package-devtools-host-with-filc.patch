@@ -1,0 +1,314 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -220,6 +220,7 @@
+ 
+ struct EnumMember {
+   std::string_view name;
++  std::string key;
+   std::string value;
+   bool numeric;
+ };
+@@ -242,7 +243,16 @@
+     }
+     const auto value = Field(member, "value");
+     const auto key = ts_node_is_null(value) ? member : Field(member, "name");
+-    if (Kind(key) != "property_identifier") {
++    const auto spelling = NodeText(source, key);
++    auto name = spelling;
++    std::string literal;
++    if (Kind(key) == "property_identifier") {
++      literal = "\"" + std::string(spelling) + "\"";
++    } else if (Kind(key) == "string" && spelling.size() > 2 &&
++               spelling.find_first_of("\\\n\r") == spelling.npos) {
++      name = spelling.substr(1, spelling.size() - 2);
++      literal = spelling;
++    } else {
+       Unsupported(path, member);
+     }
+     std::string initializer;
+@@ -289,11 +299,10 @@
+         ++*next;
+       }
+     }
+-    const auto name = NodeText(source, key);
+     if (!member_names.insert(name).second) {
+       Unsupported(path, member);
+     }
+-    entries.push_back({name, std::move(initializer), numeric});
++    entries.push_back({name, std::move(literal), std::move(initializer), numeric});
+   }
+   return entries;
+ }
+@@ -334,13 +343,12 @@
+   }
+   output += "(function(" + binding + ") { ";
+   for (const auto& member : ReadEnumMembers(path, source, declaration)) {
+-    const auto key = "\"" + std::string(member.name) + "\"";
+     if (member.numeric) {
+       output += binding + '[';
+     }
+-    output += binding + '[' + key + "] = " + member.value;
++    output += binding + '[' + member.key + "] = " + member.value;
+     if (member.numeric) {
+-      output += "] = " + key;
++      output += "] = " + member.key;
+     }
+     output += "; ";
+   }
+@@ -392,7 +400,8 @@
+   if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+       kind == "interface_declaration" || kind == "implements_clause" ||
+-      kind == "abstract_method_signature" || kind == "method_signature") {
++      kind == "abstract_method_signature" || kind == "method_signature" ||
++      (kind == "public_field_definition" && HasToken(node, "declare"))) {
+     edits.push_back(RemoveNode(node));
+     return;
+   }
+@@ -402,6 +411,17 @@
+     edits.push_back({ts_node_end_byte(value), ts_node_end_byte(node), {}});
+     return;
+   }
++  if (kind == "required_parameter" && Kind(Field(node, "pattern")) == "this") {
++    edits.push_back(RemoveNode(node));
++    auto separator = ts_node_next_sibling(node);
++    while (Kind(separator) == "comment") {
++      separator = ts_node_next_sibling(separator);
++    }
++    if (Kind(separator) == ",") {
++      edits.push_back(RemoveNode(separator));
++    }
++    return;
++  }
+   if (kind == "non_null_expression") {
+     for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+       const auto child = ts_node_child(node, i);
+@@ -556,6 +576,45 @@
+   return {};
+ }
+ 
++std::string ConstTupleType(std::string_view source, TSNode node) {
++  const auto kind = Kind(node);
++  if (kind == "string" || kind == "number" || kind == "true" ||
++      kind == "false" || kind == "null" ||
++      !LocalEnumType(source, node).empty()) {
++    return std::string(NodeText(source, node));
++  }
++  if (kind != "array") {
++    return {};
++  }
++  std::string result = "readonly [";
++  bool expecting_item = true;
++  for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
++    const auto child = ts_node_child(node, i);
++    const auto child_kind = Kind(child);
++    if (child_kind == "[" || child_kind == "]" || child_kind == "comment") {
++      continue;
++    }
++    if (child_kind == ",") {
++      if (expecting_item) {
++        return {};
++      }
++      expecting_item = true;
++      continue;
++    }
++    const auto type = ConstTupleType(source, child);
++    if (type.empty()) {
++      return {};
++    }
++    if (result.size() > std::string_view("readonly [").size()) {
++      result += ", ";
++    }
++    result += type;
++    expecting_item = false;
++  }
++  result += ']';
++  return result;
++}
++
+ void AppendDeclarationParameters(const fs::path& path,
+                                  std::string_view source,
+                                  TSNode parameters,
+@@ -586,11 +645,13 @@
+     const bool has_default = !ts_node_is_null(value);
+     const bool annotated = Kind(annotation) == "type_annotation";
+     const bool rest = IsNamedRestBinding(pattern);
++    const bool receiver = first && !constructor && annotated &&
++                          !has_default && pattern_kind == "this";
+     const bool destructured = kind == "required_parameter" && !has_default &&
+                               (IsSimpleArrayBinding(pattern) ||
+                                pattern_kind == "object_pattern");
+     if ((kind != "required_parameter" && kind != "optional_parameter") ||
+-        (pattern_kind != "identifier" && !rest && !destructured) ||
++        (pattern_kind != "identifier" && !receiver && !rest && !destructured) ||
+         (!annotated && !has_default) ||
+         (has_default && (kind == "optional_parameter" || rest))) {
+       Unsupported(path, param);
+@@ -962,6 +1023,11 @@
+     if (constructed_type.empty()) {
+       constructed_type = InferredMapType(source, value);
+     }
++    if (constructed_type.empty() &&
++        ts_node_is_null(Field(value, "type_arguments"))) {
++      constructed_type =
++          ImportedQualifiedName(source, Field(value, "constructor"), namespaces);
++    }
+     type = constructed_type;
+   } else if (Kind(value) == "regex") {
+     type = "RegExp";
+@@ -969,6 +1035,9 @@
+     constructed_type =
+         ObjectConstantType(path, source, initializer, const_assertion);
+     type = constructed_type;
++  } else if (const_assertion && Kind(initializer) == "array") {
++    constructed_type = ConstTupleType(source, initializer);
++    type = constructed_type;
+   } else if (Kind(value) == "as_expression" && !HasToken(value, "const")) {
+     const auto count = ts_node_named_child_count(value);
+     for (auto i = count; i > 1; --i) {
+@@ -1132,8 +1201,19 @@
+           (value_kind == "string" || value_kind == "number" ||
+            value_kind == "true" || value_kind == "false");
+       if (private_field || Kind(end_node) == "type_annotation") {
+-        declarations +=
+-            source.substr(start, ts_node_end_byte(end_node) - start);
++        auto cursor = start;
++        const auto end = ts_node_end_byte(end_node);
++        for (uint32_t j = 0; j < ts_node_child_count(member); ++j) {
++          const auto token = ts_node_child(member, j);
++          if (Kind(token) == "declare" || Kind(token) == "!") {
++            declarations += source.substr(cursor, ts_node_start_byte(token) - cursor);
++            cursor = ts_node_end_byte(token);
++            while (cursor < end && source[cursor] == ' ') {
++              ++cursor;
++            }
++          }
++        }
++        declarations += source.substr(cursor, end - cursor);
+       } else if (static_literal) {
+         declarations += source.substr(start, ts_node_end_byte(value) - start);
+       } else {
+@@ -1160,21 +1240,21 @@
+       const bool setter = HasToken(member, "set");
+       if (Kind(parameters) != "formal_parameters" ||
+           (!constructor && !setter && !IsTypeAnnotation(Kind(result))) ||
+-          HasToken(member, "*") || HasToken(member, "?") ||
++          HasToken(member, "?") ||
+           (constructor && HasToken(member, "static"))) {
+         Unsupported(path, member);
+       }
+       auto modifier_start = start;
+       for (uint32_t j = 0; j < ts_node_child_count(member); ++j) {
+         const auto token = ts_node_child(member, j);
+-        if (Kind(token) == "async") {
+-          declarations += source.substr(start, ts_node_start_byte(token) - start);
++        if (Kind(token) == "async" || Kind(token) == "*") {
++          declarations += source.substr(modifier_start, ts_node_start_byte(token) - modifier_start);
+           modifier_start = ts_node_end_byte(token);
+           while (modifier_start < ts_node_start_byte(member_name) &&
+-                 source[modifier_start] == ' ') {
++                 (source[modifier_start] == ' ' || source[modifier_start] == '\n' ||
++                  source[modifier_start] == '\r' || source[modifier_start] == '\t')) {
+             ++modifier_start;
+           }
+-          break;
+         }
+       }
+       declarations += source.substr(modifier_start,
+@@ -1252,14 +1332,26 @@
+   TSNode function = declaration;
+   TSNode name = Field(declaration, "name");
+   if (!named) {
++    const bool constant = HasToken(declaration, "const");
+     if (Kind(declaration) != "lexical_declaration" ||
+-        !HasToken(declaration, "const") ||
++        (!constant && !HasToken(declaration, "let")) ||
+         ts_node_named_child_count(declaration) != 1) {
+       Unsupported(path, statement);
+     }
+     const auto variable = ts_node_named_child(declaration, 0);
+     function = Field(variable, "value");
+     name = Field(variable, "name");
++    if (!constant) {
++      const auto type = Field(variable, "type");
++      if (Kind(name) != "identifier" || Kind(type) != "type_annotation") {
++        Unsupported(path, variable);
++      }
++      declarations += "export declare let ";
++      declarations += NodeText(source, name);
++      declarations += NodeText(source, type);
++      declarations += ";\n";
++      return;
++    }
+     if (Kind(function) != "arrow_function" &&
+         Kind(function) != "function_expression") {
+       AppendConstantDeclaration(path, source, variable, namespaces,
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/host/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/host/BUILD.gn
+@@ -4,8 +4,12 @@
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_module("host") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
++
+   sources = [
+     "AidaClient.ts",
+     "InspectorFrontendHost.ts",
+@@ -25,6 +29,12 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "host.ts"
++  native_annotated_functions = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
++    # Keep the cycle between InspectorFrontendHost and ResourceLoader in ESM
++    # so their imports keep the same live bindings in release builds.
++    unbundled_modules = filter_include(get_target_outputs(":host"), [ "*.js" ])
++  }
+ 
+   deps = [ ":host" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/scripts/build/ninja/devtools_entrypoint.gni
+@@ -41,11 +41,15 @@
+   _is_web_worker = defined(invoker.is_web_worker) && invoker.is_web_worker
+   _native_module_entrypoint =
+       defined(invoker.native_module_entrypoint) && invoker.native_module_entrypoint
++  _unbundled_modules = []
++  if (defined(invoker.unbundled_modules)) {
++    _unbundled_modules = invoker.unbundled_modules
++  }
+ 
+   # If we don't bundle, the entrypoint is kept as-is. This means we only
+   # need to compile with TypeScript/esbuild, which means it will fetch all
+   # of its files as separate network requests.
+-  if (!devtools_bundle) {
++  if (!devtools_bundle || _unbundled_modules != []) {
+     not_needed(invoker, [
+                  "leaf_es_module",
+                  "namespace_modules",
+@@ -229,6 +233,9 @@
+   _generated_tsconfig_location =
+       target_gen_dir + "/" + invoker.target_name + "-tsconfig.json"
+   _target_outputs = [ _entrypoint_gen_file_location ]
++  if (devtools_bundle) {
++    _target_outputs += _unbundled_modules
++  }
+ 
+   target(_entrypoint_action_type, target_name) {
+     args = []
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -95,6 +95,9 @@
+ _expected_grd_files += grd_files_bundled_sources
+ if (!devtools_bundle) {
+   _expected_grd_files += grd_files_unbundled_sources
++} else if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations) {
++  _expected_grd_files +=
++      filter_include(grd_files_unbundled_sources, [ "front_end/core/host/*.js" ])
+ }
+ 
+ generated_file("expected_grd_files") {

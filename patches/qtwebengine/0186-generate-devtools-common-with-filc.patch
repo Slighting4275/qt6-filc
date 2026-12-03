@@ -1,0 +1,723 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -94,11 +94,30 @@
+   return !Visibility(source, param).empty() || HasToken(param, "readonly");
+ }
+ 
++bool IsClassDeclaration(std::string_view kind) {
++  return kind == "class_declaration" || kind == "abstract_class_declaration";
++}
++
++std::string_view ClassBaseName(std::string_view source, TSNode declaration) {
++  for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++    const auto heritage = ts_node_named_child(declaration, i);
++    if (Kind(heritage) != "class_heritage") {
++      continue;
++    }
++    const auto extends = ts_node_named_child(heritage, 0);
++    const auto base = Field(extends, "value");
++    if (Kind(extends) == "extends_clause" && Kind(base) == "identifier") {
++      return NodeText(source, base);
++    }
++  }
++  return {};
++}
++
+ bool IsClassConstructor(std::string_view source, TSNode node) {
+   const auto name = Field(node, "name");
+   return Kind(node) == "method_definition" &&
+          Kind(ts_node_parent(node)) == "class_body" &&
+-         Kind(ts_node_parent(ts_node_parent(node))) == "class_declaration" &&
++         IsClassDeclaration(Kind(ts_node_parent(ts_node_parent(node)))) &&
+          Kind(name) == "property_identifier" &&
+          NodeText(source, name) == "constructor" && !HasToken(node, "static");
+ }
+@@ -131,8 +150,8 @@
+     }
+     if (Kind(param) != "required_parameter" ||
+         Kind(Field(param, "pattern")) != "identifier" ||
+-        Kind(Field(param, "type")) != "type_annotation" ||
+-        !ts_node_is_null(Field(param, "value"))) {
++        (Kind(Field(param, "type")) != "type_annotation" &&
++         ts_node_is_null(Field(param, "value")))) {
+       Unsupported(path, param);
+     }
+     properties.push_back(param);
+@@ -361,16 +380,23 @@
+                         const ConstEnums& enums,
+                         std::vector<SourceEdit>& edits) {
+   const auto kind = Kind(node);
+-  if (kind == "class_declaration") {
++  if (IsClassDeclaration(kind)) {
+     InsertConstructorProperties(path, source, node, edits);
++    for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
++      const auto child = ts_node_child(node, i);
++      if (Kind(child) == "abstract") {
++        edits.push_back(RemoveNode(child));
++      }
++    }
+   }
+   if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+-      kind == "interface_declaration" || kind == "implements_clause") {
++      kind == "interface_declaration" || kind == "implements_clause" ||
++      kind == "abstract_method_signature" || kind == "method_signature") {
+     edits.push_back(RemoveNode(node));
+     return;
+   }
+-  if (kind == "as_expression") {
++  if (kind == "as_expression" || kind == "satisfies_expression") {
+     const auto value = ts_node_named_child(node, 0);
+     CollectScriptEdits(path, source, value, enums, edits);
+     edits.push_back({ts_node_end_byte(value), ts_node_end_byte(node), {}});
+@@ -432,6 +458,8 @@
+                   child_kind == "override_modifier" ||
+                   child_kind == "readonly")) {
+         edits.push_back(RemoveNode(child));
++      } else if (kind == "public_field_definition" && child_kind == "!") {
++        edits.push_back(RemoveNode(child));
+       } else if (class_member &&
+                  (child_kind == "declare" || child_kind == "abstract" ||
+                   child_kind == "!")) {
+@@ -444,8 +472,8 @@
+   }
+   if (kind == "enum_declaration" || kind == "internal_module" ||
+       kind == "function_signature" ||
+-      kind == "satisfies_expression" || kind == "type_assertion" ||
+-      kind == "abstract_class_declaration" || kind == "ambient_declaration" ||
++      kind == "type_assertion" ||
++      kind == "ambient_declaration" ||
+       kind == "accessibility_modifier") {
+     Unsupported(path, node);
+   }
+@@ -497,6 +525,37 @@
+   return true;
+ }
+ 
++bool IsNamedRestBinding(TSNode pattern) {
++  if (Kind(pattern) != "rest_pattern") {
++    return false;
++  }
++  const auto rest = ts_node_named_child(pattern, 0);
++  return Kind(rest) == "identifier" || IsSimpleArrayBinding(rest);
++}
++
++std::string_view LocalEnumType(std::string_view source, TSNode value) {
++  const auto object = Field(value, "object");
++  if (Kind(value) != "member_expression" || Kind(object) != "identifier") {
++    return {};
++  }
++  const auto identifier = NodeText(source, object);
++  auto root = ts_node_parent(value);
++  while (!ts_node_is_null(root) && Kind(root) != "program") {
++    root = ts_node_parent(root);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    auto declaration = ts_node_named_child(root, i);
++    if (Kind(declaration) == "export_statement") {
++      declaration = Field(declaration, "declaration");
++    }
++    if (Kind(declaration) == "enum_declaration" &&
++        NodeText(source, Field(declaration, "name")) == identifier) {
++      return identifier;
++    }
++  }
++  return {};
++}
++
+ void AppendDeclarationParameters(const fs::path& path,
+                                  std::string_view source,
+                                  TSNode parameters,
+@@ -526,10 +585,10 @@
+     const auto value = Field(param, "value");
+     const bool has_default = !ts_node_is_null(value);
+     const bool annotated = Kind(annotation) == "type_annotation";
+-    const bool rest = pattern_kind == "rest_pattern" &&
+-                      Kind(ts_node_named_child(pattern, 0)) == "identifier";
++    const bool rest = IsNamedRestBinding(pattern);
+     const bool destructured = kind == "required_parameter" && !has_default &&
+-                              IsSimpleArrayBinding(pattern);
++                              (IsSimpleArrayBinding(pattern) ||
++                               pattern_kind == "object_pattern");
+     if ((kind != "required_parameter" && kind != "optional_parameter") ||
+         (pattern_kind != "identifier" && !rest && !destructured) ||
+         (!annotated && !has_default) ||
+@@ -549,8 +608,11 @@
+       }
+       continue;
+     }
+-    const auto type = annotated ? TypeText(source, annotation)
+-                                : DefaultParameterType(source, value);
++    auto type = annotated ? TypeText(source, annotation)
++                          : DefaultParameterType(source, value);
++    if (!annotated && type.empty()) {
++      type = LocalEnumType(source, value);
++    }
+     if (type.empty()) {
+       Unsupported(path, param);
+     }
+@@ -592,6 +654,168 @@
+   return false;
+ }
+ 
++std::string ConstructedType(std::string_view source, TSNode value) {
++  if (Kind(value) != "new_expression") {
++    return {};
++  }
++  const auto constructor = Field(value, "constructor");
++  if (Kind(constructor) != "identifier") {
++    return {};
++  }
++  const auto name = NodeText(source, constructor);
++  const auto arguments = Field(value, "type_arguments");
++  if (Kind(arguments) == "type_arguments" && (name == "Set" || name == "Map")) {
++    return std::string(name) + std::string(NodeText(source, arguments));
++  }
++  if (!ts_node_is_null(arguments)) {
++    return {};
++  }
++  if (HasLocalClass(source, value, name)) {
++    return std::string(name);
++  }
++  if (name == "Uint8Array") {
++    const auto values = Field(value, "arguments");
++    const auto size = ts_node_named_child(values, 0);
++    if (ts_node_named_child_count(values) == 1 && Kind(size) == "number" &&
++        DefaultParameterType(source, size) == "number") {
++      return "Uint8Array<ArrayBuffer>";
++    }
++  }
++  return {};
++}
++
++TSNode TopLevelConstant(std::string_view source, TSNode node,
++                        std::string_view name) {
++  while (!ts_node_is_null(node) && Kind(node) != "program") {
++    node = ts_node_parent(node);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    auto statement = ts_node_named_child(node, i);
++    if (Kind(statement) == "export_statement") {
++      statement = Field(statement, "declaration");
++    }
++    if (Kind(statement) != "lexical_declaration" || !HasToken(statement, "const")) {
++      continue;
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++      const auto binding = ts_node_named_child(statement, j);
++      if (Kind(binding) == "variable_declarator" &&
++          NodeText(source, Field(binding, "name")) == name) {
++        return binding;
++      }
++    }
++  }
++  return {};
++}
++
++std::string MapEntryType(std::string_view source, TSNode entry) {
++  if (const auto primitive = DefaultParameterType(source, entry); !primitive.empty()) {
++    return std::string(primitive);
++  }
++  const auto object = Field(entry, "object");
++  if (Kind(entry) != "member_expression" || Kind(object) != "identifier") {
++    return {};
++  }
++  auto initializer = Field(TopLevelConstant(source, entry, NodeText(source, object)), "value");
++  if (Kind(initializer) == "as_expression" && HasToken(initializer, "const")) {
++    initializer = ts_node_named_child(initializer, 0);
++  }
++  if (Kind(initializer) != "object") {
++    return {};
++  }
++  const auto member = NodeText(source, Field(entry, "property"));
++  for (uint32_t i = 0; i < ts_node_named_child_count(initializer); ++i) {
++    const auto property = ts_node_named_child(initializer, i);
++    if (Kind(property) == "pair" &&
++        NodeText(source, Field(property, "key")) == member) {
++      return ConstructedType(source, Field(property, "value"));
++    }
++  }
++  return {};
++}
++
++std::string InferredMapType(std::string_view source, TSNode value) {
++  const auto arguments = Field(value, "arguments");
++  const auto entries = ts_node_named_child(arguments, 0);
++  if (NodeText(source, Field(value, "constructor")) != "Map" ||
++      !ts_node_is_null(Field(value, "type_arguments")) ||
++      ts_node_named_child_count(arguments) != 1) {
++    return {};
++  }
++  if (Kind(entries) == "identifier") {
++    const auto binding = TopLevelConstant(source, entries, NodeText(source, entries));
++    const auto annotation = ts_node_named_child(Field(binding, "type"), 0);
++    if (Kind(annotation) != "generic_type" ||
++        NodeText(source, Field(annotation, "name")) != "Array") {
++      return {};
++    }
++    const auto element = ts_node_named_child(Field(annotation, "type_arguments"), 0);
++    const auto pair = Kind(element) == "readonly_type" ? ts_node_named_child(element, 0)
++                                                       : element;
++    if (Kind(pair) == "tuple_type" && ts_node_named_child_count(pair) == 2) {
++      const auto key = NodeText(source, ts_node_named_child(pair, 0));
++      const auto mapped = NodeText(source, ts_node_named_child(pair, 1));
++      return "Map<" + std::string(key) + ", " + std::string(mapped) + ">";
++    }
++    return {};
++  }
++  if (Kind(entries) != "array") {
++    return {};
++  }
++  std::string keys;
++  std::string values;
++  for (uint32_t i = 0; i < ts_node_named_child_count(entries); ++i) {
++    const auto entry = ts_node_named_child(entries, i);
++    if (Kind(entry) == "comment") {
++      continue;
++    }
++    if (Kind(entry) != "array" || ts_node_named_child_count(entry) != 2) {
++      return {};
++    }
++    const auto key = MapEntryType(source, ts_node_named_child(entry, 0));
++    const auto mapped = MapEntryType(source, ts_node_named_child(entry, 1));
++    if (key.empty() || mapped.empty() ||
++        (!keys.empty() && (key != keys || mapped != values))) {
++      return {};
++    }
++    keys = key;
++    values = mapped;
++  }
++  return keys.empty() ? std::string() : "Map<" + keys + ", " + values + ">";
++}
++
++std::string BoundCallType(std::string_view source, TSNode call) {
++  const auto callee = Field(call, "function");
++  if (Kind(call) != "call_expression" || Kind(callee) != "identifier") {
++    return {};
++  }
++  const auto binding = Field(TopLevelConstant(source, call, NodeText(source, callee)), "value");
++  const auto bind = Field(binding, "function");
++  const auto method = Field(bind, "object");
++  if (Kind(binding) != "call_expression" || Kind(method) != "member_expression" ||
++      NodeText(source, Field(bind, "property")) != "bind") {
++    return {};
++  }
++  return "ReturnType<typeof " + std::string(NodeText(source, method)) + ">";
++}
++
++std::string FactoryCallType(std::string_view source, TSNode call) {
++  const auto method = Field(call, "function");
++  const auto receiver = Field(method, "object");
++  if (Kind(call) != "call_expression" || Kind(method) != "member_expression" ||
++      Kind(receiver) != "identifier" ||
++      Kind(Field(method, "property")) != "property_identifier" ||
++      !ts_node_is_null(Field(call, "type_arguments")) ||
++      HasToken(call, "optional_chain") || HasToken(method, "optional_chain")) {
++    return {};
++  }
++  if (ts_node_named_child_count(Field(call, "arguments")) != 0 &&
++      !HasLocalClass(source, call, NodeText(source, receiver))) {
++    return {};
++  }
++  return "ReturnType<typeof " + std::string(NodeText(source, method)) + ">";
++}
++
+ std::string ObjectConstantType(const fs::path& path,
+                                std::string_view source,
+                                TSNode object,
+@@ -611,8 +835,17 @@
+         !keys.insert(NodeText(source, key)).second) {
+       Unsupported(path, member);
+     }
+-    std::string_view property_type = DefaultParameterType(source, value);
+-    if (const_assertion && !property_type.empty()) {
++    auto inferred_type = ConstructedType(source, value);
++    if (inferred_type.empty()) {
++      inferred_type = BoundCallType(source, value);
++    }
++    if (inferred_type.empty()) {
++      inferred_type = FactoryCallType(source, value);
++    }
++    std::string_view property_type = inferred_type.empty()
++                                         ? DefaultParameterType(source, value)
++                                         : std::string_view(inferred_type);
++    if (const_assertion && inferred_type.empty() && !property_type.empty()) {
+       property_type = NodeText(source, value);
+     }
+     if (Kind(value) == "arrow_function" && !HasToken(value, "async")) {
+@@ -725,20 +958,13 @@
+     constructed_type = ImportedValueType(source, value, namespaces);
+     type = constructed_type;
+   } else if (Kind(value) == "new_expression") {
+-    const auto constructor = Field(value, "constructor");
+-    const auto arguments = Field(value, "type_arguments");
+-    if (Kind(constructor) == "identifier") {
+-      const auto class_name = NodeText(source, constructor);
+-      if (Kind(arguments) == "type_arguments" &&
+-          (class_name == "Set" || class_name == "Map")) {
+-        constructed_type =
+-            std::string(class_name) + std::string(NodeText(source, arguments));
+-        type = constructed_type;
+-      } else if (ts_node_is_null(arguments) &&
+-                 HasLocalClass(source, variable, class_name)) {
+-        type = class_name;
+-      }
++    constructed_type = ConstructedType(source, value);
++    if (constructed_type.empty()) {
++      constructed_type = InferredMapType(source, value);
+     }
++    type = constructed_type;
++  } else if (Kind(value) == "regex") {
++    type = "RegExp";
+   } else if (Kind(initializer) == "object") {
+     constructed_type =
+         ObjectConstantType(path, source, initializer, const_assertion);
+@@ -826,7 +1052,12 @@
+       Kind(body) != "class_body") {
+     Unsupported(path, declaration);
+   }
+-  declarations += "export declare class ";
++  if (Kind(statement) == "export_statement") {
++    declarations += "export ";
++  }
++  declarations += Kind(declaration) == "abstract_class_declaration"
++                      ? "declare abstract class "
++                      : "declare class ";
+   declarations += NodeText(source, name);
+   if (const auto generics = Field(declaration, "type_parameters");
+       !ts_node_is_null(generics)) {
+@@ -853,7 +1084,17 @@
+     }
+     declarations += NodeText(source, Field(param, "pattern"));
+     if (visibility != "private") {
+-      declarations += NodeText(source, Field(param, "type"));
++      const auto annotation = Field(param, "type");
++      if (Kind(annotation) == "type_annotation") {
++        declarations += NodeText(source, annotation);
++      } else {
++        const auto inferred = DefaultParameterType(source, Field(param, "value"));
++        if (inferred.empty()) {
++          Unsupported(path, param);
++        }
++        declarations += ": ";
++        declarations += inferred;
++      }
+     }
+     declarations += ";\n";
+   }
+@@ -866,7 +1107,8 @@
+     }
+     const auto member_name = Field(member, "name");
+     if (Kind(member_name) == "private_property_identifier" &&
+-        (kind == "public_field_definition" || kind == "method_definition")) {
++        (kind == "public_field_definition" || kind == "method_definition" ||
++         kind == "method_signature")) {
+       if (!private_brand_emitted) {
+         declarations += "  #private;\n";
+         private_brand_emitted = true;
+@@ -878,7 +1120,9 @@
+     }
+     const auto start = ts_node_start_byte(member);
+     declarations += "  ";
+-    if (kind == "public_field_definition") {
++    if (kind == "method_signature") {
++      declarations += NodeText(source, member);
++    } else if (kind == "public_field_definition") {
+       const bool private_field = Visibility(source, member) == "private";
+       const auto end_node = private_field ? member_name : Field(member, "type");
+       const auto value = Field(member, "value");
+@@ -893,36 +1137,55 @@
+       } else if (static_literal) {
+         declarations += source.substr(start, ts_node_end_byte(value) - start);
+       } else {
++        auto value_type = ConstructedType(source, value);
++        if (value_type.empty()) {
++          value_type = FactoryCallType(source, value);
++        }
+         const auto inferred = ConstructorFieldType(
+             source, class_constructor, NodeText(source, member_name));
+-        if (!HasToken(member, "readonly") || !ts_node_is_null(value) ||
+-            Kind(inferred) != "type_annotation") {
++        if (value_type.empty() &&
++            (!HasToken(member, "readonly") || !ts_node_is_null(value) ||
++             Kind(inferred) != "type_annotation")) {
+           Unsupported(path, member);
+         }
+         declarations +=
+             source.substr(start, ts_node_end_byte(member_name) - start);
+-        declarations += NodeText(source, inferred);
++        declarations += value_type.empty() ? std::string(NodeText(source, inferred))
++                                           : ": " + value_type;
+       }
+-    } else if (kind == "method_definition") {
++    } else if (kind == "method_definition" || kind == "abstract_method_signature") {
+       const auto parameters = Field(member, "parameters");
+       const auto result = Field(member, "return_type");
+       const bool constructor = NodeText(source, member_name) == "constructor";
++      const bool setter = HasToken(member, "set");
+       if (Kind(parameters) != "formal_parameters" ||
+-          (!constructor && !IsTypeAnnotation(Kind(result))) ||
+-          HasToken(member, "async") || HasToken(member, "*") ||
+-          HasToken(member, "?") || HasToken(member, "set") ||
++          (!constructor && !setter && !IsTypeAnnotation(Kind(result))) ||
++          HasToken(member, "*") || HasToken(member, "?") ||
+           (constructor && HasToken(member, "static"))) {
+         Unsupported(path, member);
+       }
+-      declarations +=
+-          source.substr(start, ts_node_end_byte(member_name) - start);
++      auto modifier_start = start;
++      for (uint32_t j = 0; j < ts_node_child_count(member); ++j) {
++        const auto token = ts_node_child(member, j);
++        if (Kind(token) == "async") {
++          declarations += source.substr(start, ts_node_start_byte(token) - start);
++          modifier_start = ts_node_end_byte(token);
++          while (modifier_start < ts_node_start_byte(member_name) &&
++                 source[modifier_start] == ' ') {
++            ++modifier_start;
++          }
++          break;
++        }
++      }
++      declarations += source.substr(modifier_start,
++                                    ts_node_end_byte(member_name) - modifier_start);
+       if (const auto generics = Field(member, "type_parameters");
+           !ts_node_is_null(generics)) {
+         declarations += NodeText(source, generics);
+       }
+       AppendDeclarationParameters(path, source, parameters, declarations,
+                                   constructor);
+-      if (!constructor) {
++      if (!constructor && !setter) {
+         declarations += ": ";
+         declarations += TypeText(source, result);
+       }
+@@ -934,6 +1197,47 @@
+   declarations += "}\n";
+ }
+ 
++std::string MixinReturnType(std::string_view source, TSNode function) {
++  const auto parameters = Field(function, "parameters");
++  const auto base = ts_node_named_child(parameters, 0);
++  const auto base_name = Field(base, "pattern");
++  const auto base_type = Field(base, "type");
++  if (ts_node_named_child_count(parameters) != 1 ||
++      Kind(base_name) != "identifier" || Kind(base_type) != "type_annotation" ||
++      Kind(ts_node_named_child(base_type, 0)) != "type_identifier" ||
++      ts_node_is_null(Field(function, "type_parameters"))) {
++    return {};
++  }
++  const auto body = Field(function, "body");
++  if (Kind(body) != "statement_block") {
++    return {};
++  }
++  const auto returned = ts_node_named_child(body, ts_node_named_child_count(body) - 1);
++  const auto mixin = ts_node_named_child(returned, 0);
++  if (Kind(returned) != "return_statement" || Kind(mixin) != "class") {
++    return {};
++  }
++  TSNode heritage{};
++  for (uint32_t i = 0; i < ts_node_named_child_count(mixin); ++i) {
++    const auto child = ts_node_named_child(mixin, i);
++    if (Kind(child) == "class_heritage") {
++      heritage = child;
++      break;
++    }
++  }
++  const auto extends = ts_node_named_child(heritage, 0);
++  const auto implements = ts_node_named_child(heritage, 1);
++  const auto interface = ts_node_named_child(implements, 0);
++  if (Kind(extends) != "extends_clause" || Kind(implements) != "implements_clause" ||
++      NodeText(source, Field(extends, "value")) != NodeText(source, base_name) ||
++      ts_node_named_child_count(implements) != 1 || Kind(interface) != "generic_type") {
++    return {};
++  }
++  const std::string base_text(TypeText(source, base_type));
++  return "(new (...args: ConstructorParameters<" + base_text + ">) => InstanceType<" +
++         base_text + "> & " + std::string(NodeText(source, interface)) + ") & " + base_text;
++}
++
+ void AppendExportDeclaration(const fs::path& path,
+                              std::string_view source,
+                              TSNode statement,
+@@ -965,8 +1269,11 @@
+   }
+   const auto params = Field(function, "parameters");
+   const auto result = Field(function, "return_type");
++  const auto inferred_result = named && ts_node_is_null(result)
++                                   ? MixinReturnType(source, function)
++                                   : std::string();
+   if (Kind(name) != "identifier" || Kind(params) != "formal_parameters" ||
+-      !IsTypeAnnotation(Kind(result))) {
++      (!IsTypeAnnotation(Kind(result)) && inferred_result.empty())) {
+     Unsupported(path, function);
+   }
+   declarations += named ? "export declare function " : "export declare const ";
+@@ -980,7 +1287,7 @@
+   }
+   AppendDeclarationParameters(path, source, params, declarations);
+   declarations += named ? ": " : " => ";
+-  declarations += TypeText(source, result);
++  declarations += inferred_result.empty() ? TypeText(source, result) : inferred_result;
+   declarations += ";\n";
+ }
+ 
+@@ -1202,10 +1509,34 @@
+   return {};
+ }
+ 
++void ReadNamedImports(std::string_view source, TSNode statement,
++                      std::set<std::string_view>& types,
++                      std::set<std::string_view>& values) {
++  const bool type_only = HasToken(statement, "type");
++  for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++    const auto clause = ts_node_named_child(statement, i);
++    const auto bindings = ts_node_named_child(clause, 0);
++    if (Kind(clause) != "import_clause" || Kind(bindings) != "named_imports") {
++      continue;
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(bindings); ++j) {
++      const auto binding = ts_node_named_child(bindings, j);
++      if (Kind(binding) != "import_specifier") {
++        continue;
++      }
++      const auto alias = Field(binding, "alias");
++      const auto local = ts_node_is_null(alias) ? Field(binding, "name") : alias;
++      auto& names = type_only || HasToken(binding, "type") ? types : values;
++      names.insert(NodeText(source, local));
++    }
++  }
++}
++
+ bool EraseTypeReexports(const fs::path& path,
+                         std::string_view source,
+                         TSNode statement,
+-                        const std::set<std::string_view>& type_namespaces,
++                        const std::set<std::string_view>& type_bindings,
++                        const std::set<std::string_view>& value_bindings,
+                         std::vector<SourceEdit>& edits) {
+   if (HasToken(statement, "type")) {
+     edits.push_back(RemoveNode(statement));
+@@ -1231,11 +1562,11 @@
+     }
+     const auto local = NodeText(source, name);
+     if (HasToken(specifier, "type") ||
+-        (ts_node_is_null(from) && type_namespaces.contains(local))) {
++        (ts_node_is_null(from) && type_bindings.contains(local))) {
+       erased = true;
+       continue;
+     }
+-    if (ts_node_is_null(from)) {
++    if (ts_node_is_null(from) && !value_bindings.contains(local)) {
+       Unsupported(path, specifier);
+     }
+     AppendNamedBinding(bindings, source, name, alias);
+@@ -3021,22 +3352,35 @@
+                          preserve_const_enums;
+   ConstEnums enums;
+   std::set<std::string_view> namespaces;
+-  std::set<std::string_view> type_namespaces;
++  std::set<std::string_view> type_bindings;
++  std::set<std::string_view> value_bindings;
++  std::map<std::string_view, TSNode> local_classes;
++  std::vector<std::string_view> exported_bases;
+   if (annotated) {
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       auto declaration = ts_node_named_child(root, i);
+       if (Kind(declaration) == "import_statement") {
+         const auto name = NamespaceImportName(source, declaration);
+-        if (!name.empty()) {
+-          auto& names =
+-              HasToken(declaration, "type") ? type_namespaces : namespaces;
+-          names.insert(name);
++        if (name.empty()) {
++          ReadNamedImports(source, declaration, type_bindings, value_bindings);
++        } else if (HasToken(declaration, "type")) {
++          type_bindings.insert(name);
++        } else {
++          namespaces.insert(name);
++          value_bindings.insert(name);
+         }
+       }
+       const bool exported = Kind(declaration) == "export_statement";
+       if (exported) {
+         declaration = Field(declaration, "declaration");
+       }
++      if (IsClassDeclaration(Kind(declaration))) {
++        if (exported) {
++          exported_bases.push_back(ClassBaseName(source, declaration));
++        } else {
++          local_classes.emplace(NodeText(source, Field(declaration, "name")), declaration);
++        }
++      }
+       if (Kind(declaration) == "enum_declaration" &&
+           HasToken(declaration, "const") &&
+           !(preserve_const_enums && exported)) {
+@@ -3044,6 +3388,14 @@
+       }
+     }
+   }
++  std::set<std::string_view> required_local_classes;
++  for (auto base : exported_bases) {
++    for (auto local = local_classes.find(base);
++         local != local_classes.end() && required_local_classes.insert(base).second;
++         local = local_classes.find(base)) {
++      base = ClassBaseName(source, local->second);
++    }
++  }
+   std::vector<SourceEdit> edits;
+   std::string_view overload;
+   bool module = false;
+@@ -3093,7 +3445,7 @@
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+       runtime |=
+-          EraseTypeReexports(path, source, statement, type_namespaces, edits);
++          EraseTypeReexports(path, source, statement, type_bindings, value_bindings, edits);
+     } else if (annotated && declaration_kind == "enum_declaration") {
+       result.declarations += exported ? "export declare " : "declare ";
+       result.declarations += NodeText(source, declaration);
+@@ -3106,8 +3458,9 @@
+         runtime = true;
+       }
+       edits.push_back(std::move(edit));
+-    } else if (annotated && declaration_kind == "class_declaration") {
+-      if (exported) {
++    } else if (annotated && IsClassDeclaration(declaration_kind)) {
++      if (exported ||
++          required_local_classes.contains(NodeText(source, Field(declaration, "name")))) {
+         AppendClassDeclaration(path, source, statement, declaration,
+                                result.declarations);
+       }
+@@ -3119,6 +3472,8 @@
+                               result.declarations);
+       overload = NodeText(source, Field(declaration, "name"));
+       edits.push_back(RemoveNode(statement));
++    } else if (annotated && kind == "function_signature") {
++      edits.push_back(RemoveNode(statement));
+     } else if (annotated && exported) {
+       if (overload.empty()) {
+         AppendExportDeclaration(path, source, statement, namespaces,
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/core/common/BUILD.gn
+@@ -12,6 +12,8 @@
+ }
+ 
+ devtools_module("common") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "App.ts",
+     "AppProvider.ts",
+@@ -64,6 +66,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "common.ts"
++  native_module_entrypoint = true
++  namespace_modules =
++      filter_include(get_target_outputs(":ColorUtils") +
++                         get_target_outputs(":common"),
++                     [ "*.js" ])
+ 
+   deps = [
+     ":ColorUtils",

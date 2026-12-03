@@ -1,0 +1,183 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -161,6 +161,8 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantCpp);
+     } else if (mode == "generate-variant-geometry-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantGeometryCpp);
++    } else if (mode == "generate-webui-enum-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kEnumWebUi);
+     } else if (mode == "generate-enum-message-ids") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kMessageIds);
+     } else if (mode == "generate-struct-message-ids") {
+@@ -171,6 +173,7 @@
+           "list-validation-data, parse-enum-mojom, parse-struct-mojom, "
+           "generate-shared-enum-mojom, generate-shared-struct-mojom, "
+           "generate-variant-enum-mojom, generate-variant-geometry-mojom, "
++          "generate-webui-enum-mojom, "
+           "generate-enum-message-ids, or generate-struct-message-ids");
+     }
+   } catch (const std::exception& error) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1611,6 +1611,31 @@
+   return {headers.begin(), headers.end()};
+ }
+ 
++constexpr std::string_view kWebUiMojoImport =
++    "import {mojo} from '//resources/mojo/mojo/public/js/bindings.js';\n";
++
++std::string WriteWebUiEnums(const EnumModule& module) {
++  std::ostringstream result;
++  result << "// Generated from Mojom. Do not edit.\n\n" << kWebUiMojoImport;
++  for (const auto& definition : module.enums) {
++    result << "\nexport const " << definition.name
++           << "Spec: { $: mojo.internal.MojomType } = { $: mojo.internal.Enum() };\n\n"
++              "export enum " << definition.name << " {\n";
++    if (!definition.fields.empty()) {
++      const auto [low, high] = std::ranges::minmax_element(
++          definition.fields, {}, &EnumField::numeric_value);
++      // Real field names must win when a client looks up a value by number.
++      result << "  MIN_VALUE = " << low->numeric_value << ",\n"
++                "  MAX_VALUE = " << high->numeric_value << ",\n";
++    }
++    for (const auto& field : definition.fields) {
++      result << "  " << field.name << " = " << field.numeric_value << ",\n";
++    }
++    result << "}\n";
++  }
++  return result.str();
++}
++
+ }  // namespace
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+@@ -1618,6 +1643,9 @@
+   if (!options.typemap.empty() && output_kind != MojomOutput::kVariantCpp) {
+     throw std::runtime_error("Only enum variant bindings accept a C++ typemap");
+   }
++  if (output_kind == MojomOutput::kEnumWebUi && !options.metadata.contains("webui_module_path")) {
++    throw std::runtime_error("WebUI enum bindings require a Mojom WebUI module path");
++  }
+   const auto typemap = ReadTypemap(options.typemap);
+   if (options.blink && output_kind != MojomOutput::kVariantCpp &&
+       output_kind != MojomOutput::kVariantGeometryCpp) {
+@@ -1710,6 +1738,11 @@
+           append(suffix, std::move(contents));
+         }
+         break;
++      case MojomOutput::kEnumWebUi:
++        append("-webui.ts", WriteWebUiEnums(module));
++        append("-converters.ts", "// Generated from Mojom. Do not edit.\n" +
++                                  std::string(kWebUiMojoImport));
++        break;
+       case MojomOutput::kMessageIds:
+         append("-shared-message-ids.h", WriteEmptyMessageIds(module.namespace_name, relative));
+         break;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -43,6 +43,7 @@
+   kSharedStructCpp,
+   kVariantCpp,
+   kVariantGeometryCpp,
++  kEnumWebUi,
+   kMessageIds,
+   kStructMessageIds,
+ };
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -2448,15 +2448,11 @@
+       }
+ 
+       action("${generator_ts_target_name}") {
+-        script = mojom_generator_script
+-        inputs = mojom_generator_sources + jinja2_sources
+-        sources = sources_list + [ type_mappings_path ]
+-        deps = [
+-          ":$parser_target_name",
+-          ":$type_mappings_target_name",
+-          "//mojo/public/tools/bindings:precompile_templates",
+-        ]
+-
++        _filc_ts_enum =
++            qt_filc_mojo_files != "" && defined(invoker.filc_enum_parser) &&
++            invoker.filc_enum_parser && !defined(invoker.ts_typemaps) &&
++            !defined(invoker.input_root_override) &&
++            (!defined(invoker.disallow_native_types) || !invoker.disallow_native_types)
+         outputs = []
+         foreach(base_path, output_file_base_paths) {
+           outputs += [
+@@ -2464,26 +2460,55 @@
+             "$root_gen_dir/$base_path-converters.ts",
+           ]
+         }
+-        args = common_generator_args
+-        response_file_contents = source_filelist
+-
+-        args += [
+-          "--filelist={{response_file_name}}",
+-          "-g",
+-          "typescript",
+-          "--typemap",
+-          rebase_path(type_mappings_path, root_build_dir),
+-        ]
+-
+-        if (!defined(invoker.scramble_message_ids) ||
+-            invoker.scramble_message_ids) {
+-          inputs += message_scrambling_inputs
+-          args += message_scrambling_args
+-        }
++        if (_filc_ts_enum) {
++          script = qt_filc_mojo_files
++          run_script_directly = true
++          sources = sources_list
++          deps = [ ":${parser_target_name}_action" ]
++          rsp_file = "$target_gen_dir/${target_name}.rsp"
++          write_file(rsp_file, source_filelist)
++          inputs = [ rsp_file ]
++          args = [
++            "generate-webui-enum-mojom",
++            "--input-root",
++            rebase_path("//.", root_build_dir),
++            "--input-root",
++            rebase_path(root_gen_dir, root_build_dir),
++            "--output-root",
++            rebase_path(root_gen_dir, root_build_dir),
++            "--mojom-file-list",
++            rebase_path(rsp_file, root_build_dir),
++            "--add-module-metadata",
++            "webui_module_path=${invoker.webui_module_path}",
++          ]
++        } else {
++          script = mojom_generator_script
++          inputs = mojom_generator_sources + jinja2_sources
++          sources = sources_list + [ type_mappings_path ]
++          deps = [
++            ":$parser_target_name",
++            ":$type_mappings_target_name",
++            "//mojo/public/tools/bindings:precompile_templates",
++          ]
++          response_file_contents = source_filelist
++          args = common_generator_args + [
++            "--filelist={{response_file_name}}",
++            "-g",
++            "typescript",
++            "--typemap",
++            rebase_path(type_mappings_path, root_build_dir),
++          ]
+ 
+-        if (defined(invoker.js_generate_struct_deserializers) &&
+-            invoker.js_generate_struct_deserializers) {
+-          args += [ "--js_generate_struct_deserializers" ]
++          if (!defined(invoker.scramble_message_ids) ||
++              invoker.scramble_message_ids) {
++            inputs += message_scrambling_inputs
++            args += message_scrambling_args
++          }
++
++          if (defined(invoker.js_generate_struct_deserializers) &&
++              invoker.js_generate_struct_deserializers) {
++            args += [ "--js_generate_struct_deserializers" ]
++          }
+         }
+ 
+         # TODO(crbug.com/40100373): Support scramble_message_ids if above is

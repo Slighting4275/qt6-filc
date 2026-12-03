@@ -1,0 +1,1397 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_sql.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_sql.cc
+@@ -21,6 +21,7 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#include "qt_filc_perfetto_tables.h"
+ #include "qt_filc_write_generated_file.h"
+ 
+ #ifndef __FILC__
+@@ -253,6 +254,8 @@
+   try {
+     if (argc == 3 && std::string_view(argv[1]) == "--touch") {
+       Touch(argv[2]);
++    } else if (argc > 1 && std::string_view(argv[1]) == "--tables") {
++      qt_filc::perfetto_tables::Generate(argc, argv);
+     } else {
+       GenerateSql(ParseOptions(argc, argv));
+     }
+--- a/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_tp_tables.gni
++++ b/src/3rdparty/chromium/third_party/perfetto/gn/perfetto_tp_tables.gni
+@@ -13,6 +13,9 @@
+ # limitations under the License.
+ 
+ import("perfetto.gni")
++if (build_with_chromium) {
++  import("//build/config/filc.gni")
++}
+ 
+ template("perfetto_tp_tables") {
+   config_name = target_name + "_config"
+@@ -28,14 +31,21 @@
+ 
+   action(action_name) {
+     sources = invoker.sources
+-    script = "${perfetto_root_path}/tools/gen_tp_table_headers.py"
++    filc_tables = defined(qt_filc_perfetto_sql) && qt_filc_perfetto_sql != ""
++    deps = []
++    if (filc_tables) {
++      script = qt_filc_perfetto_sql
++      run_script_directly = true
++    } else {
++      script = "${perfetto_root_path}/tools/gen_tp_table_headers.py"
++      deps += [ "$perfetto_root_path/python:trace_processor_table_generator" ]
++    }
+ 
+     outputs = []
+     foreach(table, invoker.sources) {
+       outputs += [ "$target_gen_dir/" + string_replace(table, ".py", "_py.h") ]
+     }
+ 
+-    deps = [ "$perfetto_root_path/python:trace_processor_table_generator" ]
+     if (defined(invoker.deps)) {
+       deps += invoker.deps
+     }
+@@ -46,7 +56,11 @@
+       rebase_path("$root_gen_dir/$perfetto_root_path", root_build_dir),
+     ]
+     input_args = [ "--inputs" ] + rebase_path(invoker.sources, root_build_dir)
+-    args = gen_args + input_args + relative_args
++    args = []
++    if (filc_tables) {
++      args += [ "--tables" ]
++    }
++    args += gen_args + input_args + relative_args
+ 
+     metadata = {
+       perfetto_action_type_for_generator = [ "tp_tables" ]
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_table_schema.h
+@@ -0,0 +1,440 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_SCHEMA_H_
++#define BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_SCHEMA_H_
++
++#include <filesystem>
++#include <map>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++namespace qt_filc::perfetto_tables {
++
++enum class TokenKind { kName, kString, kPunctuation, kEnd };
++
++struct Token {
++  TokenKind kind;
++  std::string_view text;
++};
++
++inline bool IsNameStart(char c) {
++  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
++}
++
++inline bool IsNameCharacter(char c) {
++  return IsNameStart(c) || (c >= '0' && c <= '9');
++}
++
++class Lexer {
++ public:
++  Lexer(const std::filesystem::path& filename, std::string_view source)
++      : filename_(filename), source_(source) {
++    Advance();
++  }
++
++  const Token& Peek() const { return token_; }
++
++  bool Consume(std::string_view text) {
++    if (token_.kind == TokenKind::kString || token_.kind == TokenKind::kEnd ||
++        token_.text != text) {
++      return false;
++    }
++    Advance();
++    return true;
++  }
++
++  void Expect(std::string_view text) {
++    if (!Consume(text)) {
++      Error("Expected " + std::string(text));
++    }
++  }
++
++  std::string Read(TokenKind kind) {
++    if (token_.kind != kind) {
++      Error(kind == TokenKind::kName ? "Expected identifier" : "Expected string");
++    }
++    std::string text(token_.text);
++    Advance();
++    return text;
++  }
++
++  void SkipExpression() {
++    std::vector<std::string_view> ends;
++    while (token_.kind != TokenKind::kEnd) {
++      if (token_.kind != TokenKind::kString) {
++        const auto text = token_.text;
++        if (text == "(") {
++          ends.push_back(")");
++        } else if (text == "[") {
++          ends.push_back("]");
++        } else if (text == "{") {
++          ends.push_back("}");
++        } else if (text == ")" || text == "]" || text == "}") {
++          if (ends.empty()) {
++            return;
++          }
++          if (ends.back() != text) {
++            Error("Mismatched delimiter");
++          }
++          ends.pop_back();
++        } else if (text == "," && ends.empty()) {
++          return;
++        }
++      }
++      Advance();
++    }
++    Error("Unterminated value");
++  }
++
++  [[noreturn]] void Error(const std::string& message) const {
++    throw std::runtime_error(filename_.string() + ":" +
++                             std::to_string(token_offset_) + ": " + message +
++                             " near '" + std::string(token_.text) + "'");
++  }
++
++ private:
++  void Advance() {
++    while (cursor_ < source_.size()) {
++      char c = source_[cursor_];
++      if (c == '#') {
++        const auto newline = source_.find('\n', cursor_);
++        cursor_ = newline == source_.npos ? source_.size() : newline + 1;
++      } else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
++        ++cursor_;
++      } else {
++        break;
++      }
++    }
++    token_offset_ = cursor_;
++    if (cursor_ == source_.size()) {
++      token_ = {TokenKind::kEnd, {}};
++      return;
++    }
++    const char c = source_[cursor_++];
++    if (IsNameStart(c)) {
++      while (cursor_ < source_.size() && IsNameCharacter(source_[cursor_])) {
++        ++cursor_;
++      }
++      token_ = {TokenKind::kName, source_.substr(token_offset_, cursor_ - token_offset_)};
++      return;
++    }
++    if (c == '\'' || c == '"') {
++      const bool triple = cursor_ + 1 < source_.size() &&
++                          source_[cursor_] == c && source_[cursor_ + 1] == c;
++      if (triple) {
++        cursor_ += 2;
++      }
++      const size_t body = cursor_;
++      while (cursor_ < source_.size()) {
++        if (source_[cursor_] == '\\' && cursor_ + 1 < source_.size()) {
++          cursor_ += 2;
++          continue;
++        }
++        if (source_[cursor_] == c &&
++            (!triple || (cursor_ + 2 < source_.size() &&
++                         source_[cursor_ + 1] == c && source_[cursor_ + 2] == c))) {
++          token_ = {TokenKind::kString, source_.substr(body, cursor_ - body)};
++          cursor_ += triple ? 3 : 1;
++          return;
++        }
++        ++cursor_;
++      }
++      Error("Unterminated string");
++    }
++    token_ = {TokenKind::kPunctuation, source_.substr(token_offset_, 1)};
++  }
++
++  const std::filesystem::path& filename_;
++  const std::string_view source_;
++  size_t cursor_ = 0;
++  size_t token_offset_ = 0;
++  Token token_{TokenKind::kEnd, {}};
++};
++
++enum class Kind { kInt32, kUInt32, kInt64, kDouble, kString, kTableId, kSelfId, kAlias };
++enum class Access { kNone, kRead, kLowPerfWrite, kHighPerfWrite };
++enum ColumnFlags : unsigned { kSorted = 1, kDense = 2, kHidden = 4, kSetId = 8 };
++
++struct Type {
++  Kind kind;
++  bool optional = false;
++  std::string reference;
++};
++
++struct Column {
++  std::string name;
++  Type type;
++  unsigned flags = 0;
++  Access access = Access::kNone;
++  bool high_perf_sql = false;
++  bool post_finalization = false;
++  bool implicit_id = false;
++};
++
++struct Table {
++  std::string class_name;
++  std::string sql_name;
++  std::string parent;
++  bool add_implicit_id = true;
++  std::vector<Column> columns;
++};
++
++struct Module {
++  std::map<std::string, std::string> builtin_aliases;
++  std::map<std::string, std::string> imports;
++  std::map<std::string, Table> tables;
++  std::vector<std::string> exports;
++};
++
++class Parser {
++ public:
++  Parser(const std::filesystem::path& filename, std::string_view source)
++      : lexer_(filename, source) {}
++
++  Module ReadModule() {
++    if (lexer_.Peek().kind == TokenKind::kString) {
++      lexer_.Read(TokenKind::kString);
++    }
++    bool exports_seen = false;
++    while (lexer_.Peek().kind != TokenKind::kEnd) {
++      if (lexer_.Consume("from")) {
++        ReadImports();
++        continue;
++      }
++      auto name = lexer_.Read(TokenKind::kName);
++      lexer_.Expect("=");
++      if (name == "ALL_TABLES") {
++        if (exports_seen) {
++          lexer_.Error("Repeated table export list");
++        }
++        exports_seen = true;
++        ReadList("[", "]", [&] { module_.exports.push_back(lexer_.Read(TokenKind::kName)); });
++      } else {
++        const auto [entry, inserted] = module_.tables.emplace(std::move(name), ReadTable());
++        if (!inserted) {
++          lexer_.Error("Repeated table " + entry->first);
++        }
++      }
++    }
++    if (!exports_seen || module_.exports.empty()) {
++      lexer_.Error("Missing table export list");
++    }
++    std::set<std::string> exports;
++    for (const auto& name : module_.exports) {
++      if (!module_.tables.contains(name) || !exports.insert(name).second) {
++        lexer_.Error("Invalid table export " + name);
++      }
++    }
++    return std::move(module_);
++  }
++
++ private:
++  template <typename Reader>
++  void ReadList(std::string_view open, std::string_view close, Reader read) {
++    lexer_.Expect(open);
++    while (!lexer_.Consume(close)) {
++      read();
++      if (lexer_.Consume(close)) {
++        break;
++      }
++      lexer_.Expect(",");
++    }
++  }
++
++  void ReadImports() {
++    std::string path = lexer_.Read(TokenKind::kName);
++    while (lexer_.Consume(".")) {
++      path += '.' + lexer_.Read(TokenKind::kName);
++    }
++    lexer_.Expect("import");
++    const bool grouped = lexer_.Consume("(");
++    do {
++      if (grouped && lexer_.Peek().text == ")") {
++        break;
++      }
++      auto name = lexer_.Read(TokenKind::kName);
++      auto alias = lexer_.Consume("as") ? lexer_.Read(TokenKind::kName) : name;
++      if (path == "python.generators.trace_processor_table.public") {
++        module_.builtin_aliases.emplace(std::move(alias), std::move(name));
++      } else if (path.starts_with("src.trace_processor.tables.")) {
++        module_.imports.emplace(std::move(alias), path + '.' + name);
++      } else {
++        lexer_.Error("Unsupported Perfetto table import " + path);
++      }
++    } while (lexer_.Consume(","));
++    if (grouped) {
++      lexer_.Expect(")");
++    }
++  }
++
++  std::string ReadBuiltin() {
++    auto name = lexer_.Read(TokenKind::kName);
++    const auto alias = module_.builtin_aliases.find(name);
++    return alias == module_.builtin_aliases.end() ? name : alias->second;
++  }
++
++  Type ReadType(bool optional = false) {
++    const auto name = ReadBuiltin();
++    lexer_.Expect("(");
++    if (name == "CppOptional") {
++      if (optional) {
++        lexer_.Error("Nested optional column");
++      }
++      auto type = ReadType(true);
++      lexer_.Consume(",");
++      lexer_.Expect(")");
++      return type;
++    }
++    const std::map<std::string_view, Kind> kinds{
++        {"CppInt32", Kind::kInt32}, {"CppUint32", Kind::kUInt32},
++        {"CppInt64", Kind::kInt64}, {"CppDouble", Kind::kDouble},
++        {"CppString", Kind::kString}, {"CppTableId", Kind::kTableId},
++        {"CppSelfTableId", Kind::kSelfId}, {"Alias", Kind::kAlias},
++    };
++    const auto kind = kinds.find(name);
++    if (kind == kinds.end()) {
++      lexer_.Error("Unknown column type " + name);
++    }
++    Type type{kind->second, optional, {}};
++    if (type.kind == Kind::kTableId) {
++      type.reference = lexer_.Read(TokenKind::kName);
++    } else if (type.kind == Kind::kAlias) {
++      if (lexer_.Consume("underlying_column")) {
++        lexer_.Expect("=");
++      }
++      type.reference = lexer_.Read(TokenKind::kString);
++    }
++    lexer_.Consume(",");
++    lexer_.Expect(")");
++    return type;
++  }
++
++  std::string ReadEnum(std::string_view type) {
++    if (ReadBuiltin() != type) {
++      lexer_.Error("Expected " + std::string(type));
++    }
++    lexer_.Expect(".");
++    return lexer_.Read(TokenKind::kName);
++  }
++
++  unsigned ReadFlags() {
++    unsigned flags = 0;
++    do {
++      const auto flag = ReadEnum("ColumnFlag");
++      if (flag == "SORTED") {
++        flags |= kSorted;
++      } else if (flag == "DENSE") {
++        flags |= kDense;
++      } else if (flag == "HIDDEN") {
++        flags |= kHidden;
++      } else if (flag == "SET_ID") {
++        flags |= kSetId;
++      } else if (flag != "NONE") {
++        lexer_.Error("Unknown column flag " + flag);
++      }
++    } while (lexer_.Consume("|"));
++    return flags;
++  }
++
++  Column ReadColumn() {
++    if (ReadBuiltin() != "Column") {
++      lexer_.Error("Expected Column");
++    }
++    lexer_.Expect("(");
++    auto name = lexer_.Read(TokenKind::kString);
++    lexer_.Expect(",");
++    Column column{std::move(name), ReadType()};
++    while (lexer_.Consume(",") && lexer_.Peek().text != ")") {
++      if (lexer_.Peek().text == "ColumnFlag") {
++        column.flags = ReadFlags();
++        continue;
++      }
++      const auto option = lexer_.Read(TokenKind::kName);
++      lexer_.Expect("=");
++      if (option == "flags") {
++        column.flags = ReadFlags();
++      } else if (option == "cpp_access") {
++        const auto access = ReadEnum("CppAccess");
++        if (access == "READ") {
++          column.access = Access::kRead;
++        } else if (access == "READ_AND_LOW_PERF_WRITE") {
++          column.access = Access::kLowPerfWrite;
++        } else if (access == "READ_AND_HIGH_PERF_WRITE") {
++          column.access = Access::kHighPerfWrite;
++        } else if (access != "NONE") {
++          lexer_.Error("Unknown column access " + access);
++        }
++      } else if (option == "cpp_access_duration") {
++        const auto duration = ReadEnum("CppAccessDuration");
++        if (duration == "POST_FINALIZATION") {
++          column.post_finalization = true;
++        } else if (duration != "PRE_FINALIZATION_ONLY") {
++          lexer_.Error("Unknown column access duration " + duration);
++        }
++      } else if (option == "sql_access") {
++        const auto access = ReadEnum("SqlAccess");
++        if (access == "HIGH_PERF") {
++          column.high_perf_sql = true;
++        } else if (access != "DEFAULT") {
++          lexer_.Error("Unknown SQL access " + access);
++        }
++      } else {
++        lexer_.Error("Unknown column option " + option);
++      }
++    }
++    lexer_.Expect(")");
++    return column;
++  }
++
++  Table ReadTable() {
++    if (ReadBuiltin() != "Table") {
++      lexer_.Error("Expected Table");
++    }
++    Table table;
++    std::set<std::string> properties;
++    ReadList("(", ")", [&] {
++      const auto key = lexer_.Read(TokenKind::kName);
++      if (!properties.insert(key).second) {
++        lexer_.Error("Repeated table property " + key);
++      }
++      lexer_.Expect("=");
++      if (key == "python_module") {
++        lexer_.Expect("__file__");
++      } else if (key == "class_name") {
++        table.class_name = lexer_.Read(TokenKind::kString);
++      } else if (key == "sql_name") {
++        table.sql_name = lexer_.Read(TokenKind::kString);
++      } else if (key == "columns") {
++        ReadList("[", "]", [&] { table.columns.push_back(ReadColumn()); });
++      } else if (key == "add_implicit_column") {
++        table.add_implicit_id = lexer_.Consume("True");
++        if (!table.add_implicit_id) {
++          lexer_.Expect("False");
++        }
++      } else if (key == "parent") {
++        table.parent = lexer_.Read(TokenKind::kName);
++      } else if (key == "tabledoc" || key == "wrapping_sql_view") {
++        lexer_.SkipExpression();
++      } else {
++        lexer_.Error("Unknown table property " + key);
++      }
++    });
++    if (table.class_name.empty() || table.sql_name.empty() || !properties.contains("columns")) {
++      lexer_.Error("Expected class name, SQL name, and columns");
++    }
++    return table;
++  }
++
++  Lexer lexer_;
++  Module module_;
++};
++
++}  // namespace qt_filc::perfetto_tables
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_SCHEMA_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_table_render.h
+@@ -0,0 +1,281 @@
++// Copyright (C) 2022 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_RENDER_H_
++#define BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_RENDER_H_
++
++#include <format>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "qt_filc_c_string.h"
++#include "qt_filc_perfetto_table_schema.h"
++#include "qt_filc_perfetto_table_template.h"
++
++namespace qt_filc::perfetto_tables {
++
++struct ResolvedColumn {
++  Column column;
++  std::string referenced_class;
++
++  bool IsString() const { return column.type.kind == Kind::kString; }
++  bool IsId() const { return !referenced_class.empty(); }
++
++  bool IsTypedId() const {
++    return IsId() && referenced_class != "ThreadTable" && referenced_class != "ProcessTable";
++  }
++
++  std::string BaseType() const {
++    if (IsId()) {
++      return IsTypedId() ? referenced_class + "::Id" : "uint32_t";
++    }
++    switch (column.type.kind) {
++      case Kind::kInt32: return "int32_t";
++      case Kind::kUInt32: return "uint32_t";
++      case Kind::kInt64: return "int64_t";
++      case Kind::kDouble: return "double";
++      case Kind::kString: return "StringPool::Id";
++      case Kind::kTableId:
++      case Kind::kSelfId:
++      case Kind::kAlias:
++        throw std::runtime_error("Unresolved column " + column.name);
++    }
++    throw std::logic_error("Invalid Perfetto type");
++  }
++
++  std::string CppType() const {
++    return column.type.optional ? "std::optional<" + BaseType() + '>' : BaseType();
++  }
++};
++
++inline std::string_view Trim(std::string_view value) {
++  constexpr std::string_view space = " \r\t\n";
++  const auto first = value.find_first_not_of(space);
++  return first == value.npos ? std::string_view{} :
++      value.substr(first, value.find_last_not_of(space) - first + 1);
++}
++
++template <typename T>
++std::string JoinFragments(std::span<const T> items, std::string_view delimiter, auto render) {
++  std::string result;
++  for (const auto& item : items) {
++    const std::string fragment = render(item);
++    const auto first = fragment.find_first_not_of('\n');
++    const auto last = fragment.find_last_not_of(" \n\r\t");
++    if (first == fragment.npos || last == fragment.npos) {
++      continue;
++    }
++    if (!result.empty()) {
++      result += delimiter;
++    }
++    result += std::string_view(fragment).substr(first, last - first + 1);
++  }
++  return std::string(Trim(result));
++}
++
++inline std::string_view StorageTag(const ResolvedColumn& resolved) {
++  if (resolved.column.implicit_id) {
++    return "Id";
++  }
++  if (resolved.IsString()) {
++    return "String";
++  }
++  if (resolved.IsId()) {
++    return "Uint32";
++  }
++  switch (resolved.column.type.kind) {
++    case Kind::kInt32: return "Int32";
++    case Kind::kUInt32: return "Uint32";
++    case Kind::kInt64: return "Int64";
++    case Kind::kDouble: return "Double";
++    default: throw std::runtime_error("Unsupported Perfetto storage type");
++  }
++}
++
++inline std::string_view NullTag(const ResolvedColumn& resolved) {
++  const auto& column = resolved.column;
++  if (!column.type.optional && !resolved.IsString()) {
++    return "NonNull";
++  }
++  if (column.high_perf_sql || column.access == Access::kHighPerfWrite ||
++      (resolved.IsString() && column.access == Access::kLowPerfWrite)) {
++    return "DenseNull";
++  }
++  if (column.access == Access::kNone) {
++    return "SparseNull";
++  }
++  return column.post_finalization ? "SparseNullWithPopcountAlways" :
++                                    "SparseNullWithPopcountUntilFinalization";
++}
++
++inline std::string RenderSpec(const ResolvedColumn& resolved) {
++  const auto& column = resolved.column;
++  std::string_view sort = "Unsorted";
++  if (column.implicit_id) {
++    sort = "IdSorted";
++  } else if (column.flags & kSorted) {
++    sort = column.flags & kSetId ? "SetIdSorted" : "Sorted";
++  }
++  return std::format(
++      "dataframe::CreateTypedColumnSpec(dataframe::{}{{}}, dataframe::{}{{}}, "
++      "dataframe::{}{{}}, dataframe::{}{{}})",
++      StorageTag(resolved), NullTag(resolved), sort,
++      column.implicit_id ? "NoDuplicates" : "HasDuplicates");
++}
++
++inline std::string RenderInsert(const ResolvedColumn& resolved) {
++  const auto& column = resolved.column;
++  if (column.implicit_id) {
++    return "std::monostate()";
++  }
++  const auto var = "row." + column.name;
++  if (resolved.IsTypedId()) {
++    if (column.type.optional) {
++      return std::format("{0} ? std::make_optional({0}->value) : std::nullopt", var);
++    }
++    return var + ".value";
++  }
++  if (resolved.IsString()) {
++    if (column.type.optional) {
++      return std::format("{0} && {0} != StringPool::Id::Null() ? std::make_optional(*{0}) : std::nullopt", var);
++    }
++    return std::format("{0} != StringPool::Id::Null() ? std::make_optional({0}) : std::nullopt", var);
++  }
++  return var;
++}
++
++inline std::string RenderGetter(const ResolvedColumn& resolved, bool cursor) {
++  const auto& column = resolved.column;
++  if (column.access == Access::kNone) {
++    return {};
++  }
++  const auto read = std::format("{}GetCellUnchecked<ColumnIndex::{}>(kSpec{})",
++                                cursor ? "cursor_." : "table_->dataframe_.template ",
++                                column.name, cursor ? "" : ", row_");
++  const std::string_view check = column.post_finalization ? "" :
++      (cursor ? "PERFETTO_DCHECK(!dataframe_->finalized());" :
++                "PERFETTO_DCHECK(!table_->dataframe_.finalized());");
++  std::string_view indentation = "    ";
++  std::string body = "return " + read + ';';
++  if (resolved.IsId() || resolved.IsString()) {
++    indentation = "      ";
++    if (column.type.optional || resolved.IsString()) {
++      body = "auto res = " + read + ";\n        return ";
++      if (resolved.IsString()) {
++        body += "res && res != StringPool::Id::Null() ? ";
++      } else {
++        body += "res ? ";
++      }
++      if (column.type.optional) {
++        body += std::format("std::make_optional({}{{*res}}) : std::nullopt;", resolved.BaseType());
++      } else {
++        body += cursor ? "*res : StringPool::Id::Null();" :
++                         "StringPool::Id{*res} : StringPool::Id::Null();";
++      }
++    } else {
++      body = std::format("return {}{{{}}};", resolved.BaseType(), read);
++    }
++  }
++  return std::format("{0}{1} {2}() const {{\n{0}  {3}\n{0}  {4}\n{0}}}",
++                     indentation, resolved.CppType(), column.name, check, body);
++}
++
++inline std::string RenderSetter(const ResolvedColumn& resolved, bool cursor) {
++  const auto& column = resolved.column;
++  if (column.access == Access::kNone || column.access == Access::kRead) {
++    return {};
++  }
++  const std::string_view check = column.post_finalization ? "" :
++      (cursor ? "PERFETTO_DCHECK(!dataframe_->finalized());" :
++                "PERFETTO_DCHECK(!table_->dataframe_.finalized());");
++  std::string conversion;
++  std::string_view argument = "res";
++  if (resolved.IsTypedId()) {
++    if (column.type.optional) {
++      conversion = "auto res_value = res ? std::make_optional(res->value) : std::nullopt;";
++      argument = "res_value";
++    } else {
++      argument = "res.value";
++    }
++  } else if (resolved.IsString()) {
++    conversion = column.type.optional ?
++        "auto res_value = res && res != StringPool::Id::Null() ? std::make_optional(*res) : std::nullopt;" :
++        "auto res_value = res != StringPool::Id::Null() ? std::make_optional(res) : std::nullopt;";
++    argument = "res_value";
++  }
++  const auto write = std::format("{}SetCellUnchecked<ColumnIndex::{}>(kSpec, {}{});",
++                                 cursor ? "cursor_." : "table_->dataframe_.",
++                                 column.name, cursor ? "" : "row_, ", argument);
++  if (argument == "res") {
++    return std::format("    void set_{}({} res) {{\n{}{}\n      {}\n    }}",
++                       column.name, resolved.CppType(), cursor ? "        " : "      ", check, write);
++  }
++  const auto body = conversion.empty() ? write : conversion + "\n        " + write;
++  const std::string_view closing = resolved.IsString() ? "    " : "      ";
++  return std::format("      void set_{}({} res) {{\n        {}\n        {}\n{}}}",
++                     column.name, resolved.CppType(), check, body, closing);
++}
++
++inline std::string RenderRow(std::span<const ResolvedColumn> columns) {
++  const auto for_fields = [&](std::string_view delimiter, auto render) {
++    return JoinFragments(columns, delimiter, [&](const ResolvedColumn& resolved) -> std::string {
++      return resolved.column.implicit_id ? std::string{} : render(resolved);
++    });
++  };
++  const auto params = for_fields(", ", [](const auto& resolved) {
++    return std::format("{} _{} = {{}}", resolved.CppType(), resolved.column.name);
++  });
++  const auto initializers = for_fields(", ", [](const auto& resolved) {
++    return std::format("{0}(std::move(_{0}))", resolved.column.name);
++  });
++  const auto names = for_fields(", ", [](const auto& resolved) { return resolved.column.name; });
++  const auto other_names = for_fields(", ", [](const auto& resolved) { return "other." + resolved.column.name; });
++  const auto fields = for_fields("\n    ", [](const auto& resolved) {
++    return std::format("{} {};", resolved.CppType(), resolved.column.name);
++  });
++  return std::format(R"Perfetto(
++  struct Row {{
++    Row({}) {} {{}}
++
++    bool operator==(const Row& other) const {{
++      return std::tie({}) ==
++             std::tie({});
++    }}
++
++        {}
++  }};)Perfetto", params, initializers.empty() ? "" : ": " + initializers,
++      names, other_names, fields);
++}
++
++inline std::string RenderTable(const Table& table, std::span<const ResolvedColumn> columns) {
++  const auto names = JoinFragments(columns, ",", [](const auto& col) { return QuoteCString(col.column.name); });
++  const auto specs = JoinFragments(columns, ",\n    ", RenderSpec);
++  size_t index = 0;
++  const auto indices = JoinFragments(columns, ";\n    ", [&](const auto& col) {
++    return std::format("static constexpr uint32_t {} = {}", col.column.name, index++);
++  });
++  const auto row_getters = JoinFragments(columns, "\n    ", [](const auto& col) { return RenderGetter(col, false); });
++  const auto row_setters = JoinFragments(columns, "\n    ", [](const auto& col) { return RenderSetter(col, false); });
++  const auto cursor_getters = JoinFragments(columns, "\n", [](const auto& col) { return RenderGetter(col, true); });
++  const auto cursor_setters = JoinFragments(columns, "\n", [](const auto& col) { return RenderSetter(col, true); });
++  const auto inserts = JoinFragments(columns, ", ", RenderInsert);
++  return RenderTableTemplate(table.class_name, names, specs, indices, row_getters,
++                             row_setters, cursor_getters, cursor_setters,
++                             RenderRow(columns), inserts, QuoteCString(table.sql_name));
++}
++
++}  // namespace qt_filc::perfetto_tables
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_RENDER_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_table_template.h
+@@ -0,0 +1,277 @@
++// Copyright (C) 2022 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//      http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_TEMPLATE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_TEMPLATE_H_
++
++#include <format>
++#include <string>
++#include <string_view>
++
++namespace qt_filc::perfetto_tables {
++
++inline std::string RenderTableTemplate(
++    std::string_view class_name, std::string_view column_names,
++    std::string_view column_specs, std::string_view column_indices,
++    std::string_view row_getters, std::string_view row_setters,
++    std::string_view cursor_getters, std::string_view cursor_setters,
++    std::string_view row_type, std::string_view insert_arguments,
++    std::string_view sql_name) {
++  return std::format(R"Perfetto(
++class {0} {{
++ public:
++  static constexpr auto kSpec = dataframe::CreateTypedDataframeSpec(
++    {{{1}}},
++    {2});
++
++  struct Id : BaseId {{
++    Id() = default;
++    explicit constexpr Id(uint32_t _value) : BaseId(_value) {{}}
++
++    bool operator==(const Id& other) const {{
++      return value == other.value;
++    }}
++  }};
++  struct RowReference;
++  struct ConstRowReference;
++  struct RowNumber {{
++   public:
++    explicit constexpr RowNumber(uint32_t value) : value_(value) {{}}
++    uint32_t row_number() const {{ return value_; }}
++
++    RowReference ToRowReference({0}* table) const {{
++      return RowReference(table, value_);
++    }}
++    ConstRowReference ToRowReference(const {0}& table) const {{
++      return ConstRowReference(&table, value_);
++    }}
++
++    bool operator==(const RowNumber& other) const {{
++      return value_ == other.value_;
++    }}
++    bool operator<(const RowNumber& other) const {{
++      return value_ < other.value_;
++    }}
++   private:
++    uint32_t value_;
++  }};
++  struct ColumnIndex {{
++    {3};
++  }};
++  struct RowReference {{
++   public:
++    explicit RowReference({0}* table, uint32_t row)
++        : table_(table), row_(row) {{
++        base::ignore_result(table_);
++    }}
++    {4}
++    {5}
++    RowNumber ToRowNumber() const {{
++      return RowNumber{{row_}};
++    }}
++
++   private:
++    friend struct ConstRowReference;
++    {0}* table_;
++    uint32_t row_;
++  }};
++  struct ConstRowReference {{
++   public:
++    explicit ConstRowReference(const {0}* table, uint32_t row)
++        : table_(table), row_(row) {{
++        base::ignore_result(table_);
++    }}
++    ConstRowReference(const RowReference& other)
++        : table_(other.table_), row_(other.row_) {{}}
++    {4}
++    RowNumber ToRowNumber() const {{
++      return RowNumber{{row_}};
++    }}
++   private:
++    const {0}* table_;
++    uint32_t row_;
++  }};
++  class ConstCursor {{
++   public:
++    explicit ConstCursor(const dataframe::Dataframe& df,
++                         std::vector<dataframe::FilterSpec> filters,
++                         std::vector<dataframe::SortSpec> sorts)
++      : dataframe_(&df), cursor_(&df, std::move(filters), std::move(sorts)) {{
++      base::ignore_result(dataframe_);
++    }}
++
++    PERFETTO_ALWAYS_INLINE void Execute() {{ cursor_.ExecuteUnchecked(); }}
++    PERFETTO_ALWAYS_INLINE bool Eof() const {{ return cursor_.Eof(); }}
++    PERFETTO_ALWAYS_INLINE void Next() {{ cursor_.Next(); }}
++    template <typename C>
++    PERFETTO_ALWAYS_INLINE void SetFilterValueUnchecked(uint32_t index, C value) {{
++      cursor_.SetFilterValueUnchecked(index, std::move(value));
++    }}
++    RowNumber ToRowNumber() const {{
++      return RowNumber{{cursor_.RowIndex()}};
++    }}
++    void Reset() {{ cursor_.Reset(); }}
++    {6}
++
++   private:
++    const dataframe::Dataframe* dataframe_;
++    dataframe::TypedCursor cursor_;
++  }};
++  class Cursor {{
++   public:
++    explicit Cursor(dataframe::Dataframe& df,
++                    std::vector<dataframe::FilterSpec> filters,
++                    std::vector<dataframe::SortSpec> sorts)
++      : dataframe_(&df), cursor_(&df, std::move(filters), std::move(sorts)) {{
++      base::ignore_result(dataframe_);
++    }}
++
++    PERFETTO_ALWAYS_INLINE void Execute() {{ cursor_.ExecuteUnchecked(); }}
++    PERFETTO_ALWAYS_INLINE bool Eof() const {{ return cursor_.Eof(); }}
++    PERFETTO_ALWAYS_INLINE void Next() {{ cursor_.Next(); }}
++    template <typename C>
++    PERFETTO_ALWAYS_INLINE void SetFilterValueUnchecked(uint32_t index, C value) {{
++      cursor_.SetFilterValueUnchecked(index, std::move(value));
++    }}
++    RowNumber ToRowNumber() const {{
++      return RowNumber{{cursor_.RowIndex()}};
++    }}
++    void Reset() {{ cursor_.Reset(); }}
++
++    {6}
++    {7}
++
++   private:
++    dataframe::Dataframe* dataframe_;
++    dataframe::TypedCursor cursor_;
++  }};
++  class Iterator {{
++    public:
++      explicit Iterator({0}* table) : table_(table) {{
++        base::ignore_result(table_);
++      }}
++      explicit operator bool() const {{ return row_ < table_->row_count(); }}
++      Iterator& operator++() {{
++        ++row_;
++        return *this;
++      }}
++      RowNumber row_number() const {{
++        return RowNumber{{row_}};
++      }}
++      RowReference ToRowReference() const {{
++        return RowReference(table_, row_);
++      }}
++      {4}
++      {5}
++
++    private:
++      {0}* table_;
++      uint32_t row_ = 0;
++  }};
++  class ConstIterator {{
++    public:
++      explicit ConstIterator(const {0}* table) : table_(table) {{
++        base::ignore_result(table_);
++      }}
++      explicit operator bool() const {{ return row_ < table_->row_count(); }}
++      ConstIterator& operator++() {{
++        ++row_;
++        return *this;
++      }}
++      RowNumber row_number() const {{
++        return RowNumber{{row_}};
++      }}
++      ConstRowReference ToRowReference() const {{
++        return ConstRowReference(table_, row_);
++      }}
++      {4}
++
++    private:
++      const {0}* table_;
++      uint32_t row_ = 0;
++  }};
++  struct IdAndRow {{
++    Id id;
++    RowNumber row_number;
++    uint32_t row;
++    RowReference row_reference;
++  }};
++  {8}
++
++  explicit {0}(StringPool* pool)
++      : dataframe_(dataframe::Dataframe::CreateFromTypedSpec(kSpec, pool)) {{}}
++
++  IdAndRow Insert(const Row& row) {{
++    uint32_t row_count = dataframe_.row_count();
++    dataframe_.InsertUnchecked(kSpec, {9});
++    return IdAndRow{{Id{{row_count}}, RowNumber{{row_count}}, row_count, RowReference(this, row_count)}};
++  }}
++
++  uint32_t row_count() const {{
++    return dataframe_.row_count();
++  }}
++
++  std::optional<ConstRowReference> FindById(Id id) const {{
++    return ConstRowReference(this, id.value);
++  }}
++  ConstRowReference operator[](uint32_t row) const {{
++    return ConstRowReference(this, row);
++  }}
++
++  std::optional<RowReference> FindById(Id id) {{
++    return RowReference(this, id.value);
++  }}
++  RowReference operator[](uint32_t row) {{
++    return RowReference(this, row);
++  }}
++
++  ConstCursor CreateCursor(
++      std::vector<dataframe::FilterSpec> filters = {{}},
++      std::vector<dataframe::SortSpec> sorts = {{}}) const {{
++    return ConstCursor(dataframe_, std::move(filters), std::move(sorts));
++  }}
++  Cursor CreateCursor(
++      std::vector<dataframe::FilterSpec> filters = {{}},
++      std::vector<dataframe::SortSpec> sorts = {{}}) {{
++    return Cursor(dataframe_, std::move(filters), std::move(sorts));
++  }}
++
++  Iterator IterateRows() {{ return Iterator(this); }}
++  ConstIterator IterateRows() const {{ return ConstIterator(this); }}
++
++  void Finalize() {{ dataframe_.Finalize(); }}
++
++  void Clear() {{ dataframe_.Clear(); }}
++
++  static const char* Name() {{
++    return {10};
++  }}
++
++  dataframe::Dataframe& dataframe() {{
++    return dataframe_;
++  }}
++  const dataframe::Dataframe& dataframe() const {{
++    return dataframe_;
++  }}
++
++ private:
++  dataframe::Dataframe dataframe_;
++}};
++)Perfetto", class_name, column_names, column_specs, column_indices,
++      row_getters, row_setters, cursor_getters, cursor_setters,
++      row_type, insert_arguments, sql_name);
++}
++
++}  // namespace qt_filc::perfetto_tables
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLE_TEMPLATE_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_perfetto_tables.h
+@@ -0,0 +1,319 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLES_H_
++
++#include <algorithm>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <iterator>
++#include <map>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_perfetto_table_render.h"
++#include "qt_filc_write_generated_file.h"
++
++namespace qt_filc::perfetto_tables {
++
++namespace fs = std::filesystem;
++
++struct Options {
++  fs::path output;
++  fs::path root;
++  fs::path import_prefix;
++  std::vector<fs::path> inputs;
++};
++
++inline Options ReadOptions(int argc, char* argv[]) {
++  Options options;
++  for (int index = 2; index < argc; ++index) {
++    const std::string_view argument(argv[index]);
++    const auto value = [&]() -> fs::path {
++      if (++index == argc || std::string_view(argv[index]).starts_with("--")) {
++        throw std::runtime_error("Missing argument for " + std::string(argument));
++      }
++      return argv[index];
++    };
++    if (argument == "--gen-dir" && options.output.empty()) {
++      options.output = value();
++    } else if (argument == "--relative-input-dir" && options.root.empty()) {
++      options.root = value();
++    } else if (argument == "--import-prefix" && options.import_prefix.empty()) {
++      options.import_prefix = value();
++    } else if (argument == "--inputs" && options.inputs.empty()) {
++      while (index + 1 < argc && !std::string_view(argv[index + 1]).starts_with("--")) {
++        options.inputs.emplace_back(argv[++index]);
++      }
++    } else {
++      throw std::runtime_error("Unrecognized Perfetto table option " + std::string(argument));
++    }
++  }
++  if (options.output.empty() || options.root.empty() || options.inputs.empty()) {
++    throw std::runtime_error("Expected --gen-dir, --relative-input-dir and --inputs");
++  }
++  options.root = fs::absolute(options.root).lexically_normal();
++  return options;
++}
++
++inline std::string ReadFile(const fs::path& file) {
++  std::ifstream input(file, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + file.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return {std::istreambuf_iterator<char>(input), {}};
++}
++
++inline fs::path HeaderName(const fs::path& input) {
++  return input.parent_path() / (input.stem().string() + "_py.h");
++}
++
++inline bool IsIdentifier(std::string_view name) {
++  return !name.empty() && IsNameStart(name.front()) &&
++         std::ranges::all_of(name, IsNameCharacter);
++}
++
++struct TableName {
++  fs::path module;
++  std::string name;
++  auto operator<=>(const TableName&) const = default;
++};
++
++class Schemas {
++ public:
++  explicit Schemas(const Options& options) : options_(options) {}
++
++  std::map<fs::path, std::string> Generate() {
++    for (const auto& input : options_.inputs) {
++      const auto relative = fs::absolute(input).lexically_normal().lexically_relative(options_.root);
++      if (relative.empty() || relative == "." || *relative.begin() == ".." ||
++          relative.extension() != ".py") {
++        throw std::runtime_error("Expected a Perfetto table schema beneath --relative-input-dir");
++      }
++      for (const auto& symbol : LoadModule(relative).exports) {
++        TableName name{relative, symbol};
++        if (requested_.insert(name).second) {
++          order_.push_back(std::move(name));
++        }
++      }
++    }
++
++    std::map<fs::path, std::vector<TableName>> headers;
++    for (const auto& name : order_) {
++      Visit(name);
++    }
++    for (const auto& name : sorted_) {
++      if (requested_.contains(name)) {
++        headers[name.module].push_back(name);
++      }
++    }
++    std::map<fs::path, std::string> result;
++    for (const auto& [module, names] : headers) {
++      result.emplace(HeaderName(module), RenderHeader(module, names));
++    }
++    return result;
++  }
++
++ private:
++  const Module& LoadModule(const fs::path& module) {
++    if (const auto present = modules_.find(module); present != modules_.end()) {
++      return present->second;
++    }
++    const auto filename = options_.root / module;
++    const auto source = ReadFile(filename);
++    auto parsed = Parser(filename, source).ReadModule();
++    return modules_.emplace(module, std::move(parsed)).first->second;
++  }
++
++  const Table& Definition(const TableName& name) {
++    const auto& module = LoadModule(name.module);
++    const auto table = module.tables.find(name.name);
++    if (table == module.tables.end()) {
++      throw std::runtime_error("Unknown Perfetto table " + name.name + " in " + name.module.string());
++    }
++    return table->second;
++  }
++
++  TableName Resolve(const TableName& source, const std::string& symbol) {
++    const auto& module = LoadModule(source.module);
++    if (module.tables.contains(symbol)) {
++      return {source.module, symbol};
++    }
++    const auto imported = module.imports.find(symbol);
++    if (imported == module.imports.end()) {
++      throw std::runtime_error("Unknown Perfetto table reference " + symbol + " in " + source.module.string());
++    }
++    const auto member = imported->second.rfind('.');
++    auto file = imported->second.substr(0, member);
++    std::ranges::replace(file, '.', '/');
++    return {file + ".py", imported->second.substr(member + 1)};
++  }
++
++  std::vector<TableName> Dependencies(const TableName& name, const Table& table) {
++    std::vector<TableName> dependencies;
++    if (!table.parent.empty()) {
++      dependencies.push_back(Resolve(name, table.parent));
++    }
++    for (const auto& column : table.columns) {
++      if (column.type.kind == Kind::kTableId) {
++        dependencies.push_back(Resolve(name, column.type.reference));
++      }
++    }
++    return dependencies;
++  }
++
++  void Visit(const TableName& name) {
++    if (complete_.contains(name)) {
++      return;
++    }
++    if (!active_.insert(name).second) {
++      throw std::runtime_error("Circular Perfetto table reference " + name.name);
++    }
++    const auto& definition = Definition(name);
++    if (!IsIdentifier(definition.class_name)) {
++      throw std::runtime_error("Invalid Perfetto C++ class name " + definition.class_name);
++    }
++    if (!classes_.insert(definition.class_name).second) {
++      throw std::runtime_error("Repeated Perfetto C++ class name " + definition.class_name);
++    }
++    for (const auto& dependency : Dependencies(name, definition)) {
++      if (dependency != name) {
++        Visit(dependency);
++      }
++    }
++    active_.erase(name);
++    complete_.insert(name);
++    sorted_.push_back(name);
++  }
++
++  std::vector<ResolvedColumn> Columns(const TableName& name, const Table& table) {
++    std::vector<ResolvedColumn> columns;
++    if (!table.parent.empty()) {
++      const auto parent = Resolve(name, table.parent);
++      columns = Columns(parent, Definition(parent));
++      for (auto& column : columns) {
++        if (column.column.type.kind == Kind::kSelfId) {
++          column.referenced_class = table.class_name;
++        }
++      }
++    } else if (table.add_implicit_id) {
++      columns.push_back({Column{"id", Type{Kind::kSelfId, false, {}}, kSorted, Access::kRead,
++                                true, true, true}, table.class_name});
++    }
++    std::set<std::string> names;
++    for (const auto& column : columns) {
++      names.insert(column.column.name);
++    }
++    for (const auto& column : table.columns) {
++      if (column.type.kind == Kind::kAlias) {
++        continue;
++      }
++      if (!IsIdentifier(column.name) || !names.insert(column.name).second) {
++        throw std::runtime_error("Invalid or repeated Perfetto column " + column.name);
++      }
++      std::string referenced;
++      if (column.type.kind == Kind::kSelfId) {
++        referenced = table.class_name;
++      } else if (column.type.kind == Kind::kTableId) {
++        referenced = Definition(Resolve(name, column.type.reference)).class_name;
++      }
++      columns.push_back({column, std::move(referenced)});
++    }
++    return columns;
++  }
++
++  std::string RenderHeader(const fs::path& module, const std::vector<TableName>& names) {
++    std::set<std::string> included;
++    std::string declarations;
++    for (const auto& name : names) {
++      const auto& table = Definition(name);
++      for (const auto& dependency : Dependencies(name, table)) {
++        if (dependency.module != module) {
++          included.insert((options_.import_prefix / HeaderName(dependency.module)).generic_string());
++        }
++      }
++      if (!declarations.empty()) {
++        declarations += "\n\n";
++      }
++      declarations += RenderTable(table, Columns(name, table));
++    }
++    std::string include_lines;
++    for (const auto& include : included) {
++      if (!include_lines.empty()) {
++        include_lines += '\n';
++      }
++      include_lines += "#include " + QuoteCString(include);
++    }
++    auto guard = HeaderName(module).generic_string();
++    for (char& character : guard) {
++      if (character >= 'a' && character <= 'z') {
++        character = static_cast<char>(character - 'a' + 'A');
++      } else if (!IsNameCharacter(character) && character != '-') {
++        character = '_';
++      }
++    }
++    guard += '_';
++    return std::format(R"Perfetto(#ifndef {0}
++#define {0}
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <tuple>
++#include <type_traits>
++#include <utility>
++#include <variant>
++#include <vector>
++
++#include "perfetto/base/compiler.h"
++#include "perfetto/base/logging.h"
++#include "perfetto/public/compiler.h"
++#include "perfetto/trace_processor/basic_types.h"
++#include "perfetto/trace_processor/ref_counted.h"
++#include "src/trace_processor/dataframe/dataframe.h"
++#include "src/trace_processor/dataframe/specs.h"
++#include "src/trace_processor/dataframe/typed_cursor.h"
++#include "src/trace_processor/tables/macros_internal.h"
++
++{1}
++
++namespace perfetto::trace_processor::tables {{
++
++{2}
++
++}}  // namespace perfetto
++
++#endif  // {0}
++)Perfetto", guard, include_lines, Trim(declarations));
++  }
++
++  const Options& options_;
++  std::map<fs::path, Module> modules_;
++  std::set<std::string> classes_;
++  std::set<TableName> requested_;
++  std::set<TableName> active_;
++  std::set<TableName> complete_;
++  std::vector<TableName> order_;
++  std::vector<TableName> sorted_;
++};
++
++inline void Generate(int argc, char* argv[]) {
++  const auto options = ReadOptions(argc, argv);
++  for (const auto& [file, contents] : Schemas(options).Generate()) {
++    WriteGeneratedFile(options.output / file, contents);
++  }
++}
++
++}  // namespace qt_filc::perfetto_tables
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_PERFETTO_TABLES_H_

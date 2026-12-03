@@ -1761,7 +1761,73 @@ void devToolsTypeDeclarations(const TestRun &test, const fs::path &gn)
     require(test.capture(generate, gn, true).status != 0 &&
             readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == original,
             "A DevTools module with runtime statements must preserve prior type-only outputs");
-    std::cout << "DevTools type declarations, ES modules, source maps, and runtime-code rejection passed\n";
+
+    const fs::path protocol = "gen/third_party/devtools-frontend/src/front_end/generated/protocol.js";
+    const auto protocolCommand = splitCommand(test.output({"ninja", "-t", "commands", "-s", protocol}, gn));
+    require(protocolCommand.size() >= 3 && protocolCommand[0] == command[0] &&
+            protocolCommand[1] == "devtools-const-enum-namespaces",
+            "DevTools protocol const enums must invoke Fil-C directly");
+    execute({"ninja", "-C", gn, protocol});
+    const auto protocolSource = (gn / protocolCommand.back()).lexically_normal();
+    const auto protocolScript = gn / protocol;
+    const auto protocolDeclarations = protocolScript.parent_path() / "protocol.d.ts";
+    const auto protocolRuntime = readFile(protocolScript);
+    const auto devTools = protocolScript.parent_path().parent_path().parent_path();
+    require(protocolRuntime.contains("export const Debugger =") &&
+            protocolRuntime.contains("DebugSymbolsType[\"ExternalDWARF\"] = 'ExternalDWARF';") &&
+            protocolRuntime.contains("export const ServiceWorker =") &&
+            protocolRuntime.contains("ServiceWorkerVersionRunningStatus[\"Running\"] = 'running';") &&
+            readFile(protocolDeclarations) == readFile(protocolSource) &&
+            readFile(protocolScript.string() + ".map").contains("export namespace Accessibility") &&
+            readFile(devTools / "input_grd_files.json").contains("front_end/generated/protocol.js"),
+            "The protocol must preserve its declarations and package runtime const enums");
+
+    const auto runtimeNamespace = readFile(protocolSource.parent_path().parent_path() /
+                                          "panels/elements/ElementsTreeOutline.ts");
+    const auto start = runtimeNamespace.find("export namespace ElementsTreeOutline {");
+    const auto end = runtimeNamespace.find("\n}\n", start);
+    require(start != std::string::npos && end != std::string::npos,
+            "Expected the upstream namespace with a runtime enum");
+    writeFile(source, runtimeNamespace.substr(start, end + 3 - start));
+    const auto rejected = test.capture(generate, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("enum_declaration") &&
+            readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == original,
+            "A runtime enum in a namespace must preserve prior type-only outputs");
+
+    const auto generated = protocol.parent_path();
+    execute({"ninja", "-C", gn, generated / "generated-tsconfig.json"});
+    for (const std::string name : {"ARIAProperties", "SupportedCSSProperties", "InspectorBackendCommands"}) {
+        const auto target = generated / (name + ".js");
+        const auto dataCommand = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(dataCommand.size() >= 3 && dataCommand[1] == "devtools-data-module",
+                name + " must invoke the Fil-C data emitter");
+        auto expected = readFile(protocolSource.parent_path() / (name + ".js"));
+        if (!expected.ends_with('\n'))
+            expected += '\n';
+        expected += "//# sourceMappingURL=" + name + ".js.map\n";
+        require(readFile(gn / target) == expected, name + " runtime source was changed");
+    }
+    const auto aria = readFile(gn / generated / "ARIAProperties.d.ts");
+    const auto css = readFile(gn / generated / "SupportedCSSProperties.d.ts");
+    const auto inspector = readFile(gn / generated / "InspectorBackendCommands.d.ts");
+    require(aria.contains("\"attributes\": Array<") && aria.contains("\"enum\"?: Array<string>") &&
+            aria.contains("\"roles\": Array<") && css.contains("generatedProperties: Array<") &&
+            css.contains("generatedAliasesFor: Map<string, string>") &&
+            inspector.contains("registerCommand:") && inspector.contains("registerEnum:") &&
+            inspector.contains("registerEvent:") && inspector.contains("registerType:") &&
+            inspector.contains("\"typeRef\": null | string"),
+            "DevTools data declarations must describe the pinned property and inspector exports");
+
+    const auto scratchData = root / "ARIAProperties.js";
+    const auto propertySource = readFile(protocolSource.parent_path() / "ARIAProperties.js");
+    writeFile(scratchData, propertySource);
+    const auto inPlace = test.capture({command[0], "devtools-data-module", base,
+                                       "--tsconfig_output_location", root / "in-place-tsconfig.json",
+                                       "--front_end_directory", root, "--sources", scratchData}, gn, true);
+    require(inPlace.status != 0 && inPlace.text.contains("would overwrite its input") &&
+            readFile(scratchData) == propertySource && !fs::exists(root / "in-place-tsconfig.json"),
+            "The data emitter must reject an output directory that would overwrite a source module");
+    std::cout << "DevTools protocol and property declarations, source maps, and runtime-code rejection passed\n";
 }
 
 void devToolsRuntimeTypeScript(const TestRun &test, const fs::path &gn)
@@ -1814,7 +1880,61 @@ void devToolsRuntimeTypeScript(const TestRun &test, const fs::path &gn)
                 readFile(js) == script && readFile(map) == sourcemap && readFile(declarations) == dts,
                 "Unsupported TypeScript must preserve prior native outputs");
     }
-    std::cout << "DevTools annotated functions, type erasure, declarations and incremental outputs passed\n";
+    const fs::path lantern = "gen/third_party/devtools-frontend/src/front_end/models/trace/lantern/types";
+    const auto lanternCommand = splitCommand(test.output({"ninja", "-t", "commands", "-s", lantern / "Lantern.js"}, gn));
+    const auto bundleCommand = splitCommand(test.output({"ninja", "-t", "commands", "-s", lantern / "types.js"}, gn));
+    require(lanternCommand.size() >= 3 && lanternCommand[1] == "devtools-annotated-functions" &&
+            bundleCommand.size() >= 3 && bundleCommand[1] == "devtools-namespace-bundle",
+            "Lantern must use the Fil-C TypeScript emitter and namespace bundler");
+    execute({"ninja", "-C", gn, lantern / "types.js"});
+    const auto lanternScript = readFile(gn / lantern / "Lantern.js");
+    const auto lanternDeclarations = readFile(gn / lantern / "Lantern.d.ts");
+    const auto bundle = readFile(gn / lantern / "types.js");
+    require(lanternScript.contains("export const NetworkRequestTypes") && lanternScript.contains("FedCM: 'FedCM'") &&
+            !lanternScript.contains("import type") && !lanternScript.contains("namespace Simulation") &&
+            !lanternScript.contains("as const") && lanternDeclarations.contains("export namespace Simulation") &&
+            lanternDeclarations.contains("readonly FedCM: 'FedCM'") &&
+            bundle.contains("NetworkRequestTypes") && !bundle.contains("from './Lantern.js'"),
+            "Lantern's release bundle must retain the request types and erase the type-only namespace");
+
+    const auto core = lantern.parent_path() / "core";
+    const auto coreCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", core / "LanternError.js"}, gn));
+    const auto coreBundle = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", core / "core.js"}, gn));
+    require(coreCommand.size() >= 3 && coreCommand[0] == lanternCommand[0] &&
+            coreCommand[1] == "devtools-annotated-functions" &&
+            coreBundle.size() >= 3 && coreBundle[0] == lanternCommand[0] &&
+            coreBundle[1] == "devtools-namespace-bundle",
+            "Lantern Core must compile and bundle its local exports with Fil-C");
+    execute({"ninja", "-C", gn, core / "core.js"});
+    const auto errorDeclarations = readFile(gn / core / "LanternError.d.ts");
+    const auto analyzerDeclarations = readFile(gn / core / "NetworkAnalyzer.d.ts");
+    const auto coreScript = readFile(gn / core / "core.js");
+    require(errorDeclarations.contains("declare class LanternError extends Error") &&
+            errorDeclarations.contains("export {LanternError};") &&
+            analyzerDeclarations.contains("declare class NetworkAnalyzer") &&
+            analyzerDeclarations.contains("export {NetworkAnalyzer};") &&
+            coreScript.contains(" as LanternError,") && coreScript.contains(" as NetworkAnalyzer,"),
+            "Lantern Core must declare and bundle both locally exported classes");
+
+    const auto lanternRoot = lantern.parent_path();
+    const auto overviewCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", lanternRoot / "lantern.js"}, gn));
+    require(overviewCommand.size() >= 3 && overviewCommand[0] == lanternCommand[0] &&
+            overviewCommand[1] == "devtools-module-entrypoint",
+            "The Lantern entrypoint must keep the original submodule imports");
+    execute({"ninja", "-C", gn, lanternRoot / "lantern.js"});
+    const auto graph = readFile(gn / lanternRoot / "graph/BaseNode.d.ts");
+    const auto dns = readFile(gn / lanternRoot / "simulation/DNSCache.d.ts");
+    const auto metrics = readFile(gn / lanternRoot / "metrics/metrics.js");
+    const auto launcher = readFile(gn / lanternRoot / "lantern.js");
+    require(graph.contains("readonly NETWORK: 'network';") &&
+            dns.contains("static rttMultiplier: number;") &&
+            metrics.contains(" as TBTUtils,") &&
+            launcher.contains("from './simulation/simulation.js'"),
+            "Lantern must emit its graph and simulation declarations and preserve the metrics namespace");
+    std::cout << "DevTools annotated functions, type erasure, Lantern declarations and bundle passed\n";
 }
 
 void devToolsExtendedSignatures(const TestRun &test, const fs::path &gn)
@@ -1907,6 +2027,18 @@ void devToolsExportedConstants(const TestRun &test, const fs::path &gn)
     require(test.capture(generate, gn, true).status != 0 &&
             readFile(js) == script && readFile(declarations) == dts,
             "An uninferable DevTools constant must preserve emitted outputs");
+
+    const fs::path textUtils = "gen/third_party/devtools-frontend/src/front_end/models/text_utils";
+    const auto textCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", textUtils / "TextUtils.js"}, gn));
+    require(textCommand.size() >= 3 && textCommand[0] == command[0] &&
+            textCommand[1] == "devtools-annotated-functions",
+            "DevTools text utilities must compile with Fil-C");
+    execute({"ninja", "-C", gn, textUtils / "text_utils.js"});
+    const auto textDeclarations = readFile(gn / textUtils / "TextUtils.d.ts");
+    require(textDeclarations.contains("isSpaceChar: (char: string) => boolean;") &&
+            textDeclarations.contains("splitStringByRegexes: (text: string, regexes: RegExp[]) =>"),
+            "DevTools text utilities must declare both function-valued properties and methods");
     std::cout << "DevTools exported literals, annotations and branded constants passed\n";
 }
 
@@ -1993,8 +2125,12 @@ void devToolsClasses(const TestRun &test, const fs::path &gn)
     writeFile(source, "export interface View<T> { current(): T; }\n"
                       "export class Box<T> extends Error implements View<T> {\n"
                       "  private entry: T;\n  override readonly message: string;\n"
+                      "  private delayed!: T;\n"
                       "  constructor(entry: T) { super('box'); this.entry = entry; this.message = 'box'; }\n"
                       "  current(): T { return this.entry; }\n"
+                      "}\n"
+                      "export class Derived extends Error {\n"
+                      "  constructor(private value: number) { super(); }\n"
                       "}\n"
                       "class Hidden implements View<number> {\n"
                       "  #slot: number = 1;\n  current(): number { return this.#slot; }\n"
@@ -2007,18 +2143,22 @@ void devToolsClasses(const TestRun &test, const fs::path &gn)
     const auto dts = readFile(declarations);
     require(script.contains("export class Box extends Error") &&
             script.contains("constructor(entry) { super('box');") &&
+            script.contains("super(); this.value = value;") &&
             script.contains("#slot = 1;") && script.contains("return this.#slot;") &&
             !script.contains("implements") && !script.contains("override") &&
             dts.contains("export declare class Box<T> extends Error implements View<T>") &&
             dts.contains("private entry;") && dts.contains("readonly message: string;") &&
+            dts.contains("private delayed;") && !dts.contains("return this.entry") &&
             dts.contains("constructor(entry: T);") && dts.contains("current(): T;") &&
+            dts.contains("private value;") &&
             !dts.contains("class Hidden"),
             "DevTools class declarations or JavaScript fields changed");
     writeFile(source, "export class Unsupported extends Error {"
-                      " constructor(private value: number) { super(); } }\n");
+                      " constructor(private value: number) {"
+                      " if (value) { super(); } else { super('missing'); } } }\n");
     require(test.capture(generate, gn, true).status != 0 &&
             readFile(js) == script && readFile(declarations) == dts,
-            "Unsupported derived class parameter properties must preserve prior native outputs");
+            "A conditional super call must preserve prior native outputs");
     std::cout << "DevTools class fields, interfaces, constructors and private members passed\n";
 }
 
@@ -2056,6 +2196,120 @@ void devToolsColorUtils(const TestRun &test, const fs::path &gn)
             readFile(js) == script && readFile(declarations) == dts,
             "Unsupported defaulted array elements must preserve prior native outputs");
     std::cout << "DevTools color utility destructuring and module initialization passed\n";
+}
+
+void devToolsCommon(const TestRun &test, const fs::path &gn)
+{
+    const fs::path common = "gen/third_party/devtools-frontend/src/front_end/core/common";
+    const auto colorCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", common / "Color.js"}, gn));
+    const auto bundleCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", common / "common.js"}, gn));
+    require(colorCommand.size() >= 3 &&
+            fs::path(colorCommand[0]).filename() == "qt_filc_header_generators" &&
+            colorCommand[1] == "devtools-annotated-functions-with-const-enums" &&
+            bundleCommand.size() >= 3 &&
+            bundleCommand[0] == colorCommand[0] &&
+            bundleCommand[1] == "devtools-namespace-bundle",
+            "DevTools core/common must use the Fil-C compiler and namespace bundler");
+
+    execute({"ninja", "-C", gn, common / "common.js"});
+    const auto declarations = readFile(gn / common / "Color.d.ts");
+    const auto base64 = readFile(gn / common / "Base64.d.ts");
+    const auto color = readFile(gn / common / "Color.js");
+    const auto bundle = readFile(gn / common / "common.js");
+    require(declarations.contains("declare abstract class ShortFormatColorBase implements Color") &&
+            !declarations.contains("export declare abstract class ShortFormatColorBase") &&
+            declarations.contains("export declare class ShortHex extends ShortFormatColorBase") &&
+            declarations.contains("export declare const Nicknames: Map<string, number[]>;") &&
+            base64.contains("BASE64_CODES: Uint8Array<ArrayBuffer>"),
+            "DevTools common declarations must retain inherited members and constructor types");
+    require(color.contains("export const Format") &&
+            !color.contains("abstract class ShortFormatColorBase") &&
+            bundle.contains(" as Base64,") && bundle.contains(" as Color,") &&
+            !bundle.contains("from './Color.js'"),
+            "DevTools common must expose its namespaces from the release bundle");
+    std::cout << "DevTools common class declarations, enum exports, and release bundle passed\n";
+}
+
+void devToolsHost(const TestRun &test, const fs::path &gn)
+{
+    const fs::path devTools = "gen/third_party/devtools-frontend/src";
+    const fs::path host = "front_end/core/host";
+    const auto hostCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", devTools / host / "host.js"}, gn));
+    const auto moduleCommand = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", devTools / host / "InspectorFrontendHost.js"}, gn));
+    require(hostCommand.size() >= 3 && moduleCommand.size() >= 3 &&
+            fs::path(hostCommand[0]).filename() == "qt_filc_header_generators" &&
+            hostCommand[1] == "devtools-annotated-functions" &&
+            moduleCommand[0] == hostCommand[0] &&
+            moduleCommand[1] == "devtools-annotated-functions-with-const-enums",
+            "DevTools Host must emit the entrypoint and preserve its imported const enums");
+
+    execute({"ninja", "-C", gn, devTools / host / "host.js"});
+    execute({hostCommand[0], "devtools-check-grd", gn / devTools / "expected_grd_files.json",
+             gn / devTools / "input_grd_files.json", test.out / "host-grd.stamp"}, gn);
+    const auto manifest = readFile(gn / devTools / "input_grd_files.json");
+    for (const std::string_view module : {"host.js", "AidaClient.js", "InspectorFrontendHost.js",
+                                          "InspectorFrontendHostAPI.js", "Platform.js",
+                                          "ResourceLoader.js", "UserMetrics.js"}) {
+        require(manifest.contains((host / module).generic_string()) &&
+                fs::is_regular_file(gn / devTools / host / module),
+                "The DevTools resource inventory must include each Host runtime module");
+    }
+
+    const auto frontend = readFile(gn / devTools / host / "InspectorFrontendHost.js");
+    const auto resourceLoader = readFile(gn / devTools / host / "ResourceLoader.js");
+    const auto frontendApi = readFile(gn / devTools / host / "InspectorFrontendHostAPI.d.ts");
+    const auto metrics = readFile(gn / devTools / host / "UserMetrics.js");
+    require(frontend.contains("from './ResourceLoader.js'") &&
+            resourceLoader.contains("from './InspectorFrontendHost.js'") &&
+            frontend.contains("export let InspectorFrontendHostInstance") &&
+            frontend.contains("function stopEventPropagation(") &&
+            !frontend.contains("stopEventPropagation(this,") &&
+            frontendApi.contains("readonly [Events.AppendedToURL, 'appendedToURL'") &&
+            metrics.contains("'SettingsOpenedFromGear-deprecated'] = 36"),
+            "DevTools Host must preserve live imports, typed event tuples and enum names");
+    std::cout << "DevTools Host live imports, TypeScript declarations, and resource inventory passed\n";
+}
+
+void devToolsVisualLogging(const TestRun &test, const fs::path &gn)
+{
+    const fs::path devTools = "gen/third_party/devtools-frontend/src";
+    const fs::path logging = "front_end/ui/visual_logging";
+    const auto entry = devTools / logging / "visual_logging.js";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", entry}, gn));
+    require(command.size() >= 3 &&
+            fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "devtools-annotated-functions",
+            "DevTools Visual Logging must emit its ESM entrypoint with Fil-C");
+
+    execute({"ninja", "-C", gn, entry});
+    execute({command[0], "devtools-check-grd", gn / devTools / "expected_grd_files.json",
+             gn / devTools / "input_grd_files.json", test.out / "visual-logging-grd.stamp"}, gn);
+    const auto manifest = readFile(gn / devTools / "input_grd_files.json");
+    for (const std::string_view module : {"visual_logging.js", "Debugging.js", "DomState.js",
+                                          "KnownContextValues.js", "Loggable.js", "LoggingConfig.js",
+                                          "LoggingDriver.js", "LoggingEvents.js", "LoggingState.js",
+                                          "NonDomState.js"}) {
+        require(manifest.contains((logging / module).generic_string()) &&
+                fs::is_regular_file(gn / devTools / logging / module),
+                "The DevTools resource inventory must include each Visual Logging module");
+    }
+
+    const auto driver = readFile(gn / devTools / logging / "LoggingDriver.js");
+    const auto driverTypes = readFile(gn / devTools / logging / "LoggingDriver.d.ts");
+    const auto eventTypes = readFile(gn / devTools / logging / "LoggingEvents.d.ts");
+    const auto entryTypes = readFile(gn / devTools / logging / "visual_logging.d.ts");
+    require(readFile(gn / entry).contains("from './LoggingDriver.js'") &&
+            driver.contains("export let clickLogThrottler = noOpThrottler;") &&
+            !driver.contains("as unknown as Common.Throttler.Throttler") &&
+            driverTypes.contains("export declare let clickLogThrottler: Common.Throttler.Throttler;") &&
+            eventTypes.contains("logHover: (throttler: Common.Throttler.Throttler) => (event: Event) => Promise<void>;") &&
+            entryTypes.contains("Parameters<typeof LoggingConfig.makeConfigStringBuilder> extends [unknown, ...infer Rest]"),
+            "Visual Logging must preserve live exports, callback return types and bound parameters");
+    std::cout << "DevTools Visual Logging live exports, declarations, and resource inventory passed\n";
 }
 
 void devToolsModuleEntrypoint(const TestRun &test, const fs::path &gn, const std::string &output)
@@ -4490,6 +4744,44 @@ void mojomEnumModules(const TestRun &test, const fs::path &gn)
     std::cout << "Fil-C Mojom enums, serialized references, and incremental outputs passed\n";
 }
 
+void mojomGeometryModule(const TestRun &test, const fs::path &gn)
+{
+    const fs::path geometry = "gen/ui/gfx/geometry/mojom/geometry.mojom-module";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", geometry}, gn));
+    require(command.size() >= 10 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+            command[1] == "parse-struct-mojom", "Geometry must use the Fil-C Mojom parser");
+
+    const auto verifier = test.out / "verify-mojom-structs";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-Wall", "-Wextra",
+             test.root / "tests/webengine/mojom-struct-module.cpp", "-o", verifier});
+    const auto source = test.out / "packing.mojom";
+    const auto list = test.out / "structures.rsp";
+    const auto output = test.out / "gen";
+    const auto module = output / "packing.mojom-module";
+    writeFile(source, R"MOJOM(module fixture.mojom;
+struct WideAndFlags {
+  bool first;
+  int64 payload;
+  bool later;
+  int16 middle;
+  int8 last;
+};
+)MOJOM");
+    writeFile(list, source.string() + '\n');
+    const Args build{command[0], command[1], "--input-root", test.out, "--output-root", output,
+                    "--mojom-file-list", list};
+    execute(build, gn);
+    execute({verifier, gn / geometry, module});
+
+    const auto saved = readFile(module);
+    const auto timestamp = fs::last_write_time(module);
+    execute(build, gn);
+    require(fs::last_write_time(module) == timestamp, "An identical Mojom struct preserves its timestamp");
+    writeFile(source, "module fixture.mojom; struct Broken { Missing field; };");
+    require(test.capture(build, gn, true).status != 0 && readFile(module) == saved,
+            "An unsupported field type must preserve the previous module");
+}
+
 Args mojomBindingsCompiler(const TestRun &test, const fs::path &chromium, const fs::path &flags,
                            std::initializer_list<fs::path> generated)
 {
@@ -4507,6 +4799,29 @@ Args mojomBindingsCompiler(const TestRun &test, const fs::path &chromium, const 
                                 support / "third_party/perfetto/build_config", support / "third_party/perfetto"})
         compile.push_back("-I" + include.string());
     return compile;
+}
+
+void mojomGeometryVariants(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const fs::path stem = "gen/ui/gfx/geometry/mojom/geometry.mojom";
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", stem.string() + ".h"}, gn));
+    require(command.size() > 3 && command[1] == "generate-variant-geometry-mojom" &&
+            command[2] == "--input-root",
+            "Expected the direct Fil-C geometry variant generator");
+    const auto chromium = (gn / command[3]).lexically_normal();
+    execute({"ninja", "-C", gn, stem.string() + ".cc", stem.string() + "-blink.cc",
+             stem.string() + "-shared.cc", stem.string() + "-shared-message-ids.h",
+             "gen/mojo/public/cpp/bindings/mojo_buildflags.h"});
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DBLINK_MOJO_IMPL=1",
+                                   "-I" + (chromium / "third_party/icu/source/common").string()});
+    compile.insert(compile.end(), {test.root / "tests/webengine/mojom-geometry-variants.cpp",
+                                   gn / (stem.string() + ".cc"),
+                                   gn / (stem.string() + "-blink.cc"),
+                                   gn / (stem.string() + "-shared.cc")});
+    execute(compile);
+    std::cout << "Mojom geometry ordinary and Blink wrapper compile checks passed\n";
 }
 
 void mojomEnumBindings(const TestRun &test, const fs::path &gn, const fs::path &flags)
@@ -4598,6 +4913,33 @@ void mojomEnumVariants(const TestRun &test, const fs::path &gn, const fs::path &
     const auto runtime = test.out / "mojom-variants";
     compile.insert(compile.end(), {test.root / "tests/webengine/mojom-enum-variants.cpp",
                    "-o", runtime});
+    execute(compile);
+    execute({runtime});
+}
+
+void mojomPlatformEnums(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const std::string integrity = "gen/services/network/public/mojom/integrity_algorithm.mojom";
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", integrity + "-blink.h"}, gn));
+    require(command.size() >= 10 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+            command[1] == "generate-variant-enum-mojom" && command[2] == "--input-root",
+            "The network Blink bindings must use the Fil-C enum generator");
+    const std::string storage = "gen/services/network/public/mojom/storage_access_api.mojom";
+    const auto mapped = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", storage + "-blink.h"}, gn));
+    require(mapped.size() >= 12 && mapped[0] == command[0] && mapped[1] == command[1] &&
+            std::ranges::find(mapped, "--typemap") != mapped.end(),
+            "The mapped storage-access enum must use the Fil-C generator and its typemap");
+    execute({"ninja", "-C", gn, integrity + ".h", integrity + "-blink.h",
+             storage + ".h", storage + "-blink.h",
+             "gen/content/public/common/media_playback_renderer_type.mojom.h",
+             "gen/ui/color/scheme_variant.mojom.h",
+             "gen/mojo/public/cpp/bindings/mojo_buildflags.h"});
+    const auto chromium = (gn / command[3]).lexically_normal();
+    const auto runtime = test.out / "mojom-platform-enums";
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    compile.insert(compile.end(), {test.root / "tests/webengine/mojom-platform-enums.cpp", "-o", runtime});
     execute(compile);
     execute({runtime});
 }
@@ -6195,6 +6537,19 @@ void blinkDocumentPolicy(const TestRun &test, const fs::path &gn)
     std::cout << "Verified six Blink document policies and ordered flag overrides\n";
 }
 
+void libyuvMjpeg(const TestRun &test, const fs::path &gn, const fs::path &chromium,
+                 const fs::path &jpeg)
+{
+    const fs::path archive = "obj/third_party/libyuv/libyuv_internal.a";
+    execute({"ninja", "-j2", archive}, gn);
+    const auto executable = test.out / "libyuv-mjpeg";
+    const auto libdir = jpeg / "lib";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-I", chromium / "third_party/libyuv/include",
+             "-I", jpeg / "include", test.root / "tests/webengine/libyuv-mjpeg.cpp",
+             gn / archive, "-L", libdir, "-Wl,-rpath," + libdir.string(), "-ljpeg", "-o", executable});
+    execute({executable});
+}
+
 void quickEffectMakerUi(const TestRun &test, const fs::path &build, const fs::path &prefix)
 {
     const std::string target = "bin/qqem";
@@ -6846,6 +7201,9 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-enums-and-overloads GN_DIR\n"
     "       build/qt-filc-test devtools-classes GN_DIR\n"
     "       build/qt-filc-test devtools-color-utils GN_DIR\n"
+    "       build/qt-filc-test devtools-common GN_DIR\n"
+    "       build/qt-filc-test devtools-host GN_DIR\n"
+    "       build/qt-filc-test devtools-visual-logging GN_DIR\n"
     "       build/qt-filc-test devtools-module-entrypoint GN_DIR GEN_FILE\n"
     "       build/qt-filc-test devtools-leaf-bundle GN_DIR [GEN_FILE]\n"
     "       build/qt-filc-test devtools-platform-bundle GN_DIR\n"
@@ -6886,12 +7244,16 @@ constexpr auto usage =
     "       build/qt-filc-test grit-components-locale-pack GN_DIR\n"
     "       build/qt-filc-test grit-qt-browser-pak GN_DIR\n"
     "       build/qt-filc-test mojom-enum-modules GN_DIR\n"
+    "       build/qt-filc-test mojom-geometry-module GN_DIR\n"
+    "       build/qt-filc-test mojom-geometry-variants GN_DIR FLAGS_DIR\n"
     "       build/qt-filc-test mojom-enum-bindings GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-enum-variants GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-platform-enums GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-ui-enums GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-ax-enums GN_DIR\n"
     "       build/qt-filc-test mojom-ax-bindings SHARED_GN_DIR ORDINARY_GN_DIR BLINK_GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test webrtc-field-trials GN_DIR\n"
+    "       build/qt-filc-test libyuv-mjpeg GN_DIR CHROMIUM_DIR JPEG_PREFIX\n"
     "       build/qt-filc-test angle-commit-id GN_DIR\n"
     "       build/qt-filc-test permissions-policy-features GN_DIR\n"
     "       build/qt-filc-test permissions-policy-public-names GN_DIR\n"
@@ -7006,6 +7368,12 @@ int main(int argc, char *argv[])
             devToolsClasses(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-color-utils") {
             devToolsColorUtils(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-common") {
+            devToolsCommon(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-host") {
+            devToolsHost(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-visual-logging") {
+            devToolsVisualLogging(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "devtools-module-entrypoint") {
             devToolsModuleEntrypoint(TestRun{}, fs::absolute(arguments[2]), arguments[3]);
         } else if ((argc == 3 || argc == 4) && command == "devtools-leaf-bundle") {
@@ -7087,10 +7455,16 @@ int main(int argc, char *argv[])
             gritQtBrowserPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "mojom-enum-modules") {
             mojomEnumModules(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "mojom-geometry-module") {
+            mojomGeometryModule(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "mojom-geometry-variants") {
+            mojomGeometryVariants(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-enum-bindings") {
             mojomEnumBindings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-enum-variants") {
             mojomEnumVariants(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-platform-enums") {
+            mojomPlatformEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-ui-enums") {
             mojomUiEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "mojom-ax-enums") {
@@ -7100,6 +7474,9 @@ int main(int argc, char *argv[])
                             fs::absolute(arguments[4]), fs::absolute(arguments[5]));
         } else if (argc == 3 && command == "webrtc-field-trials") {
             webRtcFieldTrials(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 5 && command == "libyuv-mjpeg") {
+            libyuvMjpeg(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                        fs::absolute(arguments[4]));
         } else if (argc == 3 && command == "angle-commit-id") {
             angleCommitId(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "permissions-policy-features") {
