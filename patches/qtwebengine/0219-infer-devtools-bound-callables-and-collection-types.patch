@@ -1,0 +1,108 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -603,6 +603,15 @@
+   if (kind == "true" || kind == "false") {
+     return "boolean";
+   }
++  if (kind == "member_expression" &&
++      Kind(Field(value, "object")) == "identifier" &&
++      NodeText(source, Field(value, "object")) == "Number" &&
++      !HasToken(value, "optional_chain")) {
++    const auto property = NodeText(source, Field(value, "property"));
++    if (property == "POSITIVE_INFINITY" || property == "NEGATIVE_INFINITY") {
++      return "number";
++    }
++  }
+   if (kind == "call_expression" &&
+       NodeText(source, Field(value, "function")) == "self.location.toString" &&
+       ts_node_named_child_count(Field(value, "arguments")) == 0) {
+@@ -1318,8 +1327,10 @@
+     return {};
+   }
+   const auto member = ImportedQualifiedName(source, method, namespaces);
++  const auto receiver_argument = ts_node_named_child(arguments, 0);
+   if (!member.empty() && ts_node_named_child_count(arguments) == 2 &&
+-      Kind(ts_node_named_child(arguments, 0)) == "null") {
++      (Kind(receiver_argument) == "null" ||
++       NodeText(source, receiver_argument) == "undefined")) {
+     return "(...args: Parameters<typeof " + member +
+            "> extends [unknown, ...infer Rest] ? Rest : never) => ReturnType<typeof " +
+            member + ">";
+@@ -1366,22 +1377,36 @@
+   return {};
+ }
+ 
+-std::string ImportedEnumArrayType(std::string_view source, TSNode array,
+-                                  const std::set<std::string_view>& namespaces) {
++std::string ImportedMemberArrayElementType(
++    std::string_view source, TSNode array,
++    const std::set<std::string_view>& namespaces) {
++  if (Kind(array) != "array") {
++    return {};
++  }
+   std::string type;
+-  for (uint32_t i = 0; i < ts_node_named_child_count(array); ++i) {
+-    const auto item = ts_node_named_child(array, i);
+-    if (Kind(item) == "comment") {
++  bool needs_element = true;
++  for (uint32_t i = 0; i < ts_node_child_count(array); ++i) {
++    const auto item = ts_node_child(array, i);
++    const auto kind = Kind(item);
++    if (kind == "[" || kind == "]" || kind == "comment") {
++      continue;
++    }
++    if (kind == ",") {
++      if (needs_element) {
++        return {};
++      }
++      needs_element = true;
+       continue;
+     }
+     const auto owner = ImportedQualifiedName(source, Field(item, "object"), namespaces);
+-    if (Kind(item) != "member_expression" || owner.empty() ||
++    if (!needs_element || kind != "member_expression" || owner.empty() ||
+         HasToken(item, "optional_chain") || (!type.empty() && type != owner)) {
+       return {};
+     }
+     type = owner;
++    needs_element = false;
+   }
+-  return type.empty() ? std::string{} : type + "[]";
++  return type;
+ }
+ 
+ bool IsArrayJoinCall(std::string_view source, TSNode call) {
+@@ -1441,6 +1466,18 @@
+     if (constructed_type.empty()) {
+       constructed_type = InferredMapType(source, value);
+     }
++    const auto constructor = Field(value, "constructor");
++    const auto arguments = Field(value, "arguments");
++    if (constructed_type.empty() && Kind(constructor) == "identifier" &&
++        NodeText(source, constructor) == "Set" &&
++        ts_node_is_null(Field(value, "type_arguments")) &&
++        ts_node_named_child_count(arguments) == 1) {
++      const auto element = ImportedMemberArrayElementType(
++          source, ts_node_named_child(arguments, 0), namespaces);
++      if (!element.empty()) {
++        constructed_type = "Set<" + element + ">";
++      }
++    }
+     if (constructed_type.empty() &&
+         ts_node_is_null(Field(value, "type_arguments"))) {
+       constructed_type =
+@@ -1460,7 +1497,13 @@
+     constructed_type = ConstTupleType(source, initializer);
+     type = constructed_type;
+   } else if (Kind(value) == "array") {
+-    constructed_type = ImportedEnumArrayType(source, value, namespaces);
++    constructed_type = PrimitiveArrayElementType(source, value);
++    if (constructed_type.empty()) {
++      constructed_type = ImportedMemberArrayElementType(source, value, namespaces);
++    }
++    if (!constructed_type.empty()) {
++      constructed_type += "[]";
++    }
+     type = constructed_type;
+   } else if (Kind(value) == "instantiation_expression" &&
+              Kind(ts_node_named_child(value, 0)) == "identifier" &&

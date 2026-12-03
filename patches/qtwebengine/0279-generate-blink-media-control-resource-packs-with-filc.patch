@@ -1,0 +1,160 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -588,7 +588,15 @@
+   return output;
+ }
+ 
+-enum class PackPayload { kRaw, kLottie, kPng, kPreprocessedHtml, kStandaloneJson, kFlattenedCss };
++enum class PackPayload {
++  kRaw,
++  kLottie,
++  kPng,
++  kPreprocessedHtml,
++  kStandaloneJson,
++  kFlattenedCss,
++  kFlattenedChromeCss
++};
+ enum class PackCompression { kNone, kGzip, kBrotli };
+ 
+ struct BinaryPackResource {
+@@ -842,18 +850,26 @@
+   return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kLottie};
+ }
+ 
+-BinaryPackResource ReadPackStandaloneJson(xmlNode* node,
+-                                         const fs::path& source_dir,
+-                                         const BinaryPackOptions& options) {
+-  CheckAttributes(node, {"name", "file", "type", "compress"});
++BinaryPackResource ReadPackChromeHtml(xmlNode* node, const fs::path& source_dir,
++                                      const BinaryPackOptions& options) {
++  CheckAttributes(node, {"name", "file", "type", "compress", "flattenhtml"});
+   const auto file = PackSourcePath(Attribute(node, "file"), source_dir,
+                                   options.source_root);
+   if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_html" ||
+-      Attribute(node, "compress") != "gzip" || xmlFirstElementChild(node) ||
+-      file.extension() != ".json") {
+-    FileError("Expected a standalone gzip-compressed GRIT JSON file", file);
++      xmlFirstElementChild(node)) {
++    FileError("Expected a standalone GRIT chrome_html structure", file);
+   }
+-  return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kStandaloneJson};
++  const bool flatten = PackBoolean(Attribute(node, "flattenhtml"), false);
++  const auto compression = Attribute(node, "compress");
++  if (file.extension() == ".json" && !flatten && compression == "gzip") {
++    return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kStandaloneJson};
++  }
++  if (file.extension() == ".css" && flatten && !options.source_root.empty() &&
++      (compression.empty() || compression == "default" || compression == "gzip")) {
++    return {Attribute(node, "name"), file, {}, PackCompression::kGzip,
++            PackPayload::kFlattenedChromeCss};
++  }
++  FileError("Unsupported GRIT chrome_html resource", file);
+ }
+ 
+ BinaryPackResource ReadPackPng(xmlNode* node,
+@@ -921,7 +937,7 @@
+       } else if (Attribute(node, "type") == "chrome_scaled_image") {
+         resource = ReadPackPng(node, fallback_to_low_resolution);
+       } else if (Attribute(node, "type") == "chrome_html") {
+-        resource = ReadPackStandaloneJson(node, pack.source_dir, options);
++        resource = ReadPackChromeHtml(node, pack.source_dir, options);
+       } else {
+         resource = ReadLottieResource(node, pack.source_dir);
+       }
+@@ -1102,7 +1118,7 @@
+ }
+ 
+ std::string FlattenPackCss(std::string_view css, const fs::path& file, const fs::path& source_root,
+-                           std::set<fs::path>& dependencies) {
++                           std::set<fs::path>& dependencies, bool chrome_structure) {
+   if (css.contains("<include") || css.contains("@import")) {
+     FileError("GRIT stylesheet imports require explicit inlining support", file);
+   }
+@@ -1132,6 +1148,7 @@
+       ++cursor;
+       continue;
+     }
++    const auto function_start = cursor;
+     const auto close = css.find(')', cursor + 4);
+     if (close == css.npos) {
+       FileError("Unterminated GRIT stylesheet URL", file);
+@@ -1154,10 +1171,36 @@
+       continue;
+     }
+     const auto path = PackSourcePath(name, file.parent_path(), source_root);
+-    output += css.substr(copied, begin - copied);
+-    output += CssImageDataUrl(path);
+     dependencies.insert(path);
+-    copied = end;
++    const auto property_end = css.rfind(':', function_start);
++    const bool direct_value = property_end != css.npos &&
++        css.substr(property_end + 1, function_start - property_end - 1)
++            .find_first_not_of(kMessageWhitespace) == css.npos;
++    const auto relative = fs::path(name);
++    const auto sibling = relative.parent_path() / "2x" / relative.filename();
++    const auto two = chrome_structure && direct_value
++        ? PackSourcePath(sibling.generic_string(), file.parent_path(), source_root)
++        : fs::path();
++    if (!two.empty() && fs::is_regular_file(two)) {
++      const auto prefix = css.substr(function_start, begin - function_start);
++      const auto suffix = css.substr(end, close + 1 - end);
++      output += css.substr(copied, function_start - copied);
++      output += "image-set(";
++      output += prefix;
++      output += CssImageDataUrl(path);
++      output += suffix;
++      output += " 1x, ";
++      output += prefix;
++      output += CssImageDataUrl(two);
++      output += suffix;
++      output += " 2x)";
++      dependencies.insert(two);
++      copied = close + 1;
++    } else {
++      output += css.substr(copied, begin - copied);
++      output += CssImageDataUrl(path);
++      copied = end;
++    }
+   }
+   output += css.substr(copied);
+   return output;
+@@ -1168,10 +1211,11 @@
+                             std::set<fs::path>* dependencies = nullptr) {
+   auto bytes =
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
++  const bool chrome_css = resource.payload == PackPayload::kFlattenedChromeCss;
++  const bool flatten_css = resource.payload == PackPayload::kFlattenedCss || chrome_css;
+   if (resource.payload == PackPayload::kLottie ||
+       resource.payload == PackPayload::kPreprocessedHtml ||
+-      resource.payload == PackPayload::kStandaloneJson ||
+-      resource.payload == PackPayload::kFlattenedCss) {
++      resource.payload == PackPayload::kStandaloneJson || flatten_css) {
+     if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+         bytes.contains('\0')) {
+       FileError("Expected UTF-8 GRIT text", resource.file);
+@@ -1195,12 +1239,12 @@
+       FileError("Unsupported nested include in GRIT HTML", resource.file);
+     }
+   }
+-  if (resource.payload == PackPayload::kFlattenedCss) {
++  if (flatten_css) {
+     if (!dependencies) {
+       FileError("Missing GRIT stylesheet dependency output", resource.file);
+     }
+     bytes = qt_filc::PreprocessGrit(bytes, options.defines, "linux", {});
+-    bytes = FlattenPackCss(bytes, resource.file, options.source_root, *dependencies);
++    bytes = FlattenPackCss(bytes, resource.file, options.source_root, *dependencies, chrome_css);
+   }
+   if (resource.compression == PackCompression::kBrotli) {
+     return qt_filc::EncodeGritBrotli(bytes);
+--- a/src/3rdparty/chromium/third_party/blink/renderer/modules/media_controls/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/modules/media_controls/BUILD.gn
+@@ -118,6 +118,8 @@
+ grit("media_controls_resources") {
+   output_dir = "$blink_modules_output_dir/media_controls/resources/"
+   source = "resources/media_controls_resources.grd"
++  filc_binary_data_pack = true
++  filc_pack_source_root = "//"
+   outputs = [
+     "grit/media_controls_resources.h",
+     "media_controls_resources_100_percent.pak",

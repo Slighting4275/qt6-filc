@@ -1,0 +1,201 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -3617,10 +3617,11 @@
+   return owner == module.imports.end() ? nullptr : *owner;
+ }
+ 
+-bool ContainsMojomHandles(const MojomType& type, const StructModule& module) {
++template <typename Predicate>
++bool MojomTypeContains(const MojomType& type, const StructModule& module, Predicate matches) {
+   std::set<std::string_view> checked_records;
+   const auto contains = [&](auto&& check, const MojomType& value, const StructModule& source) -> bool {
+-    if (value.name == "handle" || value.name.starts_with("handle<") || FindEndpointKind(value.name)) {
++    if (matches(value)) {
+       return true;
+     }
+     if (value.name == "array" || value.name == "map") {
+@@ -3646,6 +3647,12 @@
+   return contains(contains, type, module);
+ }
+ 
++bool ContainsMojomHandles(const MojomType& type, const StructModule& module) {
++  return MojomTypeContains(type, module, [](const auto& value) {
++    return value.name == "handle" || value.name.starts_with("handle<") || FindEndpointKind(value.name);
++  });
++}
++
+ std::string CppWrapperType(const MojomType& type, std::string_view spec,
+                            std::string_view cpp_type, bool blink,
+                            const rapidjson::Document* typemap, bool reference) {
+@@ -3669,6 +3676,13 @@
+     }
+     return type.nullable ? "std::optional<std::string>" : "std::string";
+   }
++  if (const auto* endpoint = FindEndpointKind(type.name)) {
++    const auto kind = MojomTypemapName(type.parameters.front().resolved.spec);
++    const auto separator = kind.rfind('.');
++    const auto name = "::" + CppNamespace(kind.substr(0, separator)) +
++                      (blink ? "::blink::" : "::") + std::string(kind.substr(separator + 1));
++    return "::mojo::" + std::string(endpoint->object_type) + '<' + name + '>';
++  }
+   const auto wrapper_element = [&](const MojomType& element) {
+     const auto& kind = element.resolved;
+     return CppWrapperType(element, kind.spec, kind.cpp_type, blink, typemap, kind.size != 4);
+@@ -3733,7 +3747,7 @@
+     const bool mapped_by_value = mapping &&
+         (TypemapFlag(*mapping, "move_only") || TypemapFlag(*mapping, "copyable_pass_by_value"));
+     const bool move_field = field.type.name == "array" || field.type.name == "map" ||
+-                            IsOwnedCppHandle(field) || use_struct_ptr || mapped_by_value;
++                            DescribeCppHandle(field) || use_struct_ptr || mapped_by_value;
+     if (field.reference && !move_field) {
+       parameters << "const " << type << "& ";
+     } else {
+@@ -3926,9 +3940,13 @@
+     definitions << "  bool success = true;\n";
+   }
+   for (const auto& field : structure.fields) {
+-    if (IsOwnedCppHandle(field)) {
++    if (const auto handle = DescribeCppHandle(field)) {
+       definitions << "  if (success)\n    result->" << field.name << " = input.Take"
+-                  << MojomAccessorSuffix(field.name) << "();\n";
++                  << MojomAccessorSuffix(field.name);
++      if (handle->is_endpoint) {
++        definitions << "<decltype(result->" << field.name << ")>";
++      }
++      definitions << "();\n";
+     } else if (field.reference || IsCppEnumField(field)) {
+       definitions << "  if (success && !input.Read" << MojomAccessorSuffix(field.name)
+                   << "(&result->" << field.name << "))\n    success = false;\n";
+@@ -3976,6 +3994,9 @@
+       return CppContainerMovesElements(element, context);
+     });
+   }
++  if (FindEndpointKind(type.name)) {
++    return true;
++  }
+   const auto kind = MojomTypemapName(type.resolved.spec);
+   if (context.typemap) {
+     if (const auto* mapping = FindCppTypemap(*context.typemap, kind)) {
+@@ -4194,11 +4215,15 @@
+   source << "  }\n  return false;\n}\n";
+ }
+ 
+-bool PassesAssociatedEndpoints(const MojomInterface& interface) {
+-  const auto has_endpoint = [](std::span<const StructField> fields) {
+-    return std::ranges::any_of(fields, [](const auto& field) {
+-      const auto* endpoint = FindEndpointKind(field.type.name);
+-      return endpoint && endpoint->associated;
++bool IsAssociatedEndpoint(const MojomType& type) {
++  const auto* endpoint = FindEndpointKind(type.name);
++  return endpoint && endpoint->associated;
++}
++
++bool PassesAssociatedEndpoints(const MojomInterface& interface, const StructModule& module) {
++  const auto has_endpoint = [&](std::span<const StructField> fields) {
++    return std::ranges::any_of(fields, [&](const auto& field) {
++      return MojomTypeContains(field.type, module, IsAssociatedEndpoint);
+     });
+   };
+   return std::ranges::any_of(interface.methods, [&](const auto& method) {
+@@ -4558,7 +4583,7 @@
+   }
+   header << "  static constexpr uint32_t Version_ = " << InterfaceVersion(definition) << ";\n"
+          << "  static constexpr bool PassesAssociatedKinds_ = "
+-         << (PassesAssociatedEndpoints(definition) ? "true" : "false") << ";\n";
++         << (PassesAssociatedEndpoints(definition, context.module) ? "true" : "false") << ";\n";
+   if (has_sync) {
+     header << "  static inline constexpr uint32_t kSyncMethodOrdinals[] = {\n";
+     for (const auto& method : definition.methods) {
+@@ -4874,12 +4899,14 @@
+   if (has_container || has_parameter([](const auto& field) { return field.type.name == "string"; }) ||
+       has_field([](const auto& field) { return field.type.name == "string"; })) {
+     if (blink) {
+-      header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n"
+-                "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n";
++      header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n";
+     } else {
+       header << "#include <string>\n";
+     }
+   }
++  if (blink) {
++    header << "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n";
++  }
+   if (blink && has_container) {
+     header << "#include \"mojo/public/cpp/bindings/lib/wtf_serialization.h\"\n";
+   }
+@@ -4888,16 +4915,27 @@
+   if (has_sync_methods) {
+     header << include("-shared-message-ids.h");
+   }
++  const bool has_endpoint_fields = has_field([&](const auto& field) {
++    return MojomTypeContains(field.type, module, [](const auto& kind) {
++      return FindEndpointKind(kind.name) != nullptr;
++    });
++  });
++  if (!module.interfaces.empty() || has_endpoint_fields) {
++    header << "#include \"mojo/public/cpp/bindings/pending_receiver.h\"\n"
++              "#include \"mojo/public/cpp/bindings/pending_remote.h\"\n";
++  }
++  if (has_field([&](const auto& field) {
++        return MojomTypeContains(field.type, module, IsAssociatedEndpoint);
++      }) || std::ranges::any_of(module.interfaces, [&](const auto& interface) {
++        return PassesAssociatedEndpoints(interface, module);
++      })) {
++    header << "#include \"mojo/public/cpp/bindings/pending_associated_receiver.h\"\n"
++              "#include \"mojo/public/cpp/bindings/pending_associated_remote.h\"\n";
++  }
+   if (!module.interfaces.empty()) {
+     header << "#include \"base/compiler_specific.h\"\n"
+               "#include \"base/functional/callback.h\"\n"
+-              "#include \"mojo/public/cpp/bindings/pending_receiver.h\"\n"
+-              "#include \"mojo/public/cpp/bindings/pending_remote.h\"\n"
+               "#include \"mojo/public/cpp/bindings/raw_ptr_impl_ref_traits.h\"\n";
+-    if (std::ranges::any_of(module.interfaces, PassesAssociatedEndpoints)) {
+-      header << "#include \"mojo/public/cpp/bindings/pending_associated_receiver.h\"\n"
+-                "#include \"mojo/public/cpp/bindings/pending_associated_remote.h\"\n";
+-    }
+     if (std::ranges::any_of(module.interfaces, [](const auto& interface) {
+           return interface.uuid.has_value();
+         })) {
+@@ -5147,9 +5185,18 @@
+     }
+     return owner != nullptr;
+   };
++  const auto add_endpoint_header = [&](const MojomType& type) {
++    if (const auto* owner = FindEndpointOwner(module, type)) {
++      if (owner != &module) {
++        headers.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
++      }
++      return true;
++    }
++    return false;
++  };
+   const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
+                                bool reference) -> void {
+-    if (!reference || type.name == "string") {
++    if (!reference || type.name == "string" || add_endpoint_header(type)) {
+       return;
+     }
+     if (type.name == "array" || type.name == "map") {
+@@ -5206,10 +5253,7 @@
+   }
+   const auto append_method_type = [&](auto&& append, const MojomType& type,
+                                      std::string_view spec) -> void {
+-    if (const auto* owner = FindEndpointOwner(module, type)) {
+-      if (owner != &module) {
+-        headers.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
+-      }
++    if (add_endpoint_header(type)) {
+       return;
+     }
+     const auto kind = MojomTypemapName(spec);
+--- a/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
+@@ -7,6 +7,7 @@
+ 
+ mojom_component("base") {
+   filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   generate_rust = true
+   sources = [

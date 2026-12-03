@@ -32,7 +32,7 @@ enum class Type { None, Boolean, Number, Text, Global, Tuple, List, Map, Ordered
 struct Node {
     Type type;
     std::string text;
-    int32_t number = 0;
+    int64_t number = 0;
     std::vector<Reference> items;
     std::map<std::string, Reference, std::less<>> properties;
 };
@@ -50,6 +50,13 @@ public:
             case 0x88: push(Type::Boolean, {}, 1); break;
             case 0x89: push(Type::Boolean); break;
             case 'J': push(Type::Number, {}, std::bit_cast<int32_t>(word())); break;
+            case 0x8a: {
+                require(byte() == 5, "Expected a five-byte unsigned Mojom integer");
+                const auto value = word();
+                require(byte() == 0, "Expected a positive Mojom integer");
+                push(Type::Number, {}, value);
+                break;
+            }
             case 'X': push(Type::Text, take(word())); break;
             case ')': push(Type::Tuple); break;
             case ']': push(Type::List); break;
@@ -59,10 +66,20 @@ public:
                 push(Type::Global, package + '.' + line());
                 break;
             }
-            case 0x81:
-                require(at(pop()).type == Type::Tuple, "NEWOBJ expects an empty tuple");
-                push(Type::Object, at(pop()).text);
+            case 0x85: {
+                const auto item = pop();
+                push(Type::Tuple);
+                nodes_[top()].items.push_back(item);
                 break;
+            }
+            case 0x81: {
+                const auto args = pop();
+                require(at(args).type == Type::Tuple, "NEWOBJ expects a tuple");
+                const auto global = pop();
+                push(Type::Object, at(global).text);
+                nodes_[top()].items = at(args).items;
+                break;
+            }
             case 'R':
                 require(at(pop()).type == Type::Tuple &&
                         at(pop()).text == "collections.OrderedDict", "Unexpected pickle constructor");
@@ -88,12 +105,14 @@ public:
             case 's': {
                 const auto value = pop();
                 const auto key = pop();
-                require(at(key).type == Type::Text && at(top()).type == Type::Map,
+                const auto type = at(top()).type;
+                require(at(key).type == Type::Text && (type == Type::Map || type == Type::OrderedMap),
                         "SETITEM expects a dictionary with text keys");
                 require(nodes_[top()].properties.emplace(at(key).text, value).second,
                         "Duplicate pickle dictionary entry");
                 break;
             }
+            case '0': pop(); break;
             case '.':
                 require(stack_.size() == 1 && cursor_ == bytes_.size(), "Incomplete pickle root");
                 return top();
@@ -150,7 +169,7 @@ private:
         return result;
     }
 
-    void push(Type type, std::string text = {}, int32_t number = 0)
+    void push(Type type, std::string text = {}, int64_t number = 0)
     {
         stack_.push_back(nodes_.size());
         nodes_.push_back({type, std::move(text), number, {}, {}});

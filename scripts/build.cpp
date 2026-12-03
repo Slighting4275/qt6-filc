@@ -880,14 +880,61 @@ void Build::testQDoc() const
              qdocClang / "lib/libLLVMTargetParser.a", qdocClang / "lib/libLLVMSupport.a",
              qdocClang / "lib/libLLVMDemangle.a", "-Wl,--end-group", "-o", declarationName});
     execute({declarationName});
+    const fs::path declarationAccess = output.path / "decl-access-pair";
+    execute({tool("fil++"), "-std=c++23", "-O2",
+             "-I" + (qdocClang / "source-overrides/clang/include").string(),
+             "-I" + (clang / "include").string(), "-I" + (qdocClang / "tools/clang/include").string(),
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/clang/decl-access-pair.cpp", "-o", declarationAccess});
+    execute({declarationAccess});
+    const fs::path actionResult = output.path / "action-result";
+    execute({tool("fil++"), "-std=c++23", "-O2",
+             "-I" + (qdocClang / "source-overrides/clang/include").string(),
+             "-I" + (clang / "include").string(), "-I" + (qdocClang / "tools/clang/include").string(),
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/clang/action-result.cpp", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-o", actionResult});
+    execute({actionResult});
+    const fs::path lazyPointer = output.path / "lazy-offset-pointer";
+    execute({tool("fil++"), "-std=c++23", "-O2",
+             "-I" + (qdocClang / "source-overrides/clang/include").string(),
+             "-I" + (clang / "include").string(), "-I" + (qdocClang / "tools/clang/include").string(),
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/clang/lazy-offset-pointer.cpp", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-o", lazyPointer});
+    execute({lazyPointer});
+    const fs::path declarationKey = output.path / "declaration-name-key";
+    execute({tool("fil++"), "-std=c++23", "-O2",
+             "-I" + (qdocClang / "source-overrides/clang/include").string(),
+             "-I" + (clang / "include").string(), "-I" + (qdocClang / "tools/clang/include").string(),
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/clang/declaration-name-key.cpp", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-o", declarationKey});
+    execute({declarationKey});
+    const fs::path qualifiedType = output.path / "qual-type";
+    execute({tool("fil++"), "-std=c++23", "-O0",
+             "-I" + (qdocClang / "source-overrides/clang/include").string(),
+             "-I" + (clang / "include").string(), "-I" + (qdocClang / "tools/clang/include").string(),
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/clang/qual-type.cpp", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-o", qualifiedType});
+    execute({qualifiedType});
+    const fs::path tempFileSignals = output.path / "temp-file-signals";
+    execute({tool("fil++"), "-std=c++17", "-fno-rtti", "-O0", "-DNDEBUG", "-pthread",
+             "-I" + (qdocClang / "include").string(), "-I" + (llvm / "include").string(),
+             root / "tests/llvm/temp-file-signals.cpp", qdocClang / "lib/libLLVMSupport.a",
+             qdocClang / "lib/libLLVMDemangle.a", "-o", tempFileSignals});
+    execute({"timeout", "15s", tempFileSignals, output.path});
     execute({"timeout", "60s", qdoc, "-outputdir", output.path,
              fixture / "frienddeclarations.qdocconf"});
     std::ifstream webxml(output.path / "webxml/friendclass.webxml");
     const std::string contents{std::istreambuf_iterator<char>(webxml), {}};
+    std::ifstream html(output.path / "html/friendclass.html");
+    const std::string page{std::istreambuf_iterator<char>(html), {}};
     if (contents.find("<function name=\"operator==\"") == std::string::npos ||
         contents.find("hidden-friend=\"true\"") == std::string::npos ||
         contents.find("<function name=\"operator!=\"") != std::string::npos ||
-        !fs::is_regular_file(output.path / "html/friendclass.html"))
+        page.find("href=\"friendclass.html#operator-eq-eq\"") == std::string::npos)
         throw std::runtime_error("QDoc did not document the C++ hidden friend in WebXML and HTML");
     std::cout << "QDoc generated the friend declarations fixture in WebXML and HTML\n";
 }
@@ -899,6 +946,30 @@ void Build::testAddon(const std::string &module, const Args &options) const
         throw std::runtime_error("Only test-addon qtspeech accepts --speech-dispatcher");
     if (useSpeechDispatcher && env("SPEECHD_ADDRESS").empty())
         throw std::runtime_error("Set SPEECHD_ADDRESS to the running Speech Dispatcher instance");
+
+    if (module == "qtwebengine" || module == "qtwebview") {
+        const bool webView = module == "qtwebview";
+        Args modules = webView ? Args{"QtWebView"}
+                              : Args{"QtWebEngineWidgets", "QtWebEngineQuick", "QtWebEngineCore",
+                                     "QtQuick", "QtQml"};
+        modules.insert(modules.end(), {"QtWidgets", "QtGui", "QtCore"});
+        const fs::path qt = env("QTBASE_BUILD_DIR", stage.string());
+        Args flags{"-fPIC"};
+        if (webView)
+            flags.push_back("-DQT_FILC_TEST_WEBVIEW");
+        const auto executable = compileExample(
+            build / "port-tests/webengine-runtime-smoke" / module,
+            {root / "tests/webengine/browser-smoke.cpp"}, {stage, qt}, modules, flags);
+        for (const auto &mode : webView ? Args{"webview"} : Args{"widgets", "quick"}) {
+            execute({"timeout", "45s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb",
+                     "QT_PLUGIN_PATH=" + (stage / "plugins").string() + ":" + (qt / "plugins").string(),
+                     "QML_IMPORT_PATH=" + (stage / "qml").string(), "QT_WEBVIEW_PLUGIN=webengine",
+                     "QTWEBENGINEPROCESS_PATH=" + (stage / "libexec/QtWebEngineProcess").string(),
+                     executable, mode});
+            std::cout << module << ' ' << mode << " browser rendering passed\n";
+        }
+        return;
+    }
 
     struct Test {
         std::string_view module;
@@ -1287,11 +1358,20 @@ void Build::buildQDocClang() const
         "include/llvm/Support/FileSystem.h",
         "include/llvm/Support/Allocator.h",
     };
-    const fs::path pathImplementation = "lib/Support/Unix/Path.inc";
+    const std::vector<fs::path> unixImplementations{
+        "lib/Support/Unix/Path.inc",
+        "lib/Support/Unix/Signals.inc",
+    };
     const std::vector<fs::path> clangSources{
+        "include/clang/AST/DeclAccessPair.h",
         "include/clang/AST/DeclarationName.h",
+        "include/clang/AST/ExternalASTSource.h",
+        "include/clang/AST/Type.h",
         "include/clang/Sema/IdentifierResolver.h",
+        "include/clang/Sema/Ownership.h",
+        "include/clang/Serialization/ASTBitCodes.h",
         "lib/Sema/IdentifierResolver.cpp",
+        "lib/Serialization/ASTReader.cpp",
     };
     const fs::path clangScratch = scratch.path / "clang";
     auto copySource = [](const fs::path &original, const fs::path &copy) {
@@ -1300,16 +1380,20 @@ void Build::buildQDocClang() const
     };
     for (const auto &header : headers)
         copySource(llvm / header, scratch.path / header);
-    copySource(llvm / pathImplementation, scratch.path / pathImplementation);
+    for (const auto &source : unixImplementations)
+        copySource(llvm / source, scratch.path / source);
     applyPatches(scratch.path, "llvm", true);
     for (const auto &file : clangSources)
         copySource(clang / file, clangScratch / file);
     applyPatches(clangScratch, "clang", true);
 
-    auto publish = [](const fs::path &source, const fs::path &destination) {
+    auto changed = [](const fs::path &source, const fs::path &destination) {
         std::ifstream current(destination), replacement(source);
-        if (!current || !std::equal(std::istreambuf_iterator<char>(current), {},
-                                    std::istreambuf_iterator<char>(replacement), {})) {
+        return !current || !std::equal(std::istreambuf_iterator<char>(current), {},
+                                       std::istreambuf_iterator<char>(replacement), {});
+    };
+    auto publish = [&](const fs::path &source, const fs::path &destination) {
+        if (changed(source, destination)) {
             fs::create_directories(destination.parent_path());
             fs::rename(source, destination);
         }
@@ -1317,20 +1401,59 @@ void Build::buildQDocClang() const
     // LLVM searches its generated include directory before its source headers.
     for (const auto &header : headers)
         publish(scratch.path / header, qdocClang / header);
-    const fs::path pathOverride = qdocClang / "source-overrides" / pathImplementation;
-    publish(scratch.path / pathImplementation, pathOverride);
+    const fs::path llvmOverrides = qdocClang / "source-overrides";
     const fs::path overlay = qdocClang / "llvm-source-overlay.json";
+    const fs::path clangOverrides = llvmOverrides / "clang";
+    const fs::path clangOverlay = qdocClang / "clang-source-overlay.json";
+    std::vector<std::string> changedDependencies;
+    for (const auto &source : unixImplementations) {
+        if (changed(scratch.path / source, llvmOverrides / source))
+            changedDependencies.push_back(fs::weakly_canonical(llvm / source).string());
+    }
+    for (const auto &source : clangSources) {
+        const auto replacement = clangOverrides / source;
+        if (!fs::is_regular_file(replacement) ||
+            (source.extension() == ".cpp" && changed(clangScratch / source, replacement)))
+            changedDependencies.push_back(fs::weakly_canonical(clang / source).string());
+    }
+    // Ninja can record the original path for an overridden dependency.
+    // Refresh the objects whose recorded inputs would miss an overlay change.
+    for (const auto &objects : {qdocClang, build / "qt-addons/qttools-tools"}) {
+        if (changedDependencies.empty() || !fs::is_regular_file(objects / ".ninja_deps"))
+            continue;
+        const auto dependencies = scratch.path / "ninja-dependencies";
+        execute({"ninja", "-t", "deps"}, objects, dependencies);
+        std::ifstream entries(dependencies);
+        fs::path object;
+        for (std::string line; std::getline(entries, line);) {
+            if (const auto end = line.find(": #deps "); end != std::string::npos) {
+                object = fs::path(line.substr(0, end)).lexically_normal();
+            } else if (line.starts_with("    ") && object.extension() == ".o" &&
+                       object.is_relative() && *object.begin() != ".." &&
+                       std::find(changedDependencies.begin(), changedDependencies.end(),
+                                 line.substr(4)) != changedDependencies.end()) {
+                fs::remove(objects / object);
+                object.clear();
+            }
+        }
+    }
     {
         std::ofstream file(scratch.path / overlay.filename());
         file.exceptions(std::ios::failbit | std::ios::badbit);
-        file << "{\"version\":0,\"use-external-names\":false,\"roots\":[{\"type\":\"file\",\"name\":"
-             << std::quoted((llvm / pathImplementation).string()) << ",\"external-contents\":"
-             << std::quoted(pathOverride.string()) << "}]}\n";
+        file << "{\"version\":0,\"use-external-names\":false,\"roots\":[";
+        std::string_view separator;
+        for (const auto &source : unixImplementations) {
+            const auto replacement = llvmOverrides / source;
+            publish(scratch.path / source, replacement);
+            file << separator << "{\"type\":\"file\",\"name\":"
+                 << std::quoted((llvm / source).string()) << ",\"external-contents\":"
+                 << std::quoted(replacement.string()) << '}';
+            separator = ",";
+        }
+        file << "]}\n";
         file.close();
     }
     publish(scratch.path / overlay.filename(), overlay);
-    const fs::path clangOverrides = qdocClang / "source-overrides/clang";
-    const fs::path clangOverlay = qdocClang / "clang-source-overlay.json";
     {
         std::ofstream file(scratch.path / clangOverlay.filename());
         file.exceptions(std::ios::failbit | std::ios::badbit);
@@ -1340,7 +1463,10 @@ void Build::buildQDocClang() const
             const auto replacement = clangOverrides / source;
             publish(clangScratch / source, replacement);
             file << separator << "{\"type\":\"file\",\"name\":" << std::quoted((clang / source).string())
-                 << ",\"external-contents\":" << std::quoted(replacement.string()) << '}';
+                 << ",\"external-contents\":" << std::quoted(replacement.string());
+            if (source.extension() == ".cpp")
+                file << ",\"use-external-name\":false";
+            file << '}';
             separator = ",";
         }
         file << "]}\n";

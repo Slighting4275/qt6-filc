@@ -1,0 +1,464 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1580,6 +1580,12 @@
+                                   std::span(argv + 4, argc - 4));
+     } else if (command == "blink-qualified-attribute-names" && argc == 5) {
+       qt_filc::GenerateBlinkQualifiedAttributeNames(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-element-factory" && (argc == 6 || argc == 7)) {
++      if (argc == 7) {
++        qt_filc::GenerateBlinkElementFactory(argv[2], argv[3], argv[5], argv[6], argv[4]);
++      } else {
++        qt_filc::GenerateBlinkElementFactory(argv[2], argv[3], argv[4], argv[5], {});
++      }
+     } else if (command == "blink-sanitizer-names" && argc >= 4) {
+       qt_filc::GenerateBlinkSanitizerNames(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-sanitizer-config" && argc == 6) {
+@@ -1727,7 +1733,7 @@
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+-          "blink-qualified-attribute-names, blink-event-factory, json-struct-table, "
++          "blink-qualified-attribute-names, blink-element-factory, blink-event-factory, json-struct-table, "
+           "blink-sanitizer-names, blink-sanitizer-config, "
+           "v8-build-config, "
+           "webrtc-field-trials, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -2379,9 +2379,23 @@
+   }
+ }
+ 
+-void GenerateBlinkQualifiedAttributeNames(const fs::path& output_dir,
+-                                          const fs::path& include_dir,
+-                                          const fs::path& source) {
++namespace {
++
++struct ElementFactoryTag {
++  std::string name;
++  std::string symbol;
++  std::string interface;
++  std::string runtime_feature;
++  bool needs_flags;
++  bool skip_constructor;
++  bool has_origin_trial;
++};
++
++std::string SnakeName(const std::string& name);
++
++void WriteQualifiedNames(const fs::path& output_dir, const fs::path& include_dir,
++                         const fs::path& source, std::span<const ElementFactoryTag> tags,
++                         const Value* aria) {
+   const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
+   const auto* metadata = Member(doc, "metadata");
+   const auto* attributes = Member(doc, "data");
+@@ -2405,19 +2419,27 @@
+   const auto symbol_export = export_macro.empty() ? "" : export_macro + " ";
+   const auto uri_symbol = prefix + "NamespaceURI";
+   const auto cpp_namespace = Lower(name_space) + "_names";
++  const auto qualified_type = name_space + "QualifiedName";
++  const bool html_tags = name_space == "HTML" && !tags.empty();
+   const auto include = (include_dir / (cpp_namespace + ".h")).generic_string();
+   const auto guard = HeaderGuard(include);
+   std::vector<Name> names;
+   std::set<std::string> symbols;
+-  for (const auto& attribute : attributes->GetArray()) {
+-    const auto name = attribute.IsString() ? std::string(AsString(attribute, "name"))
+-                                           : StringMember(attribute, "name");
+-    const auto symbol = SymbolFor(name) + "Attr";
+-    if (name.empty() || name.contains('\0') || !IsIdentifier(symbol) ||
+-        !symbols.insert(symbol).second) {
+-      throw std::invalid_argument("Invalid or duplicate Blink qualified name " + name);
++  const auto add_attributes = [&](const Value& rows) {
++    for (const auto& attribute : rows.GetArray()) {
++      const auto name = attribute.IsString() ? std::string(AsString(attribute, "name"))
++                                             : StringMember(attribute, "name");
++      const auto symbol = SymbolFor(name) + "Attr";
++      if (name.empty() || name.contains('\0') || !IsIdentifier(symbol) ||
++          !symbols.insert(symbol).second) {
++        throw std::invalid_argument("Invalid or duplicate Blink qualified name " + name);
++      }
++      names.push_back({name, symbol, name});
+     }
+-    names.push_back({name, symbol, name});
++  };
++  add_attributes(*attributes);
++  if (aria) {
++    add_attributes(*aria);
+   }
+   std::ranges::sort(names, {}, &Name::original);
+ 
+@@ -2429,15 +2451,33 @@
+     header << "#include \"" << ExportHeader(export_macro) << "\"\n";
+   }
+   header << "#include \"third_party/blink/renderer/core/dom/qualified_name.h\"\n\n"
+-         << "namespace blink {\n\nclass " << name_space
+-         << "QualifiedName : public QualifiedName {};\n\nnamespace " << cpp_namespace << " {\n\n"
++         << "namespace blink {\n\nclass " << qualified_type
++         << " : public QualifiedName {};\n\nnamespace " << cpp_namespace << " {\n\n"
+          << symbol_export << "extern const AtomicString& " << uri_symbol << ";\n";
++  if (html_tags) {
++    header << "\nenum class HTMLTag {\n  kUnknown = 0,\n";
++    for (const auto& tag : tags) {
++      header << "  " << tag.symbol << (tag.has_origin_trial ? "OrUnknown" : "") << ",\n";
++    }
++    header << "};\n";
++  }
++  for (const auto& tag : tags) {
++    header << symbol_export << "extern const " << qualified_type << "& " << tag.symbol << "Tag;\n";
++  }
+   for (const auto& name : names) {
+     header << symbol_export << "extern const QualifiedName& " << name.symbol << ";\n";
+   }
+-  header << "\nconstexpr unsigned kAttrsCount = " << names.size() << ";\n"
+-         << "base::HeapArray<const QualifiedName*> GetAttrs();\n"
+-         << "void Init();\n\n}  // namespace " << cpp_namespace << '\n'
++  if (!tags.empty()) {
++    header << "\nconstexpr unsigned kTagsCount = " << tags.size() << ";\n"
++           << symbol_export << "base::HeapArray<const QualifiedName*> GetTags();\n";
++  }
++  header << "\nconstexpr unsigned kAttrsCount = " << names.size() << ";\n";
++  if (!html_tags) {
++    header << "base::HeapArray<const QualifiedName*> GetAttrs();\n";
++  } else {
++    header << symbol_export << "const HTMLQualifiedName& TagToQualifiedName(HTMLTag);\n";
++  }
++  header << "void Init();\n\n}  // namespace " << cpp_namespace << '\n'
+          << "}  // namespace blink\n\n#endif  // " << guard << '\n';
+ 
+   std::ostringstream implementation;
+@@ -2449,17 +2489,54 @@
+                  << "namespace blink::" << cpp_namespace << " {\n\n"
+                  << "DEFINE_GLOBAL(, AtomicString, " << uri_symbol << ");\n\n"
+                  << "namespace {\n"
+-                 << "alignas(QualifiedName) std::byte attr_storage[kAttrsCount][sizeof(QualifiedName)];\n\n"
+-                 << "constexpr std::string_view kAttributeNames[kAttrsCount] = {\n";
+-  for (const auto& name : names) {
+-    implementation << "    " << QuoteCString(name.original) << ",\n";
++                 << "alignas(QualifiedName) std::byte attr_storage[kAttrsCount][sizeof(QualifiedName)];\n";
++  if (!tags.empty()) {
++    implementation << "alignas(" << qualified_type << ") std::byte tag_storage[kTagsCount][sizeof("
++                   << qualified_type << ")];\n";
++  }
++  struct NameSlots {
++    std::optional<size_t> tag;
++    std::optional<size_t> attribute;
++  };
++  std::map<std::string_view, NameSlots> slots;
++  for (size_t index = 0; index < names.size(); ++index) {
++    slots[names[index].original].attribute = index;
++  }
++  for (size_t index = 0; index < tags.size(); ++index) {
++    slots[tags[index].name].tag = index;
++  }
++  const auto offset = [](std::optional<size_t> index) {
++    return index ? std::to_string(*index) : "-1";
++  };
++  implementation << "struct NameEntry { std::string_view name; int tag; int attribute; };\n"
++                 << "constexpr NameEntry kNames[] = {\n";
++  for (const auto& [name, indices] : slots) {
++    implementation << "    {" << QuoteCString(name) << ", " << offset(indices.tag)
++                   << ", " << offset(indices.attribute) << "},\n";
+   }
+   implementation << "};\n}  // namespace\n\n";
++  for (size_t index = 0; index < tags.size(); ++index) {
++    implementation << "const " << qualified_type << "& " << tags[index].symbol
++                   << "Tag = *reinterpret_cast<const " << qualified_type
++                   << "*>(tag_storage[" << index << "]);\n";
++  }
+   for (size_t index = 0; index < names.size(); ++index) {
+     implementation << "const QualifiedName& " << names[index].symbol
+                    << " = *reinterpret_cast<const QualifiedName*>(attr_storage[" << index << "]);\n";
+   }
+-  implementation << R"CPP(
++  if (!tags.empty()) {
++    implementation << R"CPP(
++base::HeapArray<const QualifiedName*> GetTags() {
++  auto tags = base::HeapArray<const QualifiedName*>::Uninit(kTagsCount);
++  for (size_t i = 0; i < kTagsCount; ++i) {
++    tags[i] = reinterpret_cast<const QualifiedName*>(tag_storage[i]);
++  }
++  return tags;
++}
++)CPP";
++  }
++  if (!html_tags) {
++    implementation << R"CPP(
+ base::HeapArray<const QualifiedName*> GetAttrs() {
+   auto attrs = base::HeapArray<const QualifiedName*>::Uninit(kAttrsCount);
+   for (size_t i = 0; i < kAttrsCount; ++i) {
+@@ -2467,15 +2544,29 @@
+   }
+   return attrs;
+ }
++)CPP";
++  } else {
++    implementation << "\nconst HTMLQualifiedName& TagToQualifiedName(HTMLTag tag) {\n"
++                   << "  switch (tag) {\n";
++    for (const auto& tag : tags) {
++      implementation << "    case HTMLTag::" << tag.symbol << (tag.has_origin_trial ? "OrUnknown" : "")
++                     << ": return " << tag.symbol << "Tag;\n";
++    }
++    implementation << "    case HTMLTag::kUnknown: return static_cast<const HTMLQualifiedName&>(g_null_name);\n"
++                   << "  }\n}\n";
++  }
+ 
+-void Init() {
+-)CPP"
++  implementation << "\nvoid Init() {\n"
+                  << "  new (const_cast<AtomicString*>(&" << uri_symbol << ")) AtomicString("
+                  << QuoteCString(uri) << ");\n"
+-                 << "  for (size_t i = 0; i < kAttrsCount; ++i) {\n"
+-                 << "    const auto name = kAttributeNames[i];\n"
+-                 << "    auto* impl = StringImpl::CreateStatic(base::span(name.data(), name.size()));\n"
+-                 << "    QualifiedName::CreateStatic(attr_storage[i], impl";
++                 << "  for (const auto& entry : kNames) {\n"
++                 << "    auto* impl = StringImpl::CreateStatic(base::span(entry.name.data(), entry.name.size()));\n";
++  if (!tags.empty()) {
++    implementation << "    if (entry.tag >= 0)\n"
++                   << "      QualifiedName::CreateStatic(tag_storage[entry.tag], impl, " << uri_symbol << ");\n";
++  }
++  implementation << "    if (entry.attribute >= 0)\n"
++                 << "      QualifiedName::CreateStatic(attr_storage[entry.attribute], impl";
+   if (uses_namespace) {
+     implementation << ", " << uri_symbol;
+   }
+@@ -2484,6 +2575,151 @@
+   WriteGeneratedFile(output_dir / (cpp_namespace + ".cc"), implementation.str());
+ }
+ 
++}  // namespace
++
++void GenerateBlinkQualifiedAttributeNames(const fs::path& output_dir,
++                                          const fs::path& include_dir,
++                                          const fs::path& source) {
++  WriteQualifiedNames(output_dir, include_dir, source, {}, nullptr);
++}
++
++void GenerateBlinkElementFactory(const fs::path& output_dir, const fs::path& include_dir,
++                                 const fs::path& tags_path, const fs::path& attributes_path,
++                                 const fs::path& aria_path) {
++  const auto tags_document = ParseBlinkJson5(ReadNormalizedText(tags_path));
++  const auto* metadata = Member(tags_document, "metadata");
++  const auto* tags_data = Member(tags_document, "data");
++  if (!metadata || !metadata->IsObject() || !tags_data || !tags_data->IsArray() || tags_data->Empty()) {
++    throw std::invalid_argument("Expected Blink element factory tags");
++  }
++  const auto name_space = MetadataValue(*metadata, "namespace");
++  const auto fallback = MetadataValue(*metadata, "fallbackInterfaceName");
++  if ((name_space != "HTML" && name_space != "MathML" && name_space != "SVG") ||
++      !IsIdentifier(fallback)) {
++    throw std::invalid_argument("Invalid Blink element factory namespace or fallback");
++  }
++  const auto lower_namespace = Lower(name_space);
++  const auto standard_directory = "third_party/blink/renderer/core/" + lower_namespace;
++  const auto flag = [&](const Value& row, const char* name) {
++    const auto* value = ParameterValue(tags_document, row, name);
++    if (!value || value->IsNull()) {
++      return false;
++    }
++    if (!value->IsBool()) {
++      throw std::invalid_argument("Expected a Boolean element factory parameter " + std::string(name));
++    }
++    return value->GetBool();
++  };
++  std::vector<ElementFactoryTag> tags;
++  std::set<std::string> symbols;
++  std::map<std::string, size_t> interface_counts;
++  std::set<std::string> includes{standard_directory + '/' + SnakeName(fallback) + ".h"};
++  for (const auto& row : tags_data->GetArray()) {
++    auto name = row.IsString() ? std::string(AsString(row, "name")) : StringMember(row, "name");
++    auto symbol = SymbolFor(name);
++    auto interface = Parameter(tags_document, row, "interfaceName");
++    if (interface.empty()) {
++      const auto suffix = symbol == "kHTML" ? "Html" : symbol.substr(1);
++      interface = name_space + suffix + "Element";
++    }
++    auto directory = Parameter(tags_document, row, "interfaceHeaderDir");
++    if (directory.empty()) {
++      directory = standard_directory;
++    }
++    const auto runtime = Parameter(tags_document, row, "runtimeEnabled");
++    if (!IsIdentifier(symbol) || !symbols.insert(symbol).second ||
++        !IsIdentifier(interface) || (!runtime.empty() && !IsIdentifier(runtime)) ||
++        !directory.starts_with("third_party/blink/renderer/") ||
++        directory.find_first_of("\"\\\r\n") != directory.npos ||
++        fs::path(directory).lexically_normal().generic_string() != directory) {
++      throw std::invalid_argument("Invalid Blink element factory tag " + name);
++    }
++    includes.insert(directory + '/' + SnakeName(interface) + ".h");
++    ++interface_counts[interface];
++    tags.push_back({std::move(name), std::move(symbol), std::move(interface),
++                    runtime, flag(row, "constructorNeedsCreateElementFlags"),
++                    flag(row, "noConstructor"), flag(row, "runtimeFlagHasOriginTrial")});
++  }
++  std::ranges::sort(tags, {}, &ElementFactoryTag::name);
++  rapidjson::Document aria;
++  const Value* aria_attributes = nullptr;
++  if (!aria_path.empty()) {
++    aria = ParseBlinkJson5(ReadNormalizedText(aria_path));
++    aria_attributes = Member(aria, "attributes");
++    if (!aria_attributes || !aria_attributes->IsArray()) {
++      throw std::invalid_argument("Expected Blink ARIA attributes");
++    }
++  }
++  const auto file = lower_namespace + "_element_factory";
++  const auto include = (include_dir / (file + ".h")).generic_string();
++  const auto guard = HeaderGuard(include);
++  const auto type = name_space + "Element";
++  const auto factory = type + "Factory";
++  std::ostringstream header;
++  header << Preamble("templates/element_factory.h.tmpl", tags_path)
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include \"third_party/blink/renderer/core/dom/create_element_flags.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/wtf/forward.h\"\n\n"
++         << "namespace blink {\n\nclass Document;\nclass " << type << ";\n\n"
++         << "class " << factory << " {\n public:\n"
++         << "  static " << type << "* Create(const AtomicString& local_name, Document&,\n"
++         << "                         const CreateElementFlags flags);\n"
++         << "};\n\n}  // namespace blink\n\n#endif  // " << guard << '\n';
++
++  std::ostringstream source;
++  source << Preamble("templates/element_factory.cc.tmpl", tags_path)
++         << "#include " << QuoteCString(include) << "\n\n"
++         << "#include " << QuoteCString((include_dir / (lower_namespace + "_names.h")).generic_string()) << '\n';
++  for (const auto& dependency : includes) {
++    source << "#include " << QuoteCString(dependency) << '\n';
++  }
++  source << "#include \"third_party/blink/renderer/platform/heap/garbage_collected.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/runtime_enabled_features.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/wtf/hash_map.h\"\n\n"
++         << "namespace blink {\nnamespace {\n\nusing Constructor = " << type
++         << "* (*)(Document&, const CreateElementFlags);\n"
++         << "using ConstructorMap = HashMap<AtomicString, Constructor>;\n\n";
++  const auto qualified_tag = [&](const ElementFactoryTag& tag) {
++    return lower_namespace + "_names::" + tag.symbol + "Tag";
++  };
++  for (const auto& tag : tags) {
++    if (tag.skip_constructor) {
++      continue;
++    }
++    source << type << "* Create" << tag.symbol
++           << "(Document& document, const CreateElementFlags flags) {\n";
++    if (!tag.runtime_feature.empty()) {
++      source << "  if (!RuntimeEnabledFeatures::" << tag.runtime_feature
++             << "Enabled(document.GetExecutionContext()))\n"
++             << "    return MakeGarbageCollected<" << fallback << ">(" << qualified_tag(tag)
++             << ", document);\n";
++    }
++    source << "  return MakeGarbageCollected<" << tag.interface << ">(";
++    if (interface_counts.at(tag.interface) > 1 || tag.interface == fallback) {
++      source << qualified_tag(tag) << ", ";
++    }
++    source << "document" << (tag.needs_flags ? ", flags" : "") << ");\n}\n\n";
++  }
++  source << "ConstructorMap* CreateConstructors() {\n  auto* constructors = new ConstructorMap;\n";
++  for (const auto& tag : tags) {
++    if (!tag.skip_constructor) {
++      source << "  constructors->Set(" << qualified_tag(tag) << ".LocalName(), Create"
++             << tag.symbol << ");\n";
++    }
++  }
++  source << "  return constructors;\n}\n\n}  // namespace\n\n"
++         << type << "* " << factory << "::Create(const AtomicString& local_name, Document& document,\n"
++         << "                                        const CreateElementFlags flags) {\n"
++         << "  static const auto* constructors = CreateConstructors();\n"
++         << "  const auto found = constructors->find(local_name);\n"
++         << "  return found == constructors->end() ? nullptr : found->value(document, flags);\n"
++         << "}\n\n}  // namespace blink\n";
++
++  WriteQualifiedNames(output_dir, include_dir, attributes_path, tags, aria_attributes);
++  WriteGeneratedFile(output_dir / (file + ".h"), header.str());
++  WriteGeneratedFile(output_dir / (file + ".cc"), source.str());
++}
++
+ void GenerateBlinkSanitizerNames(const fs::path& output,
+                                 std::span<char* const> inputs) {
+   rapidjson::Document result(rapidjson::kObjectType);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -16,6 +16,11 @@
+ void GenerateBlinkQualifiedAttributeNames(const std::filesystem::path& output_dir,
+                                           const std::filesystem::path& include_dir,
+                                           const std::filesystem::path& source);
++void GenerateBlinkElementFactory(const std::filesystem::path& output_dir,
++                                 const std::filesystem::path& include_dir,
++                                 const std::filesystem::path& tags,
++                                 const std::filesystem::path& attributes,
++                                 const std::filesystem::path& aria);
+ void GenerateBlinkSanitizerNames(const std::filesystem::path& output,
+                                 std::span<char* const> inputs);
+ void GenerateBlinkSanitizerConfig(const std::filesystem::path& output, std::string_view function,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1035,15 +1035,36 @@
+   }
+ }
+ 
+-process_json5_files("make_core_generated_html_element_factory") {
+-  script = "../build/scripts/make_element_factory.py"
++template("blink_element_factory") {
++  if (qt_filc_header_generators != "") {
++    not_needed(invoker, [ "other_args" ])
++    action(target_name) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs = invoker.in_files
++      outputs = invoker.outputs
++      _output_dir = get_path_info(outputs[0], "dir")
++      args = [
++               "blink-element-factory",
++               rebase_path(_output_dir, root_build_dir),
++               rebase_path(_output_dir, root_gen_dir),
++             ] + rebase_path(inputs, root_build_dir)
++    }
++  } else {
++    process_json5_files(target_name) {
++      script = "../build/scripts/make_element_factory.py"
++      other_inputs = make_element_factory_files
++      forward_variables_from(invoker, [ "in_files", "outputs", "other_args" ])
++    }
++  }
++}
+ 
++blink_element_factory("make_core_generated_html_element_factory") {
+   in_files = [
+     "html/aria_properties.json5",
+     "html/html_tag_names.json5",
+     "html/html_attribute_names.json5",
+   ]
+-  other_inputs = make_element_factory_files
+   outputs = [
+     "$blink_core_output_dir/html_element_factory.cc",
+     "$blink_core_output_dir/html_element_factory.h",
+@@ -1064,14 +1085,11 @@
+   ]
+ }
+ 
+-process_json5_files("make_core_generated_mathml_names") {
+-  script = "../build/scripts/make_element_factory.py"
+-
++blink_element_factory("make_core_generated_mathml_names") {
+   in_files = [
+     "mathml/mathml_tag_names.json5",
+     "mathml/mathml_attribute_names.json5",
+   ]
+-  other_inputs = make_element_factory_files
+   outputs = [
+     "$blink_core_output_dir/mathml_element_factory.cc",
+     "$blink_core_output_dir/mathml_element_factory.h",
+@@ -1091,14 +1109,11 @@
+   ]
+ }
+ 
+-process_json5_files("make_core_generated_svg_names") {
+-  script = "../build/scripts/make_element_factory.py"
+-
++blink_element_factory("make_core_generated_svg_names") {
+   in_files = [
+     "svg/svg_tag_names.json5",
+     "svg/svg_attribute_names.json5",
+   ]
+-  other_inputs = make_element_factory_files
+   outputs = [
+     "$blink_core_output_dir/svg_element_factory.cc",
+     "$blink_core_output_dir/svg_element_factory.h",

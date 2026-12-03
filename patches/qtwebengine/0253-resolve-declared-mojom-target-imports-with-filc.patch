@@ -1,0 +1,400 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -38,6 +38,9 @@
+ 
+ namespace fs = std::filesystem;
+ 
++using Metadata = std::map<std::string, std::string>;
++using Features = std::set<std::string, std::less<>>;
++
+ struct MojomType {
+   struct Kind {
+     std::string spec;
+@@ -149,6 +152,7 @@
+   std::vector<fs::path> import_paths;
+   std::vector<const StructModule*> imports;
+   std::set<std::string, std::less<>> referenced_imports;
++  Metadata metadata;
+ };
+ 
+ struct DefinitionAttributes {
+@@ -1338,8 +1342,6 @@
+   }
+ }
+ 
+-using Metadata = std::map<std::string, std::string>;
+-
+ void WriteMetadata(ModuleWriter& writer, const Metadata& metadata,
+                    const KindReferences& imported_kinds = {},
+                    const std::optional<std::string>& java_package = std::nullopt) {
+@@ -1724,7 +1726,6 @@
+ };
+ 
+ void WriteStructModule(ModuleWriter& writer, const StructModule& module,
+-                       const Metadata& metadata,
+                        const std::set<std::string, std::less<>>& aliases,
+                        std::map<const StructModule*, StructModuleReferences>& written) {
+   if (const auto previous = written.find(&module); previous != written.end()) {
+@@ -1762,7 +1763,7 @@
+   writer.Property("imports", [&] {
+     writer.EmptyList();
+     for (const auto* import : module.imports) {
+-      WriteStructModule(writer, *import, metadata, aliases, written);
++      WriteStructModule(writer, *import, aliases, written);
+       writer.Append();
+     }
+   });
+@@ -1909,7 +1910,7 @@
+     writer.Build();
+     writer.Pop();
+   }
+-  WriteMetadata(writer, metadata, referenced_imports, module.java_package);
++  WriteMetadata(writer, module.metadata, referenced_imports, module.java_package);
+   KindReferences imported_values;
+   for (const auto* import : module.imports) {
+     const auto& values = written.at(import).values;
+@@ -3109,9 +3110,10 @@
+   fs::path output_root;
+   fs::path file_list;
+   fs::path typemap;
++  fs::path import_manifest;
+   std::vector<fs::path> message_id_salts;
+   Metadata metadata;
+-  std::set<std::string, std::less<>> features;
++  Features features;
+   MojomCppExport exports;
+   bool blink = false;
+ };
+@@ -3142,6 +3144,8 @@
+       options.file_list = value;
+     } else if (flag == "--typemap" && options.typemap.empty()) {
+       options.typemap = value;
++    } else if (flag == "--check-imports" && options.import_manifest.empty()) {
++      options.import_manifest = fs::absolute(value).lexically_normal();
+     } else if (flag == "--scrambled_message_id_salt_path") {
+       options.message_id_salts.emplace_back(value);
+     } else if (flag == "--variant" && value == "blink" && !options.blink) {
+@@ -3351,18 +3355,109 @@
+   return inputs;
+ }
+ 
+-std::map<fs::path, std::optional<StructModule>> ReadStructModules(
+-    const Options& options, std::span<const fs::path> inputs) {
+-  std::map<fs::path, fs::path> sources;
++struct MojomInput {
++  fs::path source;
++  Features features;
++  Metadata metadata;
++};
++
++using MojomInputs = std::map<fs::path, MojomInput>;
++
++MojomInputs ReadDeclaredMojomInputs(const Options& options) {
++  MojomInputs sources;
++  if (options.import_manifest.empty()) {
++    return sources;
++  }
++  std::set<fs::path> visited;
++  std::vector<fs::path> pending{options.import_manifest};
++  while (!pending.empty()) {
++    auto manifest = std::move(pending.back());
++    pending.pop_back();
++    if (!visited.insert(manifest).second) {
++      continue;
++    }
++    rapidjson::Document data;
++    const auto contents = ReadSource(manifest);
++    data.Parse(contents.data(), contents.size());
++    if (contents.contains('\0') || data.HasParseError() || !data.IsObject()) {
++      throw std::runtime_error("Invalid Mojom build metadata " + manifest.string());
++    }
++    const auto strings = [&](const char* name, bool optional = false) {
++      std::vector<std::string> values;
++      const auto input = data.FindMember(name);
++      if (optional && input == data.MemberEnd()) {
++        return values;
++      }
++      if (input == data.MemberEnd() || !input->value.IsArray()) {
++        throw std::runtime_error(manifest.string() + ": expected a Mojom " + name + " array");
++      }
++      for (const auto& value : input->value.GetArray()) {
++        if (!value.IsString() || value.GetStringLength() == 0 ||
++            std::string_view(value.GetString(), value.GetStringLength()).contains('\0')) {
++          throw std::runtime_error(manifest.string() + ": invalid Mojom " + name + " entry");
++        }
++        values.emplace_back(value.GetString(), value.GetStringLength());
++      }
++      return values;
++    };
++    Features features;
++    for (const auto& feature : strings("filc_enabled_features", true)) {
++      if (!IsIdentifierStart(feature.front()) ||
++          !std::ranges::all_of(feature, IsIdentifierCharacter)) {
++        throw std::runtime_error(manifest.string() + ": invalid Mojom feature " + feature);
++      }
++      features.insert(feature);
++    }
++    Metadata metadata;
++    if (const auto webui = data.FindMember("filc_webui_module_path"); webui != data.MemberEnd()) {
++      if (!webui->value.IsString()) {
++        throw std::runtime_error(manifest.string() + ": invalid Mojom WebUI module path");
++      }
++      metadata.emplace("webui_module_path",
++                       std::string(webui->value.GetString(), webui->value.GetStringLength()));
++    }
++    for (const auto& entry : strings("sources")) {
++      const auto source = (manifest.parent_path() / entry).lexically_normal();
++      const auto path = ModulePath(source, options.input_roots);
++      if (source.extension() != ".mojom") {
++        throw std::runtime_error(manifest.string() + ": expected a declared .mojom input");
++      }
++      const auto [existing, inserted] = sources.try_emplace(path, MojomInput{source, features, metadata});
++      if (!inserted && (existing->second.source != source ||
++                        existing->second.features != features ||
++                        existing->second.metadata != metadata)) {
++        throw std::runtime_error("Conflicting declarations for Mojom source " + path.string());
++      }
++    }
++    for (const auto& dependency : strings("deps")) {
++      pending.push_back((manifest.parent_path() / dependency).lexically_normal());
++    }
++  }
++  return sources;
++}
++
++struct ParsedMojomInputs {
++  std::map<fs::path, std::optional<StructModule>> modules;
++  std::set<fs::path> outputs;
++};
++
++ParsedMojomInputs ReadStructModules(const Options& options, std::span<const fs::path> inputs) {
++  auto sources = ReadDeclaredMojomInputs(options);
++  ParsedMojomInputs parsed;
+   for (const auto& input : inputs) {
+     const auto path = ModulePath(input, options.input_roots);
+-    if (!sources.emplace(path, input).second) {
++    if (!parsed.outputs.insert(path).second) {
+       throw std::runtime_error("Repeated Mojom input path " + path.string());
+     }
++    const auto source = fs::absolute(input).lexically_normal();
++    if (!options.import_manifest.empty() &&
++        (!sources.contains(path) || sources.at(path).source != source)) {
++      throw std::runtime_error("Mojom input is absent from build metadata: " + input.string());
++    }
++    sources.insert_or_assign(path, MojomInput{source, options.features, options.metadata});
+   }
+-  std::map<fs::path, std::optional<StructModule>> loaded;
+   const auto load = [&](auto&& recurse, const fs::path& path) -> const StructModule& {
+-    auto [entry, inserted] = loaded.try_emplace(path);
++    auto [entry, inserted] = parsed.modules.try_emplace(path);
+     if (!inserted) {
+       if (!entry->second) {
+         throw std::runtime_error("Cyclic Mojom import " + path.string());
+@@ -3370,10 +3465,11 @@
+       return *entry->second;
+     }
+     const auto& input = sources.at(path);
+-    const auto source = ReadSource(input);
+-    Parser parser(input, source, options.features);
++    const auto source = ReadSource(input.source);
++    Parser parser(input.source, source, input.features);
+     auto module = parser.ParseStructs(true);
+     module.path = path;
++    module.metadata = input.metadata;
+     for (const auto& import_path : module.import_paths) {
+       if (!sources.contains(import_path)) {
+         throw std::runtime_error(path.string() + ": Mojom import is outside the input group: " +
+@@ -3384,25 +3480,25 @@
+     parser.ResolveStructFields(module);
+     return entry->second.emplace(std::move(module));
+   };
+-  for (const auto& [path, input] : sources) {
++  for (const auto& path : parsed.outputs) {
+     load(load, path);
+   }
+-  return loaded;
++  return parsed;
+ }
+ 
+ void WriteStructModuleFiles(const Options& options, std::span<const fs::path> inputs) {
+-  const auto modules = ReadStructModules(options, inputs);
++  const auto parsed = ReadStructModules(options, inputs);
+   std::set<std::string, std::less<>> aliases;
+-  for (const auto& [path, module] : modules) {
++  for (const auto& [path, module] : parsed.modules) {
+     for (const auto& [spec, type] : module->nullable_records) {
+       aliases.insert(spec.substr(1));
+     }
+   }
+   std::map<fs::path, std::string> outputs;
+-  for (const auto& [path, module] : modules) {
++  for (const auto& path : parsed.outputs) {
+     ModuleWriter writer;
+     std::map<const StructModule*, StructModuleReferences> written;
+-    WriteStructModule(writer, *module, options.metadata, aliases, written);
++    WriteStructModule(writer, *parsed.modules.at(path), aliases, written);
+     auto output = options.output_root / path;
+     output += "-module";
+     outputs.emplace(std::move(output), writer.Finish());
+@@ -3413,9 +3509,10 @@
+ }
+ 
+ void WriteSharedStructFiles(const Options& options, std::span<const fs::path> inputs) {
+-  const auto modules = ReadStructModules(options, inputs);
++  const auto parsed = ReadStructModules(options, inputs);
+   std::map<fs::path, std::string> outputs;
+-  for (const auto& [path, module] : modules) {
++  for (const auto& path : parsed.outputs) {
++    const auto& module = parsed.modules.at(path);
+     const auto relative = path.generic_string();
+     const bool only_enums = module->structs.empty() && module->unions.empty() &&
+                             module->interfaces.empty() && !module->enums.empty();
+@@ -3480,6 +3577,10 @@
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
++  if (!options.import_manifest.empty() && output_kind != MojomOutput::kStructModule &&
++      output_kind != MojomOutput::kSharedStructCpp) {
++    throw std::runtime_error("Only struct module and shared binding generators read Mojom build metadata");
++  }
+   std::optional<std::string> message_id_salt;
+   if (!options.message_id_salts.empty()) {
+     if (output_kind != MojomOutput::kStructMessageIds) {
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -690,6 +690,43 @@
+   build_metadata = {
+   }
+   build_metadata.sources = rebase_path(sources_list, target_gen_dir)
++  enabled_features = []
++  if (defined(invoker.enabled_features)) {
++    enabled_features += invoker.enabled_features
++  }
++  if (is_posix) {
++    enabled_features += [ "is_posix" ]
++  }
++  if (is_android) {
++    enabled_features += [ "is_android" ]
++  } else if (is_chromeos) {
++    enabled_features += [ "is_chromeos" ]
++  } else if (is_fuchsia) {
++    enabled_features += [ "is_fuchsia" ]
++  } else if (is_ios) {
++    enabled_features += [ "is_ios" ]
++  } else if (is_linux) {
++    enabled_features += [ "is_linux" ]
++  } else if (is_mac) {
++    enabled_features += [ "is_mac" ]
++  } else if (is_win) {
++    enabled_features += [ "is_win" ]
++  }
++  if (is_apple) {
++    enabled_features += [ "is_apple" ]
++  }
++  if (qt_filc_mojo_files != "") {
++    build_metadata.filc_enabled_features = enabled_features
++    if (defined(invoker.webui_module_path)) {
++      build_metadata.filc_webui_module_path = invoker.webui_module_path
++    }
++  }
++  filc_imports_from_metadata = defined(invoker.filc_imports_from_metadata) &&
++                               invoker.filc_imports_from_metadata
++  not_needed([
++    "enabled_features",
++    "filc_imports_from_metadata",
++  ])
+   build_metadata.deps = []
+   foreach(dep, all_deps) {
+     dep_target_gen_dir = get_label_info(dep, "target_gen_dir")
+@@ -741,33 +778,6 @@
+       public_deps = parser_deps
+     }
+   } else {
+-    enabled_features = []
+-    if (defined(invoker.enabled_features)) {
+-      enabled_features += invoker.enabled_features
+-    }
+-    if (is_posix) {
+-      enabled_features += [ "is_posix" ]
+-    }
+-    if (is_android) {
+-      enabled_features += [ "is_android" ]
+-    } else if (is_chromeos) {
+-      enabled_features += [ "is_chromeos" ]
+-    } else if (is_fuchsia) {
+-      enabled_features += [ "is_fuchsia" ]
+-    } else if (is_ios) {
+-      enabled_features += [ "is_ios" ]
+-    } else if (is_linux) {
+-      enabled_features += [ "is_linux" ]
+-    } else if (is_mac) {
+-      enabled_features += [ "is_mac" ]
+-    } else if (is_win) {
+-      enabled_features += [ "is_win" ]
+-    }
+-
+-    if (is_apple) {
+-      enabled_features += [ "is_apple" ]
+-    }
+-
+     action_outputs = []
+     foreach(base_path, output_file_base_paths) {
+       filename = get_path_info(base_path, "file")
+@@ -786,11 +796,15 @@
+         script = qt_filc_mojo_files
+         run_script_directly = true
+         inputs = [ build_metadata_filename ]
+-        # The native parser resolves imports from this action's sources.
+-        # Keep explicit parser dependencies for generated inputs.
+-        public_deps = [ ":$build_metadata_target_name" ]
+-        if (defined(invoker.parser_deps)) {
+-          public_deps += invoker.parser_deps
++        if (filc_imports_from_metadata) {
++          public_deps = parser_deps
++        } else {
++          # Same-target imports need only the schema sources and explicit
++          # parser dependencies for generated inputs.
++          public_deps = [ ":$build_metadata_target_name" ]
++          if (defined(invoker.parser_deps)) {
++            public_deps += invoker.parser_deps
++          }
+         }
+       } else {
+         script = mojom_parser_script
+@@ -857,6 +871,12 @@
+             rebase_path(invoker.input_root_override, root_build_dir),
+           ]
+         }
++        if (filc_imports_from_metadata) {
++          args += [
++            "--check-imports",
++            rebase_path(build_metadata_filename, root_build_dir),
++          ]
++        }
+       }
+ 
+       foreach(enabled_feature, enabled_features) {
+@@ -1159,6 +1179,12 @@
+           ]
+         }
+         if (_filc_struct_generator) {
++          if (filc_imports_from_metadata) {
++            args += [
++              "--check-imports",
++              rebase_path(build_metadata_filename, root_build_dir),
++            ]
++          }
+           foreach(enabled_feature, enabled_features) {
+             args += [
+               "--enable-feature",
+--- a/src/3rdparty/chromium/ui/gfx/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/gfx/mojom/BUILD.gn
+@@ -391,6 +391,8 @@
+ }
+ 
+ mojom("native_handle_types") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   sources = [ "native_handle_types.mojom" ]
+   supports_native_pixmap = is_linux || is_chromeos || use_ozone
+ 

@@ -1,0 +1,278 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -96,7 +96,7 @@
+   std::optional<MojomCondition> condition;
+ };
+ 
+-struct MojomContext {
++struct MojomEnumAttribute {
+   std::string value;
+   int32_t rank = 0;
+ };
+@@ -111,7 +111,7 @@
+   std::optional<bool> sync;
+   std::optional<bool> no_interrupt;
+   std::optional<int32_t> minimum_version;
+-  std::optional<MojomContext> allowed_context;
++  std::optional<MojomEnumAttribute> allowed_context;
+ };
+ 
+ struct MojomInterface {
+@@ -120,7 +120,8 @@
+   bool stable = false;
+   std::optional<MojomCondition> condition;
+   std::optional<std::string> uuid;
+-  std::optional<MojomContext> require_context;
++  std::optional<MojomEnumAttribute> require_context;
++  std::optional<MojomEnumAttribute> service_sandbox;
+ };
+ 
+ struct EndpointKind {
+@@ -195,7 +196,8 @@
+   std::optional<MojomCondition> condition;
+   bool custom_serializer = false;
+   std::optional<std::string> renamed_from;
+-  std::optional<MojomContext> require_context;
++  std::optional<MojomEnumAttribute> require_context;
++  std::optional<MojomEnumAttribute> service_sandbox;
+ };
+ 
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+@@ -269,7 +271,8 @@
+           Error("Mojom imports must precede definitions");
+         }
+         if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+-            attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
++            attributes.custom_serializer || attributes.renamed_from || attributes.require_context ||
++            attributes.service_sandbox) {
+           Error("Unsupported Mojom import attributes");
+         }
+         const auto path = ImportPath();
+@@ -286,7 +289,7 @@
+       if (for_module && Consume("const")) {
+         if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+             attributes.condition || attributes.custom_serializer || attributes.renamed_from ||
+-            attributes.require_context) {
++            attributes.require_context || attributes.service_sandbox) {
+           Error("Unsupported Mojom constant attributes");
+         }
+         const auto type = Identifier();
+@@ -383,9 +386,10 @@
+       }
+     }
+     for (auto& definition : module.interfaces) {
+-      ResolveContext(module, definition.require_context);
++      ResolveEnumAttribute(module, definition.require_context, "context");
++      ResolveEnumAttribute(module, definition.service_sandbox, "service sandbox");
+       for (auto& method : definition.methods) {
+-        ResolveContext(module, method.allowed_context);
++        ResolveEnumAttribute(module, method.allowed_context, "context");
+         for (auto& parameter : method.parameters) {
+           ResolveStructField(module, definition.stable, parameter, true);
+         }
+@@ -785,7 +789,10 @@
+       attributes.renamed_from = ReadNameAttributeValue(attribute);
+     } else if (attribute == "RequireContext") {
+       Expect("=");
+-      attributes.require_context = MojomContext{TypeName()};
++      attributes.require_context = MojomEnumAttribute{TypeName()};
++    } else if (attribute == "ServiceSandbox" && !attributes.service_sandbox) {
++      Expect("=");
++      attributes.service_sandbox = MojomEnumAttribute{TypeName()};
+     } else if (!ReadCondition(attribute, attributes.condition)) {
+       Error("Unsupported Mojom definition attribute " + attribute);
+     }
+@@ -799,7 +806,8 @@
+ 
+   MojomEnum ParseEnum(DefinitionAttributes attributes, std::string_view namespace_name,
+                      bool allow_legacy_default = true) {
+-    if (attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
++    if (attributes.custom_serializer || attributes.renamed_from || attributes.require_context ||
++        attributes.service_sandbox) {
+       Error("Unsupported Mojom enum attributes");
+     }
+     MojomEnum definition;
+@@ -889,7 +897,8 @@
+ 
+   MojomStruct ParseStruct(DefinitionAttributes attributes, std::string_view namespace_name,
+                          std::vector<MojomEnum>* nested_enums) {
+-    if (attributes.extensible || attributes.uuid || attributes.require_context) {
++    if (attributes.extensible || attributes.uuid || attributes.require_context ||
++        attributes.service_sandbox) {
+       Error("Unsupported Mojom struct attributes");
+     }
+     MojomStruct definition;
+@@ -910,7 +919,7 @@
+ 
+   MojomUnion ParseUnion(DefinitionAttributes attributes) {
+     if (attributes.native || attributes.extensible || attributes.uuid || attributes.custom_serializer ||
+-        attributes.renamed_from || attributes.require_context) {
++        attributes.renamed_from || attributes.require_context || attributes.service_sandbox) {
+       Error("Unsupported Mojom union attributes");
+     }
+     MojomUnion definition;
+@@ -994,7 +1003,8 @@
+         continue;
+       }
+       if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+-          attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
++          attributes.custom_serializer || attributes.renamed_from || attributes.require_context ||
++          attributes.service_sandbox) {
+         Error("Unsupported Mojom field attributes");
+       }
+       field.condition = std::move(attributes.condition);
+@@ -1074,7 +1084,8 @@
+ 
+   MojomFeature ParseFeature(DefinitionAttributes attributes) {
+     if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+-        attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
++        attributes.custom_serializer || attributes.renamed_from || attributes.require_context ||
++        attributes.service_sandbox) {
+       Error("Unsupported Mojom feature attributes");
+     }
+     MojomFeature feature{Identifier(), {}, std::move(attributes.condition)};
+@@ -1122,6 +1133,7 @@
+     definition.condition = std::move(attributes.condition);
+     definition.uuid = std::move(attributes.uuid);
+     definition.require_context = std::move(attributes.require_context);
++    definition.service_sandbox = std::move(attributes.service_sandbox);
+     std::set<std::string> names;
+     Expect("{");
+     while (!Consume("}")) {
+@@ -1141,7 +1153,7 @@
+           method.minimum_version = ReadMinimumVersion();
+         } else if (attribute == "AllowedContext") {
+           Expect("=");
+-          method.allowed_context = MojomContext{TypeName()};
++          method.allowed_context = MojomEnumAttribute{TypeName()};
+         } else if (!ReadCondition(attribute, method.condition)) {
+           Error("Unsupported Mojom method attribute " + attribute);
+         }
+@@ -1434,14 +1446,16 @@
+     }
+   }
+ 
+-  void ResolveContext(const StructModule& module, std::optional<MojomContext>& context) const {
+-    if (!context) {
++  void ResolveEnumAttribute(const StructModule& module,
++                            std::optional<MojomEnumAttribute>& attribute,
++                            std::string_view purpose) const {
++    if (!attribute) {
+       return;
+     }
+-    const auto requested = context->value;
++    const auto requested = attribute->value;
+     const auto suffix = '.' + requested;
+-    std::optional<MojomContext> exact;
+-    std::optional<MojomContext> relative;
++    std::optional<MojomEnumAttribute> exact;
++    std::optional<MojomEnumAttribute> relative;
+     bool ambiguous = false;
+     const auto search = [&](const StructModule& owner) {
+       for (const auto* enums : {&owner.enums, &owner.nested_enums}) {
+@@ -1450,12 +1464,12 @@
+           for (const auto& field : definition.fields) {
+             const auto name = prefix + field.name;
+             if (name == requested) {
+-              exact = MojomContext{name, field.numeric_value};
++              exact = MojomEnumAttribute{name, field.numeric_value};
+               return;
+             }
+             if (name.ends_with(suffix)) {
+               ambiguous |= relative.has_value();
+-              relative = MojomContext{name, field.numeric_value};
++              relative = MojomEnumAttribute{name, field.numeric_value};
+             }
+           }
+         }
+@@ -1468,9 +1482,9 @@
+       }
+     }
+     if (!exact && (!relative || ambiguous)) {
+-      Error("Expected a unique Mojom context enum value for " + requested);
++      Error("Expected a unique Mojom " + std::string(purpose) + " enum value for " + requested);
+     }
+-    context = exact ? std::move(exact) : std::move(relative);
++    attribute = exact ? std::move(exact) : std::move(relative);
+   }
+ 
+   void CheckContextRestrictions(const StructModule& module) const {
+@@ -1493,7 +1507,7 @@
+                 if (!allowed) {
+                   Error(method.name + " requires AllowedContext when passing " + interface->name);
+                 }
+-                const auto enum_name = [](const MojomContext& context) {
++                const auto enum_name = [](const MojomEnumAttribute& context) {
+                   return std::string_view(context.value).substr(0, context.value.rfind('.'));
+                 };
+                 if (enum_name(*required) != enum_name(*allowed) || required->rank < allowed->rank) {
+@@ -2257,9 +2271,10 @@
+                            const std::optional<std::string>& renamed_from = std::nullopt,
+                            const std::optional<std::string>& uuid = std::nullopt,
+                            std::optional<ModuleWriter::Reference> require_context = std::nullopt,
+-                           bool native_only = false) {
++                           bool native_only = false,
++                           std::optional<ModuleWriter::Reference> service_sandbox = std::nullopt) {
+   if (stable || condition || custom_serializer || renamed_from || uuid || require_context ||
+-      native_only) {
++      native_only || service_sandbox) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+@@ -2280,6 +2295,9 @@
+       if (require_context) {
+         writer.ReferenceProperty("RequireContext", *require_context);
+       }
++      if (service_sandbox) {
++        writer.ReferenceProperty("ServiceSandbox", *service_sandbox);
++      }
+       WriteCondition(writer, condition);
+     });
+   } else {
+@@ -2453,8 +2471,10 @@
+     writer.Property("constants", [&] { writer.EmptyList(); });
+     const auto required = definition.require_context
+         ? std::optional{values.at(definition.require_context->value)} : std::nullopt;
++    const auto sandbox = definition.service_sandbox
++        ? std::optional{values.at(definition.service_sandbox->value)} : std::nullopt;
+     WriteRecordAttributes(writer, definition.stable, definition.condition,
+-                          false, std::nullopt, definition.uuid, required);
++                          false, std::nullopt, definition.uuid, required, false, sandbox);
+   });
+   writer.NumberProperty("version", InterfaceVersion(definition));
+   writer.Build();
+@@ -4859,6 +4879,10 @@
+     header << "  static constexpr base::Token Uuid_{0x" << uuid.substr(0, 16)
+            << "ULL, 0x" << uuid.substr(16) << "ULL};\n";
+   }
++  if (definition.service_sandbox) {
++    header << "  static constexpr auto kServiceSandbox = ::"
++           << CppNamespace(definition.service_sandbox->value) << ";\n";
++  }
+   header << "  static constexpr uint32_t Version_ = " << InterfaceVersion(definition) << ";\n"
+          << "  static constexpr bool PassesAssociatedKinds_ = "
+          << (PassesAssociatedEndpoints(definition, context.module) ? "true" : "false") << ";\n";
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -369,6 +369,9 @@
+ # Separate from `mojom_ip_address` because a bunch of other consumers are
+ # depending on that and don't need this.
+ mojom("mojom_network_anonymization_key") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "network_anonymization_key.mojom" ]
+ 
+--- a/src/3rdparty/chromium/services/proxy_resolver/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/proxy_resolver/public/mojom/BUILD.gn
+@@ -5,6 +5,9 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("mojom") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "proxy_resolver.mojom" ]
+   deps = [

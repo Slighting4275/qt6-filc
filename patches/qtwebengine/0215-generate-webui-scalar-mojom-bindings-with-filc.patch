@@ -1,0 +1,181 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -165,6 +165,8 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantScalarStructCpp);
+     } else if (mode == "generate-webui-enum-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kEnumWebUi);
++    } else if (mode == "generate-webui-scalar-struct-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kScalarStructWebUi);
+     } else if (mode == "generate-enum-message-ids") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kMessageIds);
+     } else if (mode == "generate-struct-message-ids") {
+@@ -177,6 +179,7 @@
+           "generate-variant-enum-mojom, generate-variant-geometry-mojom, "
+           "generate-variant-scalar-struct-mojom, "
+           "generate-webui-enum-mojom, "
++          "generate-webui-scalar-struct-mojom, "
+           "generate-enum-message-ids, or generate-struct-message-ids");
+     }
+   } catch (const std::exception& error) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1639,6 +1639,61 @@
+   return result.str();
+ }
+ 
++struct WebUiScalar {
++  std::string_view spec;
++  std::string_view bindings_type;
++  std::string_view value_type = "number";
++  std::string_view default_value = "0";
++};
++
++const WebUiScalar& WebUiFieldType(const StructField& field) {
++  static constexpr WebUiScalar types[]{
++      {"b", "Bool", "boolean", "false"}, {"i8", "Int8"}, {"u8", "Uint8"},
++      {"i16", "Int16"}, {"u16", "Uint16"}, {"i32", "Int32"}, {"u32", "Uint32"},
++      {"i64", "Int64", "bigint", "BigInt(0)"},
++      {"u64", "Uint64", "bigint", "BigInt(0)"}, {"f", "Float"}, {"d", "Double"},
++  };
++  const auto type = std::ranges::find(types, field.spec, &WebUiScalar::spec);
++  if (type == std::end(types) || field.name.empty() ||
++      field.name.front() < 'a' || field.name.front() > 'z' || field.name.contains('_')) {
++    throw std::runtime_error("Unsupported WebUI scalar struct field " + field.name);
++  }
++  return *type;
++}
++
++std::string WriteWebUiScalarStructs(const StructModule& module) {
++  std::ostringstream result;
++  result << "// Generated from Mojom. Do not edit.\n\n" << kWebUiMojoImport;
++  for (const auto& definition : module.structs) {
++    result << "\nexport const " << definition.name
++           << "Spec: { $: mojo.internal.MojomType } =\n"
++              "    { $: {} as unknown as mojo.internal.MojomType };\n";
++  }
++  for (const auto& definition : module.structs) {
++    const auto layout = PackFields(definition.fields);
++    const auto mojo_type = definition.name + "MojoType";
++    result << "\nexport interface " << mojo_type << " {\n";
++    for (const size_t index : layout.packed_order) {
++      const auto& field = definition.fields[index];
++      result << "  " << field.name << ": " << WebUiFieldType(field).value_type << ";\n";
++    }
++    result << "}\n\nexport type " << definition.name << " = " << mojo_type << ";\n\n"
++           << "mojo.internal.Struct<" << mojo_type << ">(\n"
++           << "    " << definition.name << "Spec.$, '" << definition.name << "',\n    [\n";
++    for (size_t index = 0; index < definition.fields.size(); ++index) {
++      const auto& field = definition.fields[index];
++      const auto& type = WebUiFieldType(field);
++      const auto& placement = layout.placements[index];
++      result << "      mojo.internal.StructField<" << mojo_type << ", " << type.value_type
++             << ">(\n        '" << field.name << "', " << placement.offset << ", "
++             << placement.bit << ", mojo.internal." << type.bindings_type << ", "
++             << type.default_value << ", false, 0, undefined, undefined),\n";
++    }
++    result << "    ], [[0, " << layout.payload_size + 8 << "]]);\n";
++  }
++  return result.str();
++}
++
+ }  // namespace
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+@@ -1650,8 +1705,9 @@
+   if (!options.typemap.empty() && (!variant_bindings || geometry_variant)) {
+     throw std::runtime_error("Only enum and scalar struct variants accept a C++ typemap");
+   }
+-  if (output_kind == MojomOutput::kEnumWebUi && !options.metadata.contains("webui_module_path")) {
+-    throw std::runtime_error("WebUI enum bindings require a Mojom WebUI module path");
++  if ((output_kind == MojomOutput::kEnumWebUi || output_kind == MojomOutput::kScalarStructWebUi) &&
++      !options.metadata.contains("webui_module_path")) {
++    throw std::runtime_error("WebUI bindings require a Mojom WebUI module path");
+   }
+   const auto typemap = ReadTypemap(options.typemap);
+   if (options.blink && !variant_bindings) {
+@@ -1737,12 +1793,19 @@
+              WriteEmptyMessageIds(parser.ParseStructs().namespace_name, relative));
+       continue;
+     }
++    if (output_kind == MojomOutput::kScalarStructWebUi) {
++      append("-webui.ts", WriteWebUiScalarStructs(parser.ParseStructs()));
++      append("-converters.ts", "// Generated from Mojom. Do not edit.\n" +
++                                std::string(kWebUiMojoImport));
++      continue;
++    }
+     const auto module = parser.Parse();
+     switch (output_kind) {
+       case MojomOutput::kStructModule:
+       case MojomOutput::kSharedStructCpp:
+       case MojomOutput::kVariantGeometryCpp:
+       case MojomOutput::kVariantScalarStructCpp:
++      case MojomOutput::kScalarStructWebUi:
+       case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+       case MojomOutput::kEnumModule:
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -45,6 +45,7 @@
+   kVariantGeometryCpp,
+   kVariantScalarStructCpp,
+   kEnumWebUi,
++  kScalarStructWebUi,
+   kMessageIds,
+   kStructMessageIds,
+ };
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -2457,10 +2457,17 @@
+ 
+       action("${generator_ts_target_name}") {
+         _filc_ts_enum =
+-            qt_filc_mojo_files != "" && defined(invoker.filc_enum_parser) &&
+-            invoker.filc_enum_parser && !defined(invoker.ts_typemaps) &&
++            defined(invoker.filc_enum_parser) && invoker.filc_enum_parser
++        _filc_ts_scalar_struct = defined(invoker.filc_webui_scalar_structs) &&
++                                 invoker.filc_webui_scalar_structs
++        _filc_ts_native = qt_filc_mojo_files != "" &&
++            (_filc_ts_enum || _filc_ts_scalar_struct) &&
++            !defined(invoker.ts_typemaps) &&
+             !defined(invoker.input_root_override) &&
+-            (!defined(invoker.disallow_native_types) || !invoker.disallow_native_types)
++            (!defined(invoker.disallow_native_types) || !invoker.disallow_native_types) &&
++            (!defined(invoker.js_generate_struct_deserializers) ||
++             !invoker.js_generate_struct_deserializers)
++        not_needed([ "_filc_ts_enum", "_filc_ts_scalar_struct" ])
+         outputs = []
+         foreach(base_path, output_file_base_paths) {
+           outputs += [
+@@ -2468,7 +2475,7 @@
+             "$root_gen_dir/$base_path-converters.ts",
+           ]
+         }
+-        if (_filc_ts_enum) {
++        if (_filc_ts_native) {
+           script = qt_filc_mojo_files
+           run_script_directly = true
+           sources = sources_list
+@@ -2476,8 +2483,12 @@
+           rsp_file = "$target_gen_dir/${target_name}.rsp"
+           write_file(rsp_file, source_filelist)
+           inputs = [ rsp_file ]
++          _filc_command = "generate-webui-enum-mojom"
++          if (_filc_ts_scalar_struct) {
++            _filc_command = "generate-webui-scalar-struct-mojom"
++          }
+           args = [
+-            "generate-webui-enum-mojom",
++            _filc_command,
+             "--input-root",
+             rebase_path("//.", root_build_dir),
+             "--input-root",
+--- a/src/3rdparty/chromium/ui/gfx/range/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/gfx/range/mojom/BUILD.gn
+@@ -9,6 +9,7 @@
+ mojom("mojom") {
+   filc_struct_parser = true
+   filc_scalar_struct_variants = true
++  filc_webui_scalar_structs = true
+   generate_java = true
+   sources = [ "range.mojom" ]
+ 

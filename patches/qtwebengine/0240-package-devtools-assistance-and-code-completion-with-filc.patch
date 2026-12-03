@@ -1,0 +1,150 @@
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -177,6 +177,10 @@
+       "front_end/entrypoints/node_app",
+       "front_end/entrypoints/wasmparser_worker",
+       "front_end/entrypoints/worker_app",
++      "front_end/models/ai_assistance",
++      "front_end/models/ai_assistance/agents",
++      "front_end/models/ai_assistance/data_formatters",
++      "front_end/models/ai_code_completion",
+       "front_end/models/autofill_manager",
+       "front_end/models/extensions",
+       "front_end/models/live-metrics",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/ai_assistance/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/ai_assistance/BUILD.gn
+@@ -8,6 +8,8 @@
+ import("../visibility.gni")
+ 
+ devtools_module("ai_assistance") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "AgentProject.ts",
+     "AiHistoryStorage.ts",
+@@ -50,6 +52,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "ai_assistance.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":ai_assistance" ]
+ 
+   deps = [ ":ai_assistance" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/ai_code_completion/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/ai_code_completion/BUILD.gn
+@@ -8,6 +8,8 @@
+ import("../visibility.gni")
+ 
+ devtools_module("ai_code_completion") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [ "AiCodeCompletion.ts" ]
+ 
+   deps = [
+@@ -21,6 +23,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "ai_code_completion.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":ai_code_completion" ]
+ 
+   deps = [ ":ai_code_completion" ]
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -784,6 +784,7 @@
+ 
+ TSNode TopLevelConstant(std::string_view source, TSNode node, std::string_view name);
+ TSNode TopLevelFunction(std::string_view source, TSNode node, std::string_view name);
++bool IsNumericExpression(std::string_view source, TSNode value, size_t depth = 0);
+ 
+ std::string ExplicitFunctionType(std::string_view source, TSNode function) {
+   const auto params = Field(function, "parameters");
+@@ -911,7 +912,14 @@
+       if (IsTypeAnnotation(Kind(binding_type))) {
+         type = TypeText(source, binding_type);
+       } else {
+-        type = ExplicitFunctionType(source, Field(binding, "value"));
++        const auto initializer = Field(binding, "value");
++        type = ExplicitFunctionType(source, initializer);
++        if (type.empty()) {
++          type = DefaultParameterType(source, initializer);
++        }
++        if (type.empty() && IsNumericExpression(source, initializer)) {
++          type = "number";
++        }
+       }
+     }
+     if (type.empty()) {
+@@ -1053,7 +1061,7 @@
+          IsStringExpression(Field(value, "right"), depth + 1);
+ }
+ 
+-bool IsNumericExpression(std::string_view source, TSNode value, size_t depth = 0) {
++bool IsNumericExpression(std::string_view source, TSNode value, size_t depth) {
+   if (depth == 32) {
+     return false;
+   }
+@@ -1541,6 +1549,11 @@
+       ts_node_named_child_count(Field(value, "arguments")) == 1) {
+     return "ReturnType<typeof " + callee + ">";
+   }
++  if (callee.ends_with(".Debouncer.debounce") && !HasToken(value, "optional_chain") &&
++      ts_node_is_null(Field(value, "type_arguments")) &&
++      ts_node_named_child_count(Field(value, "arguments")) == 2) {
++    return "ReturnType<typeof " + callee + ">";
++  }
+   if (const auto directive = DirectiveClass(source, value, callee); !directive.empty()) {
+     return "ReturnType<typeof " + callee + "<typeof " + std::string(directive) + ">>";
+   }
+@@ -1737,6 +1750,8 @@
+     type = TypeText(source, annotation);
+   } else if (const auto asserted = AssertedType(source, value); !asserted.empty()) {
+     type = asserted;
++  } else if (Kind(value) == "template_string") {
++    type = "string";
+   } else if (Kind(value) == "call_expression" &&
+              NodeText(source, Field(value, "function")) == "Symbol" &&
+              !HasToken(value, "optional_chain") &&
+@@ -1888,6 +1903,7 @@
+                             TSNode statement,
+                             TSNode declaration,
+                             const std::set<std::string_view>& namespaces,
++                            const std::set<std::string_view>& value_bindings,
+                             std::string& declarations) {
+   const auto name = Field(declaration, "name");
+   const auto body = Field(declaration, "body");
+@@ -2009,7 +2025,7 @@
+           value_type = ImportedConstructorType(source, value, namespaces);
+         }
+         if (value_type.empty() &&
+-            (IsNumericLiteral(value) || value_kind == "string" ||
++            (IsNumericLiteral(value) || value_kind == "string" || value_kind == "template_string" ||
+              value_kind == "true" || value_kind == "false")) {
+           value_type = DefaultParameterType(source, value);
+         }
+@@ -2025,10 +2041,13 @@
+           value_type = "ShadowRoot";
+         }
+         if (value_type.empty() && value_kind == "identifier") {
+-          const auto binding = TopLevelConstant(source, value, NodeText(source, value));
++          const auto name = NodeText(source, value);
++          const auto binding = TopLevelConstant(source, value, name);
+           const auto initializer = Field(binding, "value");
+           if (Kind(initializer) == "template_string") {
+             value_type = "string";
++          } else if (ts_node_is_null(binding) && value_bindings.contains(name)) {
++            value_type = "typeof " + std::string(name);
+           }
+         }
+         if (value_type.empty()) {
+@@ -4947,7 +4966,7 @@
+       if (exported ||
+           required_local_declarations.contains(NodeText(source, Field(declaration, "name")))) {
+         AppendClassDeclaration(path, source, statement, declaration, namespaces,
+-                               result.declarations);
++                               value_bindings, result.declarations);
+       }
+       CollectScriptEdits(path, source, declaration, enums, edits);
+       runtime = true;

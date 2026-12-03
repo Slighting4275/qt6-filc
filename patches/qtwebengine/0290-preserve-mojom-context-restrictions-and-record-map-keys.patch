@@ -1,0 +1,426 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -95,6 +95,11 @@
+   std::optional<MojomCondition> condition;
+ };
+ 
++struct MojomContext {
++  std::string value;
++  int32_t rank = 0;
++};
++
+ struct MojomMethod {
+   std::string name;
+   int32_t ordinal = 0;
+@@ -105,6 +110,7 @@
+   std::optional<bool> sync;
+   std::optional<bool> no_interrupt;
+   std::optional<int32_t> minimum_version;
++  std::optional<MojomContext> allowed_context;
+ };
+ 
+ struct MojomInterface {
+@@ -113,6 +119,7 @@
+   bool stable = false;
+   std::optional<MojomCondition> condition;
+   std::optional<std::string> uuid;
++  std::optional<MojomContext> require_context;
+ };
+ 
+ struct EndpointKind {
+@@ -186,6 +193,7 @@
+   std::optional<MojomCondition> condition;
+   bool custom_serializer = false;
+   std::optional<std::string> renamed_from;
++  std::optional<MojomContext> require_context;
+ };
+ 
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+@@ -265,7 +273,8 @@
+       auto attributes = ReadDefinitionAttributes();
+       if (for_module && Consume("const")) {
+         if (attributes.stable || attributes.extensible || attributes.uuid ||
+-            attributes.condition || attributes.custom_serializer || attributes.renamed_from) {
++            attributes.condition || attributes.custom_serializer || attributes.renamed_from ||
++            attributes.require_context) {
+           Error("Unsupported Mojom constant attributes");
+         }
+         const auto type = Identifier();
+@@ -359,7 +368,9 @@
+       }
+     }
+     for (auto& definition : module.interfaces) {
++      ResolveContext(module, definition.require_context);
+       for (auto& method : definition.methods) {
++        ResolveContext(module, method.allowed_context);
+         for (auto& parameter : method.parameters) {
+           ResolveStructField(module, definition.stable, parameter, true);
+         }
+@@ -370,6 +381,7 @@
+         }
+       }
+     }
++    CheckContextRestrictions(module);
+   }
+ 
+  private:
+@@ -700,6 +712,9 @@
+       attributes.custom_serializer = true;
+     } else if (attribute == "RenamedFrom" && !attributes.renamed_from) {
+       attributes.renamed_from = ReadNameAttributeValue(attribute);
++    } else if (attribute == "RequireContext") {
++      Expect("=");
++      attributes.require_context = MojomContext{TypeName()};
+     } else if (!ReadCondition(attribute, attributes.condition)) {
+       Error("Unsupported Mojom definition attribute " + attribute);
+     }
+@@ -713,7 +728,7 @@
+ 
+   MojomEnum ParseEnum(DefinitionAttributes attributes, std::string_view namespace_name,
+                      bool allow_legacy_default = true) {
+-    if (attributes.custom_serializer || attributes.renamed_from) {
++    if (attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
+       Error("Unsupported Mojom enum attributes");
+     }
+     MojomEnum definition;
+@@ -795,8 +810,8 @@
+ 
+   MojomStruct ParseStruct(DefinitionAttributes attributes, std::string_view namespace_name,
+                          std::vector<MojomEnum>* nested_enums) {
+-    if (attributes.extensible || attributes.uuid) {
+-      Error("A Mojom struct cannot be Extensible or have an enum UUID");
++    if (attributes.extensible || attributes.uuid || attributes.require_context) {
++      Error("Unsupported Mojom struct attributes");
+     }
+     MojomStruct definition;
+     definition.name = Identifier();
+@@ -811,7 +826,7 @@
+ 
+   MojomUnion ParseUnion(DefinitionAttributes attributes) {
+     if (attributes.extensible || attributes.uuid || attributes.custom_serializer ||
+-        attributes.renamed_from) {
++        attributes.renamed_from || attributes.require_context) {
+       Error("Unsupported Mojom union attributes");
+     }
+     MojomUnion definition;
+@@ -895,7 +910,7 @@
+         continue;
+       }
+       if (attributes.stable || attributes.extensible || attributes.uuid ||
+-          attributes.custom_serializer || attributes.renamed_from) {
++          attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
+         Error("Unsupported Mojom field attributes");
+       }
+       field.condition = std::move(attributes.condition);
+@@ -973,7 +988,7 @@
+ 
+   MojomFeature ParseFeature(DefinitionAttributes attributes) {
+     if (attributes.stable || attributes.extensible || attributes.uuid ||
+-        attributes.custom_serializer || attributes.renamed_from) {
++        attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
+       Error("Unsupported Mojom feature attributes");
+     }
+     MojomFeature feature{Identifier(), {}, std::move(attributes.condition)};
+@@ -1020,6 +1035,7 @@
+     definition.stable = attributes.stable;
+     definition.condition = std::move(attributes.condition);
+     definition.uuid = std::move(attributes.uuid);
++    definition.require_context = std::move(attributes.require_context);
+     std::set<std::string> names;
+     Expect("{");
+     while (!Consume("}")) {
+@@ -1037,6 +1053,9 @@
+           (attribute == "Sync" ? method.sync : method.no_interrupt) = value;
+         } else if (attribute == "MinVersion") {
+           method.minimum_version = ReadMinimumVersion();
++        } else if (attribute == "AllowedContext") {
++          Expect("=");
++          method.allowed_context = MojomContext{TypeName()};
+         } else if (!ReadCondition(attribute, method.condition)) {
+           Error("Unsupported Mojom method attribute " + attribute);
+         }
+@@ -1220,9 +1239,10 @@
+     if (type.nullable) {
+       module.nullable_records.try_emplace('?' + spec, kind->record_type);
+     }
++    const bool map_key = !type.nullable && (kind->size == 4 || kind->record_type == "Struct");
+     return {type.nullable ? '?' + spec : spec,
+             kind->interface_type ? std::string_view{} : kind->name, kind->size,
+-            kind->size != 4, kind->size == 4, kind->interface_type ? 4 : 0,
++            kind->size != 4, map_key, kind->interface_type ? 4 : 0,
+             kind->interface_type};
+   }
+ 
+@@ -1331,6 +1351,124 @@
+     }
+   }
+ 
++  void ResolveContext(const StructModule& module, std::optional<MojomContext>& context) const {
++    if (!context) {
++      return;
++    }
++    const auto requested = context->value;
++    const auto suffix = '.' + requested;
++    std::optional<MojomContext> exact;
++    std::optional<MojomContext> relative;
++    bool ambiguous = false;
++    const auto search = [&](const StructModule& owner) {
++      for (const auto* enums : {&owner.enums, &owner.nested_enums}) {
++        for (const auto& definition : *enums) {
++          const auto prefix = EnumSpec(owner.namespace_name, definition).substr(2) + '.';
++          for (const auto& field : definition.fields) {
++            const auto name = prefix + field.name;
++            if (name == requested) {
++              exact = MojomContext{name, field.numeric_value};
++              return;
++            }
++            if (name.ends_with(suffix)) {
++              ambiguous |= relative.has_value();
++              relative = MojomContext{name, field.numeric_value};
++            }
++          }
++        }
++      }
++    };
++    search(module);
++    for (const auto* import : module.imports) {
++      if (!exact) {
++        search(*import);
++      }
++    }
++    if (!exact && (!relative || ambiguous)) {
++      Error("Expected a unique Mojom context enum value for " + requested);
++    }
++    context = exact ? std::move(exact) : std::move(relative);
++  }
++
++  void CheckContextRestrictions(const StructModule& module) const {
++    for (const auto& definition : module.interfaces) {
++      for (const auto& method : definition.methods) {
++        std::set<std::string_view> visited;
++        const auto inspect = [&](auto&& inspect_field, const StructModule& owner,
++                                 const StructField& field) -> void {
++          if (FindEndpointKind(field.type.name)) {
++            const auto& interface_spec = field.type.parameters.front().resolved.spec;
++            const auto inspect_interface = [&](const StructModule& source) {
++              const auto interface = std::ranges::find_if(source.interfaces, [&](const auto& candidate) {
++                return StructSpec(source, candidate.name) == interface_spec;
++              });
++              if (interface == source.interfaces.end()) {
++                return false;
++              }
++              if (const auto& required = interface->require_context) {
++                const auto& allowed = method.allowed_context;
++                if (!allowed) {
++                  Error(method.name + " requires AllowedContext when passing " + interface->name);
++                }
++                const auto enum_name = [](const MojomContext& context) {
++                  return std::string_view(context.value).substr(0, context.value.rfind('.'));
++                };
++                if (enum_name(*required) != enum_name(*allowed) || required->rank < allowed->rank) {
++                  Error(method.name + " cannot pass " + interface->name + " with AllowedContext=" + allowed->value);
++                }
++              }
++              return true;
++            };
++            if (!inspect_interface(owner) &&
++                std::ranges::none_of(owner.imports, [&](const auto* source) {
++                  return inspect_interface(*source);
++                })) {
++              Error("Cannot resolve Mojom interface " + interface_spec);
++            }
++            return;
++          }
++          auto spec = std::string_view(field.spec);
++          if (spec.starts_with('?')) {
++            spec.remove_prefix(1);
++          }
++          if (!field.reference || !spec.starts_with("x:") || !visited.insert(spec).second) {
++            return;
++          }
++          const auto inspect_record = [&](const StructModule& source) {
++            const auto scan = [&](const auto& definitions) {
++              const auto record = std::ranges::find_if(definitions, [&](const auto& candidate) {
++                return StructSpec(source, candidate.name) == spec;
++              });
++              if (record == definitions.end()) {
++                return false;
++              }
++              for (const auto& member : record->fields) {
++                inspect_field(inspect_field, source, member);
++              }
++              return true;
++            };
++            return scan(source.structs) || scan(source.unions);
++          };
++          if (!inspect_record(owner)) {
++            for (const auto* source : owner.imports) {
++              if (inspect_record(*source)) {
++                break;
++              }
++            }
++          }
++        };
++        for (const auto& field : method.parameters) {
++          inspect(inspect, module, field);
++        }
++        if (method.response) {
++          for (const auto& field : *method.response) {
++            inspect(inspect, module, field);
++          }
++        }
++      }
++    }
++  }
++
+   const fs::path& input_;
+   const std::string_view source_;
+   const std::set<std::string, std::less<>>& features_;
+@@ -1948,8 +2086,9 @@
+                            const std::optional<MojomCondition>& condition,
+                            bool custom_serializer = false,
+                            const std::optional<std::string>& renamed_from = std::nullopt,
+-                           const std::optional<std::string>& uuid = std::nullopt) {
+-  if (stable || condition || custom_serializer || renamed_from || uuid) {
++                           const std::optional<std::string>& uuid = std::nullopt,
++                           std::optional<ModuleWriter::Reference> require_context = std::nullopt) {
++  if (stable || condition || custom_serializer || renamed_from || uuid || require_context) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+@@ -1964,6 +2103,9 @@
+       if (uuid) {
+         writer.TextProperty("Uuid", *uuid);
+       }
++      if (require_context) {
++        writer.ReferenceProperty("RequireContext", *require_context);
++      }
+       WriteCondition(writer, condition);
+     });
+   } else {
+@@ -2051,7 +2193,8 @@
+ 
+ void WriteMethod(ModuleWriter& writer, ModuleWriter::Reference module,
+                  ModuleWriter::Reference interface_kind, const MojomInterface& interface,
+-                 const MojomMethod& method, const KindReferences& kinds) {
++                 const MojomMethod& method, const KindReferences& kinds,
++                 const KindReferences& values) {
+   writer.New("Method");
+   writer.EmptyDict();
+   writer.ReferenceProperty("interface", interface_kind);
+@@ -2089,7 +2232,8 @@
+     writer.NoneProperty("response_param_struct");
+   }
+   writer.NoneProperty("result_response");
+-  if (method.sync || method.no_interrupt || method.condition || method.minimum_version) {
++  if (method.sync || method.no_interrupt || method.condition ||
++      method.minimum_version || method.allowed_context) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (method.sync) {
+@@ -2101,6 +2245,9 @@
+       if (method.minimum_version) {
+         writer.NumberProperty("MinVersion", *method.minimum_version);
+       }
++      if (method.allowed_context) {
++        writer.ReferenceProperty("AllowedContext", values.at(method.allowed_context->value));
++      }
+       WriteCondition(writer, method.condition);
+     });
+   } else {
+@@ -2111,7 +2258,7 @@
+ 
+ void WriteInterface(ModuleWriter& writer, ModuleWriter::Reference module,
+                     const MojomInterface& definition, const std::string& spec,
+-                    const KindReferences& kinds) {
++                    const KindReferences& kinds, const KindReferences& values) {
+   const auto interface_kind = kinds.at(spec);
+   writer.ObjectReference(interface_kind);
+   writer.EmptyDict();
+@@ -2123,14 +2270,16 @@
+     writer.Property("methods", [&] {
+       writer.EmptyList();
+       for (const auto& method : definition.methods) {
+-        WriteMethod(writer, module, interface_kind, definition, method, kinds);
++        WriteMethod(writer, module, interface_kind, definition, method, kinds, values);
+         writer.Append();
+       }
+     });
+     writer.Property("enums", [&] { writer.EmptyList(); });
+     writer.Property("constants", [&] { writer.EmptyList(); });
++    const auto required = definition.require_context
++        ? std::optional{values.at(definition.require_context->value)} : std::nullopt;
+     WriteRecordAttributes(writer, definition.stable, definition.condition,
+-                          false, std::nullopt, definition.uuid);
++                          false, std::nullopt, definition.uuid, required);
+   });
+   writer.NumberProperty("version", InterfaceVersion(definition));
+   writer.Build();
+@@ -2350,16 +2499,6 @@
+       }
+     });
+   }
+-  if (!module.interfaces.empty()) {
+-    writer.Property("interfaces", [&] {
+-      writer.EmptyList();
+-      for (const auto& definition : module.interfaces) {
+-        WriteInterface(writer, module_reference, definition,
+-                       StructSpec(module, definition.name), kinds);
+-        writer.Append();
+-      }
+-    });
+-  }
+   KindReferences imported_values;
+   for (const auto* import : module.imports) {
+     const auto& values = written.at(import).values;
+@@ -2389,6 +2528,16 @@
+     }
+   });
+   imported_values.insert(references.values.begin(), references.values.end());
++  if (!module.interfaces.empty()) {
++    writer.Property("interfaces", [&] {
++      writer.EmptyList();
++      for (const auto& definition : module.interfaces) {
++        WriteInterface(writer, module_reference, definition,
++                       StructSpec(module, definition.name), kinds, imported_values);
++        writer.Append();
++      }
++    });
++  }
+   writer.Property("structs", [&] {
+     writer.EmptyList();
+     for (const auto& definition : module.structs) {
+diff --git a/src/3rdparty/chromium/components/content_settings/core/common/BUILD.gn b/src/3rdparty/chromium/components/content_settings/core/common/BUILD.gn
+--- a/src/3rdparty/chromium/components/content_settings/core/common/BUILD.gn
++++ b/src/3rdparty/chromium/components/content_settings/core/common/BUILD.gn
+@@ -109,6 +109,8 @@
+ }
+ 
+ mojom("mojo_bindings") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   generate_java = true
+   sources = [ "content_settings.mojom" ]
+ 
+diff --git a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -1240,6 +1240,8 @@
+ }
+ 
+ mojom("mojom_first_party_sets") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   generate_java = true
+   sources = [ "first_party_sets.mojom" ]
+ 
+@@ -1390,6 +1392,8 @@
+ }
+ 
+ mojom("cookies_mojom") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   generate_java = true
+   sources = [
+     "cookie_access_observer.mojom",

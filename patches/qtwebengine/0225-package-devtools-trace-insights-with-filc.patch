@@ -1,0 +1,86 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -999,6 +999,22 @@
+   return {};
+ }
+ 
++bool IsStringExpression(TSNode value, size_t depth = 0) {
++  const auto kind = Kind(value);
++  if (kind == "string" || kind == "template_string") {
++    return true;
++  }
++  if (depth >= 16) {
++    return false;
++  }
++  if (kind == "parenthesized_expression" && ts_node_named_child_count(value) == 1) {
++    return IsStringExpression(ts_node_named_child(value, 0), depth + 1);
++  }
++  return kind == "binary_expression" && Kind(Field(value, "operator")) == "+" &&
++         IsStringExpression(Field(value, "left"), depth + 1) &&
++         IsStringExpression(Field(value, "right"), depth + 1);
++}
++
+ bool IsNumericExpression(std::string_view source, TSNode value, size_t depth = 0) {
+   if (depth == 32) {
+     return false;
+@@ -1291,7 +1307,10 @@
+     std::string_view property_type = inferred_type.empty()
+                                          ? DefaultParameterType(source, value)
+                                          : std::string_view(inferred_type);
+-    if (const_assertion && !shorthand && inferred_type.empty() && !property_type.empty()) {
++    const auto value_kind = Kind(value);
++    if (const_assertion && !shorthand && inferred_type.empty() &&
++        (value_kind == "string" || IsNumericLiteral(value) ||
++         value_kind == "true" || value_kind == "false")) {
+       property_type = NodeText(source, value);
+     }
+     if (property_type.empty()) {
+@@ -1300,6 +1319,9 @@
+     if (property_type.empty() && IsNumericExpression(source, value)) {
+       property_type = "number";
+     }
++    if (property_type.empty() && IsStringExpression(value)) {
++      property_type = "string";
++    }
+     if (Kind(value) == "arrow_function" && !HasToken(value, "async")) {
+       const auto parameters = Field(value, "parameters");
+       const auto result = Field(value, "body");
+@@ -1548,6 +1570,8 @@
+     type = "string";
+   } else if (Kind(value) == "binary_expression" && IsNumericExpression(source, value)) {
+     type = "number";
++  } else if (Kind(value) == "binary_expression" && IsStringExpression(value)) {
++    type = "string";
+   } else if (Kind(value) == "member_expression" ||
+              Kind(value) == "call_expression") {
+     constructed_type = ImportedValueType(path, source, value, namespaces);
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/insights/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/insights/BUILD.gn
+@@ -7,6 +7,8 @@
+ import("../../visibility.gni")
+ 
+ devtools_module("insights") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "CLSCulprits.ts",
+     "Cache.ts",
+@@ -43,6 +45,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "insights.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":insights" ]
+   deps = [ ":insights" ]
+   visibility = [
+     ":*",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -177,6 +177,7 @@
+       "front_end/models/trace/extras",
+       "front_end/models/trace/handlers",
+       "front_end/models/trace/helpers",
++      "front_end/models/trace/insights",
+       "front_end/models/workspace_diff",
+       "front_end/panels/accessibility",
+       "front_end/panels/ai_assistance",

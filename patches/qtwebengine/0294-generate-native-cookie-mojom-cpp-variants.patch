@@ -1,0 +1,327 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1316,6 +1316,7 @@
+     field.alignment = kind.alignment ? kind.alignment : std::min(kind.size, 8);
+     field.cpp_type = kind.cpp_type;
+     field.reference = kind.reference;
++    field.type.resolved = {field.spec, field.cpp_type, field.size};
+     if (field.enum_default) {
+       const auto find_enum = [&](const StructModule& owner) -> const MojomEnum* {
+         for (const auto* enums : {&owner.enums, &owner.nested_enums}) {
+@@ -3564,6 +3565,17 @@
+   return entry->value.GetBool();
+ }
+ 
++std::string_view CppWrapperDefault(const StructField& field, const rapidjson::Document* typemap) {
++  if (field.type.nullable || !typemap) {
++    return {};
++  }
++  const auto* mapping = FindCppTypemap(*typemap, MojomTypemapName(field.spec));
++  if (mapping && !TypemapFlag(*mapping, "default_constructible", true)) {
++    return "mojo::internal::DefaultConstructTag()";
++  }
++  return {};
++}
++
+ const StructModule* FindRecordOwner(const StructModule& module, std::string_view kind) {
+   const auto defines_kind = [&](const StructModule& source) {
+     const auto prefix = source.namespace_name + '.';
+@@ -3583,6 +3595,55 @@
+   return owner == module.imports.end() ? nullptr : *owner;
+ }
+ 
++const StructModule* FindEndpointOwner(const StructModule& module, const MojomType& type) {
++  if (!FindEndpointKind(type.name)) {
++    return nullptr;
++  }
++  const auto kind = MojomTypemapName(type.parameters.front().resolved.spec);
++  const auto separator = kind.rfind('.');
++  const auto name = kind.substr(separator + 1);
++  const auto defines_interface = [&](const StructModule& source) {
++    return source.namespace_name == kind.substr(0, separator) &&
++           std::ranges::find(source.interfaces, name, &MojomInterface::name) != source.interfaces.end();
++  };
++  if (defines_interface(module)) {
++    return &module;
++  }
++  const auto owner = std::ranges::find_if(module.imports, [&](const auto* source) {
++    return defines_interface(*source);
++  });
++  return owner == module.imports.end() ? nullptr : *owner;
++}
++
++bool ContainsMojomHandles(const MojomType& type, const StructModule& module) {
++  std::set<std::string_view> checked_records;
++  const auto contains = [&](auto&& check, const MojomType& value, const StructModule& source) -> bool {
++    if (value.name == "handle" || value.name.starts_with("handle<") || FindEndpointKind(value.name)) {
++      return true;
++    }
++    if (value.name == "array" || value.name == "map") {
++      return std::ranges::any_of(value.parameters, [&](const auto& element) {
++        return check(check, element, source);
++      });
++    }
++    const auto spec = std::string_view(value.resolved.spec);
++    const auto kind = MojomTypemapName(spec);
++    const auto* owner = FindRecordOwner(source, kind);
++    if (!owner || !checked_records.insert(kind).second) {
++      return false;
++    }
++    const auto name = kind.substr(kind.rfind('.') + 1);
++    const auto fields_contain_handles = [&](const auto& record) {
++      return record.name == name && std::ranges::any_of(record.fields, [&](const auto& field) {
++        return check(check, field.type, *owner);
++      });
++    };
++    return std::ranges::any_of(owner->structs, fields_contain_handles) ||
++           std::ranges::any_of(owner->unions, fields_contain_handles);
++  };
++  return contains(contains, type, module);
++}
++
+ std::string CppWrapperType(const MojomType& type, std::string_view spec,
+                            std::string_view cpp_type, bool blink,
+                            const rapidjson::Document* typemap, bool reference) {
+@@ -3643,7 +3704,7 @@
+   return CppWrapperType(field.type, field.spec, field.cpp_type, blink, typemap, field.reference);
+ }
+ 
+-void WriteStructWrapper(std::ostream& header, std::ostream& source,
++void WriteStructWrapper(std::ostream& header, std::ostream& source, std::ostream& templates,
+                           const MojomStruct& structure,
+                           const MojomCppExport& exports, bool blink,
+                           const rapidjson::Document* typemap,
+@@ -3654,6 +3715,7 @@
+   const auto bytes = blink ? "::blink::Vector<uint8_t>" : "std::vector<uint8_t>";
+   std::ostringstream parameters;
+   std::ostringstream initializers;
++  std::ostringstream defaults;
+   std::ostringstream clones;
+   for (const auto& field : structure.fields) {
+     if (parameters.tellp() > 0) {
+@@ -3716,16 +3778,19 @@
+             "  template <typename U>\n"
+             "  U To() const { return mojo::TypeConverter<U, Self>::Convert(*this); }\n\n"
+          << "  template <typename StructPtrType = " << pointer << ">\n"
+-         << "  " << pointer << " Clone() const { return New(" << clones.str() << "); }\n"
++         << "  " << pointer << " Clone() const;\n"
+             "  template <typename T, EnableIfSame<T>* = nullptr>\n"
+-            "  bool Equals(const T& other) const {\n";
++            "  bool Equals(const T& other) const;\n";
++  templates << "\ntemplate <typename StructPtrType>\n"
++            << pointer << ' ' << name << "::Clone() const { return New(" << clones.str() << "); }\n"
++            << "template <typename T, " << name << "::EnableIfSame<T>*>\n"
++            << "bool " << name << "::Equals(const T& other) const {\n";
+   for (const auto& field : structure.fields) {
+-    header << "    if (!mojo::Equals(" << field.name << ", other." << field.name << "))\n"
+-              "      return false;\n";
++    templates << "  if (!mojo::Equals(" << field.name << ", other." << field.name << "))\n"
++                 "    return false;\n";
+   }
++  templates << "  return true;\n}\n";
+   header << R"(
+-    return true;
+-  }
+   template <typename T, EnableIfSame<T>* = nullptr>
+   bool operator==(const T& other) const { return Equals(other); }
+   template <typename T, EnableIfSame<T>* = nullptr>
+@@ -3772,7 +3837,8 @@
+ )";
+   for (const auto& field : structure.fields) {
+     const auto type = CppWrapperFieldType(field, blink, typemap);
+-    auto value = field.default_value ? field.default_value->cpp : std::string{};
++    std::string value = field.default_value ? field.default_value->cpp :
++                                            std::string(CppWrapperDefault(field, typemap));
+     if (field.enum_default) {
+       const auto wire_type = CppNamedField(field, {});
+       value = wire_type + "::" + field.enum_default->substr(field.enum_default->rfind('.') + 1);
+@@ -3780,7 +3846,8 @@
+         value = "mojo::internal::ConvertEnumValue<" + wire_type + ", " + type + ">(" + value + ')';
+       }
+     }
+-    header << "  " << type << ' ' << field.name << '{' << value << "};\n";
++    defaults << (defaults.tellp() > 0 ? ", " : "\n    : ") << field.name << '{' << value << '}';
++    header << "  " << type << ' ' << field.name << ";\n";
+   }
+   header << "\n  void WriteIntoTrace(perfetto::TracedValue traced_context) const;\n"
+             "\n private:\n"
+@@ -3804,7 +3871,7 @@
+            << "bool operator" << operation << "(const T& lhs, const T& rhs) { return "
+            << expression << "; }\n";
+   }
+-  source << '\n' << name << "::" << name << "() = default;\n";
++  source << '\n' << name << "::" << name << "()" << defaults.str() << " {}\n";
+   if (!structure.fields.empty()) {
+     source << name << "::" << name << '(' << parameters.str() << ")\n"
+            << "    : " << initializers.str() << " {}\n";
+@@ -3828,8 +3895,8 @@
+ }
+ 
+ void WriteStructTraits(std::ostream& header, std::ostream& definitions,
+-                         const MojomStruct& structure, std::string_view cpp_namespace,
+-                         const MojomCppExport& exports) {
++                         const MojomStruct& structure, const StructModule& module,
++                         std::string_view cpp_namespace, const MojomCppExport& exports) {
+   const std::string type = "::" + std::string(cpp_namespace) + "::" + structure.name;
+   const std::string traits = "StructTraits<" + type + "::DataView, " + type + "Ptr>";
+   header << "\ntemplate <>\nstruct " << exports.attribute << ' ' << traits << " {\n"
+@@ -3840,9 +3907,10 @@
+       header << "  static decltype(" << type << "::" << field.name << ") " << field.name << '('
+              << type << "Ptr& input) {\n    return std::move(input->" << field.name << ");\n  }\n";
+     } else {
+-      header << "  static " << (field.reference ? "const " : "") << "decltype("
++      const auto qualifier = ContainsMojomHandles(field.type, module) ? "" : "const ";
++      header << "  static " << (field.reference ? qualifier : "") << "decltype("
+              << type << "::" << field.name << ')' << (field.reference ? "&" : "")
+-             << ' ' << field.name << "(const " << type << "Ptr& input) {\n"
++             << ' ' << field.name << '(' << qualifier << type << "Ptr& input) {\n"
+              << "    return input->" << field.name << ";\n  }\n";
+     }
+   }
+@@ -3921,8 +3989,7 @@
+   if (typemap) {
+     if (const auto* mapping = FindCppTypemap(*typemap, kind)) {
+       if (TypemapFlag(*mapping, "non_const_ref") ||
+-          TypemapFlag(*mapping, "non_copyable_non_movable") ||
+-          !TypemapFlag(*mapping, "default_constructible", true)) {
++          TypemapFlag(*mapping, "non_copyable_non_movable")) {
+         throw std::runtime_error(module.path.string() + ": unsupported method typemap " +
+                                  std::string(kind));
+       }
+@@ -3932,12 +3999,13 @@
+     }
+   }
+   if (const auto* endpoint = FindEndpointKind(field.type.name)) {
+-    const auto spec = std::string_view(field.type.parameters.front().resolved.spec);
+-    const auto name_space = spec.substr(2, spec.rfind('.') - 2);
+-    const auto name = spec.substr(spec.rfind('.') + 1);
+-    if (name_space == module.namespace_name &&
+-        std::ranges::find(module.interfaces, name, &MojomInterface::name) != module.interfaces.end()) {
+-      return {"::mojo::" + std::string(endpoint->object_type) + '<' + std::string(name) + '>', true};
++    if (const auto* owner = FindEndpointOwner(module, field.type)) {
++      const auto spec = std::string_view(field.type.parameters.front().resolved.spec);
++      std::string name(spec.substr(spec.rfind('.') + 1));
++      if (owner != &module) {
++        name = "::" + CppNamespace(owner->namespace_name) + (blink ? "::blink::" : "::") + name;
++      }
++      return {"::mojo::" + std::string(endpoint->object_type) + '<' + name + '>', true};
+     }
+   } else if (IsOwnedCppHandle(field)) {
+     return {CppWrapperFieldType(field, blink, typemap), true};
+@@ -4096,9 +4164,10 @@
+     const auto parameter = DescribeMethodParameter(field, context);
+     const auto suffix = MojomAccessorSuffix(field.name);
+     const auto handle = DescribeCppHandle(field);
+-    header << "  static decltype(auto) " << field.name << '(' << (handle ? "" : "const ")
++    const bool mutable_input = ContainsMojomHandles(field.type, context.module);
++    header << "  static decltype(auto) " << field.name << '(' << (mutable_input ? "" : "const ")
+            << type << "Ptr& input) {\n    return "
+-           << (handle ? "input->" : "std::as_const(*input).") << "get_" << field.name
++           << (mutable_input ? "input->" : "std::as_const(*input).") << "get_" << field.name
+            << "();\n  }\n";
+     source << "  case " << type << "::Tag::k" << suffix << ": {\n";
+     std::string value;
+@@ -4109,7 +4178,8 @@
+       }
+       value += "()";
+     } else if (field.reference || IsCppEnumField(field)) {
+-      source << "    " << parameter.type << " value{};\n"
++      source << "    " << parameter.type << " value{" << CppWrapperDefault(field, context.typemap)
++             << "};\n"
+              << "    if (!input.Read" << suffix << "(&value))\n      return false;\n";
+       value = "std::move(value)";
+     } else {
+@@ -4247,7 +4317,8 @@
+       source << "();\n";
+     } else if (field.reference || IsCppEnumField(field)) {
+       const auto parameter = DescribeMethodParameter(field, context);
+-      source << "      " << parameter.type << " decoded_" << field.name << "{};\n"
++      source << "      " << parameter.type << " decoded_" << field.name << '{'
++             << CppWrapperDefault(field, context.typemap) << "};\n"
+              << "      if (!input.Read" << suffix << "(&decoded_" << field.name << ")) {\n"
+              << "        mojo::internal::ReportValidationErrorForMessage(message,\n"
+              << "            mojo::internal::VALIDATION_ERROR_DESERIALIZATION_FAILED,\n"
+@@ -4783,6 +4854,12 @@
+   const auto is_container = [](const auto& field) {
+     return field.type.name == "array" || field.type.name == "map";
+   };
++  const auto needs_default_tag = [typemap](const auto& field) {
++    return !CppWrapperDefault(field, typemap).empty();
++  };
++  if (has_field(needs_default_tag) || has_parameter(needs_default_tag)) {
++    header << "#include \"mojo/public/cpp/bindings/lib/default_construct_tag_internal.h\"\n";
++  }
+   const bool has_container = has_field(is_container) || has_parameter(is_container);
+   const bool has_sync_methods = std::ranges::any_of(module.interfaces, [](const auto& interface) {
+     return std::ranges::any_of(interface.methods, [](const auto& method) {
+@@ -4857,6 +4934,7 @@
+     source << "#include \"base/notreached.h\"\n";
+   }
+   std::ostringstream test_utils;
++  std::ostringstream wrapper_templates;
+   test_utils << include(variant + ".h");
+   source << "\nnamespace " << cpp_namespace << " {\n";
+   header << "\nnamespace " << cpp_namespace << " {\n";
+@@ -4871,7 +4949,7 @@
+   }
+   for (const auto& structure : module.structs) {
+     if (InlineStruct(structure)) {
+-      WriteStructWrapper(header, source, structure, exports, blink, typemap,
++      WriteStructWrapper(header, source, wrapper_templates, structure, exports, blink, typemap,
+                          module.nested_enums, shared_namespace);
+     }
+   }
+@@ -4887,17 +4965,18 @@
+   }
+   for (const auto& structure : module.structs) {
+     if (!InlineStruct(structure)) {
+-      WriteStructWrapper(header, source, structure, exports, blink, typemap,
++      WriteStructWrapper(header, source, wrapper_templates, structure, exports, blink, typemap,
+                          module.nested_enums, shared_namespace);
+     }
+   }
+   for (const auto& definition : module.unions) {
+     WriteUnionTemplateDefinitions(header, definition);
+   }
++  header << wrapper_templates.str();
+   header << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   source << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   for (const auto& structure : module.structs) {
+-    WriteStructTraits(header, source, structure, cpp_namespace, exports);
++    WriteStructTraits(header, source, structure, module, cpp_namespace, exports);
+   }
+   for (const auto& definition : module.unions) {
+     WriteUnionTraits(header, source, definition, context, cpp_namespace, exports);
+@@ -5090,8 +5169,7 @@
+     const auto kind = MojomTypemapName(spec);
+     const auto* mapping = FindCppTypemap(typemap, kind);
+     if (mapping && !TypemapFlag(*mapping, "non_const_ref") &&
+-        !TypemapFlag(*mapping, "non_copyable_non_movable") &&
+-        TypemapFlag(*mapping, "default_constructible", true)) {
++        !TypemapFlag(*mapping, "non_copyable_non_movable")) {
+       AppendTypemapHeaders(headers, *mapping, kind);
+       return;
+     }
+@@ -5126,6 +5204,12 @@
+   }
+   const auto append_method_type = [&](auto&& append, const MojomType& type,
+                                      std::string_view spec) -> void {
++    if (const auto* owner = FindEndpointOwner(module, type)) {
++      if (owner != &module) {
++        headers.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
++      }
++      return;
++    }
+     const auto kind = MojomTypemapName(spec);
+     if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+       AppendTypemapHeaders(headers, *mapping, kind);
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -1395,6 +1395,7 @@
+ mojom("cookies_mojom") {
+   filc_struct_parser = true
+   filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [
+     "cookie_access_observer.mojom",

@@ -1,0 +1,511 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -75,6 +75,7 @@
+   bool reference = false;
+   std::optional<MojomCondition> condition;
+   std::optional<MojomLiteral> default_value = std::nullopt;
++  std::optional<int32_t> minimum_version = std::nullopt;
+ };
+ 
+ struct MojomStruct {
+@@ -102,6 +103,7 @@
+   std::optional<MojomCondition> condition;
+   std::optional<bool> sync;
+   std::optional<bool> no_interrupt;
++  std::optional<int32_t> minimum_version;
+ };
+ 
+ struct MojomInterface {
+@@ -109,6 +111,7 @@
+   std::vector<MojomMethod> methods;
+   bool stable = false;
+   std::optional<MojomCondition> condition;
++  std::optional<std::string> uuid;
+ };
+ 
+ struct EndpointKind {
+@@ -576,7 +579,7 @@
+     Expect("\"");
+     const auto end = source_.find('"', cursor_);
+     if (end == source_.npos || end - cursor_ != 36) {
+-      Error("Expected a quoted Mojom enum UUID");
++      Error("Expected a quoted Mojom UUID");
+     }
+     const auto value = source_.substr(cursor_, 36);
+     for (size_t index = 0; index < value.size(); ++index) {
+@@ -586,13 +589,22 @@
+       const bool valid = separator ? c == '-' :
+           IsDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+       if (!valid) {
+-        Error("Invalid Mojom enum UUID");
++        Error("Invalid Mojom UUID");
+       }
+     }
+     cursor_ = end + 1;
+     return std::string(value);
+   }
+ 
++  int32_t ReadMinimumVersion() {
++    Expect("=");
++    const auto version = Integer().second;
++    if (version < 0 || version > std::numeric_limits<int32_t>::max()) {
++      Error("Invalid Mojom minimum version");
++    }
++    return static_cast<int32_t>(version);
++  }
++
+   template <typename Reader>
+   void ReadAttributes(const Reader& read_attribute) {
+     if (!Consume("[")) {
+@@ -692,13 +704,7 @@
+         if (attribute == "Default") {
+           field.is_default = true;
+         } else if (attribute == "MinVersion") {
+-          Expect("=");
+-          const auto minimum_version = Integer().second;
+-          if (minimum_version < 0 ||
+-              minimum_version > std::numeric_limits<int32_t>::max()) {
+-            Error("Invalid Mojom enum field version");
+-          }
+-          field.minimum_version = static_cast<int32_t>(minimum_version);
++          field.minimum_version = ReadMinimumVersion();
+         } else if (!ReadCondition(attribute, field.condition)) {
+           Error("Unsupported Mojom enum field attribute " + attribute);
+         }
+@@ -749,9 +755,10 @@
+       }
+     }
+     Expect(";");
+-    // This is an upstream exception for the extensible flag mask.
+-    const bool default_exempt = namespace_name == "network.mojom" &&
+-                                definition.name == "WebSandboxFlags";
++    // These published enums predate the upstream requirement for a default.
++    const bool default_exempt =
++        (namespace_name == "network.mojom" && definition.name == "WebSandboxFlags") ||
++        (namespace_name == "device.mojom" && definition.name == "HidBusType");
+     if (Enabled(definition.condition) && definition.extensible &&
+         !definition.default_field && !default_exempt) {
+       Error("An extensible Mojom enum must have a Default field");
+@@ -833,6 +840,9 @@
+     std::set<std::string> names;
+     while (!Consume("}")) {
+       auto field = ReadField();
++      if (!is_struct && field.minimum_version) {
++        Error("Versioned Mojom union fields are unsupported");
++      }
+       if (is_struct && Consume("=")) {
+         if (!field.type.parameters.empty() || field.type.nullable) {
+           Error("Unsupported Mojom field default type " + field.type.name);
+@@ -855,7 +865,9 @@
+   StructField ReadField() {
+     StructField field;
+     ReadAttributes([&](const std::string& attribute) {
+-      if (!ReadCondition(attribute, field.condition)) {
++      if (attribute == "MinVersion") {
++        field.minimum_version = ReadMinimumVersion();
++      } else if (!ReadCondition(attribute, field.condition)) {
+         Error("Unsupported Mojom field attribute " + attribute);
+       }
+     });
+@@ -928,7 +940,7 @@
+   }
+ 
+   MojomInterface ParseInterface(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.uuid || attributes.custom_serializer ||
++    if (attributes.extensible || attributes.custom_serializer ||
+         attributes.renamed_from) {
+       Error("Unsupported Mojom interface attributes");
+     }
+@@ -936,6 +948,7 @@
+     definition.name = Identifier();
+     definition.stable = attributes.stable;
+     definition.condition = std::move(attributes.condition);
++    definition.uuid = std::move(attributes.uuid);
+     std::set<std::string> names;
+     Expect("{");
+     while (!Consume("}")) {
+@@ -951,6 +964,8 @@
+             value = boolean == "true";
+           }
+           (attribute == "Sync" ? method.sync : method.no_interrupt) = value;
++        } else if (attribute == "MinVersion") {
++          method.minimum_version = ReadMinimumVersion();
+         } else if (!ReadCondition(attribute, method.condition)) {
+           Error("Unsupported Mojom method attribute " + attribute);
+         }
+@@ -1589,10 +1604,17 @@
+   int32_t bit = 0;
+ };
+ 
++struct StructVersion {
++  int32_t version = 0;
++  int32_t fields = 0;
++  int32_t bytes = 8;
++};
++
+ struct StructLayout {
+   std::vector<FieldPlacement> placements;
+   std::vector<size_t> ordinal_order;
+   std::vector<size_t> packed_order;
++  std::vector<StructVersion> versions{{}};
+   int32_t payload_size = 0;
+ };
+ 
+@@ -1635,9 +1657,44 @@
+     const size_t last = order.back();
+     layout.payload_size = Align(layout.placements[last].offset + fields[last].size, 8);
+   }
++  for (const auto index : layout.ordinal_order) {
++    const auto& field = fields[index];
++    const auto minimum = field.minimum_version.value_or(0);
++    if (minimum < layout.versions.back().version) {
++      throw std::runtime_error("Mojom field versions must increase in ordinal order: " + field.name);
++    }
++    if (minimum > 0 && field.reference && !field.type.nullable) {
++      throw std::runtime_error("A versioned Mojom reference must be nullable: " + field.name);
++    }
++    if (minimum != layout.versions.back().version) {
++      auto version = layout.versions.back();
++      version.version = minimum;
++      layout.versions.push_back(version);
++    }
++    auto& version = layout.versions.back();
++    ++version.fields;
++    version.bytes = std::max(version.bytes,
++                             Align(layout.placements[index].offset + field.size, 8) + 8);
++  }
+   return layout;
+ }
+ 
++int32_t InterfaceVersion(const MojomInterface& interface) {
++  int32_t version = 0;
++  for (const auto& method : interface.methods) {
++    version = std::max(version, method.minimum_version.value_or(0));
++    for (const auto& parameter : method.parameters) {
++      version = std::max(version, parameter.minimum_version.value_or(0));
++    }
++    if (method.response) {
++      for (const auto& parameter : *method.response) {
++        version = std::max(version, parameter.minimum_version.value_or(0));
++      }
++    }
++  }
++  return version;
++}
++
+ void WritePackedFields(ModuleWriter& writer,
+                        ModuleWriter::Reference structure,
+                        const std::vector<StructField>& fields,
+@@ -1665,7 +1722,7 @@
+         writer.NumberProperty("alignment", fields[index].alignment);
+         writer.NumberProperty("offset", layout.placements[index].offset);
+         writer.NumberProperty("bit", layout.placements[index].bit);
+-        writer.NumberProperty("min_version", 0);
++        writer.NumberProperty("min_version", fields[index].minimum_version.value_or(0));
+         writer.Build();
+         writer.Append();
+       }
+@@ -1711,14 +1768,16 @@
+   });
+   writer.Property("versions", [&] {
+     writer.EmptyList();
+-    writer.New("VersionInfo", "mojom.generate.pack");
+-    writer.EmptyDict();
+-    writer.NumberProperty("version", 0);
+-    writer.NumberProperty("num_fields", static_cast<int32_t>(fields.size()));
+-    writer.NumberProperty("num_packed_fields", static_cast<int32_t>(fields.size()));
+-    writer.NumberProperty("num_bytes", layout.payload_size + 8);
+-    writer.Build();
+-    writer.Append();
++    for (const auto& version : layout.versions) {
++      writer.New("VersionInfo", "mojom.generate.pack");
++      writer.EmptyDict();
++      writer.NumberProperty("version", version.version);
++      writer.NumberProperty("num_fields", version.fields);
++      writer.NumberProperty("num_packed_fields", version.fields);
++      writer.NumberProperty("num_bytes", version.bytes);
++      writer.Build();
++      writer.Append();
++    }
+   });
+ }
+ 
+@@ -1739,10 +1798,13 @@
+   } else {
+     writer.NoneProperty("default");
+   }
+-  if (field.condition) {
++  if (field.condition || field.minimum_version) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       WriteCondition(writer, field.condition);
++      if (field.minimum_version) {
++        writer.NumberProperty("MinVersion", *field.minimum_version);
++      }
+     });
+   } else {
+     writer.NoneProperty("attributes");
+@@ -1754,8 +1816,9 @@
+ void WriteRecordAttributes(ModuleWriter& writer, bool stable,
+                            const std::optional<MojomCondition>& condition,
+                            bool custom_serializer = false,
+-                           const std::optional<std::string>& renamed_from = std::nullopt) {
+-  if (stable || condition || custom_serializer || renamed_from) {
++                           const std::optional<std::string>& renamed_from = std::nullopt,
++                           const std::optional<std::string>& uuid = std::nullopt) {
++  if (stable || condition || custom_serializer || renamed_from || uuid) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+@@ -1767,6 +1830,9 @@
+       if (renamed_from) {
+         writer.TextProperty("RenamedFrom", *renamed_from);
+       }
++      if (uuid) {
++        writer.TextProperty("Uuid", *uuid);
++      }
+       WriteCondition(writer, condition);
+     });
+   } else {
+@@ -1884,7 +1950,7 @@
+     writer.NoneProperty("response_param_struct");
+   }
+   writer.NoneProperty("result_response");
+-  if (method.sync || method.no_interrupt || method.condition) {
++  if (method.sync || method.no_interrupt || method.condition || method.minimum_version) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (method.sync) {
+@@ -1893,6 +1959,9 @@
+       if (method.no_interrupt) {
+         writer.Property("NoInterrupt", [&] { writer.Bool(*method.no_interrupt); });
+       }
++      if (method.minimum_version) {
++        writer.NumberProperty("MinVersion", *method.minimum_version);
++      }
+       WriteCondition(writer, method.condition);
+     });
+   } else {
+@@ -1921,9 +1990,10 @@
+     });
+     writer.Property("enums", [&] { writer.EmptyList(); });
+     writer.Property("constants", [&] { writer.EmptyList(); });
+-    WriteRecordAttributes(writer, definition.stable, definition.condition);
++    WriteRecordAttributes(writer, definition.stable, definition.condition,
++                          false, std::nullopt, definition.uuid);
+   });
+-  writer.NumberProperty("version", 0);
++  writer.NumberProperty("version", InterfaceVersion(definition));
+   writer.Build();
+ }
+ 
+@@ -2457,6 +2527,15 @@
+          "static_assert(sizeof(" << type << ") == mojo::internal::kUnionDataSize);\n";
+ }
+ 
++std::string StructFieldValue(const StructField& field, std::string value,
++                             std::string_view absent) {
++  if (const auto minimum = field.minimum_version.value_or(0); minimum != 0) {
++    return "data_->header_.version >= " + std::to_string(minimum) + " ? " +
++           value + " : " + std::string(absent);
++  }
++  return value;
++}
++
+ void WriteStructView(std::ostream& out, const MojomStruct& structure, std::string_view cpp_namespace) {
+   const auto view = structure.name + "DataView";
+   const bool uses_message = std::ranges::any_of(structure.fields, &StructField::reference);
+@@ -2473,8 +2552,12 @@
+         out << "  template <typename UserType>\n";
+       }
+       out << "  " << result_type << " Take" << suffix << "() {\n"
+-             "    " << result_type << " result;\n"
+-             "    [[maybe_unused]] const bool decoded = mojo::internal::Deserialize<" << handle->view << ">(\n"
++             "    " << result_type << " result;\n";
++      if (const auto minimum = field.minimum_version.value_or(0); minimum != 0) {
++        out << "    if (data_->header_.version < " << minimum << ")\n"
++               "      return result;\n";
++      }
++      out << "    [[maybe_unused]] const bool decoded = mojo::internal::Deserialize<" << handle->view << ">(\n"
+              "        &data_->" << field.name << ", &result, message_);\n"
+              "    DCHECK(decoded);\n"
+              "    return result;\n"
+@@ -2486,17 +2569,21 @@
+       out << "  template <typename UserType>\n"
+              "  [[nodiscard]] bool Read" << suffix << "(UserType* output) const {\n"
+              "    return mojo::internal::Deserialize<" << type
+-          << ">(data_->" << field.name << ", output);\n"
++          << ">(" << StructFieldValue(field, "data_->" + field.name, "0") << ", output);\n"
+              "  }\n"
+-             "  " << type << ' ' << field.name << "() const {\n"
+-             "    return mojo::internal::ToKnownEnumValueHelper(static_cast<" << type
++             "  " << type << ' ' << field.name << "() const {\n";
++      if (const auto minimum = field.minimum_version.value_or(0); minimum != 0) {
++        out << "    if (data_->header_.version < " << minimum << ")\n"
++               "      return " << type << "{};\n";
++      }
++      out << "    return mojo::internal::ToKnownEnumValueHelper(static_cast<" << type
+           << ">(data_->" << field.name << "));\n"
+              "  }\n";
+       continue;
+     }
+     if (!field.reference) {
+-      out << "  " << field.cpp_type << ' ' << field.name << "() const { return data_->"
+-          << field.name << "; }\n";
++      out << "  " << field.cpp_type << ' ' << field.name << "() const { return "
++          << StructFieldValue(field, "data_->" + field.name, field.cpp_type + "{}") << "; }\n";
+       continue;
+     }
+     const auto view_type = DescribePointerField(field, cpp_namespace).view;
+@@ -2506,7 +2593,7 @@
+            "  template <typename UserType>\n"
+            "  [[nodiscard]] bool Read" << suffix << "(UserType* output) {\n"
+            "    return mojo::internal::Deserialize<" << view_type << ">(\n"
+-           "        " << value << ", output, message_);\n"
++           "        " << StructFieldValue(field, value, "nullptr") << ", output, message_);\n"
+            "  }\n";
+   }
+   out << "\n private:\n  internal::" << structure.name << "_Data* data_ = nullptr;\n";
+@@ -2762,21 +2849,43 @@
+   const auto type = structure.name + "_Data";
+   out << "\nbool " << type << "::Validate(const void* data, mojo::internal::ValidationContext* context) {\n"
+          "  if (!data)\n"
+-         "    return true;\n"
+-         "  if (!mojo::internal::ValidateUnversionedStructHeaderAndSizeAndClaimMemory(data, "
+-      << layout.payload_size + 8 << ", context))\n"
+-         "    return false;\n";
++         "    return true;\n";
++  if (layout.versions.size() == 1) {
++    out << "  if (!mojo::internal::ValidateUnversionedStructHeaderAndSizeAndClaimMemory(data, "
++        << layout.versions.back().bytes << ", context))\n"
++           "    return false;\n";
++  } else {
++    out << "  static constexpr mojo::internal::StructVersionSize kVersionSizes[] = {\n";
++    for (const auto& version : layout.versions) {
++      out << "      {" << version.version << ", " << version.bytes << "},\n";
++    }
++    out << "  };\n"
++           "  if (!mojo::internal::ValidateStructHeaderAndVersionSizeAndClaimMemory(data, "
++           "kVersionSizes, context))\n"
++           "    return false;\n";
++  }
+   if (std::ranges::any_of(structure.fields, [](const auto& field) {
+         return field.reference || IsCppEnumField(field);
+       })) {
+     out << "  const auto* object = static_cast<const " << type << "*>(data);\n";
+   }
+-  for (size_t index = 0; index != structure.fields.size(); ++index) {
+-    WriteFieldValidation(out, structure.fields[index], index, cpp_namespace, false);
++  int32_t checked_version = 0;
++  for (const auto index : layout.ordinal_order) {
++    const auto& field = structure.fields[index];
++    if (!field.reference && !IsCppEnumField(field)) {
++      continue;
++    }
++    if (const auto minimum = field.minimum_version.value_or(0); minimum > checked_version) {
++      out << "  if (object->header_.version < " << minimum << ")\n"
++             "    return true;\n";
++      checked_version = minimum;
++    }
++    WriteFieldValidation(out, field, field.ordinal, cpp_namespace, false);
+   }
+   out << "  return true;\n"
+          "}\n\n"
+-      << type << "::" << type << "() : header_({sizeof(*this), 0}) {}\n";
++      << type << "::" << type << "() : header_({sizeof(*this), "
++      << layout.versions.back().version << "}) {}\n";
+ }
+ 
+ void WriteUnionValidation(std::ostream& out, const MojomUnion& definition,
+@@ -2819,7 +2928,8 @@
+                                                : "data_->" + field.name + ".Get()";
+       out << "\ninline void " << structure.name << "DataView::Get" << MojomAccessorSuffix(field.name)
+           << "DataView(" << view << "* output) {\n"
+-             "  *output = " << view << "(" << value << ", message_);\n"
++             "  *output = " << view << "(" << StructFieldValue(field, value, "nullptr")
++          << ", message_);\n"
+              "}\n";
+     }
+   }
+@@ -3790,8 +3900,14 @@
+          << "  using IPCStableHashFunction = uint32_t (*)();\n"
+          << "  static constexpr const char* Name_ = \"" << ipc_name << "\";\n"
+          << "  static IPCStableHashFunction MessageToMethodInfo_(mojo::Message& message);\n"
+-         << "  static const char* MessageToMethodName_(mojo::Message& message);\n"
+-         << "  static constexpr uint32_t Version_ = 0;\n"
++         << "  static const char* MessageToMethodName_(mojo::Message& message);\n";
++  if (definition.uuid) {
++    auto uuid = *definition.uuid;
++    std::erase(uuid, '-');
++    header << "  static constexpr base::Token Uuid_{0x" << uuid.substr(0, 16)
++           << "ULL, 0x" << uuid.substr(16) << "ULL};\n";
++  }
++  header << "  static constexpr uint32_t Version_ = " << InterfaceVersion(definition) << ";\n"
+          << "  static constexpr bool PassesAssociatedKinds_ = false;\n";
+   if (has_sync) {
+     header << "  static inline constexpr uint32_t kSyncMethodOrdinals[] = {\n";
+@@ -3813,7 +3929,8 @@
+          << (has_responses ? response_validator : "mojo::PassThroughFilter") << ";\n\n";
+   header << "  enum MethodMinVersions : uint32_t {\n";
+   for (const auto& method : definition.methods) {
+-    header << "    k" << method.name << "MinVersion = 0,\n";
++    header << "    k" << method.name << "MinVersion = " << method.minimum_version.value_or(0)
++           << ",\n";
+   }
+   header << "  };\n\n  virtual ~" << name << "() = default;\n";
+   if (!definition.methods.empty()) {
+@@ -4107,6 +4224,11 @@
+               "#include \"mojo/public/cpp/bindings/pending_receiver.h\"\n"
+               "#include \"mojo/public/cpp/bindings/pending_remote.h\"\n"
+               "#include \"mojo/public/cpp/bindings/raw_ptr_impl_ref_traits.h\"\n";
++    if (std::ranges::any_of(module.interfaces, [](const auto& interface) {
++          return interface.uuid.has_value();
++        })) {
++      header << "#include \"base/token.h\"\n";
++    }
+   }
+   for (const auto& public_header : public_headers) {
+     CheckBindingPath(public_header);
+--- a/src/3rdparty/chromium/services/device/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/device/public/mojom/BUILD.gn
+@@ -26,6 +26,20 @@
+   }
+ }
+ 
++use_filc_hid = qt_filc_mojo_files != "" && !is_component_build
++if (use_filc_hid) {
++  mojom("hid") {
++    filc_struct_parser = true
++    generate_java = true
++    sources = [ "hid.mojom" ]
++    if (use_blink) {
++      export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++      export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++      export_header_blink = "third_party/blink/public/platform/web_common.h"
++    }
++  }
++}
++
+ mojom("mojom") {
+   generate_java = true
+   sources = [
+@@ -36,7 +50,6 @@
+     "geolocation_client_id.mojom",
+     "geolocation_context.mojom",
+     "geolocation_control.mojom",
+-    "hid.mojom",
+     "input_service.mojom",
+     "nfc.mojom",
+     "nfc_provider.mojom",
+@@ -70,6 +83,11 @@
+   } else {
+     sources += [ "vibration_manager.mojom" ]
+   }
++  if (use_filc_hid) {
++    public_deps += [ ":hid" ]
++  } else {
++    sources += [ "hid.mojom" ]
++  }
+ 
+   if (is_chromeos) {
+     sources += [

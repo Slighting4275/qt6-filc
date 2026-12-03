@@ -1,0 +1,559 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1796,6 +1796,10 @@
+   return result;
+ }
+ 
++bool IsCppUnionField(const StructField& field) {
++  return field.reference && field.size == 16 && field.spec.starts_with("x:");
++}
++
+ CppPointerField DescribePointerField(const StructField& field, std::string_view cpp_namespace) {
+   if (field.type.name == "string") {
+     return {"mojo::internal::String_Data", "::mojo::StringDataView",
+@@ -1808,7 +1812,8 @@
+                 std::to_string(field.type.length.value_or(0)) + ", false, nullptr>()",
+             true};
+   }
+-  if (field.cpp_type.empty() || !field.type.parameters.empty() || field.size != 8) {
++  if (field.cpp_type.empty() || !field.type.parameters.empty() ||
++      (field.size != 8 && !IsCppUnionField(field))) {
+     throw std::runtime_error("Unsupported shared Mojom C++ field type " + field.type.name);
+   }
+   return {CppNamedField(field, cpp_namespace, "_Data", true),
+@@ -1860,6 +1865,9 @@
+     }
+     if (!CppHandleType(field).empty()) {
+       out << "  mojo::internal::Handle_Data " << field.name << ";\n";
++    } else if (IsCppUnionField(field)) {
++      out << "  " << CppNamedField(field, cpp_namespace, "_Data", true)
++          << ' ' << field.name << ";\n";
+     } else if (field.reference) {
+       out << "  mojo::internal::Pointer<" << DescribePointerField(field, cpp_namespace).data << "> "
+           << field.name << ";\n";
+@@ -1882,6 +1890,49 @@
+          "static_assert(sizeof(" << type << ") == " << layout.payload_size + 8 << ");\n";
+ }
+ 
++void WriteUnionData(std::ostream& out, const MojomUnion& definition,
++                    std::string_view cpp_namespace, const MojomCppExport& exports) {
++  const auto type = definition.name + "_Data";
++  const auto tag = definition.name + "_Tag";
++  out << "\nclass ";
++  if (!exports.attribute.empty()) {
++    out << exports.attribute << ' ';
++  }
++  out << type << " {\n public:\n"
++         "  using MojomUnionDataType = void;\n"
++         "  static bool Validate(const void*, mojo::internal::ValidationContext*, bool);\n"
++         "  bool is_null() const { return size == 0; }\n"
++         "  void set_null() { size = 0; tag = static_cast<" << tag << ">(0); data.unknown = 0; }\n"
++         "  enum class " << tag << " : uint32_t {\n";
++  for (const auto& field : definition.fields) {
++    out << "    k" << MojomAccessorSuffix(field.name) << " = " << field.ordinal << ",\n";
++  }
++  out << "  };\n"
++         "  union MOJO_ALIGNAS(8) Union_ {\n"
++         "    Union_() : unknown(0) {}\n";
++  for (const auto& field : definition.fields) {
++    const auto name = "f_" + field.name;
++    if (!CppHandleType(field).empty()) {
++      out << "    mojo::internal::Handle_Data " << name << ";\n";
++    } else if (field.reference) {
++      out << "    mojo::internal::Pointer<" << DescribePointerField(field, cpp_namespace).data
++          << "> " << name << ";\n";
++    } else if (field.spec == "b") {
++      out << "    uint8_t " << name << " : 1;\n";
++    } else {
++      out << "    " << (IsCppEnumField(field) ? "int32_t" : field.cpp_type)
++          << ' ' << name << ";\n";
++    }
++  }
++  out << "    uint64_t unknown;\n"
++         "  };\n"
++         "  uint32_t size;\n"
++         "  " << tag << " tag;\n"
++         "  Union_ data;\n"
++         "};\n"
++         "static_assert(sizeof(" << type << ") == mojo::internal::kUnionDataSize);\n";
++}
++
+ void WriteStructView(std::ostream& out, const MojomStruct& structure, std::string_view cpp_namespace) {
+   const auto view = structure.name + "DataView";
+   const bool uses_message = std::ranges::any_of(structure.fields, &StructField::reference);
+@@ -1921,11 +1972,13 @@
+       continue;
+     }
+     const auto view_type = DescribePointerField(field, cpp_namespace).view;
++    const auto value = IsCppUnionField(field) ? "&data_->" + field.name
++                                             : "data_->" + field.name + ".Get()";
+     out << "  inline void Get" << suffix << "DataView(" << view_type << "* output);\n"
+            "  template <typename UserType>\n"
+            "  [[nodiscard]] bool Read" << suffix << "(UserType* output) {\n"
+            "    return mojo::internal::Deserialize<" << view_type << ">(\n"
+-           "        data_->" << field.name << ".Get(), output, message_);\n"
++           "        " << value << ", output, message_);\n"
+            "  }\n";
+   }
+   out << "\n private:\n  internal::" << structure.name << "_Data* data_ = nullptr;\n";
+@@ -1935,10 +1988,128 @@
+   out << "};\n";
+ }
+ 
+-void WriteStructSerializer(std::ostream& out, const MojomStruct& structure,
+-                           std::string_view cpp_namespace, bool send_validation = false) {
+-  const auto view = "::" + std::string(cpp_namespace) + "::" + structure.name + "DataView";
+-  const auto data = "::" + std::string(cpp_namespace) + "::internal::" + structure.name + "_Data";
++void WriteUnionView(std::ostream& out, const MojomUnion& definition, std::string_view cpp_namespace) {
++  const auto view = definition.name + "DataView";
++  const auto data = definition.name + "_Data";
++  const bool uses_message = std::ranges::any_of(definition.fields, &StructField::reference);
++  out << "\nclass " << view << " {\n public:\n"
++         "  using Tag = internal::" << data << "::" << definition.name << "_Tag;\n"
++         "  " << view << "() = default;\n"
++         "  " << view << "(internal::" << data << "* data, mojo::Message*"
++      << (uses_message ? " message) : data_(data), message_(message)" : ") : data_(data)")
++      << " {}\n"
++         "  bool is_null() const { return !data_ || data_->is_null(); }\n"
++         "  Tag tag() const { return data_->tag; }\n";
++  for (const auto& field : definition.fields) {
++    const auto suffix = MojomAccessorSuffix(field.name);
++    const auto check = "CHECK(is_" + field.name + "());";
++    const auto value = "data_->data.f_" + field.name;
++    out << "  bool is_" << field.name << "() const { return tag() == Tag::k" << suffix << "; }\n";
++    if (const auto handle = CppHandleType(field); !handle.empty()) {
++      out << "  " << handle << " Take" << suffix << "() {\n"
++             "    " << check << "\n"
++             "    " << handle << " result;\n"
++             "    const bool decoded = mojo::internal::Deserialize<" << handle << ">(\n"
++             "        &" << value << ", &result, message_);\n"
++             "    CHECK(decoded);\n"
++             "    return result;\n"
++             "  }\n";
++    } else if (field.reference) {
++      const auto type = DescribePointerField(field, cpp_namespace).view;
++      out << "  inline void Get" << suffix << "DataView(" << type << "* output) const;\n"
++             "  template <typename UserType>\n"
++             "  [[nodiscard]] bool Read" << suffix << "(UserType* output) const {\n"
++             "    " << check << "\n"
++             "    return mojo::internal::Deserialize<" << type << ">("
++          << value << ".Get(), output, message_);\n"
++             "  }\n";
++    } else if (IsCppEnumField(field)) {
++      const auto type = CppNamedField(field, cpp_namespace);
++      out << "  template <typename UserType>\n"
++             "  [[nodiscard]] bool Read" << suffix << "(UserType* output) const {\n"
++             "    " << check << "\n"
++             "    return mojo::internal::Deserialize<" << type << ">(" << value << ", output);\n"
++             "  }\n"
++             "  " << type << ' ' << field.name << "() const {\n"
++             "    " << check << "\n"
++             "    return mojo::internal::ToKnownEnumValueHelper(static_cast<" << type << ">(" << value << "));\n"
++             "  }\n";
++    } else {
++      out << "  " << field.cpp_type << ' ' << field.name << "() const {\n"
++             "    " << check << "\n"
++             "    return " << value << ";\n"
++             "  }\n";
++    }
++  }
++  out << "\n private:\n  internal::" << data << "* data_ = nullptr;\n";
++  if (uses_message) {
++    out << "  mojo::Message* message_ = nullptr;\n";
++  }
++  out << "};\n";
++}
++
++void WriteFieldSerializer(std::ostream& out, const StructField& field,
++                          std::string_view cpp_namespace, std::string_view owner,
++                          bool send_validation, bool in_union) {
++  const auto& name = field.name;
++  const auto slot = (in_union ? "fragment->data.f_" : "fragment->") + name;
++  const auto setting = send_validation ? "send_validation" : "SendValidation::kDefault";
++  const auto owner_kind = in_union ? " union" : " struct";
++  if (IsCppEnumField(field)) {
++    out << "    mojo::internal::Serialize<" << CppNamedField(field, {})
++        << ">(Traits::" << name << "(input), &" << slot << ");\n";
++    return;
++  }
++  if (!field.reference) {
++    out << "    " << slot << " = Traits::" << name << "(input);\n";
++    return;
++  }
++  out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n";
++  if (const auto handle = CppHandleType(field); !handle.empty()) {
++    out << "    mojo::internal::Serialize<" << handle << ">(in_" << name << ", &"
++        << slot << ", &fragment.message());\n";
++    if (!field.type.nullable) {
++      out << "    MOJO_INTERNAL_CHECK_SERIALIZATION(" << setting
++          << ", mojo::internal::IsHandleOrInterfaceValid(" << slot << "),\n"
++             "        VALIDATION_ERROR_UNEXPECTED_INVALID_HANDLE, \"invalid " << name
++          << " in " << owner << owner_kind << "\");\n";
++    }
++    return;
++  }
++  const auto pointer = DescribePointerField(field, cpp_namespace);
++  const auto view = pointer.view.starts_with("::")
++      ? pointer.view : "::" + std::string(cpp_namespace) + "::" + pointer.view;
++  const bool inlined_union = IsCppUnionField(field) && !in_union;
++  if (inlined_union) {
++    out << "    MessageFragment<" << CppNamedField(field, {}, "_Data", true) << "> "
++        << name << "_fragment(fragment.message());\n"
++           "    " << name << "_fragment.Claim(&" << slot << ");\n";
++  } else {
++    out << "    MessageFragment<typename decltype(" << slot << ")::BaseType> "
++        << name << "_fragment(fragment.message());\n";
++  }
++  out << "    mojo::internal::Serialize<" << view
++      << (send_validation ? ", send_validation" : "") << ">(in_"
++      << name << ", " << name << "_fragment";
++  if (IsCppUnionField(field)) {
++    out << (inlined_union ? ", true" : ", false");
++  } else if (pointer.serialize_array) {
++    out << ", &" << pointer.validator;
++  }
++  out << ");\n";
++  if (!inlined_union) {
++    out << "    " << slot << ".Set(" << name << "_fragment.is_null() ? nullptr : "
++        << name << "_fragment.data());\n";
++  }
++  if (!field.type.nullable) {
++    out << "    MOJO_INTERNAL_CHECK_SERIALIZATION(" << setting << ", !" << slot
++        << ".is_null(),\n"
++           "        VALIDATION_ERROR_UNEXPECTED_NULL_POINTER, \"null " << name
++        << " in " << owner << owner_kind << "\");\n";
++  }
++}
++
++void WriteSerializerHeader(std::ostream& out, std::string_view view, bool send_validation) {
+   if (send_validation) {
+     out << "\ntemplate <typename MaybeConstUserType, SendValidation send_validation>\n"
+            "struct SendValidationSerializer<" << view << ", MaybeConstUserType, send_validation> {\n";
+@@ -1946,57 +2117,21 @@
+     out << "\ntemplate <typename MaybeConstUserType>\n"
+            "struct Serializer<" << view << ", MaybeConstUserType> {\n";
+   }
+-  out << "  using UserType = std::remove_const_t<MaybeConstUserType>;\n"
+-         "  using Traits = StructTraits<" << view << ", UserType>;\n"
++  out << "  using UserType = std::remove_const_t<MaybeConstUserType>;\n";
++}
++
++void WriteStructSerializer(std::ostream& out, const MojomStruct& structure,
++                           std::string_view cpp_namespace, bool send_validation = false) {
++  const auto view = "::" + std::string(cpp_namespace) + "::" + structure.name + "DataView";
++  const auto data = "::" + std::string(cpp_namespace) + "::internal::" + structure.name + "_Data";
++  WriteSerializerHeader(out, view, send_validation);
++  out << "  using Traits = StructTraits<" << view << ", UserType>;\n"
+          "  static void Serialize(MaybeConstUserType& input, MessageFragment<" << data << ">& fragment) {\n"
+          "    if (CallIsNullIfExists<Traits>(input))\n"
+          "      return;\n"
+          "    fragment.Allocate();\n";
+   for (const auto& field : structure.fields) {
+-    const auto& name = field.name;
+-    if (IsCppEnumField(field)) {
+-      out << "    mojo::internal::Serialize<" << CppNamedField(field, {})
+-          << ">(Traits::" << name << "(input), &fragment->" << name << ");\n";
+-      continue;
+-    }
+-    if (!field.reference) {
+-      out << "    fragment->" << name << " = Traits::" << name << "(input);\n";
+-      continue;
+-    }
+-    out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n";
+-    if (const auto handle = CppHandleType(field); !handle.empty()) {
+-      out << "    mojo::internal::Serialize<" << handle << ">(in_" << name << ", &fragment->"
+-          << name << ", &fragment.message());\n";
+-      if (!field.type.nullable) {
+-        out << "    MOJO_INTERNAL_CHECK_SERIALIZATION("
+-            << (send_validation ? "send_validation" : "SendValidation::kDefault")
+-            << ", mojo::internal::IsHandleOrInterfaceValid(fragment->" << name << "),\n"
+-               "        VALIDATION_ERROR_UNEXPECTED_INVALID_HANDLE, \"invalid " << name
+-            << " in " << structure.name << " struct\");\n";
+-      }
+-      continue;
+-    }
+-    auto pointer = DescribePointerField(field, cpp_namespace);
+-    if (!pointer.view.starts_with("::")) {
+-      pointer.view = "::" + std::string(cpp_namespace) + "::" + pointer.view;
+-    }
+-    out << "    MessageFragment<typename decltype(fragment->" << name << ")::BaseType> "
+-        << name << "_fragment(fragment.message());\n"
+-           "    mojo::internal::Serialize<" << pointer.view
+-        << (send_validation ? ", send_validation" : "") << ">(in_"
+-        << name << ", " << name << "_fragment";
+-    if (pointer.serialize_array) {
+-      out << ", &" << pointer.validator;
+-    }
+-    out << ");\n"
+-           "    fragment->" << name << ".Set(" << name << "_fragment.is_null() ? nullptr : "
+-        << name << "_fragment.data());\n";
+-    if (!field.type.nullable) {
+-      out << "    MOJO_INTERNAL_CHECK_SERIALIZATION("
+-        << (send_validation ? "send_validation" : "SendValidation::kDefault")
+-        << ", !fragment->" << name << ".is_null(),\n"
+-           "        VALIDATION_ERROR_UNEXPECTED_NULL_POINTER, \"null " << name << " in " << structure.name << " struct\");\n";
+-    }
++    WriteFieldSerializer(out, field, cpp_namespace, structure.name, send_validation, false);
+   }
+   out << "  }\n";
+   if (!send_validation) {
+@@ -2009,6 +2144,81 @@
+   out << "};\n";
+ }
+ 
++void WriteUnionSerializer(std::ostream& out, const MojomUnion& definition,
++                          std::string_view cpp_namespace, bool send_validation = false) {
++  const auto view = "::" + std::string(cpp_namespace) + "::" + definition.name + "DataView";
++  const auto data = "::" + std::string(cpp_namespace) + "::internal::" + definition.name + "_Data";
++  WriteSerializerHeader(out, view, send_validation);
++  out << "  using Traits = UnionTraits<" << view << ", UserType>;\n"
++         "  static void Serialize(MaybeConstUserType& input, MessageFragment<" << data
++      << ">& fragment, bool inlined) {\n"
++         "    if (CallIsNullIfExists<Traits>(input)) {\n"
++         "      if (inlined)\n"
++         "        fragment->set_null();\n"
++         "      return;\n"
++         "    }\n"
++         "    if (!inlined)\n"
++         "      fragment.Allocate();\n"
++         "    fragment->size = kUnionDataSize;\n"
++         "    fragment->tag = Traits::GetTag(input);\n"
++         "    switch (fragment->tag) {\n";
++  for (const auto& field : definition.fields) {
++    out << "    case " << view << "::Tag::k" << MojomAccessorSuffix(field.name) << ": {\n";
++    WriteFieldSerializer(out, field, cpp_namespace, definition.name, send_validation, true);
++    out << "      break;\n"
++           "    }\n";
++  }
++  out << "    }\n"
++         "  }\n";
++  if (!send_validation) {
++    out << "  static bool Deserialize(" << data << "* input, UserType* output, Message* message) {\n"
++           "    if (!input || input->is_null())\n"
++           "      return CallSetToNullIfExists<Traits>(output);\n"
++           "    return Traits::Read(" << view << "(input, message), output);\n"
++           "  }\n";
++  }
++  out << "};\n";
++}
++
++void WriteFieldValidation(std::ostream& out, const StructField& field, size_t index,
++                          std::string_view cpp_namespace, bool in_union) {
++  const auto slot = (in_union ? "object->data.f_" : "object->") + field.name;
++  const auto indent = in_union ? "      " : "  ";
++  if (IsCppEnumField(field)) {
++    const auto type = CppNamedField(field, cpp_namespace, "_Data", true);
++    out << indent << "if (!" << type << "::Validate(" << slot << ", context))\n"
++        << indent << "  return false;\n";
++  } else if (!CppHandleType(field).empty()) {
++    out << indent << "if (";
++    if (!field.type.nullable) {
++      out << "!mojo::internal::ValidateHandleOrInterfaceNonNullable(" << slot
++          << ", " << index + 1 << ", context) ||\n" << indent << "    ";
++    }
++    out << "!mojo::internal::ValidateHandleOrInterface(" << slot << ", context))\n"
++        << indent << "  return false;\n";
++  } else if (field.reference) {
++    const auto pointer = DescribePointerField(field, cpp_namespace);
++    const bool is_union = IsCppUnionField(field);
++    const bool inlined = is_union && !in_union;
++    out << indent << "if (";
++    if (!field.type.nullable) {
++      out << "!mojo::internal::"
++          << (inlined ? "ValidateInlinedUnionNonNullable" : "ValidatePointerNonNullable")
++          << '(' << slot << ", " << index + 1 << ", context) ||\n" << indent << "    ";
++    }
++    if (is_union) {
++      out << "!mojo::internal::" << (inlined ? "ValidateInlinedUnion" : "ValidateNonInlinedUnion")
++          << '(' << slot << ", context))\n";
++    } else if (pointer.validator.empty()) {
++      out << "!mojo::internal::ValidateStruct(" << slot << ", context))\n";
++    } else {
++      out << "!mojo::internal::ValidateContainer(" << slot << ", context, &"
++          << pointer.validator << "))\n";
++    }
++    out << indent << "  return false;\n";
++  }
++}
++
+ void WriteStructValidation(std::ostream& out, const MojomStruct& structure,
+                            const StructLayout& layout, std::string_view cpp_namespace) {
+   const auto type = structure.name + "_Data";
+@@ -2024,40 +2234,44 @@
+     out << "  const auto* object = static_cast<const " << type << "*>(data);\n";
+   }
+   for (size_t index = 0; index != structure.fields.size(); ++index) {
+-    const auto& field = structure.fields[index];
+-    if (IsCppEnumField(field)) {
+-      const auto type = CppNamedField(field, cpp_namespace, "_Data", true);
+-      out << "  if (!" << type << "::Validate(object->" << field.name << ", context))\n"
+-             "    return false;\n";
+-    } else if (!CppHandleType(field).empty()) {
+-      out << "  if (";
+-      if (!field.type.nullable) {
+-        out << "!mojo::internal::ValidateHandleOrInterfaceNonNullable(object->" << field.name
+-            << ", " << index + 1 << ", context) ||\n      ";
+-      }
+-      out << "!mojo::internal::ValidateHandleOrInterface(object->" << field.name << ", context))\n"
+-             "    return false;\n";
+-    } else if (field.reference) {
+-      const auto pointer = DescribePointerField(field, cpp_namespace);
+-      out << "  if (";
+-      if (!field.type.nullable) {
+-        out << "!mojo::internal::ValidatePointerNonNullable(object->" << field.name
+-            << ", " << index + 1 << ", context) ||\n      ";
+-      }
+-      if (pointer.validator.empty()) {
+-        out << "!mojo::internal::ValidateStruct(object->" << field.name << ", context))\n";
+-      } else {
+-        out << "!mojo::internal::ValidateContainer(object->" << field.name << ", context, &"
+-            << pointer.validator << "))\n";
+-      }
+-      out << "    return false;\n";
+-    }
++    WriteFieldValidation(out, structure.fields[index], index, cpp_namespace, false);
+   }
+   out << "  return true;\n"
+          "}\n\n"
+       << type << "::" << type << "() : header_({sizeof(*this), 0}) {}\n";
+ }
+ 
++void WriteUnionValidation(std::ostream& out, const MojomUnion& definition,
++                          std::string_view cpp_namespace) {
++  const auto type = definition.name + "_Data";
++  out << "\nbool " << type
++      << "::Validate(const void* data, mojo::internal::ValidationContext* context, bool inlined) {\n"
++         "  if (!data) {\n"
++         "    DCHECK(!inlined);\n"
++         "    return true;\n"
++         "  }\n"
++         "  DCHECK(!inlined || mojo::internal::IsAligned(data));\n"
++         "  if (!inlined && !mojo::internal::ValidateNonInlinedUnionHeaderAndClaimMemory(data, context))\n"
++         "    return false;\n"
++         "  const auto* object = static_cast<const " << type << "*>(data);\n"
++         "  if (inlined && object->is_null())\n"
++         "    return true;\n"
++         "  switch (object->tag) {\n";
++  for (size_t index = 0; index != definition.fields.size(); ++index) {
++    const auto& field = definition.fields[index];
++    out << "    case " << definition.name << "_Tag::k" << MojomAccessorSuffix(field.name) << ":\n";
++    WriteFieldValidation(out, field, index, cpp_namespace, true);
++    out << "      return true;\n";
++  }
++  out << "    default:\n"
++         "      mojo::internal::ReportValidationError(context,\n"
++         "          mojo::internal::VALIDATION_ERROR_UNKNOWN_UNION_TAG, \"unknown tag in "
++      << definition.name << "\");\n"
++         "      return false;\n"
++         "  }\n"
++         "}\n";
++}
++
+ std::map<std::string, std::string> WriteSharedStructBindings(
+     const StructModule& module, std::string_view path, const MojomCppExport& exports) {
+   CheckBindingPath(path);
+@@ -2085,11 +2299,12 @@
+               "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/message_fragment.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/serialization.h\"\n";
+-  if (std::ranges::any_of(module.structs, [](const auto& structure) {
+-        return std::ranges::any_of(structure.fields, [](const auto& field) {
+-          return !CppHandleType(field).empty();
+-        });
+-      })) {
++  const auto has_handle = [](const auto& definition) {
++    return std::ranges::any_of(definition.fields, [](const auto& field) {
++      return !CppHandleType(field).empty();
++    });
++  };
++  if (std::ranges::any_of(module.structs, has_handle) || std::ranges::any_of(module.unions, has_handle)) {
+     internal << "#include \"mojo/public/cpp/system/buffer.h\"\n"
+                 "#include \"mojo/public/cpp/system/data_pipe.h\"\n";
+   }
+@@ -2102,6 +2317,9 @@
+   for (const auto& structure : module.structs) {
+     internal << "class " << structure.name << "_Data;\n";
+   }
++  for (const auto& definition : module.unions) {
++    internal << "class " << definition.name << "_Data;\n";
++  }
+   internal << "\n#pragma pack(push, 1)\n";
+ 
+   std::ostringstream view;
+@@ -2111,6 +2329,9 @@
+   for (const auto& structure : module.structs) {
+     view << "class " << structure.name << "DataView;\n";
+   }
++  for (const auto& definition : module.unions) {
++    view << "class " << definition.name << "DataView;\n";
++  }
+   std::ostringstream view_definitions;
+ 
+   std::ostringstream shared;
+@@ -2130,6 +2351,13 @@
+              << "#include \"mojo/public/cpp/bindings/lib/send_validation.h\"\n";
+   include_imports(validation, "-send-validation.h");
+   validation << "\nnamespace mojo::internal {\n";
++  for (const auto& definition : module.unions) {
++    WriteUnionData(internal, definition, cpp_namespace, exports);
++    WriteUnionView(view_definitions, definition, cpp_namespace);
++    WriteUnionSerializer(shared, definition, cpp_namespace);
++    WriteUnionSerializer(validation, definition, cpp_namespace, true);
++    WriteUnionValidation(source, definition, cpp_namespace);
++  }
+   for (const auto& structure : module.structs) {
+     const auto layout = PackFields(structure.fields);
+     WriteStructData(internal, structure, layout, cpp_namespace, exports);
+@@ -2168,6 +2396,13 @@
+             "  static constexpr MojomTypeCategory category = MojomTypeCategory::kStruct;\n"
+             "};\n";
+   }
++  for (const auto& definition : module.unions) {
++    view << "\ntemplate <>\nstruct MojomTypeTraits<::" << cpp_namespace << "::" << definition.name << "DataView> {\n"
++            "  using Data = ::" << cpp_namespace << "::internal::" << definition.name << "_Data;\n"
++            "  using DataAsArrayElement = Data;\n"
++            "  static constexpr MojomTypeCategory category = MojomTypeCategory::kUnion;\n"
++            "};\n";
++  }
+   view << "\n}  // namespace mojo::internal\n\nnamespace " << cpp_namespace << " {\n"
+        << view_definitions.str() << "\n}  // namespace " << cpp_namespace << "\n";
+   shared << "\n}  // namespace mojo::internal\n\nnamespace " << cpp_namespace << " {\n";
+@@ -2175,9 +2410,23 @@
+     for (const auto& field : structure.fields) {
+       if (field.reference && CppHandleType(field).empty()) {
+         const auto view_type = DescribePointerField(field, cpp_namespace).view;
++        const auto value = IsCppUnionField(field) ? "&data_->" + field.name
++                                                 : "data_->" + field.name + ".Get()";
+         shared << "\ninline void " << structure.name << "DataView::Get" << MojomAccessorSuffix(field.name)
+                << "DataView(" << view_type << "* output) {\n"
+-                  "  *output = " << view_type << "(data_->" << field.name << ".Get(), message_);\n"
++                  "  *output = " << view_type << "(" << value << ", message_);\n"
++                  "}\n";
++      }
++    }
++  }
++  for (const auto& definition : module.unions) {
++    for (const auto& field : definition.fields) {
++      if (field.reference && CppHandleType(field).empty()) {
++        const auto view_type = DescribePointerField(field, cpp_namespace).view;
++        shared << "\ninline void " << definition.name << "DataView::Get" << MojomAccessorSuffix(field.name)
++               << "DataView(" << view_type << "* output) const {\n"
++                  "  CHECK(is_" << field.name << "());\n"
++                  "  *output = " << view_type << "(data_->data.f_" << field.name << ".Get(), message_);\n"
+                   "}\n";
+       }
+     }
+@@ -2762,10 +3011,10 @@
+   std::map<fs::path, std::string> outputs;
+   for (const auto& [path, module] : modules) {
+     const auto relative = path.generic_string();
+-    if (!module->unions.empty() || !module->interfaces.empty()) {
+-      throw std::runtime_error(relative + ": expected Mojom enums and structs for C++ bindings");
++    if (!module->interfaces.empty()) {
++      throw std::runtime_error(relative + ": expected Mojom enums, structs and unions for C++ bindings");
+     }
+-    auto bindings = module->structs.empty() && !module->enums.empty()
++    auto bindings = module->structs.empty() && module->unions.empty() && !module->enums.empty()
+         ? WriteSharedEnumBindings({module->namespace_name, module->enums}, relative, options.exports)
+         : WriteSharedStructBindings(*module, relative, options.exports);
+     for (auto& [suffix, contents] : bindings) {

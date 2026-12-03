@@ -1,0 +1,618 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -760,9 +760,14 @@
+         if(NOT TARGET ${filc_collect_web_idl_target})
+             add_executable(${filc_collect_web_idl_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_collect_web_idl.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_ast_reader.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_event_names.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_lexer.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc")
+             target_compile_features(${filc_collect_web_idl_target} PRIVATE cxx_std_23)
++            target_include_directories(${filc_collect_web_idl_target} SYSTEM PRIVATE
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             set_target_properties(${filc_collect_web_idl_target} PROPERTIES
+                 AUTOMOC OFF
+                 RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_collect_web_idl.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_collect_web_idl.cc
+@@ -2,18 +2,18 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "qt_filc_web_idl_ast_reader.h"
++#include "qt_filc_web_idl_definitions.h"
++#include "qt_filc_web_idl_event_names.h"
+ #include "qt_filc_web_idl_parser.h"
+ 
+-#include <unistd.h>
++#include "qt_filc_read_text.h"
++#include "qt_filc_write_generated_file.h"
+ 
+ #include <algorithm>
+ #include <cstdint>
+-#include <cstdio>
+-#include <cstdlib>
+ #include <filesystem>
+-#include <fstream>
+ #include <iostream>
+-#include <iterator>
+ #include <limits>
+ #include <optional>
+ #include <stdexcept>
+@@ -24,32 +24,8 @@
+ namespace fs = std::filesystem;
+ using qt_filc::web_idl::AstNode;
+ 
+-std::string ReadBytes(const fs::path& path) {
+-  std::ifstream input(path, std::ios::binary);
+-  if (!input) {
+-    throw std::runtime_error("Cannot read " + path.string());
+-  }
+-  return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+-}
+-
+-std::string NormalizeNewlines(std::string_view bytes) {
+-  std::string source;
+-  source.reserve(bytes.size());
+-  for (size_t offset = 0; offset < bytes.size(); ++offset) {
+-    if (bytes[offset] == '\r') {
+-      if (offset + 1 < bytes.size() && bytes[offset + 1] == '\n') {
+-        ++offset;
+-      }
+-      source += '\n';
+-    } else {
+-      source += bytes[offset];
+-    }
+-  }
+-  return source;
+-}
+-
+ std::vector<std::string> ReadFileList(const fs::path& path) {
+-  const auto contents = ReadBytes(path);
++  const auto contents = qt_filc::ReadBinaryFile(path);
+   std::vector<std::string> paths;
+   std::string word;
+   char quote = '\0';
+@@ -241,38 +217,6 @@
+   uint32_t next_memo_ = 0;
+ };
+ 
+-void WriteOutput(const fs::path& path, std::string_view bytes) {
+-  if (fs::is_regular_file(path) && ReadBytes(path) == bytes) {
+-    return;
+-  }
+-  if (!path.parent_path().empty()) {
+-    fs::create_directories(path.parent_path());
+-  }
+-  std::string temporary = path.string() + ".XXXXXX";
+-  const int descriptor = mkstemp(temporary.data());
+-  if (descriptor < 0) {
+-    throw std::runtime_error("Cannot create a temporary output for " + path.string());
+-  }
+-  auto* output = fdopen(descriptor, "wb");
+-  if (!output) {
+-    close(descriptor);
+-    fs::remove(temporary);
+-    throw std::runtime_error("Cannot open a temporary output for " + path.string());
+-  }
+-  const auto written = std::fwrite(bytes.data(), 1, bytes.size(), output);
+-  const auto closed = std::fclose(output);
+-  if (written != bytes.size() || closed != 0) {
+-    fs::remove(temporary);
+-    throw std::runtime_error("Cannot write " + path.string());
+-  }
+-  std::error_code error;
+-  fs::rename(temporary, path, error);
+-  if (error) {
+-    fs::remove(temporary);
+-    throw fs::filesystem_error("Cannot publish Web IDL AST", path, error);
+-  }
+-}
+-
+ struct Options {
+   fs::path file_list;
+   fs::path output;
+@@ -312,18 +256,60 @@
+   return options;
+ }
+ 
++void GenerateEventInterfaces(int argc, char** argv) {
++  std::string_view component;
++  std::string_view export_macro;
++  std::string_view suffix;
++  fs::path output;
++  int index = 2;
++  for (; index < argc && std::string_view(argv[index]) != "--"; ++index) {
++    const std::string_view flag = argv[index];
++    if (++index == argc) {
++      throw std::runtime_error("Missing value after " + std::string(flag));
++    }
++    const std::string_view value = argv[index];
++    if (flag == "--component") {
++      component = value;
++    } else if (flag == "--export-macro") {
++      export_macro = value;
++    } else if (flag == "--suffix") {
++      suffix = value;
++    } else if (flag == "--output") {
++      output = value;
++    } else {
++      throw std::runtime_error("Unknown argument " + std::string(flag));
++    }
++  }
++  if (component.empty() || export_macro.empty() || output.empty() || index + 1 >= argc) {
++    throw std::runtime_error("Expected --component, --export-macro, --output, and AST inputs after --");
++  }
++
++  std::vector<qt_filc::web_idl::AstGroup> groups;
++  while (++index < argc) {
++    const fs::path input = argv[index];
++    groups.push_back(qt_filc::web_idl::ReadAstGroup(qt_filc::ReadBinaryFile(input), input.string()));
++  }
++  const auto graph = qt_filc::web_idl::BuildDefinitionGraph(std::move(groups));
++  qt_filc::WriteGeneratedFile(
++      output, qt_filc::web_idl::WriteEventInterfaceNames(graph, component, export_macro, suffix));
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+   try {
++    if (argc > 1 && std::string_view(argv[1]) == "event-interfaces") {
++      GenerateEventInterfaces(argc, argv);
++      return 0;
++    }
+     const auto options = ParseOptions(argc, argv);
+     AstPickle pickle;
+     pickle.Begin(options.component, options.for_testing);
+     for (const auto& filename : ReadFileList(options.file_list)) {
+-      const auto source = NormalizeNewlines(ReadBytes(filename));
++      const auto source = qt_filc::ReadNormalizedText(filename);
+       pickle.AddFile(qt_filc::web_idl::Parse(source, filename), filename);
+     }
+-    WriteOutput(options.output, std::move(pickle).Finish());
++    qt_filc::WriteGeneratedFile(options.output, std::move(pickle).Finish());
+   } catch (const std::exception& error) {
+     std::cerr << "qt_filc_collect_web_idl: " << error.what() << '\n';
+     return 1;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.h
+@@ -20,6 +20,8 @@
+   explicit AstNode(std::string_view node_class, size_t line = 0, size_t position = 0);
+ 
+   std::string_view Name() const;
++  const Property* GetProperty(std::string_view key) const;
++  const AstNode* FindChild(std::string_view node_class) const;
+   void Set(std::string_view key, std::string_view value);
+   void SetList(std::string_view key, std::vector<std::string> values);
+   void SetFlag(std::string_view key, bool value = true);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc
+@@ -19,8 +19,18 @@
+     : node_class(node_class), line(line), position(position) {}
+ 
+ std::string_view AstNode::Name() const {
+-  const auto name = std::ranges::find(properties, "NAME", &decltype(properties)::value_type::first);
+-  return name == properties.end() ? std::string_view{} : std::get<std::string>(name->second);
++  const auto* name = GetProperty("NAME");
++  return name ? std::get<std::string>(*name) : std::string_view{};
++}
++
++const Property* AstNode::GetProperty(std::string_view key) const {
++  const auto entry = std::ranges::find(properties, key, &decltype(properties)::value_type::first);
++  return entry == properties.end() ? nullptr : &entry->second;
++}
++
++const AstNode* AstNode::FindChild(std::string_view kind) const {
++  const auto child = std::ranges::find(children, kind, &AstNode::node_class);
++  return child == children.end() ? nullptr : &*child;
+ }
+ 
+ void AstNode::Set(std::string_view key, std::string_view value) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.cc
+@@ -13,27 +13,16 @@
+ namespace qt_filc::web_idl {
+ namespace {
+ 
+-const Property* FindProperty(const AstNode& node, std::string_view key) {
+-  const auto entry = std::ranges::find(
+-      node.properties, key, &decltype(node.properties)::value_type::first);
+-  return entry == node.properties.end() ? nullptr : &entry->second;
+-}
+-
+ bool HasFlag(const AstNode& node, std::string_view key) {
+-  const auto* value = FindProperty(node, key);
++  const auto* value = node.GetProperty(key);
+   return value && std::get<bool>(*value);
+ }
+ 
+ std::string_view TextProperty(const AstNode& node, std::string_view key) {
+-  const auto* value = FindProperty(node, key);
++  const auto* value = node.GetProperty(key);
+   return value ? std::get<std::string>(*value) : std::string_view{};
+ }
+ 
+-const AstNode* FindChild(const AstNode& node, std::string_view node_class) {
+-  const auto child = std::ranges::find(node.children, node_class, &AstNode::node_class);
+-  return child == node.children.end() ? nullptr : &*child;
+-}
+-
+ DefinitionKind Classify(const AstNode& declaration) {
+   if (declaration.node_class == "Interface") {
+     if (HasFlag(declaration, "CALLBACK")) {
+@@ -119,7 +108,7 @@
+   for (auto& [name, definition] : graph.definitions) {
+     std::set<std::string_view> visited{name};
+     auto fragment = definition.primary;
+-    while (const auto* parent = FindChild(graph.Get(fragment), "Inherit")) {
++    while (const auto* parent = graph.Get(fragment).FindChild("Inherit")) {
+       const auto target = graph.definitions.find(parent->Name());
+       if (target == graph.definitions.end() || target->second.kind != definition.kind) {
+         throw std::runtime_error(graph.Location(fragment) +
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -16,6 +16,7 @@
+ import("//third_party/blink/renderer/bindings/idl_in_extensions_chromeos.gni")
+ import("//third_party/blink/renderer/bindings/idl_in_extensions_webview.gni")
+ import("//third_party/blink/renderer/bindings/idl_in_modules.gni")
++import("//third_party/blink/renderer/bindings/idl_groups.gni")
+ 
+ visibility = [ "//third_party/blink/renderer/*" ]
+ 
+@@ -126,25 +127,12 @@
+ 
+   script = "scripts/build_web_idl_database.py"
+ 
+-  input_data_files = get_target_outputs(":web_idl_in_core") +
+-                     get_target_outputs(":web_idl_in_core_for_testing") +
+-                     get_target_outputs(":web_idl_in_modules") +
+-                     get_target_outputs(":web_idl_in_modules_for_testing")
+-
+   runtime_enabled_features_file = "../platform/runtime_enabled_features.json5"
+-  deps = [
+-    ":web_idl_in_core",
+-    ":web_idl_in_core_for_testing",
+-    ":web_idl_in_modules",
+-    ":web_idl_in_modules_for_testing",
+-  ]
+-  if (use_blink_extensions_chromeos) {
+-    input_data_files += get_target_outputs(":web_idl_in_extensions_chromeos")
+-    deps += [ ":web_idl_in_extensions_chromeos" ]
+-  }
+-  if (use_blink_extensions_webview) {
+-    input_data_files += get_target_outputs(":web_idl_in_extensions_webview")
+-    deps += [ ":web_idl_in_extensions_webview" ]
++  input_data_files = []
++  deps = []
++  foreach(idl_group, web_idl_group_names) {
++    input_data_files += get_target_outputs(":web_idl_in_$idl_group")
++    deps += [ ":web_idl_in_$idl_group" ]
+   }
+   inputs = input_data_files + [ runtime_enabled_features_file ]
+   outputs = [ web_idl_database_filepath ]
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -666,24 +666,10 @@
+ 
+ # generate_event_interfaces ----------------------------------------------------
+ 
+-action_with_pydeps("core_event_interfaces") {
+-  script = "//third_party/blink/renderer/bindings/scripts/generate_event_interface_names.py"
+-
+-  inputs = [ web_idl_database_filepath ]
+-  outputs = [ get_path_info(".", "gen_dir") + "/event_interface_names.json5" ]
+-
+-  args = [
+-    "--web_idl_database",
+-    rebase_path(web_idl_database_filepath, root_build_dir),
+-    "--component",
+-    "core",
+-    "--export-macro",
+-    "CORE_EXPORT",
+-    "--output",
+-    rebase_path(outputs[0], root_build_dir),
+-  ]
+-
+-  deps = [ "//third_party/blink/renderer/bindings:web_idl_database" ]
++generate_event_interfaces("core_event_interfaces") {
++  component = "core"
++  export_macro = "CORE_EXPORT"
++  output = get_path_info(".", "gen_dir") + "/event_interface_names.json5"
+ }
+ 
+ # generated_testing_idls -------------------------------------------------------
+--- a/src/3rdparty/chromium/third_party/blink/renderer/modules/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/modules/BUILD.gn
+@@ -335,27 +335,11 @@
+ 
+ # generate_event_interfaces ----------------------------------------------------
+ 
+-action_with_pydeps("modules_event_interfaces") {
+-  script = "//third_party/blink/renderer/bindings/scripts/generate_event_interface_names.py"
+-
+-  inputs = [ web_idl_database_filepath ]
+-  outputs =
+-      [ get_path_info(".", "gen_dir") + "/event_interface_modules_names.json5" ]
+-
+-  args = [
+-    "--web_idl_database",
+-    rebase_path(web_idl_database_filepath, root_build_dir),
+-    "--component",
+-    "modules",
+-    "--export-macro",
+-    "MODULES_EXPORT",
+-    "--suffix",
+-    "Modules",
+-    "--output",
+-    rebase_path(outputs[0], root_build_dir),
+-  ]
+-
+-  deps = [ "//third_party/blink/renderer/bindings:web_idl_database" ]
++generate_event_interfaces("modules_event_interfaces") {
++  component = "modules"
++  export_macro = "MODULES_EXPORT"
++  suffix = "Modules"
++  output = get_path_info(".", "gen_dir") + "/event_interface_modules_names.json5"
+ }
+ 
+ # make_event_factory -----------------------------------------------------------
+--- a/src/3rdparty/chromium/third_party/blink/renderer/extensions/chromeos/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/extensions/chromeos/BUILD.gn
+@@ -68,27 +68,11 @@
+ 
+ # generate_event_interfaces ----------------------------------------------------
+ 
+-action_with_pydeps("chromeos_event_interfaces") {
+-  script = "//third_party/blink/renderer/bindings/scripts/generate_event_interface_names.py"
+-
+-  inputs = [ web_idl_database_filepath ]
+-  outputs = [ get_path_info(".", "gen_dir") +
+-              "/event_interface_chromeos_names.json5" ]
+-
+-  args = [
+-    "--web_idl_database",
+-    rebase_path(web_idl_database_filepath, root_build_dir),
+-    "--component",
+-    "extensions_chromeos",
+-    "--export-macro",
+-    "EXTENSIONS_CHROMEOS_EXPORT",
+-    "--suffix",
+-    "ChromeOS",
+-    "--output",
+-    rebase_path(outputs[0], root_build_dir),
+-  ]
+-
+-  deps = [ "//third_party/blink/renderer/bindings:web_idl_database" ]
++generate_event_interfaces("chromeos_event_interfaces") {
++  component = "extensions_chromeos"
++  export_macro = "EXTENSIONS_CHROMEOS_EXPORT"
++  suffix = "ChromeOS"
++  output = get_path_info(".", "gen_dir") + "/event_interface_chromeos_names.json5"
+ }
+ 
+ # make_names -------------------------------------------------------------------
+--- a/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
++++ b/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
+@@ -4,13 +4,17 @@
+ 
+ import("//build/config/python.gni")
+ import("//build/toolchain/toolchain.gni")
++import("//third_party/blink/renderer/bindings/bindings.gni")
++import("//third_party/blink/renderer/bindings/idl_groups.gni")
+ import("//third_party/blink/renderer/config.gni")
+ import("//third_party/jinja2/jinja2.gni")
+ 
+ _filc_blink_names = ""
++_filc_web_idl = ""
+ if (path_exists("//build/config/filc.gni")) {
+   import("//build/config/filc.gni")
+   _filc_blink_names = qt_filc_header_generators
++  _filc_web_idl = qt_filc_collect_web_idl
+ }
+ 
+ if (is_ios) {
+@@ -108,6 +112,50 @@
+   "//third_party/blink/renderer/core:generated_testing_idls",
+ ]
+ 
++template("generate_event_interfaces") {
++  event_args = [
++    "--component",
++    invoker.component,
++    "--export-macro",
++    invoker.export_macro,
++    "--output",
++    rebase_path(invoker.output, root_build_dir),
++  ]
++  if (defined(invoker.suffix)) {
++    event_args += [
++      "--suffix",
++      invoker.suffix,
++    ]
++  }
++
++  if (_filc_web_idl != "") {
++    action(target_name) {
++      script = _filc_web_idl
++      run_script_directly = true
++      inputs = []
++      deps = []
++      foreach(idl_group, web_idl_group_names) {
++        inputs += [ "$_blink_gen_dir/bindings/web_idl_in_$idl_group.pickle" ]
++        deps += [ "//third_party/blink/renderer/bindings:web_idl_in_$idl_group" ]
++      }
++      outputs = [ invoker.output ]
++      args = [ "event-interfaces" ] + event_args + [ "--" ] +
++             rebase_path(inputs, root_build_dir)
++    }
++  } else {
++    action_with_pydeps(target_name) {
++      script = "//third_party/blink/renderer/bindings/scripts/generate_event_interface_names.py"
++      inputs = [ web_idl_database_filepath ]
++      outputs = [ invoker.output ]
++      deps = [ "//third_party/blink/renderer/bindings:web_idl_database" ]
++      args = [
++               "--web_idl_database",
++               rebase_path(web_idl_database_filepath, root_build_dir),
++             ] + event_args
++    }
++  }
++}
++
+ # A wrapper for python scripts. This adds the following paths to PYTHONPATH,
+ # then run invoker.script.
+ #  - //third_party/blink/renderer/build/scripts
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_event_names.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_EVENT_NAMES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_EVENT_NAMES_H_
++
++#include <string>
++#include <string_view>
++
++namespace qt_filc::web_idl {
++
++struct DefinitionGraph;
++
++std::string WriteEventInterfaceNames(const DefinitionGraph& graph, std::string_view component,
++                                     std::string_view export_macro, std::string_view suffix);
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_EVENT_NAMES_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_event_names.cc
+@@ -0,0 +1,104 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_event_names.h"
++
++#include "qt_filc_web_idl_definitions.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++
++#include <algorithm>
++#include <stdexcept>
++
++namespace qt_filc::web_idl {
++namespace {
++
++std::string_view HeaderDirectory(std::string_view source_path) {
++  constexpr std::string_view blink_prefix = "/third_party/blink/renderer/";
++  if (const auto prefix = source_path.find(blink_prefix); prefix != std::string_view::npos) {
++    source_path.remove_prefix(prefix + 1);
++  }
++  const auto slash = source_path.rfind('/');
++  return slash == std::string_view::npos ? std::string_view{} : source_path.substr(0, slash);
++}
++
++std::string_view RuntimeEnabled(const AstNode& interface, std::string_view location) {
++  const auto* attributes = interface.FindChild("ExtAttributes");
++  if (!attributes) {
++    return {};
++  }
++  std::string_view value;
++  for (const auto& child : attributes->children) {
++    if (child.Name() != "RuntimeEnabled") {
++      continue;
++    }
++    const auto* property = child.GetProperty("VALUE");
++    if (!property || !value.empty()) {
++      throw std::runtime_error(std::string(location) + ": expected one RuntimeEnabled value");
++    }
++    if (const auto* name = std::get_if<std::string>(property)) {
++      value = *name;
++    } else if (const auto* list = std::get_if<std::vector<std::string>>(property);
++               list && list->size() == 1) {
++      value = list->front();
++    }
++    if (value.empty()) {
++      throw std::runtime_error(std::string(location) + ": expected one RuntimeEnabled value");
++    }
++  }
++  return value;
++}
++
++}  // namespace
++
++std::string WriteEventInterfaceNames(const DefinitionGraph& graph, std::string_view component,
++                                     std::string_view export_macro, std::string_view suffix) {
++  const auto event = graph.definitions.find("Event");
++  if (event == graph.definitions.end() || event->second.kind != DefinitionKind::kInterface) {
++    throw std::runtime_error("Missing Blink Event base interface");
++  }
++  if (!std::ranges::contains(graph.groups, component, &AstGroup::component)) {
++    throw std::runtime_error("No AST group for component " + std::string(component));
++  }
++
++  rapidjson::StringBuffer buffer;
++  rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
++  writer.SetIndent(' ', 2);
++  const auto field = [&](const char* key, std::string_view value) {
++    writer.Key(key);
++    writer.String(value.empty() ? "" : value.data(), static_cast<rapidjson::SizeType>(value.size()));
++  };
++  writer.StartObject();
++  writer.Key("metadata");
++  writer.StartObject();
++  field("namespace", "event_interface_names");
++  field("suffix", suffix);
++  field("export", export_macro);
++  writer.EndObject();
++  writer.Key("data");
++  writer.StartArray();
++  for (const auto& [name, definition] : graph.definitions) {
++    const auto fragment = definition.primary;
++    const auto& group = graph.groups.at(fragment.group);
++    if (group.component != component || definition.kind != DefinitionKind::kInterface ||
++        (name != "Event" && !std::ranges::contains(definition.ancestors, "Event"))) {
++      continue;
++    }
++    writer.StartObject();
++    field("name", name);
++    field("interfaceHeaderDir", HeaderDirectory(group.files.at(fragment.file).Name()));
++    const auto runtime_flag = RuntimeEnabled(graph.Get(fragment), graph.Location(fragment));
++    if (!runtime_flag.empty()) {
++      field("RuntimeEnabled", runtime_flag);
++    }
++    writer.EndObject();
++  }
++  writer.EndArray();
++  writer.EndObject();
++  return {buffer.GetString(), buffer.GetSize()};
++}
++
++}  // namespace qt_filc::web_idl
+--- /dev/null
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/idl_groups.gni
+@@ -0,0 +1,18 @@
++# Copyright 2026 The Qt WebEngine Authors
++# Use of this source code is governed by a BSD-style license that can be
++# found in the LICENSE file.
++
++import("//third_party/blink/renderer/config.gni")
++
++web_idl_group_names = [
++  "core",
++  "core_for_testing",
++  "modules",
++  "modules_for_testing",
++]
++if (use_blink_extensions_chromeos) {
++  web_idl_group_names += [ "extensions_chromeos" ]
++}
++if (use_blink_extensions_webview) {
++  web_idl_group_names += [ "extensions_webview" ]
++}

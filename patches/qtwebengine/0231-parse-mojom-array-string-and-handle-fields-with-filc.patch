@@ -1,0 +1,267 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -38,11 +38,18 @@
+ namespace fs = std::filesystem;
+ 
+ struct StructField {
++  struct ArrayExtent {
++    std::optional<uint32_t> length;
++    bool nullable;
++  };
++
+   std::string name;
+   std::string spec;
+   int32_t size = 0;
+   std::string cpp_type = {};
+   bool reference = false;
++  bool nullable = false;
++  std::vector<ArrayExtent> arrays;
+ };
+ 
+ struct MojomStruct {
+@@ -52,8 +59,15 @@
+ };
+ 
+ struct StructModule {
++  struct ArrayKind {
++    std::string spec;
++    std::string element;
++    std::optional<uint32_t> length;
++  };
++
+   std::string namespace_name;
+   std::vector<MojomStruct> structs;
++  std::vector<ArrayKind> arrays;
+ };
+ 
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+@@ -95,8 +109,8 @@
+     return module;
+   }
+ 
+-  StructModule ParseStructs() {
+-    StructModule module{ParseNamespace(), {}};
++  StructModule ParseStructs(bool for_module = false) {
++    StructModule module{ParseNamespace(), {}, {}};
+     std::set<std::string> names;
+     SkipWhitespace();
+     while (cursor_ < source_.size()) {
+@@ -112,7 +126,7 @@
+     }
+     for (auto& definition : module.structs) {
+       for (auto& field : definition.fields) {
+-        ResolveStructField(module, definition, field);
++        ResolveStructField(module, definition, field, for_module);
+       }
+     }
+     return module;
+@@ -353,21 +367,53 @@
+     Expect("{");
+     std::set<std::string> names;
+     while (!Consume("}")) {
+-      auto type = Identifier();
+-      auto name = Identifier();
+-      if (!names.insert(name).second) {
+-        Error("Duplicate Mojom struct field " + name);
++      StructField field;
++      size_t dimensions = 0;
++      while (Consume("array")) {
++        Expect("<");
++        ++dimensions;
++      }
++      field.spec = Identifier();
++      if (field.spec == "handle" && Consume("<")) {
++        field.spec += '<' + Identifier() + '>';
++        Expect(">");
++      }
++      field.nullable = Consume("?");
++      for (size_t index = 0; index < dimensions; ++index) {
++        const auto length = Consume(",") ? std::optional(FixedArrayLength()) : std::nullopt;
++        Expect(">");
++        field.arrays.push_back({length, Consume("?")});
++      }
++      field.name = Identifier();
++      if (!names.insert(field.name).second) {
++        Error("Duplicate Mojom struct field " + field.name);
+       }
+       Expect(";");
+-      definition.fields.push_back({std::move(name), std::move(type)});
++      definition.fields.push_back(std::move(field));
+     }
+     Expect(";");
+     return definition;
+   }
+ 
+-  void ResolveStructField(const StructModule& module,
++  uint32_t FixedArrayLength() {
++    SkipWhitespace();
++    const auto begin = cursor_;
++    while (cursor_ < source_.size() && IsDigit(source_[cursor_])) {
++      ++cursor_;
++    }
++    const auto token = source_.substr(begin, cursor_ - begin);
++    uint32_t length = 0;
++    const auto result = std::from_chars(token.data(), token.data() + token.size(), length);
++    if (result.ec != std::errc{} || token.starts_with('0') || length == 0) {
++      Error("Invalid fixed Mojom array length");
++    }
++    return length;
++  }
++
++  void ResolveStructField(StructModule& module,
+                           const MojomStruct& definition,
+-                          StructField& field) const {
++                          StructField& field,
++                          bool for_module) const {
+     struct Primitive {
+       std::string_view name;
+       std::string_view spec;
+@@ -381,24 +427,66 @@
+         {"uint32", "u32", 4, "uint32_t"}, {"float", "f", 4, "float"},
+         {"int64", "i64", 8, "int64_t"}, {"uint64", "u64", 8, "uint64_t"},
+         {"double", "d", 8, "double"}};
+-    auto primitive = std::ranges::find(primitives, field.spec, &Primitive::name);
++    constexpr Primitive reference_types[]{
++        {"string", "s", 8, {}}, {"handle", "h", 4, {}},
++        {"handle<data_pipe_consumer>", "h:d:c", 4, {}},
++        {"handle<data_pipe_producer>", "h:d:p", 4, {}},
++        {"handle<message_pipe>", "h:m", 4, {}},
++        {"handle<shared_buffer>", "h:s", 4, {}},
++        {"handle<platform>", "h:p", 4, {}},
++    };
++    const auto primitive = std::ranges::find(primitives, field.spec, &Primitive::name);
++    const auto reference = std::ranges::find(reference_types, field.spec, &Primitive::name);
++    if (!for_module && (field.nullable || !field.arrays.empty() ||
++                        reference != std::end(reference_types))) {
++      Error("Unsupported Mojom C++ binding field type " + field.spec);
++    }
+     if (primitive != std::end(primitives)) {
++      if (field.nullable && field.arrays.empty()) {
++        Error("Unsupported nullable Mojom value field " + field.name);
++      }
+       field.spec = primitive->spec;
+       field.size = primitive->size;
+       field.cpp_type = primitive->cpp_type;
+-      return;
++    } else if (reference != std::end(reference_types)) {
++      field.spec = reference->spec;
++      field.size = reference->size;
++    } else {
++      const auto kind = std::ranges::find(module.structs, field.spec, &MojomStruct::name);
++      if (kind == module.structs.end() || field.nullable) {
++        Error("Unsupported Mojom struct field type " + field.spec);
++      }
++      if (definition.stable && !kind->stable) {
++        Error("A stable Mojom struct cannot depend on an unstable struct");
++      }
++      field.spec = StructSpec(module, kind->name);
++      field.size = 8;
++      field.cpp_type = kind->name;
++      field.reference = true;
++    }
++    if (field.nullable) {
++      field.spec.insert(0, 1, '?');
++    }
++    for (const auto& dimension : field.arrays) {
++      std::string array = "a";
++      if (dimension.length) {
++        array += std::to_string(*dimension.length);
++      }
++      array += ':' + field.spec;
++      const auto register_kind = [&](const std::string& spec) {
++        if (std::ranges::find(module.arrays, spec, &StructModule::ArrayKind::spec) ==
++            module.arrays.end()) {
++          module.arrays.push_back({spec, field.spec, dimension.length});
++        }
++      };
++      register_kind(array);
++      if (dimension.nullable) {
++        array.insert(0, 1, '?');
++        register_kind(array);
++      }
++      field.spec = std::move(array);
++      field.size = 8;
+     }
+-    const auto kind = std::ranges::find(module.structs, field.spec, &MojomStruct::name);
+-    if (kind == module.structs.end()) {
+-      Error("Unknown Mojom struct field type " + field.spec);
+-    }
+-    if (definition.stable && !kind->stable) {
+-      Error("A stable Mojom struct cannot depend on an unstable struct");
+-    }
+-    field.spec = StructSpec(module, kind->name);
+-    field.size = 8;
+-    field.cpp_type = kind->name;
+-    field.reference = true;
+   }
+ 
+   const fs::path& input_;
+@@ -416,6 +504,10 @@
+   Reference New(std::string_view type, std::string_view package = "mojom.generate.module") {
+     Global(package, type);
+     bytes_ += ")\x81";  // EMPTY_TUPLE, NEWOBJ
++    return Remember();
++  }
++
++  Reference Remember() {
+     bytes_ += 'r';       // LONG_BINPUT
+     Word(next_reference_);
+     return next_reference_++;
+@@ -453,6 +545,16 @@
+     Word(static_cast<uint32_t>(value));
+   }
+ 
++  void UnsignedNumber(uint32_t value) {
++    if (value <= std::numeric_limits<int32_t>::max()) {
++      Number(static_cast<int32_t>(value));
++      return;
++    }
++    bytes_.append("\x8a\x05", 2);  // LONG1, five bytes including the positive sign.
++    Word(value);
++    bytes_ += '\0';
++  }
++
+   template <typename Writer>
+   void Property(std::string_view key, const Writer& write_value) {
+     Text(key);
+@@ -940,6 +1042,31 @@
+       const auto spec = StructSpec(module, definition.name);
+       writer.Property(spec, [&] { kinds.emplace(spec, writer.New("Struct")); });
+     }
++    KindReferences array_definitions;
++    for (const auto& array : module.arrays) {
++      writer.Property(array.spec, [&] {
++        kinds.emplace(array.spec, writer.New("Array"));
++        writer.EmptyDict();
++        WriteKindState(writer, array.spec, std::nullopt);
++        if (array.spec.starts_with('?')) {
++          writer.ReferenceProperty("shared_definition", array_definitions.at(array.spec.substr(1)));
++        } else {
++          writer.Property("shared_definition", [&] {
++            writer.EmptyDict();
++            array_definitions.emplace(array.spec, writer.Remember());
++            writer.ReferenceProperty("kind", kinds.at(array.element));
++            writer.Property("length", [&] {
++              if (array.length) {
++                writer.UnsignedNumber(*array.length);
++              } else {
++                writer.None();
++              }
++            });
++          });
++        }
++        writer.Build();
++      });
++    }
+   });
+   writer.Property("structs", [&] {
+     writer.EmptyList();
+@@ -1754,7 +1881,7 @@
+     };
+     Parser parser(input, source);
+     if (output_kind == MojomOutput::kStructModule) {
+-      append("-module", WriteStructModule(parser.ParseStructs(), relative,
++      append("-module", WriteStructModule(parser.ParseStructs(true), relative,
+                                            options.metadata));
+       continue;
+     }

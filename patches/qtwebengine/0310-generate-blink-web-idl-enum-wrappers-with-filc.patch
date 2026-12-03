@@ -1,0 +1,328 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -587,6 +587,10 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/qt_filc_header_generators.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_autofill_patterns.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_ast_reader.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_lexer.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1429,6 +1429,8 @@
+       qt_filc::GenerateBlinkEventFactory(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-policy-helper" && argc == 7) {
+       qt_filc::GenerateBlinkPolicyHelper(argv[2], argv[3], argv[4], argv[5], argv[6]);
++    } else if (command == "blink-web-idl-enumerations" && argc >= 6) {
++      qt_filc::GenerateBlinkWebIdlEnumerations(argv[2], std::span(argv + 3, argc - 3));
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1561,7 +1563,8 @@
+           "blink-origin-trials, blink-renderer-runtime-state, "
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+-          "blink-document-policy-features, blink-policy-helper, permissions-policy-features, "
++          "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
++          "permissions-policy-features, "
+           "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -20,6 +20,8 @@
+                                const std::filesystem::path& permissions_policy,
+                                const std::filesystem::path& document_policy,
+                                const std::filesystem::path& output);
++void GenerateBlinkWebIdlEnumerations(const std::filesystem::path& output_dir,
++                                     std::span<char* const> arguments);
+ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 const std::filesystem::path& include_dir,
+                                 const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -14,6 +14,7 @@
+ #include <iterator>
+ #include <limits>
+ #include <map>
++#include <ranges>
+ #include <regex>
+ #include <set>
+ #include <sstream>
+@@ -26,6 +27,7 @@
+ #include "toolchain/qt_filc_c_string.h"
+ #include "toolchain/qt_filc_read_text.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
++#include "toolchain/qt_filc_web_idl_definitions.h"
+ 
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -2725,6 +2727,195 @@
+   WriteGeneratedFile(output, code.str());
+ }
+ 
++namespace {
++
++std::string EnumValueName(std::string value) {
++  if (value.contains('_') && std::ranges::none_of(value, [](unsigned char c) { return std::islower(c); })) {
++    value = Lower(value);
++  }
++  return NameTokens(value).empty() ? "k" : SymbolFor(value);
++}
++
++struct EnumerationComponent {
++  std::string_view name;
++  std::string_view export_macro;
++  std::string_view export_header;
++};
++
++const EnumerationComponent& ComponentFor(std::string_view name) {
++  static constexpr EnumerationComponent components[]{
++      {"core", "CORE_EXPORT", "core/core_export.h"},
++      {"modules", "MODULES_EXPORT", "modules/modules_export.h"},
++      {"extensions_chromeos", "EXTENSIONS_CHROMEOS_EXPORT", "extensions/chromeos/extensions_chromeos_export.h"},
++      {"extensions_webview", "EXTENSIONS_WEBVIEW_EXPORT", "extensions/webview/extensions_webview_export.h"},
++  };
++  const auto selected = std::ranges::find(components, name, &EnumerationComponent::name);
++  if (selected == std::end(components)) {
++    throw std::invalid_argument("Unknown Blink enumeration component " + std::string(name));
++  }
++  return *selected;
++}
++
++struct EnumerationOutput {
++  std::string header;
++  std::string source;
++};
++
++EnumerationOutput RenderEnumeration(const web_idl::AstNode& node,
++                                    std::string_view class_name,
++                                    const std::string& include,
++                                    const EnumerationComponent& component,
++                                    bool for_testing) {
++  std::vector<std::string> names;
++  std::vector<std::string_view> values;
++  std::set<std::string, std::less<>> unique_names;
++  for (const auto& item : node.children) {
++    if (item.node_class != "EnumItem") {
++      continue;
++    }
++    auto name = EnumValueName(std::string(item.Name()));
++    if (!unique_names.insert(name).second) {
++      throw std::invalid_argument("Conflicting C++ enum member " + name + " in " + std::string(node.Name()));
++    }
++    names.push_back(std::move(name));
++    values.push_back(item.Name());
++  }
++  if (values.empty()) {
++    throw std::invalid_argument("Empty Blink enumeration " + std::string(node.Name()));
++  }
++
++  const auto guard = HeaderGuard(include);
++  std::ostringstream header;
++  header << "// Generated from Web IDL. Do not edit.\n\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include <optional>\n\n";
++  if (!for_testing) {
++    header << "#include \"third_party/blink/renderer/" << component.export_header << "\"\n";
++  }
++  header << "#include \"third_party/blink/renderer/platform/bindings/enumeration_base.h\""
++            "  // IWYU pragma: export\n\n"
++            "namespace blink {\n\n"
++            "class ExceptionState;\n\n"
++            "class ";
++  if (!for_testing) {
++    header << component.export_macro << ' ';
++  }
++  header << class_name << " final : public bindings::EnumerationBase {\n"
++         << " public:\n"
++         << "  enum class Enum : enum_int_t {\n";
++  for (const auto& name : names) {
++    header << "    " << name << ",\n";
++  }
++  header << "  };\n"
++         << "  static constexpr size_t kEnumSize = " << values.size() << ";\n\n"
++         << "  static " << class_name << " Create(v8::Isolate* isolate, v8::Local<v8::Value> value,\n"
++         << "                         ExceptionState& exception_state);\n"
++         << "  static std::optional<" << class_name << "> Create(const String& value);\n\n"
++         << "  explicit constexpr " << class_name << "(Enum value)\n"
++         << "      : bindings::EnumerationBase(static_cast<enum_int_t>(value),\n"
++         << "                                  string_table_[static_cast<enum_int_t>(value)]) {}\n"
++         << "  constexpr " << class_name << "(const " << class_name << "&) = default;\n"
++         << "  constexpr " << class_name << '(' << class_name << "&&) = default;\n"
++         << "  ~" << class_name << "() = default;\n\n"
++         << "  " << class_name << "& operator=(const " << class_name << "&) = default;\n"
++         << "  " << class_name << "& operator=(" << class_name << "&&) = default;\n"
++         << "  " << class_name << "& operator=(const String& value);\n\n"
++         << "  Enum AsEnum() const { return static_cast<Enum>(GetEnumValue()); }\n\n"
++         << " private:\n"
++         << "  static const char* const string_table_[];\n"
++         << "  constexpr " << class_name << "() = default;\n"
++         << "};\n\n"
++         << "inline bool operator==(const " << class_name << "& lhs, " << class_name << "::Enum rhs) {\n"
++         << "  return lhs.AsEnum() == rhs;\n"
++         << "}\n\n"
++         << "inline bool operator==(" << class_name << "::Enum lhs, const " << class_name << "& rhs) {\n"
++         << "  return lhs == rhs.AsEnum();\n"
++         << "}\n\n"
++         << "}  // namespace blink\n\n"
++         << "#endif  // " << guard << '\n';
++
++  std::ostringstream source;
++  source << "// Generated from Web IDL. Do not edit.\n\n"
++         << "#include " << QuoteCString(include) << "\n\n"
++         << "#include <type_traits>\n\n"
++         << "#include \"third_party/blink/renderer/bindings/core/v8/generated_code_helper.h\"\n\n"
++         << "namespace blink {\n\n"
++         << "constexpr const char* const " << class_name << "::string_table_[] = {\n";
++  for (const auto value : values) {
++    source << "  " << CppString(value) << ",\n";
++  }
++  source << "};\n\n"
++         << class_name << ' ' << class_name << "::Create(v8::Isolate* isolate, v8::Local<v8::Value> value,\n"
++         << "                         ExceptionState& exception_state) {\n"
++         << "  const auto index = bindings::FindIndexInEnumStringTable(\n"
++         << "      isolate, value, string_table_, " << CppString(node.Name()) << ", exception_state);\n"
++         << "  return index ? " << class_name << "(static_cast<Enum>(*index)) : " << class_name << "();\n"
++         << "}\n\n"
++         << "std::optional<" << class_name << "> " << class_name << "::Create(const String& value) {\n"
++         << "  const auto index = bindings::FindIndexInEnumStringTable(value, string_table_);\n"
++         << "  if (!index)\n"
++         << "    return std::nullopt;\n"
++         << "  return " << class_name << "(static_cast<Enum>(*index));\n"
++         << "}\n\n"
++         << "static_assert(std::is_trivially_copyable_v<" << class_name << ">);\n\n"
++         << class_name << "& " << class_name << "::operator=(const String& value) {\n"
++         << "  const auto index = bindings::FindIndexInEnumStringTable(value, string_table_);\n"
++         << "  CHECK(index.has_value());\n"
++         << "  return operator=(" << class_name << "(static_cast<Enum>(*index)));\n"
++         << "}\n\n"
++         << "}  // namespace blink\n";
++  return {header.str(), source.str()};
++}
++
++}  // namespace
++
++void GenerateBlinkWebIdlEnumerations(const fs::path& output_dir, std::span<char* const> arguments) {
++  const auto separator = std::ranges::find_if(arguments, [](const char* argument) {
++    return std::string_view(argument) == "--";
++  });
++  if (separator == arguments.begin() || separator == arguments.end() || separator + 1 == arguments.end()) {
++    throw std::invalid_argument("Expected Web IDL AST groups followed by -- and the expected output paths");
++  }
++  std::vector<web_idl::AstGroup> groups;
++  for (const fs::path input : std::ranges::subrange(arguments.begin(), separator)) {
++    groups.push_back(web_idl::ReadAstGroup(ReadBinaryFile(input), input.string()));
++  }
++  const auto graph = web_idl::BuildDefinitionGraph(std::move(groups));
++  std::map<std::string, std::string, std::less<>> outputs;
++  for (const auto& [name, definition] : graph.definitions) {
++    if (definition.kind != web_idl::DefinitionKind::kEnumeration) {
++      continue;
++    }
++    const auto& group = graph.groups.at(definition.primary.group);
++    const auto& component = ComponentFor(group.component);
++    auto stem = "third_party/blink/renderer/bindings/" + group.component + "/v8/v8";
++    for (const auto& token : NameTokens(name)) {
++      stem += '_' + Lower(token);
++    }
++    const auto include = stem + ".h";
++    const auto& node = graph.Get(definition.primary);
++    auto generated = RenderEnumeration(node, "V8" + name, include, component, group.for_testing);
++    if (!outputs.emplace(include, std::move(generated.header)).second ||
++        !outputs.emplace(stem + ".cc", std::move(generated.source)).second) {
++      throw std::invalid_argument("Conflicting Blink enumeration outputs for " + name);
++    }
++  }
++  std::set<std::string> expected;
++  for (const char* path : std::ranges::subrange(separator + 1, arguments.end())) {
++    if (!expected.emplace(path).second || !outputs.contains(path)) {
++      throw std::invalid_argument("Duplicate or missing Blink enumeration output " + std::string(path));
++    }
++  }
++  for (const auto& [path, contents] : outputs) {
++    if (!expected.contains(path)) {
++      throw std::invalid_argument("Undeclared Blink enumeration output " + path);
++    }
++  }
++  for (const auto& [path, contents] : outputs) {
++    WriteGeneratedFile(output_dir / path, contents);
++  }
++}
++
+ void GenerateBlinkMediaFeatures(const fs::path& output_dir,
+                                 const fs::path& include_dir,
+                                 const fs::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -146,6 +146,36 @@
+          ] + rebase_path(input_data_files, root_build_dir)
+ }
+ 
++web_idl_enumeration_outputs = generated_enumeration_sources_in_core +
++                              generated_enumeration_sources_in_modules +
++                              generated_enumeration_sources_for_testing_in_core +
++                              generated_enumeration_sources_for_testing_in_modules
++if (use_blink_extensions_chromeos) {
++  web_idl_enumeration_outputs += generated_enumeration_sources_in_extensions_chromeos
++}
++if (use_blink_extensions_webview) {
++  web_idl_enumeration_outputs += generated_enumeration_sources_in_extensions_webview
++}
++
++if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
++  action("generate_web_idl_enumerations") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = []
++    deps = []
++    foreach(idl_group, web_idl_group_names) {
++      inputs += get_target_outputs(":web_idl_in_$idl_group")
++      deps += [ ":web_idl_in_$idl_group" ]
++    }
++    outputs = web_idl_enumeration_outputs
++    args = [
++             "blink-web-idl-enumerations",
++             rebase_path(root_gen_dir, root_build_dir),
++           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
++           rebase_path(outputs, root_gen_dir)
++  }
++}
++
+ template("generate_bindings") {
+   action_with_pydeps(target_name) {
+     script = "scripts/generate_bindings.py"
+@@ -204,6 +234,7 @@
+     args += invoker.targets
+ 
+     deps = [ ":web_idl_database" ]
++    forward_variables_from(invoker, [ "public_deps" ])
+   }
+ }
+ 
+@@ -233,16 +264,11 @@
+   if (use_blink_extensions_webview) {
+     outputs += generated_dictionary_sources_in_extensions_webview
+   }
+-  targets += [ "enumeration" ]
+-  outputs += generated_enumeration_sources_in_core +
+-             generated_enumeration_sources_in_modules +
+-             generated_enumeration_sources_for_testing_in_core +
+-             generated_enumeration_sources_for_testing_in_modules
+-  if (use_blink_extensions_chromeos) {
+-    outputs += generated_enumeration_sources_in_extensions_chromeos
+-  }
+-  if (use_blink_extensions_webview) {
+-    outputs += generated_enumeration_sources_in_extensions_webview
++  if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
++    public_deps = [ ":generate_web_idl_enumerations" ]
++  } else {
++    targets += [ "enumeration" ]
++    outputs += web_idl_enumeration_outputs
+   }
+   targets += [ "interface" ]
+   outputs += generated_interface_sources_in_core +

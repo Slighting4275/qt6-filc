@@ -1,0 +1,407 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -70,6 +70,7 @@
+   std::vector<StructField> fields;
+   bool stable = false;
+   std::optional<MojomCondition> condition;
++  bool custom_serializer = false;
+ };
+ 
+ struct MojomUnion {
+@@ -136,12 +137,14 @@
+   };
+ 
+   std::string namespace_name;
++  std::optional<std::string> java_package;
+   std::vector<MojomStruct> structs;
+   std::vector<MojomEnum> enums;
+   std::vector<MojomUnion> unions;
+   std::vector<MojomInterface> interfaces;
+   std::vector<MojomConstant> constants;
+   std::vector<ContainerKind> containers;
++  std::map<std::string, std::string> nullable_records;
+   fs::path path;
+   std::vector<fs::path> import_paths;
+   std::vector<const StructModule*> imports;
+@@ -153,6 +156,7 @@
+   bool extensible = false;
+   std::optional<std::string> uuid;
+   std::optional<MojomCondition> condition;
++  bool custom_serializer = false;
+ };
+ 
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+@@ -202,6 +206,25 @@
+ 
+   StructModule ParseStructs(bool for_module = false) {
+     StructModule module;
++    if (for_module) {
++      ReadAttributes([&](const std::string& attribute) {
++        if (attribute != "JavaPackage" || module.java_package) {
++          Error("Unsupported or duplicate Mojom module attribute " + attribute);
++        }
++        Expect("=");
++        Expect("\"");
++        const auto start = cursor_;
++        while (cursor_ != source_.size() &&
++               (IsIdentifierCharacter(source_[cursor_]) || source_[cursor_] == '.')) {
++          ++cursor_;
++        }
++        if (cursor_ == start || cursor_ == source_.size() || source_[cursor_] != '"') {
++          Error("Expected a quoted Mojom Java package name");
++        }
++        module.java_package = std::string(source_.substr(start, cursor_ - start));
++        ++cursor_;
++      });
++    }
+     module.namespace_name = ParseNamespace();
+     if (for_module) {
+       std::set<fs::path> imports;
+@@ -219,7 +242,8 @@
+     while (cursor_ < source_.size()) {
+       auto attributes = ReadDefinitionAttributes();
+       if (for_module && Consume("const")) {
+-        if (attributes.stable || attributes.extensible || attributes.uuid || attributes.condition) {
++        if (attributes.stable || attributes.extensible || attributes.uuid ||
++            attributes.condition || attributes.custom_serializer) {
+           Error("Unsupported Mojom constant attributes");
+         }
+         Expect("uint32");
+@@ -489,6 +513,8 @@
+         attributes.extensible = true;
+       } else if (attribute == "Uuid") {
+         attributes.uuid = Uuid();
++      } else if (attribute == "CustomSerializer") {
++        attributes.custom_serializer = true;
+       } else if (!ReadCondition(attribute, attributes.condition)) {
+         Error("Unsupported Mojom definition attribute " + attribute);
+       }
+@@ -497,6 +523,9 @@
+   }
+ 
+   MojomEnum ParseEnum(DefinitionAttributes attributes) {
++    if (attributes.custom_serializer) {
++      Error("CustomSerializer requires a Mojom struct");
++    }
+     MojomEnum definition;
+     definition.name = Identifier();
+     definition.stable = attributes.stable;
+@@ -584,11 +613,12 @@
+     definition.stable = attributes.stable;
+     definition.condition = std::move(attributes.condition);
+     definition.fields = ReadRecordFields(definition.condition, true);
++    definition.custom_serializer = attributes.custom_serializer;
+     return definition;
+   }
+ 
+   MojomUnion ParseUnion(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.uuid) {
++    if (attributes.extensible || attributes.uuid || attributes.custom_serializer) {
+       Error("Unsupported Mojom union attributes");
+     }
+     MojomUnion definition;
+@@ -696,7 +726,7 @@
+   }
+ 
+   MojomInterface ParseInterface(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.uuid) {
++    if (attributes.extensible || attributes.uuid || attributes.custom_serializer) {
+       Error("Unsupported Mojom interface attributes");
+     }
+     MojomInterface definition;
+@@ -826,6 +856,7 @@
+       bool stable;
+       int32_t size;
+       bool interface_type = false;
++      std::string_view record_type;
+     };
+     const auto find_kind = [&](const StructModule& owner) -> std::optional<NamedKind> {
+       const auto prefix = "x:" + owner.namespace_name + '.';
+@@ -835,20 +866,20 @@
+       const auto name = std::string_view(spec).substr(prefix.size());
+       if (const auto structure = std::ranges::find(owner.structs, name, &MojomStruct::name);
+           structure != owner.structs.end()) {
+-        return NamedKind{structure->name, structure->stable, 8};
++        return NamedKind{structure->name, structure->stable, 8, false, "Struct"};
+       }
+       if (const auto enumeration = std::ranges::find(owner.enums, name, &MojomEnum::name);
+           enumeration != owner.enums.end()) {
+-        return NamedKind{enumeration->name, enumeration->stable, 4};
++        return NamedKind{enumeration->name, enumeration->stable, 4, false, {}};
+       }
+       if (const auto union_type = std::ranges::find(owner.unions, name, &MojomUnion::name);
+           union_type != owner.unions.end()) {
+-        return NamedKind{union_type->name, union_type->stable, 16};
++        return NamedKind{union_type->name, union_type->stable, 16, false, "Union"};
+       }
+       if (const auto interface_type =
+               std::ranges::find(owner.interfaces, name, &MojomInterface::name);
+           interface_type != owner.interfaces.end()) {
+-        return NamedKind{interface_type->name, interface_type->stable, 8, true};
++        return NamedKind{interface_type->name, interface_type->stable, 8, true, {}};
+       }
+       return std::nullopt;
+     };
+@@ -862,13 +893,17 @@
+         }
+       }
+     }
+-    if (!kind || type.nullable) {
++    if (!kind || (type.nullable && kind->record_type.empty())) {
+       Error("Unsupported Mojom struct field type " + type.name);
+     }
+     if (stable && !kind->stable) {
+       Error("A stable Mojom definition cannot depend on an unstable kind");
+     }
+-    return {spec, kind->interface_type ? std::string_view{} : kind->name, kind->size,
++    if (type.nullable) {
++      module.nullable_records.try_emplace('?' + spec, kind->record_type);
++    }
++    return {type.nullable ? '?' + spec : spec,
++            kind->interface_type ? std::string_view{} : kind->name, kind->size,
+             kind->size != 4, kind->size == 4, kind->interface_type ? 4 : 0,
+             kind->interface_type};
+   }
+@@ -982,6 +1017,7 @@
+   void EmptyDict() { bytes_ += '}'; }
+   void Append() { bytes_ += 'a'; }
+   void SetItem() { bytes_ += 's'; }
++  void Pop() { bytes_ += '0'; }
+ 
+   void OrderedDict() {
+     Global("collections", "OrderedDict");
+@@ -1277,8 +1313,16 @@
+ using Metadata = std::map<std::string, std::string>;
+ 
+ void WriteMetadata(ModuleWriter& writer, const Metadata& metadata,
+-                   const KindReferences& imported_kinds = {}) {
+-  writer.NoneProperty("attributes");
++                   const KindReferences& imported_kinds = {},
++                   const std::optional<std::string>& java_package = std::nullopt) {
++  if (java_package) {
++    writer.Property("attributes", [&] {
++      writer.EmptyDict();
++      writer.TextProperty("JavaPackage", *java_package);
++    });
++  } else {
++    writer.NoneProperty("attributes");
++  }
+   writer.Property("imported_kinds", [&] {
+     writer.OrderedDict();
+     for (const auto& [name, reference] : imported_kinds) {
+@@ -1487,13 +1531,17 @@
+ }
+ 
+ void WriteRecordAttributes(ModuleWriter& writer, bool stable,
+-                           const std::optional<MojomCondition>& condition) {
+-  if (stable || condition) {
++                           const std::optional<MojomCondition>& condition,
++                           bool custom_serializer = false) {
++  if (stable || condition || custom_serializer) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+         writer.Property("Stable", [&] { writer.Bool(true); });
+       }
++      if (custom_serializer) {
++        writer.Property("CustomSerializer", [&] { writer.Bool(true); });
++      }
+       WriteCondition(writer, condition);
+     });
+   } else {
+@@ -1506,7 +1554,8 @@
+                  const MojomStruct& definition,
+                  const std::string& spec,
+                  const KindReferences& kinds,
+-                 bool exported = true) {
++                 bool exported = true,
++                 KindReferences* shared_records = nullptr) {
+   const auto structure = exported ? kinds.at(spec) : writer.New("Struct");
+   if (exported) {
+     writer.ObjectReference(structure);
+@@ -1516,10 +1565,13 @@
+   std::vector<ModuleWriter::Reference> field_references;
+   writer.Property("shared_definition", [&] {
+     writer.EmptyDict();
++    if (shared_records) {
++      shared_records->emplace(spec, writer.Remember());
++    }
+     writer.TextProperty("mojom_name", definition.name);
+     writer.NoneProperty("name");
+     writer.Property("native_only", [&] { writer.Bool(false); });
+-    writer.Property("custom_serializer", [&] { writer.Bool(false); });
++    writer.Property("custom_serializer", [&] { writer.Bool(definition.custom_serializer); });
+     writer.Property("fields", [&] {
+       writer.EmptyList();
+       for (const auto& field : definition.fields) {
+@@ -1532,7 +1584,7 @@
+     if (!exported && !definition.stable) {
+       writer.Property("attributes", [&] { writer.EmptyDict(); });
+     } else {
+-      WriteRecordAttributes(writer, definition.stable, definition.condition);
++      WriteRecordAttributes(writer, definition.stable, definition.condition, definition.custom_serializer);
+     }
+   });
+   WritePackedFields(writer, structure, definition.fields, field_references);
+@@ -1542,12 +1594,15 @@
+ 
+ void WriteUnion(ModuleWriter& writer, ModuleWriter::Reference module,
+                 const MojomUnion& definition, const std::string& spec,
+-                const KindReferences& kinds) {
++                const KindReferences& kinds, KindReferences* shared_records = nullptr) {
+   writer.ObjectReference(kinds.at(spec));
+   writer.EmptyDict();
+   WriteKindState(writer, spec, module);
+   writer.Property("shared_definition", [&] {
+     writer.EmptyDict();
++    if (shared_records) {
++      shared_records->emplace(spec, writer.Remember());
++    }
+     writer.TextProperty("mojom_name", definition.name);
+     writer.NoneProperty("name");
+     writer.Property("fields", [&] {
+@@ -1637,10 +1692,12 @@
+   ModuleWriter::Reference module;
+   KindReferences definitions;
+   KindReferences values;
++  KindReferences shared_records;
+ };
+ 
+ void WriteStructModule(ModuleWriter& writer, const StructModule& module,
+                        const Metadata& metadata,
++                       const std::set<std::string, std::less<>>& aliases,
+                        std::map<const StructModule*, StructModuleReferences>& written) {
+   if (const auto previous = written.find(&module); previous != written.end()) {
+     writer.ObjectReference(previous->second.module);
+@@ -1648,7 +1705,7 @@
+   }
+   const auto module_reference = writer.New("Module");
+   auto& references = written.emplace(&module,
+-      StructModuleReferences{module_reference, {}, {}}).first->second;
++      StructModuleReferences{module_reference, {}, {}, {}}).first->second;
+   writer.EmptyDict();
+   writer.TextProperty("path", module.path.generic_string());
+   writer.TextProperty("mojom_namespace", module.namespace_name);
+@@ -1677,7 +1734,7 @@
+   writer.Property("imports", [&] {
+     writer.EmptyList();
+     for (const auto* import : module.imports) {
+-      WriteStructModule(writer, *import, metadata, written);
++      WriteStructModule(writer, *import, metadata, aliases, written);
+       writer.Append();
+     }
+   });
+@@ -1721,6 +1778,9 @@
+     for (const auto& definition : module.interfaces) {
+       add_record_kind(definition.name, "Interface");
+     }
++    for (const auto& [spec, type] : module.nullable_records) {
++      writer.Property(spec, [&] { kinds.emplace(spec, writer.New(type)); });
++    }
+     KindReferences container_definitions;
+     for (const auto& container : module.containers) {
+       writer.Property(container.spec, [&] {
+@@ -1758,8 +1818,9 @@
+   writer.Property("structs", [&] {
+     writer.EmptyList();
+     for (const auto& definition : module.structs) {
+-      WriteStruct(writer, module_reference, definition,
+-                  StructSpec(module, definition.name), kinds);
++      const auto spec = StructSpec(module, definition.name);
++      WriteStruct(writer, module_reference, definition, spec, kinds, true,
++                  aliases.contains(spec) ? &references.shared_records : nullptr);
+       writer.Append();
+     }
+   });
+@@ -1784,8 +1845,9 @@
+     writer.Property("unions", [&] {
+       writer.EmptyList();
+       for (const auto& definition : module.unions) {
+-        WriteUnion(writer, module_reference, definition,
+-                   StructSpec(module, definition.name), kinds);
++        const auto spec = StructSpec(module, definition.name);
++        WriteUnion(writer, module_reference, definition, spec, kinds,
++                   aliases.contains(spec) ? &references.shared_records : nullptr);
+         writer.Append();
+       }
+     });
+@@ -1800,7 +1862,26 @@
+       }
+     });
+   }
+-  WriteMetadata(writer, metadata, referenced_imports);
++  for (const auto& [alias, type] : module.nullable_records) {
++    const auto spec = alias.substr(1);
++    const StructModuleReferences* owner = &references;
++    if (!references.shared_records.contains(spec)) {
++      const auto match = std::ranges::find_if(module.imports, [&](const auto* imported) {
++        return written.at(imported).shared_records.contains(spec);
++      });
++      if (match == module.imports.end()) {
++        throw std::runtime_error("Missing Mojom definition for nullable kind " + alias);
++      }
++      owner = &written.at(*match);
++    }
++    writer.ObjectReference(kinds.at(alias));
++    writer.EmptyDict();
++    WriteKindState(writer, alias, owner->module);
++    writer.ReferenceProperty("shared_definition", owner->shared_records.at(spec));
++    writer.Build();
++    writer.Pop();
++  }
++  WriteMetadata(writer, metadata, referenced_imports, module.java_package);
+   KindReferences imported_values;
+   for (const auto* import : module.imports) {
+     const auto& values = written.at(import).values;
+@@ -1875,7 +1956,8 @@
+ }
+ 
+ bool IsCppUnionField(const StructField& field) {
+-  return field.reference && field.size == 16 && field.spec.starts_with("x:");
++  return field.reference && field.size == 16 &&
++         (field.spec.starts_with("x:") || field.spec.starts_with("?x:"));
+ }
+ 
+ struct CppContainerElement {
+@@ -2588,8 +2670,10 @@
+     const auto layout = PackFields(structure.fields);
+     WriteStructData(internal, structure, layout, cpp_namespace, exports);
+     WriteStructView(view_definitions, structure, cpp_namespace);
+-    WriteStructSerializer(shared, structure, cpp_namespace);
+-    WriteStructSerializer(validation, structure, cpp_namespace, true);
++    if (!structure.custom_serializer) {
++      WriteStructSerializer(shared, structure, cpp_namespace);
++      WriteStructSerializer(validation, structure, cpp_namespace, true);
++    }
+     WriteStructValidation(source, structure, layout, cpp_namespace);
+   }
+   internal << "\n#pragma pack(pop)\n";
+@@ -3280,11 +3364,17 @@
+ 
+ void WriteStructModuleFiles(const Options& options, std::span<const fs::path> inputs) {
+   const auto modules = ReadStructModules(options, inputs);
++  std::set<std::string, std::less<>> aliases;
++  for (const auto& [path, module] : modules) {
++    for (const auto& [spec, type] : module->nullable_records) {
++      aliases.insert(spec.substr(1));
++    }
++  }
+   std::map<fs::path, std::string> outputs;
+   for (const auto& [path, module] : modules) {
+     ModuleWriter writer;
+     std::map<const StructModule*, StructModuleReferences> written;
+-    WriteStructModule(writer, *module, options.metadata, written);
++    WriteStructModule(writer, *module, options.metadata, aliases, written);
+     auto output = options.output_root / path;
+     output += "-module";
+     outputs.emplace(std::move(output), writer.Finish());
+--- a/src/3rdparty/chromium/mojo/public/interfaces/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/interfaces/bindings/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("../../tools/bindings/mojom.gni")
+ 
+ mojom_component("bindings") {
++  filc_struct_parser = true
+   generate_java = true
+   output_prefix = "mojo_mojom_bindings"
+   macro_prefix = "MOJO_MOJOM_BINDINGS"

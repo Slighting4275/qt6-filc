@@ -1,0 +1,255 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1598,6 +1598,8 @@
+       qt_filc::GenerateBlinkEventFactory(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-policy-helper" && argc == 7) {
+       qt_filc::GenerateBlinkPolicyHelper(argv[2], argv[3], argv[4], argv[5], argv[6]);
++    } else if (command == "blink-web-idl-scalar-unions" && argc >= 6) {
++      qt_filc::GenerateBlinkWebIdlScalarUnions(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-web-idl-enumerations" && argc >= 6) {
+       qt_filc::GenerateBlinkWebIdlEnumerations(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-web-idl-typedefs" && argc >= 7) {
+@@ -1756,7 +1758,7 @@
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
+           "blink-web-idl-typedefs, extension-features, scalar-extension-schema, "
+           "baked-domain-configs, ssl-error-assistant, "
+-          "blink-web-idl-dictionaries, "
++          "blink-web-idl-dictionaries, blink-web-idl-scalar-unions, "
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -3632,8 +3632,171 @@
+   }
+ }
+ 
++struct ScalarUnionType {
++  std::string_view idl;
++  std::string_view name;
++  std::string_view cpp;
++  std::string_view trait;
++};
++
++std::vector<ScalarUnionType> ScalarUnionMembers(const web_idl::ResolvedType& type) {
++  constexpr ScalarUnionType supported[] = {
++      {"boolean", "Boolean", "bool", "IDLBoolean"},
++      {"double", "Double", "double", "IDLDouble"},
++      {"unrestricted double", "UnrestrictedDouble", "double", "IDLUnrestrictedDouble"},
++      {"DOMString", "String", "String", "IDLString"},
++  };
++  if (type.kind != web_idl::TypeKind::kUnion || !type.extended_attributes.empty()) {
++    return {};
++  }
++  std::vector<ScalarUnionType> members;
++  std::set<std::string_view> cpp_types;
++  for (const auto& operand : type.operands) {
++    const auto found = std::ranges::find(supported, operand.name, &ScalarUnionType::idl);
++    if (found == std::end(supported) || operand.nullable || !operand.extended_attributes.empty() ||
++        !cpp_types.insert(found->cpp).second) {
++      return {};
++    }
++    members.push_back(*found);
++  }
++  if (!cpp_types.contains("String")) {
++    return {};
++  }
++  std::ranges::sort(members, {}, &ScalarUnionType::name);
++  return members;
++}
++
++BindingOutput RenderScalarUnion(std::span<const ScalarUnionType> members, const std::string& include,
++                               const BindingComponent& component) {
++  std::string name = "V8Union";
++  std::string_view separator;
++  for (const auto& member : members) {
++    name += separator;
++    name += member.name;
++    separator = "Or";
++  }
++  const auto guard = HeaderGuard(include);
++  std::ostringstream header;
++  header << "// Generated from Web IDL. Do not edit.\n\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include <utility>\n\n#include \"base/check_op.h\"\n"
++         << "#include \"third_party/blink/renderer/" << component.export_header << "\"\n"
++         << "#include \"third_party/blink/renderer/platform/bindings/union_base.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n\n"
++         << "namespace blink {\n\nclass ScriptState;\n\n"
++         << "class " << component.export_macro << ' ' << name << " final : public bindings::UnionBase {\n"
++         << " public:\n  enum class ContentType {\n";
++  for (const auto& member : members) {
++    header << "    k" << member.name << ",\n";
++  }
++  header << "  };\n\n  static " << name << "* Create(v8::Isolate*, v8::Local<v8::Value>, ExceptionState&);\n"
++         << "  ContentType GetContentType() const { return content_type_; }\n"
++         << "  v8::Local<v8::Value> ToV8(ScriptState*) const;\n"
++         << "  void Trace(Visitor* visitor) const override;\n\n";
++  for (const auto& member : members) {
++    const auto variable = "member_" + Lower(member.name) + '_';
++    const auto tag = "ContentType::k" + std::string(member.name);
++    const auto string_member = member.cpp == "String";
++    const auto parameter_type = string_member ? "const String&" : member.cpp;
++    header << "  explicit " << name << '(' << parameter_type << " value)\n"
++           << "      : content_type_(" << tag << "), " << variable << "(value) {}\n"
++           << "  bool Is" << member.name << "() const { return content_type_ == " << tag << "; }\n"
++           << "  " << parameter_type << " GetAs" << member.name << "() const {\n"
++           << "    DCHECK_EQ(content_type_, " << tag << ");\n"
++           << "    return " << variable << ";\n  }\n"
++           << "  void Set(" << parameter_type << " value) {\n";
++    if (!string_member) {
++      header << "    member_string_ = String();\n";
++    }
++    header << "    " << variable << " = value;\n    content_type_ = " << tag << ";\n  }\n";
++    if (string_member) {
++      header << "  explicit " << name << "(String&& value)\n"
++             << "      : content_type_(" << tag << "), " << variable << "(std::move(value)) {}\n"
++             << "  void Set(String&& value) {\n"
++             << "    " << variable << " = std::move(value);\n    content_type_ = " << tag << ";\n  }\n";
++    }
++  }
++  header << "\n private:\n  ContentType content_type_;\n";
++  for (const auto& member : members) {
++    header << "  " << member.cpp << " member_" << Lower(member.name) << "_{};\n";
++  }
++  header << "};\n\n}  // namespace blink\n\n#endif  // " << guard << '\n';
++
++  std::ostringstream source;
++  source << "// Generated from Web IDL. Do not edit.\n\n"
++         << "#include " << QuoteCString(include) << "\n\n"
++         << "#include \"base/notreached.h\"\n"
++         << "#include \"third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h\"\n"
++         << "#include \"third_party/blink/renderer/bindings/core/v8/to_v8_traits.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/bindings/exception_state.h\"\n\n"
++         << "namespace blink {\n\n" << name << "* " << name
++         << "::Create(v8::Isolate* isolate, v8::Local<v8::Value> value, ExceptionState& exception_state) {\n";
++  if (std::ranges::contains(members, "Boolean", &ScalarUnionType::name)) {
++    source << "  if (value->IsBoolean())\n"
++           << "    return MakeGarbageCollected<" << name << ">(value.As<v8::Boolean>()->Value());\n";
++  }
++  const auto number = std::ranges::find(members, "double", &ScalarUnionType::cpp);
++  if (number != members.end()) {
++    source << "  if (value->IsNumber()) {\n"
++           << "    const auto converted = NativeValueTraits<" << number->trait
++           << ">::NativeValue(isolate, value, exception_state);\n"
++           << "    if (exception_state.HadException())\n      return nullptr;\n"
++           << "    return MakeGarbageCollected<" << name << ">(converted);\n  }\n";
++  }
++  source << "  String converted = NativeValueTraits<IDLString>::NativeValue(isolate, value, exception_state);\n"
++         << "  if (exception_state.HadException())\n    return nullptr;\n"
++         << "  return MakeGarbageCollected<" << name << ">(std::move(converted));\n}\n\n"
++         << "v8::Local<v8::Value> " << name << "::ToV8(ScriptState* state) const {\n"
++         << "  switch (content_type_) {\n";
++  for (const auto& member : members) {
++    source << "    case ContentType::k" << member.name << ":\n"
++           << "      return ToV8Traits<" << member.trait << ">::ToV8(state, member_"
++           << Lower(member.name) << "_);\n";
++  }
++  source << "  }\n  NOTREACHED();\n}\n\n"
++         << "void " << name << "::Trace(Visitor* visitor) const {\n"
++         << "  bindings::UnionBase::Trace(visitor);\n}\n\n}  // namespace blink\n";
++  return {header.str(), source.str()};
++}
++
++void CollectScalarUnions(const BindingRequest& request, web_idl::Fragment fragment,
++                         const web_idl::AstNode& node, BindingFiles& outputs) {
++  const auto* union_type = node.node_class == "Type" ? node.FindChild("UnionType") : nullptr;
++  if (union_type && std::ranges::all_of(union_type->children, [](const web_idl::AstNode& member) {
++        return member.FindChild("PrimitiveType") || member.FindChild("StringType");
++      })) {
++    const auto members = ScalarUnionMembers(web_idl::ResolveType(request.graph, fragment, node));
++    if (!members.empty()) {
++      const auto& component = request.graph.groups.at(fragment.group).component;
++      auto stem = "third_party/blink/renderer/bindings/" + component + "/v8/v8_union";
++      for (const auto& member : members) {
++        stem += '_' + Lower(member.name);
++      }
++      const auto header = stem + ".h";
++      if (request.expected.contains(header) && !outputs.contains(header)) {
++        AddBindingFiles(outputs, stem, RenderScalarUnion(members, header, ComponentFor(component)));
++      }
++    }
++  }
++  for (const auto& child : node.children) {
++    CollectScalarUnions(request, fragment, child, outputs);
++  }
++}
++
+ }  // namespace
+ 
++void GenerateBlinkWebIdlScalarUnions(const fs::path& output_dir, std::span<char* const> arguments) {
++  const auto request = ReadBindingRequest(arguments);
++  BindingFiles outputs;
++  for (const auto& [name, definition] : request.graph.definitions) {
++    CollectScalarUnions(request, definition.primary, request.graph.Get(definition.primary), outputs);
++    for (const auto fragment : definition.partials) {
++      CollectScalarUnions(request, fragment, request.graph.Get(fragment), outputs);
++    }
++  }
++  WriteBindingFiles(output_dir, outputs, request.expected);
++}
++
+ void GenerateBlinkWebIdlEnumerations(const fs::path& output_dir, std::span<char* const> arguments) {
+   const auto request = ReadBindingRequest(arguments);
+   BindingFiles outputs;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -36,6 +36,8 @@
+                                const std::filesystem::path& permissions_policy,
+                                const std::filesystem::path& document_policy,
+                                const std::filesystem::path& output);
++void GenerateBlinkWebIdlScalarUnions(const std::filesystem::path& output_dir,
++                                     std::span<char* const> arguments);
+ void GenerateBlinkWebIdlEnumerations(const std::filesystem::path& output_dir,
+                                      std::span<char* const> arguments);
+ void GenerateBlinkWebIdlTypedefs(const std::filesystem::path& output_dir,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -165,6 +165,29 @@
+     "$bindings_gen_dir/core/v8/v8_image_bitmap_options.cc",
+     "$bindings_gen_dir/core/v8/v8_image_bitmap_options.h",
+   ]
++  web_idl_scalar_union_outputs = [
++    "$bindings_gen_dir/core/v8/v8_union_boolean_string_unrestricteddouble.cc",
++    "$bindings_gen_dir/core/v8/v8_union_boolean_string_unrestricteddouble.h",
++    "$bindings_gen_dir/core/v8/v8_union_double_string.cc",
++    "$bindings_gen_dir/core/v8/v8_union_double_string.h",
++  ]
++
++  action("generate_web_idl_scalar_unions") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = []
++    deps = []
++    foreach(idl_group, web_idl_group_names) {
++      inputs += get_target_outputs(":web_idl_in_$idl_group")
++      deps += [ ":web_idl_in_$idl_group" ]
++    }
++    outputs = web_idl_scalar_union_outputs
++    args = [
++             "blink-web-idl-scalar-unions",
++             rebase_path(root_gen_dir, root_build_dir),
++           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
++           rebase_path(outputs, root_gen_dir)
++  }
+ 
+   action("generate_web_idl_enumerations") {
+     script = qt_filc_header_generators
+@@ -316,6 +339,7 @@
+     public_deps = [
+       ":generate_web_idl_enumerations",
+       ":generate_web_idl_image_bitmap_options",
++      ":generate_web_idl_scalar_unions",
+       ":generate_web_idl_typedefs",
+     ]
+   } else {
+@@ -351,6 +375,9 @@
+   outputs +=
+       generated_union_sources_in_core + generated_union_sources_in_modules +
+       generated_union_sources_for_testing_in_core
++  if (defined(web_idl_scalar_union_outputs)) {
++    outputs -= web_idl_scalar_union_outputs
++  }
+ }
+ 
+ action_with_pydeps("check_generated_file_list") {

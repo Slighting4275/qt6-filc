@@ -1,0 +1,279 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1623,6 +1623,8 @@
+       qt_filc::GenerateBlinkAtRuleDescriptors(argv[2], argv[3]);
+     } else if (command == "blink-computed-style-constants" && argc == 7) {
+       qt_filc::GenerateBlinkComputedStyleConstants(argv[2], argv[3], argv[4], argv[5], argv[6]);
++    } else if (command == "blink-computed-style-initial-values" && argc == 6) {
++      qt_filc::GenerateBlinkComputedStyleInitialValues(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-property-names" && argc == 4) {
+       qt_filc::GenerateBlinkCssPropertyNames(argv[2], argv[3]);
+     } else if ((command == "blink-css-property-instances" || command == "blink-css-property-bitsets") && argc == 4) {
+@@ -1749,7 +1751,8 @@
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+-          "blink-atrule-descriptors, blink-computed-style-constants, blink-css-property-names, blink-css-value-keywords, "
++          "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
++          "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -5045,6 +5045,206 @@
+   WriteGeneratedFile(output_dir / "computed_style_base_constants.cc", source.str());
+ }
+ 
++void GenerateBlinkComputedStyleInitialValues(const fs::path& output, const fs::path& properties_path,
++                                             const fs::path& aliases_path, const fs::path& extra_fields_path) {
++  const auto properties_doc = ParseBlinkJson5(ReadNormalizedText(properties_path));
++  const auto aliases_doc = ParseBlinkJson5(ReadNormalizedText(aliases_path));
++  const auto extra_fields_doc = ParseBlinkJson5(ReadNormalizedText(extra_fields_path));
++  const auto data = [](const Value& document) {
++    const auto* rows = Member(document, "data");
++    if (!rows || !rows->IsArray()) {
++      throw std::invalid_argument("Expected a Blink style field table");
++    }
++    return rows->GetArray();
++  };
++  std::map<std::string, const Value*, std::less<>> aliases;
++  for (const auto& row : data(aliases_doc)) {
++    if (!aliases.emplace(StringMember(row, "name"), &row).second) {
++      throw std::invalid_argument("Duplicate Blink style field alias");
++    }
++  }
++  std::map<std::string, const Value*, std::less<>> rows_by_name;
++  for (const auto& row : data(properties_doc)) {
++    rows_by_name.emplace(StringMember(row, "name"), &row);
++  }
++  auto properties = ReadCssPropertyNames(properties_doc);
++  std::ranges::sort(properties, {}, CssPropertySortKey);
++
++  std::set<std::string> includes;
++  std::set<std::string> forward_declarations;
++  std::set<std::string> methods;
++  std::ostringstream generated;
++  const auto add_field = [&](const Value& row) {
++    const auto name = StringMember(row, "name");
++    const auto alias = aliases.find(Parameter(properties_doc, row, "field_template"));
++    const auto field = [&](const char* key) {
++      if (alias != aliases.end()) {
++        if (const auto* value = Member(*alias->second, key)) {
++          return value;
++        }
++      }
++      return ParameterValue(properties_doc, row, key);
++    };
++    const auto text = [&](const char* key) {
++      const auto* value = field(key);
++      return value && !value->IsNull() ? std::string(AsString(*value, key)) : std::string();
++    };
++    auto method_name = Parameter(properties_doc, row, "name_for_methods");
++    if (method_name.empty()) {
++      method_name = SymbolFor(name).substr(1);
++      for (auto position = method_name.find("Webkit"); position != method_name.npos;
++           position = method_name.find("Webkit", position)) {
++        method_name.erase(position, std::string_view("Webkit").size());
++      }
++    }
++    const auto field_template = text("field_template");
++    auto type = text("type_name");
++    if (type.empty()) {
++      type = "E" + method_name;
++    }
++    const bool keyword = field_template == "keyword" || field_template == "multi_keyword" ||
++                         field_template == "bitset_keyword";
++    const auto* value = field("default_value");
++    std::string default_value;
++    if (value && value->IsString()) {
++      default_value = AsString(*value, "default_value");
++    } else if (value && (value->IsNumber() || value->IsBool())) {
++      rapidjson::StringBuffer buffer;
++      rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++      value->Accept(writer);
++      default_value = buffer.GetString();
++    }
++    if (keyword && !default_value.empty()) {
++      default_value = type + "::" + SymbolFor(default_value);
++    }
++
++    if (default_value == "nullptr" && type != "CursorList" && type != "SVGDashArray" &&
++        type != "AppliedTextDecorationVector" && IsIdentifier(type)) {
++      forward_declarations.insert(type);
++    } else if (const auto* headers = field("include_paths"); headers && !headers->IsNull()) {
++      if (!headers->IsArray()) {
++        throw std::invalid_argument("Invalid Blink style field headers for " + name);
++      }
++      for (const auto& header : headers->GetArray()) {
++        includes.emplace(AsString(header, "include_paths"));
++      }
++    }
++
++    if (const auto* custom = field("computed_style_custom_functions"); custom && custom->IsArray() &&
++        std::ranges::any_of(custom->GetArray(), [](const Value& function) {
++          return AsString(function, "computed_style_custom_functions") == "initial";
++        })) {
++      return;
++    }
++    const bool pointer = field_template == "pointer" ||
++        (field_template == "external" && !text("wrapper_pointer_name").empty());
++    if (!pointer && !keyword && field_template != "primitive" && field_template != "external") {
++      return;
++    }
++    auto method = text("initial");
++    if (method.empty()) {
++      method = "Initial" + method_name;
++    }
++    if (!IsIdentifier(method) || !methods.insert(method).second || default_value.empty()) {
++      throw std::invalid_argument("Invalid Blink computed style initial value for " + name);
++    }
++    generated << "  static " << type << (pointer ? "* " : " ") << method << "() {\n"
++              << "    return " << default_value << ";\n  }\n";
++  };
++  for (const auto& property : properties) {
++    if (property.alias_for.empty() && property.longhand_count == 0) {
++      add_field(*rows_by_name.at(property.name));
++    }
++  }
++  for (const auto& row : data(extra_fields_doc)) {
++    add_field(row);
++  }
++
++  std::ostringstream header;
++  header << Preamble("core/style/templates/computed_style_initial_values.h.tmpl", properties_path) << R"CPP(
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_INITIAL_VALUES_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_INITIAL_VALUES_H_
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/core/css/css_value_list.h"
++#include "third_party/blink/renderer/core/css/css_identifier_value.h"
++#include "third_party/blink/renderer/core/style/computed_style_constants.h"
++#include "third_party/blink/renderer/core/style/filter_operations.h"
++#include "third_party/blink/renderer/core/style/gap_data_list.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++)CPP";
++  for (const auto& include : includes) {
++    header << "#include " << QuoteCString(include) << '\n';
++  }
++  header << "\nnamespace blink {\n\nclass StyleImage;\n";
++  for (const auto& type : forward_declarations) {
++    header << "class " << type << ";\n";
++  }
++  header << R"CPP(
++
++class ComputedStyleInitialValues {
++  STATIC_ONLY(ComputedStyleInitialValues);
++
++ public:
++  static StyleContentAlignmentData InitialContentAlignment() {
++    return StyleContentAlignmentData(ContentPosition::kNormal,
++                                     ContentDistributionType::kDefault,
++                                     OverflowAlignment::kDefault);
++  }
++  static StyleSelfAlignmentData InitialDefaultAlignment() {
++    return StyleSelfAlignmentData(ItemPosition::kNormal,
++                                  OverflowAlignment::kDefault);
++  }
++  static StyleImage* InitialBorderImageSource() { return nullptr; }
++  static float InitialBorderWidth() { return 3; }
++  static GapDataList<int> InitialColumnRuleWidth() {
++    return GapDataList<int>::DefaultGapWidthDataList();
++  }
++  static GapDataList<int> InitialRowRuleWidth() {
++    return GapDataList<int>::DefaultGapWidthDataList();
++  }
++  static wtf_size_t InitialGridAutoRepeatInsertionPoint() { return 0; }
++  static AutoRepeatType InitialGridAutoRepeatType() {
++    return AutoRepeatType::kNoAutoRepeat;
++  }
++  static GridAxisType InitialGridAxisType() {
++    return GridAxisType::kStandaloneAxis;
++  }
++  static EVerticalAlign InitialVerticalAlign() {
++    return EVerticalAlign::kBaseline;
++  }
++  static Length InitialPerspectiveOriginX() { return Length::Percent(50.0); }
++  static Length InitialPerspectiveOriginY() { return Length::Percent(50.0); }
++  static Length InitialTransformOriginX() { return Length::Percent(50.0); }
++  static Length InitialTransformOriginY() { return Length::Percent(50.0); }
++  static float InitialTransformOriginZ() { return 0; }
++  static StyleImage* InitialMaskBoxImageSource() { return nullptr; }
++  static const FilterOperations& InitialFilter() { return InitialFilterInternal(); }
++  static const FilterOperations& InitialBackdropFilter() { return InitialFilterInternal(); }
++  static TextEmphasisPosition InitialTextEmphasisPosition() {
++    if (RuntimeEnabledFeatures::TextEmphasisPositionAutoEnabled()) {
++      return TextEmphasisPosition::kAuto;
++    }
++    return TextEmphasisPosition::kOverRight;
++  }
++
++)CPP";
++  header << generated.str() << R"CPP(
++ private:
++  CORE_EXPORT static const FilterOperations& InitialFilterInternal() {
++    DEFINE_STATIC_LOCAL(const Persistent<FilterOperationsWrapper>, ops,
++        (MakeGarbageCollected<FilterOperationsWrapper>()));
++    return ops->Operations();
++  }
++};
++
++}  // namespace blink
++
++#endif
++)CPP";
++  WriteGeneratedFile(output, header.str());
++}
++
+ void GenerateBlinkCssValueKeywords(const fs::path& output_dir, const fs::path& input) {
+   const auto doc = ParseBlinkJson5(ReadNormalizedText(input));
+   const auto* data = Member(doc, "data");
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -61,6 +61,10 @@
+                                          const std::filesystem::path& aliases,
+                                          const std::filesystem::path& extra_fields,
+                                          const std::filesystem::path& keywords);
++void GenerateBlinkComputedStyleInitialValues(const std::filesystem::path& output,
++                                             const std::filesystem::path& properties,
++                                             const std::filesystem::path& aliases,
++                                             const std::filesystem::path& extra_fields);
+ void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& source);
+ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -798,11 +798,28 @@
+   }
+ }
+ 
+-css_properties("make_core_generated_computed_style_initial_values") {
+-  script = "../build/scripts/core/style/make_computed_style_initial_values.py"
+-  in_files = [ "style/computed_style_extra_fields.json5" ]
+-  other_inputs = [ "../build/scripts/core/style/templates/computed_style_initial_values.h.tmpl" ]
+-  outputs = [ "$blink_core_output_dir/style/computed_style_initial_values.h" ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_computed_style_initial_values") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "css/css_properties.json5",
++      "css/computed_style_field_aliases.json5",
++      "style/computed_style_extra_fields.json5",
++    ]
++    outputs = [ "$blink_core_output_dir/style/computed_style_initial_values.h" ]
++    args = [
++             "blink-computed-style-initial-values",
++             rebase_path(outputs[0], root_build_dir),
++           ] + rebase_path(inputs, root_build_dir)
++  }
++} else {
++  css_properties("make_core_generated_computed_style_initial_values") {
++    script = "../build/scripts/core/style/make_computed_style_initial_values.py"
++    in_files = [ "style/computed_style_extra_fields.json5" ]
++    other_inputs = [ "../build/scripts/core/style/templates/computed_style_initial_values.h.tmpl" ]
++    outputs = [ "$blink_core_output_dir/style/computed_style_initial_values.h" ]
++  }
+ }
+ 
+ template("computed_style_base_generator") {

@@ -1,0 +1,234 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1459,6 +1459,8 @@
+       qt_filc::GenerateBlinkInternalRuntimeFlags(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-public-runtime-features" && argc == 5) {
+       qt_filc::GenerateBlinkPublicRuntimeFeatures(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-common-runtime-features" && argc == 5) {
++      qt_filc::GenerateBlinkCommonRuntimeFeatures(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-internal-settings" && argc == 4) {
+       qt_filc::GenerateBlinkInternalSettings(argv[2], argv[3]);
+     } else if (command == "blink-settings-base" && argc == 4) {
+@@ -1538,6 +1540,7 @@
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+           "blink-internal-runtime-flags, blink-public-runtime-features, "
++          "blink-common-runtime-features, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, permissions-policy-features, "
+           "permissions-policy-public-names, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -373,9 +373,32 @@
+   return table;
+ }
+ 
++enum class RuntimeStatus { kUnspecified, kStable, kExperimental, kTest };
++
++constexpr std::string_view runtime_platforms[]{"Android", "Win", "ChromeOS", "Mac", "Linux", "iOS"};
++
++RuntimeStatus ReadRuntimeStatus(std::string_view status, std::string_view feature) {
++  if (status.empty()) {
++    return RuntimeStatus::kUnspecified;
++  }
++  if (status == "stable") {
++    return RuntimeStatus::kStable;
++  }
++  if (status == "experimental") {
++    return RuntimeStatus::kExperimental;
++  }
++  if (status == "test") {
++    return RuntimeStatus::kTest;
++  }
++  throw std::invalid_argument(std::string(feature) + ": invalid Blink feature status");
++}
++
+ struct RuntimeFeature {
+   std::string name;
+   std::string base_feature;
++  RuntimeStatus status;
++  std::map<std::string, RuntimeStatus, std::less<>> platform_status;
++  std::optional<bool> base_default;
+   std::string condition;
+   std::vector<std::string> prerequisites;
+   bool browser_access;
+@@ -439,6 +462,34 @@
+   } else if (!IsIdentifier(base_feature)) {
+     throw std::invalid_argument(name + ": invalid Blink base feature name");
+   }
++  std::optional<bool> base_default;
++  if (const auto base_status = text("base_feature_status"); !base_status.empty()) {
++    if (base_status != "enabled" && base_status != "disabled") {
++      throw std::invalid_argument(name + ": invalid default for the Blink base feature");
++    }
++    base_default = base_status == "enabled";
++  }
++  auto status = RuntimeStatus::kUnspecified;
++  std::map<std::string, RuntimeStatus, std::less<>> platform_status;
++  if (const auto* value = property("status"); value && !value->IsNull()) {
++    if (value->IsObject()) {
++      for (const auto& entry : value->GetObject()) {
++        const auto platform = AsString(entry.name, "status platform");
++        const auto state = ReadRuntimeStatus(AsString(entry.value, "status"), name);
++        if (platform == "default") {
++          status = state;
++        } else if (std::ranges::find(runtime_platforms, platform) != std::end(runtime_platforms)) {
++          if (!platform_status.emplace(platform, state).second) {
++            throw std::invalid_argument(name + ": duplicate Blink platform status");
++          }
++        } else {
++          throw std::invalid_argument(name + ": unknown Blink platform " + std::string(platform));
++        }
++      }
++    } else {
++      status = ReadRuntimeStatus(AsString(*value, "status"), name);
++    }
++  }
+   const auto condition = text("condition");
+   if (condition.find_first_of("\r\n]") != condition.npos ||
+       condition.contains('\0')) {
+@@ -453,6 +504,9 @@
+   const bool implied = !implied_by.empty();
+   return {.name = std::move(name),
+           .base_feature = std::move(base_feature),
++          .status = status,
++          .platform_status = std::move(platform_status),
++          .base_default = base_default,
+           .condition = std::string(condition),
+           .prerequisites = implied ? std::move(implied_by) : std::move(depends_on),
+           .browser_access = read || write,
+@@ -2427,6 +2481,53 @@
+   } catch (const std::exception& error) {
+     throw std::runtime_error(source.string() + " and " + overrides.string() +
+                              ": " + error.what());
++  }
++}
++
++void GenerateBlinkCommonRuntimeFeatures(const fs::path& source,
++                                        const fs::path& overrides,
++                                        const fs::path& output) {
++  try {
++    const auto features = LoadRuntimeFeatures(source, overrides);
++    auto contents = Preamble("templates/features_generated.cc.tmpl", source, "2022");
++    contents += "#include \"third_party/blink/public/common/features_generated.h\"\n"
++                "#include \"build/build_config.h\"\n\n"
++                "namespace blink {\nnamespace features {\n\n";
++    for (const auto& feature : features) {
++      if (feature.base_feature.empty()) {
++        continue;
++      }
++      const auto define = [&](bool enabled) {
++        contents += "BASE_FEATURE(k" + feature.base_feature + ", \"" + feature.base_feature +
++            "\", base::FEATURE_" + (enabled ? "ENABLED" : "DISABLED") + "_BY_DEFAULT);\n";
++      };
++      if (feature.base_default || feature.platform_status.empty()) {
++        define(feature.base_default.value_or(feature.status == RuntimeStatus::kStable));
++      } else {
++        bool first = true;
++        for (const auto platform : runtime_platforms) {
++          const auto entry = feature.platform_status.find(platform);
++          if (entry == feature.platform_status.end()) {
++            continue;
++          }
++          contents += first ? "#if BUILDFLAG(IS_" : "#elif BUILDFLAG(IS_";
++          for (const unsigned char value : platform) {
++            contents += static_cast<char>(std::toupper(value));
++          }
++          contents += ")\n";
++          define(entry->second == RuntimeStatus::kStable);
++          first = false;
++        }
++        contents += "#else\n";
++        define(feature.status == RuntimeStatus::kStable);
++        contents += "#endif\n";
++      }
++    }
++    contents += "\n}  // namespace features\n}  // namespace blink\n";
++    WriteGeneratedFile(output, contents);
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + " and " + overrides.string() +
++                             ": " + error.what());
+   }
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -32,6 +32,10 @@
+ void GenerateBlinkPublicRuntimeFeatures(const std::filesystem::path& source,
+                                         const std::filesystem::path& overrides,
+                                         const std::filesystem::path& output_dir);
++
++void GenerateBlinkCommonRuntimeFeatures(const std::filesystem::path& source,
++                                        const std::filesystem::path& overrides,
++                                        const std::filesystem::path& output);
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
+ void GenerateBlinkSettingsBase(const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+@@ -53,29 +53,43 @@
+   }
+ }
+ 
+-blink_python_runner("make_generated_features") {
+-  script = "../renderer/build/scripts/make_common_features.py"
++runtime_features_data = [
++  "../renderer/platform/runtime_enabled_features.json5",
++  "../renderer/platform/runtime_enabled_features.override.json5",
++]
++runtime_features_common_outputs =
++    [ "$root_gen_dir/third_party/blink/common/features_generated.cc" ]
++runtime_features_common_visibility = [
++  ":*",
++  "//third_party/blink/public/common:java_features_srcjar",
++]
+ 
+-  inputs = scripts_for_json5_files + [
+-             "../renderer/build/scripts/make_runtime_features_utilities.py",
+-             "../renderer/build/scripts/make_runtime_features.py",
+-             "../renderer/build/scripts/templates/features_generated.cc.tmpl",
+-             "../renderer/platform/runtime_enabled_features.json5",
+-             "../renderer/platform/runtime_enabled_features.override.json5",
+-           ]
+-  outputs = [ "$root_gen_dir/third_party/blink/common/features_generated.cc" ]
+-
+-  args = [
+-    rebase_path("../renderer/platform/runtime_enabled_features.json5",
+-                root_build_dir),
+-    "--output_dir",
+-    rebase_path("$root_gen_dir/third_party/blink/common", root_build_dir),
+-  ]
+-
+-  visibility = [
+-    ":*",
+-    "//third_party/blink/public/common:java_features_srcjar",
+-  ]
++if (qt_filc_header_generators != "") {
++  action("make_generated_features") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = runtime_features_data
++    outputs = runtime_features_common_outputs
++    visibility = runtime_features_common_visibility
++    args = [ "blink-common-runtime-features" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_generated_features") {
++    script = "../renderer/build/scripts/make_common_features.py"
++    inputs = scripts_for_json5_files + runtime_features_data + [
++               "../renderer/build/scripts/make_runtime_features_utilities.py",
++               "../renderer/build/scripts/make_runtime_features.py",
++               "../renderer/build/scripts/templates/features_generated.cc.tmpl",
++             ]
++    outputs = runtime_features_common_outputs
++    visibility = runtime_features_common_visibility
++    args = [
++      rebase_path(runtime_features_data[0], root_build_dir),
++      "--output_dir",
++      rebase_path("$root_gen_dir/third_party/blink/common", root_build_dir),
++    ]
++  }
+ }
+ 
+ blink_python_runner("make_generated_origin_trials") {

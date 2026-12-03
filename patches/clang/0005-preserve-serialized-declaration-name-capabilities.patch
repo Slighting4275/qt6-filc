@@ -1,0 +1,171 @@
+--- a/include/clang/Serialization/ASTBitCodes.h
++++ b/include/clang/Serialization/ASTBitCodes.h
+@@ -2128,12 +2128,41 @@
+   using NameKind = unsigned;
+ 
+   NameKind Kind = 0;
++#ifdef __FILC__
++  void *Data = nullptr;
++#else
+   uint64_t Data = 0;
++#endif
++
++  void setPointer(const void *Pointer) {
++#ifdef __FILC__
++    Data = const_cast<void *>(Pointer);
++#else
++    Data = reinterpret_cast<uintptr_t>(Pointer);
++#endif
++  }
++
++  void setNumber(uint64_t Number) {
++#ifdef __FILC__
++    Data = reinterpret_cast<void *>(Number);
++#else
++    Data = Number;
++#endif
++  }
++
++  void *getPointer() const { return reinterpret_cast<void *>(Data); }
+ 
+ public:
+   DeclarationNameKey() = default;
+   DeclarationNameKey(DeclarationName Name);
+-  DeclarationNameKey(NameKind Kind, uint64_t Data) : Kind(Kind), Data(Data) {}
++  DeclarationNameKey(NameKind Kind, uint64_t Data) : Kind(Kind) { setNumber(Data); }
++
++  static DeclarationNameKey fromPointer(NameKind Kind, const void *Pointer) {
++    DeclarationNameKey Result;
++    Result.Kind = Kind;
++    Result.setPointer(Pointer);
++    return Result;
++  }
+ 
+   NameKind getKind() const { return Kind; }
+ 
+@@ -2141,19 +2170,23 @@
+     assert(Kind == DeclarationName::Identifier ||
+            Kind == DeclarationName::CXXLiteralOperatorName ||
+            Kind == DeclarationName::CXXDeductionGuideName);
+-    return (IdentifierInfo *)Data;
++    return static_cast<IdentifierInfo *>(getPointer());
+   }
+ 
+   Selector getSelector() const {
+     assert(Kind == DeclarationName::ObjCZeroArgSelector ||
+            Kind == DeclarationName::ObjCOneArgSelector ||
+            Kind == DeclarationName::ObjCMultiArgSelector);
++#ifdef __FILC__
++    return DeclarationName::getFromOpaquePtr(Data).getObjCSelector();
++#else
+     return Selector(Data);
++#endif
+   }
+ 
+   OverloadedOperatorKind getOperatorKind() const {
+     assert(Kind == DeclarationName::CXXOperatorName);
+-    return (OverloadedOperatorKind)Data;
++    return static_cast<OverloadedOperatorKind>(reinterpret_cast<uintptr_t>(getPointer()));
+   }
+ 
+   /// Compute a fingerprint of this key for use in on-disk hash table.
+--- a/lib/Serialization/ASTReader.cpp
++++ b/lib/Serialization/ASTReader.cpp
+@@ -1180,28 +1180,26 @@
+     : Kind(Name.getNameKind()) {
+   switch (Kind) {
+   case DeclarationName::Identifier:
+-    Data = (uint64_t)Name.getAsIdentifierInfo();
++    setPointer(Name.getAsIdentifierInfo());
+     break;
+   case DeclarationName::ObjCZeroArgSelector:
+   case DeclarationName::ObjCOneArgSelector:
+   case DeclarationName::ObjCMultiArgSelector:
+-    Data = (uint64_t)Name.getObjCSelector().getAsOpaquePtr();
++    setPointer(Name.getObjCSelector().getAsOpaquePtr());
+     break;
+   case DeclarationName::CXXOperatorName:
+-    Data = Name.getCXXOverloadedOperator();
++    setNumber(Name.getCXXOverloadedOperator());
+     break;
+   case DeclarationName::CXXLiteralOperatorName:
+-    Data = (uint64_t)Name.getCXXLiteralIdentifier();
++    setPointer(Name.getCXXLiteralIdentifier());
+     break;
+   case DeclarationName::CXXDeductionGuideName:
+-    Data = (uint64_t)Name.getCXXDeductionGuideTemplate()
+-               ->getDeclName().getAsIdentifierInfo();
++    setPointer(Name.getCXXDeductionGuideTemplate()->getDeclName().getAsIdentifierInfo());
+     break;
+   case DeclarationName::CXXConstructorName:
+   case DeclarationName::CXXDestructorName:
+   case DeclarationName::CXXConversionFunctionName:
+   case DeclarationName::CXXUsingDirective:
+-    Data = 0;
+     break;
+   }
+ }
+@@ -1214,15 +1212,15 @@
+   case DeclarationName::Identifier:
+   case DeclarationName::CXXLiteralOperatorName:
+   case DeclarationName::CXXDeductionGuideName:
+-    ID.AddString(((IdentifierInfo*)Data)->getName());
++    ID.AddString(getIdentifier()->getName());
+     break;
+   case DeclarationName::ObjCZeroArgSelector:
+   case DeclarationName::ObjCOneArgSelector:
+   case DeclarationName::ObjCMultiArgSelector:
+-    ID.AddInteger(serialization::ComputeHash(Selector(Data)));
++    ID.AddInteger(serialization::ComputeHash(getSelector()));
+     break;
+   case DeclarationName::CXXOperatorName:
+-    ID.AddInteger((OverloadedOperatorKind)Data);
++    ID.AddInteger(getOperatorKind());
+     break;
+   case DeclarationName::CXXConstructorName:
+   case DeclarationName::CXXDestructorName:
+@@ -1253,34 +1251,29 @@
+   using namespace llvm::support;
+ 
+   auto Kind = (DeclarationName::NameKind)*d++;
+-  uint64_t Data;
+   switch (Kind) {
+   case DeclarationName::Identifier:
+   case DeclarationName::CXXLiteralOperatorName:
+   case DeclarationName::CXXDeductionGuideName:
+-    Data = (uint64_t)Reader.getLocalIdentifier(
+-        F, endian::readNext<IdentifierID, llvm::endianness::little>(d));
+-    break;
++    return DeclarationNameKey::fromPointer(
++        Kind, Reader.getLocalIdentifier(
++                  F, endian::readNext<IdentifierID, llvm::endianness::little>(d)));
+   case DeclarationName::ObjCZeroArgSelector:
+   case DeclarationName::ObjCOneArgSelector:
+   case DeclarationName::ObjCMultiArgSelector:
+-    Data = (uint64_t)Reader
+-               .getLocalSelector(
+-                   F, endian::readNext<uint32_t, llvm::endianness::little>(d))
+-               .getAsOpaquePtr();
+-    break;
++    return DeclarationNameKey::fromPointer(
++        Kind, Reader.getLocalSelector(
++                        F, endian::readNext<uint32_t, llvm::endianness::little>(d))
++                  .getAsOpaquePtr());
+   case DeclarationName::CXXOperatorName:
+-    Data = *d++; // OverloadedOperatorKind
+-    break;
++    return DeclarationNameKey(Kind, *d++); // OverloadedOperatorKind
+   case DeclarationName::CXXConstructorName:
+   case DeclarationName::CXXDestructorName:
+   case DeclarationName::CXXConversionFunctionName:
+   case DeclarationName::CXXUsingDirective:
+-    Data = 0;
+-    break;
++    return DeclarationNameKey(Kind, 0);
+   }
+-
+-  return DeclarationNameKey(Kind, Data);
++  llvm_unreachable("Invalid declaration name key kind");
+ }
+ 
+ ASTDeclContextNameLookupTrait::internal_key_type

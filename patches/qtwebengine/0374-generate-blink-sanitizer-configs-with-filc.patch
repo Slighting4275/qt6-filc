@@ -1,0 +1,434 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -7,6 +7,8 @@
+ #define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
+ #include <rapidjson/document.h>
+ #include <rapidjson/error/en.h>
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -14,6 +16,7 @@
+ #include <iterator>
+ #include <limits>
+ #include <map>
++#include <optional>
+ #include <ranges>
+ #include <regex>
+ #include <set>
+@@ -2481,6 +2484,212 @@
+   WriteGeneratedFile(output_dir / (cpp_namespace + ".cc"), implementation.str());
+ }
+ 
++void GenerateBlinkSanitizerNames(const fs::path& output,
++                                std::span<char* const> inputs) {
++  rapidjson::Document result(rapidjson::kObjectType);
++  auto& allocator = result.GetAllocator();
++  Value elements(rapidjson::kArrayType);
++  Value attributes(rapidjson::kArrayType);
++  const auto string = [&](std::string_view text) {
++    return Value(text.data(), static_cast<rapidjson::SizeType>(text.size()), allocator);
++  };
++  const auto add = [&](Value& values, const Value& item, std::string_view cpp_namespace,
++                       std::optional<std::string_view> name_space) {
++    const auto name = item.IsString() ? std::string(AsString(item, "name")) : StringMember(item, "name");
++    if (name.empty() || !IsIdentifier(cpp_namespace)) {
++      throw std::invalid_argument("Invalid Blink sanitizer name");
++    }
++    Value row(rapidjson::kObjectType);
++    row.AddMember("namespace", name_space ? string(*name_space) : Value{}, allocator);
++    row.AddMember("name", string(name), allocator);
++    row.AddMember("cppnamespace", string(cpp_namespace), allocator);
++    values.PushBack(row, allocator);
++  };
++  for (const fs::path input : inputs) {
++    const auto data = ParseBlinkJson5(ReadNormalizedText(input));
++    const auto filename = input.stem().string();
++    const bool aria = filename == "aria_properties";
++    const bool tags = filename.ends_with("_tag_names");
++    if (!aria && !tags && !filename.ends_with("_attribute_names")) {
++      throw std::invalid_argument("Unsupported Blink sanitizer input " + input.string());
++    }
++    const auto* rows = Member(data, aria ? "attributes" : "data");
++    if (!rows || !rows->IsArray()) {
++      throw std::invalid_argument("Expected a Blink sanitizer name list in " + input.string());
++    }
++    if (aria) {
++      for (const auto& row : rows->GetArray()) {
++        add(attributes, row, "HTML", std::nullopt);
++      }
++      continue;
++    }
++    const auto* metadata = Member(data, "metadata");
++    if (!metadata || !metadata->IsObject()) {
++      throw std::invalid_argument("Missing Blink sanitizer metadata in " + input.string());
++    }
++    const auto cpp_namespace = MetadataValue(*metadata, "namespace");
++    const auto uri = MetadataValue(*metadata, "namespaceURI");
++    const bool null_namespace = !tags && Member(*metadata, "attrsNullNamespace");
++    if (!null_namespace && uri.empty()) {
++      throw std::invalid_argument("Missing Blink sanitizer namespace URI in " + input.string());
++    }
++    for (const auto& row : rows->GetArray()) {
++      add(tags ? elements : attributes, row, cpp_namespace,
++          null_namespace ? std::nullopt : std::optional<std::string_view>(uri));
++    }
++  }
++  result.AddMember("elements", elements, allocator);
++  result.AddMember("attributes", attributes, allocator);
++  rapidjson::StringBuffer buffer;
++  rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
++  writer.SetIndent(' ', 2);
++  result.Accept(writer);
++  WriteGeneratedFile(output, buffer.GetString());
++}
++
++namespace {
++
++using SanitizerName = std::pair<std::optional<std::string>, std::string>;
++using SanitizerNames = std::map<SanitizerName, std::string>;
++
++SanitizerName ReadSanitizerName(const Value& item, bool element) {
++  if (item.IsString()) {
++    return {element ? std::optional<std::string>("http://www.w3.org/1999/xhtml") : std::nullopt,
++            std::string(AsString(item, "name"))};
++  }
++  const auto* name_space = Member(item, "namespace");
++  if (!name_space) {
++    throw std::invalid_argument("Missing Blink sanitizer namespace");
++  }
++  return {name_space->IsNull() ? std::nullopt : std::optional(std::string(AsString(*name_space, "namespace"))),
++          StringMember(item, "name")};
++}
++
++std::string SanitizerSymbol(std::string name, bool element) {
++  const auto upper = [](char value) {
++    return value >= 'a' && value <= 'z' ? static_cast<char>(value - 'a' + 'A') : value;
++  };
++  if (element) {
++    static const std::map<std::string_view, std::string_view> exceptions{
++        {"html", "HTML"}, {"rtc", "RTC"}, {"iframe", "IFrame"},
++        {"annotation-xml", "AnnotationXml"}, {"mpath", "MPath"},
++        {"svg", "SVG"}, {"tspan", "TSpan"},
++    };
++    if (const auto found = exceptions.find(name); found != exceptions.end()) {
++      name = found->second;
++    }
++    if (name.starts_with("fe") && name != "fencedframe") {
++      name.replace(0, 2, "FE");
++    }
++  }
++  std::string result = "k";
++  bool capitalize = true;
++  for (const char letter : name) {
++    if (!element && letter == '-') {
++      capitalize = true;
++    } else {
++      result += capitalize ? upper(letter) : letter;
++      capitalize = false;
++    }
++  }
++  result += element ? "Tag" : "Attr";
++  if (!IsIdentifier(result) || name.empty()) {
++    throw std::invalid_argument("Unsupported Blink sanitizer symbol " + name);
++  }
++  return result;
++}
++
++SanitizerNames ReadSanitizerNames(const Value& all_known, bool elements) {
++  const auto* rows = Member(all_known, elements ? "elements" : "attributes");
++  if (!rows || !rows->IsArray()) {
++    throw std::invalid_argument("Expected a Blink sanitizer name inventory");
++  }
++  SanitizerNames names;
++  for (const auto& row : rows->GetArray()) {
++    auto key = ReadSanitizerName(row, elements);
++    const auto name_space = Lower(StringMember(row, "cppnamespace"));
++    if (name_space != "html" && name_space != "mathml" && name_space != "svg" &&
++        name_space != "xlink" && name_space != "xml" && name_space != "xmlns") {
++      throw std::invalid_argument("Unsupported Blink sanitizer C++ namespace " + name_space);
++    }
++    const auto symbol = name_space + "_names::" + SanitizerSymbol(key.second, elements);
++    if (!elements) {
++      key.second = Lower(key.second);
++    }
++    names.insert_or_assign(std::move(key), symbol);
++  }
++  return names;
++}
++
++void WriteSanitizerNameSet(std::ostream& source, const Value& config,
++                           const char* key, const SanitizerNames& names, bool element) {
++  source << "      /* " << key << " */ HashSet<QualifiedName>{\n";
++  if (const auto* values = Member(config, key)) {
++    if (!values->IsArray()) {
++      throw std::invalid_argument("Expected a Blink sanitizer array for " + std::string(key));
++    }
++    for (const auto& item : values->GetArray()) {
++      auto name = ReadSanitizerName(item, element);
++      if (!element) {
++        name.second = Lower(name.second);
++      }
++      const auto found = names.find(name);
++      if (found == names.end()) {
++        throw std::invalid_argument("Unknown Blink sanitizer name " + name.second);
++      }
++      source << "          " << found->second << ",\n";
++    }
++  }
++  source << "      },\n";
++}
++
++}  // namespace
++
++void GenerateBlinkSanitizerConfig(const fs::path& output, std::string_view function,
++                                 const fs::path& configuration, const fs::path& all_known) {
++  if (!IsIdentifier(function)) {
++    throw std::invalid_argument("Invalid Blink sanitizer function name");
++  }
++  const auto config = ParseBlinkJson5(ReadNormalizedText(configuration));
++  const auto inventory = ParseBlinkJson5(ReadNormalizedText(all_known));
++  const auto elements = ReadSanitizerNames(inventory, true);
++  const auto attributes = ReadSanitizerNames(inventory, false);
++  std::ostringstream source;
++  source << R"CPP(// Generated from the Blink sanitizer configuration. Do not edit.
++
++#include "third_party/blink/renderer/core/sanitizer/sanitizer_builtins.h"
++#include "third_party/blink/renderer/core/sanitizer/sanitizer.h"
++
++#include "third_party/blink/renderer/core/html_names.h"
++#include "third_party/blink/renderer/core/mathml_names.h"
++#include "third_party/blink/renderer/core/svg_names.h"
++#include "third_party/blink/renderer/core/xlink_names.h"
++#include "third_party/blink/renderer/core/xml_names.h"
++#include "third_party/blink/renderer/core/xmlns_names.h"
++
++namespace blink::sanitizer_generated_builtins {
++
++Sanitizer* )CPP" << function
++         << "() {\n  return MakeGarbageCollected<Sanitizer>(\n";
++  for (const auto* key : {"elements", "removeElements", "replaceWithChildrenElements"}) {
++    WriteSanitizerNameSet(source, config, key, elements, true);
++  }
++  for (const auto* key : {"attributes", "removeAttributes"}) {
++    WriteSanitizerNameSet(source, config, key, attributes, false);
++  }
++  const auto flag = [&](const char* key) {
++    const auto* value = Member(config, key);
++    if (value && !value->IsBool()) {
++      throw std::invalid_argument("Expected a Blink sanitizer Boolean for " + std::string(key));
++    }
++    return value && value->GetBool() ? "true" : "false";
++  };
++  source << "      /* comments */ " << flag("comments") << ",\n"
++         << "      /* dataAttributes */ " << flag("dataAttributes") << ");\n}\n\n"
++         << "}  // namespace blink::sanitizer_generated_builtins\n";
++  WriteGeneratedFile(output, source.str());
++}
++
+ void GenerateBlinkEventFactory(const fs::path& output,
+                                std::span<char* const> sources) {
+   // These are the event interfaces exposed through Document::createEvent().
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -16,6 +16,11 @@
+ void GenerateBlinkQualifiedAttributeNames(const std::filesystem::path& output_dir,
+                                           const std::filesystem::path& include_dir,
+                                           const std::filesystem::path& source);
++void GenerateBlinkSanitizerNames(const std::filesystem::path& output,
++                                std::span<char* const> inputs);
++void GenerateBlinkSanitizerConfig(const std::filesystem::path& output, std::string_view function,
++                                 const std::filesystem::path& configuration,
++                                 const std::filesystem::path& all_known);
+ void GenerateBlinkEventFactory(const std::filesystem::path& output,
+                                std::span<char* const> sources);
+ void GenerateBlinkPolicyHelper(const std::filesystem::path& runtime_features,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1580,6 +1580,10 @@
+                                   std::span(argv + 4, argc - 4));
+     } else if (command == "blink-qualified-attribute-names" && argc == 5) {
+       qt_filc::GenerateBlinkQualifiedAttributeNames(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-sanitizer-names" && argc >= 4) {
++      qt_filc::GenerateBlinkSanitizerNames(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "blink-sanitizer-config" && argc == 6) {
++      qt_filc::GenerateBlinkSanitizerConfig(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "json-struct-table" && argc == 7) {
+       qt_filc::GenerateJsonStructs(argv[2], argv[3], argv[4], argv[5], argv[6]);
+     } else if (command == "blink-event-factory" && argc >= 4) {
+@@ -1724,6 +1728,7 @@
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+           "blink-qualified-attribute-names, blink-event-factory, json-struct-table, "
++          "blink-sanitizer-names, blink-sanitizer-config, "
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/sanitizer/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/sanitizer/BUILD.gn
+@@ -2,82 +2,97 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//third_party/blink/renderer/build/scripts/scripts.gni")
+ import("//third_party/blink/renderer/core/core.gni")
+ 
+-blink_python_runner("generate_builtins_all_known") {
+-  script = "builtins_all_known.py"
+-  outputs = [ "$target_gen_dir/builtins_all_known.json" ]
+-  sources = [
+-    "../html/aria_properties.json5",
+-    "../html/html_attribute_names.json5",
+-    "../html/html_tag_names.json5",
+-    "../mathml/mathml_attribute_names.json5",
+-    "../mathml/mathml_tag_names.json5",
+-    "../svg/svg_attribute_names.json5",
+-    "../svg/svg_tag_names.json5",
+-    "../svg/xlink_attribute_names.json5",
+-    "../xml/xml_attribute_names.json5",
+-    "../xml/xmlns_attribute_names.json5",
+-  ]
+-  inputs = sources + scripts_for_json5_files
+-  args = [
+-           "--out",
+-           rebase_path(outputs[0], root_build_dir),
+-         ] + rebase_path(sources, root_build_dir)
++_sanitizer_names = [
++  "../html/aria_properties.json5",
++  "../html/html_attribute_names.json5",
++  "../html/html_tag_names.json5",
++  "../mathml/mathml_attribute_names.json5",
++  "../mathml/mathml_tag_names.json5",
++  "../svg/svg_attribute_names.json5",
++  "../svg/svg_tag_names.json5",
++  "../svg/xlink_attribute_names.json5",
++  "../xml/xml_attribute_names.json5",
++  "../xml/xmlns_attribute_names.json5",
++]
++_sanitizer_inventory = "$target_gen_dir/builtins_all_known.json"
++if (qt_filc_header_generators != "") {
++  action("generate_builtins_all_known") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    outputs = [ _sanitizer_inventory ]
++    sources = _sanitizer_names
++    args = [
++             "blink-sanitizer-names",
++             rebase_path(outputs[0], root_build_dir),
++           ] + rebase_path(sources, root_build_dir)
++  }
++} else {
++  blink_python_runner("generate_builtins_all_known") {
++    script = "builtins_all_known.py"
++    outputs = [ _sanitizer_inventory ]
++    sources = _sanitizer_names
++    inputs = sources + scripts_for_json5_files
++    args = [
++             "--out",
++             rebase_path(outputs[0], root_build_dir),
++           ] + rebase_path(sources, root_build_dir)
++  }
+ }
+ 
+-action("generate_builtins_default_config") {
+-  script = "builtins_generate_config.py"
+-  sources = [ "builtins_default_config.json" ]
+-  outputs = [ "$target_gen_dir/builtins_default.cc" ]
+-  allknown = get_target_outputs(":generate_builtins_all_known")
+-  args = [
+-    "--default-configuration",
+-    rebase_path(sources[0], root_build_dir),
+-    "--out",
+-    rebase_path(outputs[0], root_build_dir),
+-    "--name",
+-    "BuildDefaultConfig",
+-    "--all-known",
+-    rebase_path(allknown[0], root_build_dir),
+-  ]
+-  deps = [ ":generate_builtins_all_known" ]
++template("generate_sanitizer_config") {
++  action(target_name) {
++    sources = [ invoker.source ]
++    outputs = [ invoker.output ]
++    if (invoker.source != _sanitizer_inventory) {
++      inputs = [ _sanitizer_inventory ]
++    }
++    deps = [ ":generate_builtins_all_known" ]
++    if (qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [
++        "blink-sanitizer-config",
++        rebase_path(outputs[0], root_build_dir),
++        invoker.function,
++        rebase_path(sources[0], root_build_dir),
++        rebase_path(_sanitizer_inventory, root_build_dir),
++      ]
++    } else {
++      script = "builtins_generate_config.py"
++      args = [
++        "--default-configuration",
++        rebase_path(sources[0], root_build_dir),
++        "--out",
++        rebase_path(outputs[0], root_build_dir),
++        "--name",
++        invoker.function,
++        "--all-known",
++        rebase_path(_sanitizer_inventory, root_build_dir),
++      ]
++    }
++  }
+ }
+ 
+-action("generate_builtins_baseline_config") {
+-  script = "builtins_generate_config.py"
+-  sources = [ "builtins_baseline_config.json" ]
+-  outputs = [ "$target_gen_dir/builtins_baseline.cc" ]
+-  allknown = get_target_outputs(":generate_builtins_all_known")
+-  args = [
+-    "--default-configuration",
+-    rebase_path(sources[0], root_build_dir),
+-    "--out",
+-    rebase_path(outputs[0], root_build_dir),
+-    "--name",
+-    "BuildBaselineConfig",
+-    "--all-known",
+-    rebase_path(allknown[0], root_build_dir),
+-  ]
+-  deps = [ ":generate_builtins_all_known" ]
++generate_sanitizer_config("generate_builtins_default_config") {
++  source = "builtins_default_config.json"
++  output = "$target_gen_dir/builtins_default.cc"
++  function = "BuildDefaultConfig"
+ }
+ 
+-action("generate_builtins_all_known_config") {
+-  script = "builtins_generate_config.py"
+-  sources = get_target_outputs(":generate_builtins_all_known")
+-  outputs = [ "$target_gen_dir/builtins_all_known.cc" ]
+-  args = [
+-    "--default-configuration",
+-    rebase_path(sources[0], root_build_dir),
+-    "--out",
+-    rebase_path(outputs[0], root_build_dir),
+-    "--name",
+-    "BuildAllKnownConfig_ForTesting",
+-    "--all-known",
+-    rebase_path(sources[0], root_build_dir),
+-  ]
+-  deps = [ ":generate_builtins_all_known" ]
++generate_sanitizer_config("generate_builtins_baseline_config") {
++  source = "builtins_baseline_config.json"
++  output = "$target_gen_dir/builtins_baseline.cc"
++  function = "BuildBaselineConfig"
++}
++
++generate_sanitizer_config("generate_builtins_all_known_config") {
++  source = _sanitizer_inventory
++  output = "$target_gen_dir/builtins_all_known.cc"
++  function = "BuildAllKnownConfig_ForTesting"
+ }
+ 
+ # ":generated" is the main target that should be referenced by core/BUILD.gn.

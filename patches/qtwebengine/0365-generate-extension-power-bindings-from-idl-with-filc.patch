@@ -1,0 +1,277 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -19,6 +19,7 @@
+ 
+ #include "qt_filc_c_string.h"
+ #include "qt_filc_read_text.h"
++#include "qt_filc_web_idl_lexer.h"
+ #include "qt_filc_write_generated_file.h"
+ 
+ #ifndef __FILC__
+@@ -163,6 +164,199 @@
+   return value && value->GetBool();
+ }
+ 
++class LegacyIdlParser {
++ public:
++  LegacyIdlParser(std::string_view contents, const fs::path& filename)
++      : lexer_(contents, filename.string()), filename_(filename.string()) {
++    Advance();
++  }
++
++  rapidjson::Document Parse() {
++    Expect("namespace");
++    Value api(rapidjson::kObjectType);
++    api.AddMember("namespace", String(Name()), allocator());
++    Expect("{");
++    Value types(rapidjson::kArrayType);
++    Value functions(rapidjson::kArrayType);
++    while (!Take("}")) {
++      if (Take("enum")) {
++        types.PushBack(ReadEnum(), allocator());
++      } else if (Take("callback")) {
++        ReadCallback();
++      } else {
++        Expect("interface");
++        Expect("Functions");
++        Expect("{");
++        while (!Take("}")) {
++          functions.PushBack(ReadFunction(), allocator());
++        }
++        Expect(";");
++      }
++    }
++    Expect(";");
++    if (token_.kind != web_idl::TokenKind::kEnd) {
++      Error("Unexpected tokens after legacy extension namespace");
++    }
++    api.AddMember("types", types, allocator());
++    api.AddMember("functions", functions, allocator());
++    document_.SetArray().PushBack(api, allocator());
++    return std::move(document_);
++  }
++
++ private:
++  rapidjson::Document::AllocatorType& allocator() { return document_.GetAllocator(); }
++
++  void Advance() {
++    do {
++      token_ = lexer_.Next();
++    } while (token_.kind == web_idl::TokenKind::kDocComment);
++  }
++
++  [[noreturn]] void Error(std::string message) const {
++    throw std::invalid_argument(filename_ + ':' + std::to_string(token_.line) + ": " + message);
++  }
++
++  bool Take(std::string_view expected) {
++    if (token_.text != expected ||
++        (token_.kind != web_idl::TokenKind::kIdentifier &&
++         token_.kind != web_idl::TokenKind::kKeyword &&
++         token_.kind != web_idl::TokenKind::kPunctuation)) {
++      return false;
++    }
++    Advance();
++    return true;
++  }
++
++  void Expect(std::string_view expected) {
++    if (!Take(expected)) {
++      Error("Expected " + std::string(expected) + " in legacy extension IDL");
++    }
++  }
++
++  std::string_view Name() {
++    if ((token_.kind != web_idl::TokenKind::kIdentifier &&
++         token_.kind != web_idl::TokenKind::kKeyword) ||
++        !Identifier(token_.text)) {
++      Error("Expected a legacy extension name");
++    }
++    const auto name = token_.text;
++    Advance();
++    return name;
++  }
++
++  Value String(std::string_view text) {
++    return Value(text.data(), static_cast<rapidjson::SizeType>(text.size()), allocator());
++  }
++
++  Value ReadEnum() {
++    Value type(rapidjson::kObjectType);
++    type.AddMember("id", String(Name()), allocator());
++    type.AddMember("type", "string", allocator());
++    Expect("{");
++    Value literals(rapidjson::kArrayType);
++    for (;;) {
++      literals.PushBack(String(Name()), allocator());
++      if (!Take(",") || token_.text == "}") {
++        break;
++      }
++    }
++    Expect("}");
++    Expect(";");
++    type.AddMember("enum", literals, allocator());
++    return type;
++  }
++
++  Value Parameter(std::string_view type, std::string_view name, bool optional) {
++    Value value(rapidjson::kObjectType);
++    value.AddMember("name", String(name), allocator());
++    if (optional) {
++      value.AddMember("optional", true, allocator());
++    }
++    if (type == "long") {
++      value.AddMember("type", "integer", allocator());
++    } else if (type == "double") {
++      value.AddMember("type", "number", allocator());
++    } else if (type == "boolean") {
++      value.AddMember("type", "boolean", allocator());
++    } else if (type == "DOMString") {
++      value.AddMember("type", "string", allocator());
++    } else {
++      value.AddMember("$ref", String(type), allocator());
++    }
++    return value;
++  }
++
++  void ReadCallback() {
++    const auto callback = Name();
++    Expect("=");
++    Expect("void");
++    Expect("(");
++    Value parameters(rapidjson::kArrayType);
++    if (!Take(")")) {
++      do {
++        const auto type = Name();
++        parameters.PushBack(Parameter(type, Name(), false), allocator());
++      } while (Take(","));
++      Expect(")");
++    }
++    Expect(";");
++    if (!callbacks_.emplace(callback, std::move(parameters)).second) {
++      Error("Repeated legacy extension callback");
++    }
++  }
++
++  Value ReadFunction() {
++    Value function(rapidjson::kObjectType);
++    if (Take("[")) {
++      Expect("platforms");
++      Expect("=");
++      Expect("(");
++      Value platforms(rapidjson::kArrayType);
++      do {
++        if (token_.kind != web_idl::TokenKind::kString) {
++          Error("Expected a platform string");
++        }
++        platforms.PushBack(String(token_.text), allocator());
++        Advance();
++      } while (Take(","));
++      Expect(")");
++      Expect("]");
++      function.AddMember("platforms", platforms, allocator());
++    }
++    Expect("static");
++    Expect("void");
++    function.AddMember("name", String(Name()), allocator());
++    Expect("(");
++    Value parameters(rapidjson::kArrayType);
++    if (!Take(")")) {
++      do {
++        const bool optional = Take("optional");
++        const auto type = Name();
++        const auto name = Name();
++        if (const auto callback = callbacks_.find(type); callback != callbacks_.end()) {
++          Value returns_async(rapidjson::kObjectType);
++          returns_async.AddMember("name", String(name), allocator());
++          returns_async.AddMember("optional", optional, allocator());
++          returns_async.AddMember("parameters", Value(callback->second, allocator()), allocator());
++          function.AddMember("returns_async", returns_async, allocator());
++          break;
++        }
++        parameters.PushBack(Parameter(type, name, optional), allocator());
++      } while (Take(","));
++      Expect(")");
++    }
++    Expect(";");
++    function.AddMember("parameters", parameters, allocator());
++    return function;
++  }
++
++  web_idl::Lexer lexer_;
++  std::string filename_;
++  web_idl::Token token_;
++  rapidjson::Document document_;
++  std::map<std::string_view, Value, std::less<>> callbacks_;
++};
++
+ using EnumValues = std::vector<std::pair<std::string, std::string>>;
+ using Enums = std::map<std::string, EnumValues, std::less<>>;
+ 
+@@ -403,11 +597,18 @@
+                                    const fs::path& output_dir,
+                                    const fs::path& generated_root,
+                                    std::string_view namespace_pattern) {
+-  const auto contents = ReadBinaryFile(input);
++  const auto contents = ReadNormalizedText(input);
++  if (contents.contains('\0')) {
++    throw std::invalid_argument(input.string() + ": NUL in extension schema");
++  }
+   rapidjson::Document schema;
+-  schema.Parse<rapidjson::kParseCommentsFlag | rapidjson::kParseValidateEncodingFlag>(
+-      contents.data(), contents.size());
+-  if (schema.HasParseError() || !schema.IsArray() || schema.Size() != 1 || contents.contains('\0')) {
++  if (input.extension() == ".idl") {
++    schema = LegacyIdlParser(contents, input).Parse();
++  } else {
++    schema.Parse<rapidjson::kParseCommentsFlag | rapidjson::kParseValidateEncodingFlag>(
++        contents.data(), contents.size());
++  }
++  if (schema.HasParseError() || !schema.IsArray() || schema.Size() != 1) {
+     throw std::invalid_argument(input.string() + ": invalid scalar extension schema");
+   }
+   const auto& api = schema[0];
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -56,6 +56,7 @@
+   filc_scalar_sources = get_path_info([
+                                        "idle.json",
+                                        "incognito.json",
++                                       "power.idl",
+                                      ],
+                                      "abspath")
+   filc_scalar_smoke_sources = [ "qt_filc_scalar_schema_smoke.cc" ]
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -4,12 +4,14 @@
+ 
+ #include "extensions/common/api/idle.h"
+ #include "extensions/common/api/incognito.h"
++#include "extensions/common/api/power.h"
+ 
+ #include <string_view>
+ #include <type_traits>
+ 
+ namespace idle = extensions::api::idle;
+ namespace incognito = extensions::api::incognito;
++namespace power = extensions::api::power;
+ 
+ static_assert(idle::IdleState::kNone == static_cast<idle::IdleState>(0));
+ static_assert(idle::IdleState::kMaxValue == idle::IdleState::kLocked);
+@@ -64,4 +66,16 @@
+     if (incognito::ManifestKeys::ParseFromDictionary(manifest, invalid, error) ||
+         error.find(u"incognito") == error.npos || invalid.incognito != incognito::IncognitoMode::kNone)
+         return 8;
++
++    base::Value::List power_arguments;
++    power_arguments.Append("display");
++    const auto keep_awake = power::RequestKeepAwake::Params::Create(power_arguments);
++    if (!keep_awake || keep_awake->level != power::Level::kDisplay ||
++        power::Level::kMaxValue != power::Level::kDisplay ||
++        !power::ReportActivity::Results::Create().empty())
++        return 9;
++    power_arguments[0] = base::Value("unrecognized");
++    if (power::RequestKeepAwake::Params::Create(power_arguments) ||
++        power::ParseLevel("system") != power::Level::kSystem)
++        return 10;
+ }

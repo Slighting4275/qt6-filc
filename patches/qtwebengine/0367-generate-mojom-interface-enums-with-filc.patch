@@ -1,0 +1,196 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -315,12 +315,14 @@
+           module.unions.push_back(std::move(definition));
+         }
+       } else if (for_module && Consume("interface")) {
+-        auto definition = ParseInterface(std::move(attributes));
++        std::vector<MojomEnum> nested_enums;
++        auto definition = ParseInterface(std::move(attributes), module.namespace_name, nested_enums);
+         if (Enabled(definition.condition)) {
+           if (!names.insert(definition.name).second) {
+             Error("Duplicate Mojom definition " + definition.name);
+           }
+           module.interfaces.push_back(std::move(definition));
++          std::ranges::move(nested_enums, std::back_inserter(module.nested_enums));
+         }
+       } else if (for_module && Consume("feature")) {
+         auto feature = ParseFeature(std::move(attributes));
+@@ -355,19 +357,19 @@
+   }
+ 
+   void ResolveStructFields(StructModule& module, bool for_module = true) const {
++    const auto qualify = [&](auto&& self, MojomType& type, std::string_view owner) -> void {
++      for (auto& element : type.parameters) {
++        self(self, element, owner);
++      }
++      if (std::ranges::any_of(module.nested_enums, [&](const auto& enumeration) {
++            return enumeration.owner == owner && enumeration.name == type.name;
++          })) {
++        type.name = StructSpec(module, owner).substr(2) + '.' + type.name;
++      }
++    };
+     for (auto& definition : module.structs) {
+-      const auto qualify = [&](auto&& self, MojomType& type) -> void {
+-        for (auto& element : type.parameters) {
+-          self(self, element);
+-        }
+-        if (std::ranges::any_of(module.nested_enums, [&](const auto& enumeration) {
+-              return enumeration.owner == definition.name && enumeration.name == type.name;
+-            })) {
+-          type.name = module.namespace_name + '.' + definition.name + '.' + type.name;
+-        }
+-      };
+       for (auto& field : definition.fields) {
+-        qualify(qualify, field.type);
++        qualify(qualify, field.type, definition.name);
+         ResolveStructField(module, definition.stable, field, for_module, definition.constants);
+       }
+     }
+@@ -388,10 +390,12 @@
+       for (auto& method : definition.methods) {
+         ResolveEnumAttribute(module, method.allowed_context, "context");
+         for (auto& parameter : method.parameters) {
++          qualify(qualify, parameter.type, definition.name);
+           ResolveStructField(module, definition.stable, parameter, true);
+         }
+         if (method.response) {
+           for (auto& parameter : *method.response) {
++            qualify(qualify, parameter.type, definition.name);
+             ResolveStructField(module, definition.stable, parameter, true);
+           }
+         }
+@@ -1149,7 +1153,8 @@
+     return feature;
+   }
+ 
+-  MojomInterface ParseInterface(DefinitionAttributes attributes) {
++  MojomInterface ParseInterface(DefinitionAttributes attributes, std::string_view namespace_name,
++                                std::vector<MojomEnum>& nested_enums) {
+     if (attributes.native || attributes.extensible || attributes.custom_serializer ||
+         attributes.renamed_from) {
+       Error("Unsupported Mojom interface attributes");
+@@ -1191,6 +1196,24 @@
+           Error("Unsupported Mojom method attribute " + attribute);
+         }
+       });
++      if (Consume("enum")) {
++        if (method.sync || method.no_interrupt || method.unlimited_size ||
++            method.minimum_version || method.allowed_context) {
++          Error("Unsupported Mojom interface enum attributes");
++        }
++        DefinitionAttributes enum_attributes;
++        enum_attributes.condition = std::move(method.condition);
++        auto enumeration = ParseEnum(std::move(enum_attributes), namespace_name, false);
++        if (Enabled(definition.condition) && Enabled(enumeration.condition)) {
++          if (!names.insert(enumeration.name).second) {
++            Error("Duplicate Mojom interface member " + enumeration.name);
++          }
++          enumeration.owner = definition.name;
++          enumeration.flattened_name = definition.name + '_' + enumeration.name;
++          nested_enums.push_back(std::move(enumeration));
++        }
++        continue;
++      }
+       if (Consume("const")) {
+         if (method.sync || method.no_interrupt || method.unlimited_size ||
+             method.minimum_version || method.allowed_context) {
+@@ -2566,7 +2589,8 @@
+ void WriteInterface(ModuleWriter& writer, ModuleWriter::Reference module,
+                     const MojomInterface& definition, const std::string& spec,
+                     const KindReferences& kinds, const KindReferences& values,
+-                    std::span<const ModuleWriter::Reference> constants) {
++                    std::span<const ModuleWriter::Reference> constants,
++                    std::span<const ModuleWriter::Reference> enums) {
+   const auto interface_kind = kinds.at(spec);
+   writer.ObjectReference(interface_kind);
+   writer.EmptyDict();
+@@ -2582,7 +2606,13 @@
+         writer.Append();
+       }
+     });
+-    writer.Property("enums", [&] { writer.EmptyList(); });
++    writer.Property("enums", [&] {
++      writer.EmptyList();
++      for (const auto enumeration : enums) {
++        writer.ObjectReference(enumeration);
++        writer.Append();
++      }
++    });
+     WriteMemberConstants(writer, constants);
+     const auto required = definition.require_context
+         ? std::optional{values.at(definition.require_context->value)} : std::nullopt;
+@@ -2686,6 +2716,9 @@
+     for (const auto& definition : module.structs) {
+       add_record_kind(definition.name, "Struct");
+     }
++    for (const auto& definition : module.interfaces) {
++      add_record_kind(definition.name, "Interface");
++    }
+     for (const auto& definition : module.nested_enums) {
+       const auto spec = EnumSpec(module.namespace_name, definition);
+       writer.Property(spec, [&] {
+@@ -2706,9 +2739,6 @@
+     for (const auto& definition : module.unions) {
+       add_record_kind(definition.name, "Union");
+     }
+-    for (const auto& definition : module.interfaces) {
+-      add_record_kind(definition.name, "Interface");
+-    }
+     for (const auto& feature : module.features) {
+       add_record_kind(feature.name, "Feature");
+     }
+@@ -2868,13 +2898,22 @@
+     }
+   });
+   imported_values.insert(references.values.begin(), references.values.end());
++  const auto enums_for = [&](std::string_view owner) {
++    std::vector<ModuleWriter::Reference> members;
++    for (size_t index = 0; index < module.nested_enums.size(); ++index) {
++      if (module.nested_enums[index].owner == owner) {
++        members.push_back(nested_enums[index].definition);
++      }
++    }
++    return members;
++  };
+   if (!module.interfaces.empty()) {
+     writer.Property("interfaces", [&] {
+       writer.EmptyList();
+       for (const auto& definition : module.interfaces) {
+         const auto spec = StructSpec(module, definition.name);
+         WriteInterface(writer, module_reference, definition, spec, kinds, imported_values,
+-                       member_constants[spec]);
++                       member_constants[spec], enums_for(definition.name));
+         writer.Append();
+       }
+     });
+@@ -2883,15 +2922,9 @@
+     writer.EmptyList();
+     for (const auto& definition : module.structs) {
+       const auto spec = StructSpec(module, definition.name);
+-      std::vector<ModuleWriter::Reference> member_enums;
+-      for (size_t index = 0; index < module.nested_enums.size(); ++index) {
+-        if (module.nested_enums[index].owner == definition.name) {
+-          member_enums.push_back(nested_enums[index].definition);
+-        }
+-      }
+       WriteStruct(writer, module_reference, definition, spec, kinds, true,
+                   aliases.contains(spec) ? &references.shared_definitions : nullptr,
+-                  member_enums, imported_values, member_constants[spec]);
++                  enums_for(definition.name), imported_values, member_constants[spec]);
+       writer.Append();
+     }
+   });
+@@ -5116,6 +5149,12 @@
+            << ",\n";
+   }
+   header << "  };\n\n";
++  for (const auto& enumeration : context.module.nested_enums) {
++    if (enumeration.owner == name) {
++      header << "  using " << enumeration.name << " = ::" << cpp_namespace << "::"
++             << enumeration.flattened_name << ";\n";
++    }
++  }
+   WriteCppMemberConstants(header, definition.constants);
+   header << "  virtual ~" << name << "() = default;\n";
+   if (!definition.methods.empty()) {

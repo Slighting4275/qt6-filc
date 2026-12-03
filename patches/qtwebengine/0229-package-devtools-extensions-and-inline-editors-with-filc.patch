@@ -1,0 +1,231 @@
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/extensions/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/extensions/BUILD.gn
+@@ -8,6 +8,8 @@
+ import("../visibility.gni")
+ 
+ devtools_module("extensions") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "ExtensionAPI.ts",
+     "ExtensionEndpoint.ts",
+@@ -42,6 +44,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "extensions.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":extensions" ]
+ 
+   deps = [ ":extensions" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/inline_editor/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/inline_editor/BUILD.gn
+@@ -25,6 +25,8 @@
+ }
+ 
+ devtools_module("inline_editor") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "AnimationTimingModel.ts",
+     "AnimationTimingUI.ts",
+@@ -69,6 +71,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "inline_editor.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":inline_editor", ":css_files" ]
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -178,6 +178,7 @@
+       "front_end/entrypoints/wasmparser_worker",
+       "front_end/entrypoints/worker_app",
+       "front_end/models/autofill_manager",
++      "front_end/models/extensions",
+       "front_end/models/live-metrics",
+       "front_end/models/persistence",
+       "front_end/models/trace",
+@@ -246,6 +247,7 @@
+       "front_end/ui/components/dialogs",
+       "front_end/ui/components/markdown_view",
+       "front_end/ui/components/menus",
++      "front_end/ui/legacy/components/inline_editor",
+       "front_end/ui/legacy/components/object_ui",
+       "front_end/ui/legacy/components/perf_ui",
+       "front_end/ui/legacy/components/source_frame",
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -785,6 +785,26 @@
+ TSNode TopLevelConstant(std::string_view source, TSNode node, std::string_view name);
+ TSNode TopLevelFunction(std::string_view source, TSNode node, std::string_view name);
+ 
++std::string ExplicitFunctionType(std::string_view source, TSNode function) {
++  const auto params = Field(function, "parameters");
++  const auto result = Field(function, "return_type");
++  if ((Kind(function) != "arrow_function" && Kind(function) != "function_expression") ||
++      Kind(params) != "formal_parameters" || !IsTypeAnnotation(Kind(result))) {
++    return {};
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(params); ++i) {
++    const auto param = ts_node_named_child(params, i);
++    if (Kind(param) != "comment" &&
++        (!IsTypeAnnotation(Kind(Field(param, "type"))) ||
++         !ts_node_is_null(Field(param, "value")))) {
++      return {};
++    }
++  }
++  return std::string(NodeText(source, Field(function, "type_parameters"))) +
++         std::string(NodeText(source, params)) + " => " +
++         std::string(TypeText(source, result));
++}
++
+ std::string_view EnclosingClassStaticFieldType(std::string_view source, TSNode value) {
+   const auto object = Field(value, "object");
+   const auto property = Field(value, "property");
+@@ -882,6 +902,8 @@
+       const auto binding_type = Field(binding, "type");
+       if (IsTypeAnnotation(Kind(binding_type))) {
+         type = TypeText(source, binding_type);
++      } else {
++        type = ExplicitFunctionType(source, Field(binding, "value"));
+       }
+     }
+     if (type.empty()) {
+@@ -967,7 +989,11 @@
+   }
+   if (name == "Set") {
+     const auto values = Field(value, "arguments");
+-    const auto type = PrimitiveArrayElementType(source, ts_node_named_child(values, 0));
++    auto elements = ts_node_named_child(values, 0);
++    if (Kind(elements) == "identifier") {
++      elements = Field(TopLevelConstant(source, elements, NodeText(source, elements)), "value");
++    }
++    const auto type = PrimitiveArrayElementType(source, elements);
+     if (ts_node_named_child_count(values) == 1 && !type.empty()) {
+       return "Set<" + std::string(type) + ">";
+     }
+@@ -1059,12 +1085,15 @@
+   return {};
+ }
+ 
+-std::string InferredMapType(std::string_view source, TSNode value) {
++std::string InferredMapType(const fs::path& path, std::string_view source,
++                            TSNode value,
++                            const std::set<std::string_view>& namespaces,
++                            size_t depth = 0) {
+   const auto arguments = Field(value, "arguments");
+   const auto entries = ts_node_named_child(arguments, 0);
+   if (NodeText(source, Field(value, "constructor")) != "Map" ||
+       !ts_node_is_null(Field(value, "type_arguments")) ||
+-      ts_node_named_child_count(arguments) != 1) {
++      ts_node_named_child_count(arguments) != 1 || depth >= 32) {
+     return {};
+   }
+   if (Kind(entries) == "identifier") {
+@@ -1098,7 +1127,10 @@
+       return {};
+     }
+     const auto key = MapEntryType(source, ts_node_named_child(entry, 0));
+-    const auto mapped = MapEntryType(source, ts_node_named_child(entry, 1));
++    const auto slot = ts_node_named_child(entry, 1);
++    const auto mapped = Kind(slot) == "object"
++                            ? ObjectConstantType(path, source, slot, false, namespaces, depth + 1)
++                            : MapEntryType(source, slot);
+     if (key.empty() || mapped.empty() ||
+         (!keys.empty() && (key != keys || mapped != values))) {
+       return {};
+@@ -1261,6 +1293,21 @@
+         inferred_type = "ReturnType<typeof " + callee + ">";
+       }
+     }
++    if (inferred_type.empty() && Kind(value) == "identifier") {
++      const auto constant = TopLevelConstant(source, value, NodeText(source, value));
++      const auto annotation = Field(constant, "type");
++      const auto initializer = Field(constant, "value");
++      if (IsTypeAnnotation(Kind(annotation))) {
++        inferred_type = TypeText(source, annotation);
++      } else if (Kind(initializer) == "regex") {
++        inferred_type = "RegExp";
++      } else {
++        inferred_type = ConstructedType(source, initializer);
++        if (inferred_type.empty()) {
++          inferred_type = InferredMapType(path, source, initializer, namespaces, depth + 1);
++        }
++      }
++    }
+     if (inferred_type.empty() && Kind(value) == "object") {
+       inferred_type = ObjectConstantType(path, source, value, const_assertion && !shorthand,
+                                          namespaces, depth + 1);
+@@ -1308,6 +1355,9 @@
+                                          ? DefaultParameterType(source, value)
+                                          : std::string_view(inferred_type);
+     const auto value_kind = Kind(value);
++    if (property_type.empty() && value_kind == "null") {
++      property_type = "null";
++    }
+     if (const_assertion && !shorthand && inferred_type.empty() &&
+         (value_kind == "string" || IsNumericLiteral(value) ||
+          value_kind == "true" || value_kind == "false")) {
+@@ -1633,7 +1683,7 @@
+   } else if (Kind(value) == "new_expression") {
+     constructed_type = ConstructedType(source, value);
+     if (constructed_type.empty()) {
+-      constructed_type = InferredMapType(source, value);
++      constructed_type = InferredMapType(path, source, value, namespaces);
+     }
+     const auto constructor = Field(value, "constructor");
+     const auto arguments = Field(value, "arguments");
+@@ -4346,7 +4396,8 @@
+   return result;
+ }
+ 
+-void CheckTypeOnlyNamespace(const fs::path& path, TSNode declaration) {
++void CheckTypeOnlyNamespace(const fs::path& path, TSNode declaration,
++                            bool allow_const_enum = true) {
+   if (Kind(Field(declaration, "name")) != "identifier") {
+     Unsupported(path, declaration);
+   }
+@@ -4361,10 +4412,10 @@
+     }
+     const auto kind = Kind(child);
+     if (kind == "internal_module") {
+-      CheckTypeOnlyNamespace(path, child);
++      CheckTypeOnlyNamespace(path, child, allow_const_enum);
+     } else if (kind != "comment" && kind != "empty_statement" &&
+                kind != "type_alias_declaration" && kind != "interface_declaration" &&
+-               !(kind == "enum_declaration" && HasToken(child, "const"))) {
++               !(allow_const_enum && kind == "enum_declaration" && HasToken(child, "const"))) {
+       Unsupported(path, child);
+     }
+   }
+@@ -4708,8 +4759,12 @@
+     const bool exported = kind == "export_statement";
+     const bool type_import =
+         kind == "import_statement" && HasToken(statement, "type");
+-    const auto declaration =
++    auto declaration =
+         exported ? Field(statement, "declaration") : statement;
++    if (annotated && kind == "expression_statement" &&
++        Kind(ts_node_named_child(statement, 0)) == "internal_module") {
++      declaration = ts_node_named_child(statement, 0);
++    }
+     const auto declaration_kind = Kind(declaration);
+     if (!overload.empty()) {
+       const auto name = Field(declaration, "name");
+@@ -4730,8 +4785,11 @@
+         edit.replacement = std::move(*runtime_namespace);
+         runtime |= !edit.replacement.empty();
+       } else {
+-        CheckTypeOnlyNamespace(path, declaration);
+-        result.declarations += NodeText(source, statement);
++        CheckTypeOnlyNamespace(path, declaration, !annotated || exported);
++        if (annotated && !exported) {
++          result.declarations += "declare ";
++        }
++        result.declarations += NodeText(source, annotated && !exported ? declaration : statement);
+         result.declarations += '\n';
+       }
+       edits.push_back(std::move(edit));

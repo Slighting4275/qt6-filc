@@ -1,0 +1,244 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -188,14 +188,15 @@
+       : input_(input), source_(source), features_(features) {}
+ 
+   EnumModule Parse() {
+-    EnumModule module{ParseNamespace(), {}};
++    auto java_package = ReadModuleAttributes();
++    EnumModule module{ParseNamespace(), {}, std::move(java_package)};
+     std::set<std::string> names;
+     SkipWhitespace();
+     const bool has_definition = cursor_ < source_.size();
+     while (cursor_ < source_.size()) {
+       auto attributes = ReadDefinitionAttributes();
+       Expect("enum");
+-      auto definition = ParseEnum(std::move(attributes));
++      auto definition = ParseEnum(std::move(attributes), module.namespace_name);
+       if (Enabled(definition.condition)) {
+         if (!names.insert(definition.name).second) {
+           Error("Duplicate enum " + definition.name);
+@@ -213,12 +214,7 @@
+   StructModule ParseStructs(bool for_module = false) {
+     StructModule module;
+     if (for_module) {
+-      ReadAttributes([&](const std::string& attribute) {
+-        if (attribute != "JavaPackage" || module.java_package) {
+-          Error("Unsupported or duplicate Mojom module attribute " + attribute);
+-        }
+-        module.java_package = ReadNameAttributeValue(attribute);
+-      });
++      module.java_package = ReadModuleAttributes();
+     }
+     module.namespace_name = ParseNamespace();
+     if (for_module) {
+@@ -254,7 +250,7 @@
+         }
+         module.constants.push_back({std::move(name), std::move(literal)});
+       } else if (for_module && Consume("enum")) {
+-        auto definition = ParseEnum(std::move(attributes));
++        auto definition = ParseEnum(std::move(attributes), module.namespace_name);
+         if (Enabled(definition.condition)) {
+           if (!names.insert(definition.name).second) {
+             Error("Duplicate Mojom definition " + definition.name);
+@@ -414,6 +410,17 @@
+     return std::string(name);
+   }
+ 
++  std::optional<std::string> ReadModuleAttributes() {
++    std::optional<std::string> java_package;
++    ReadAttributes([&](const std::string& attribute) {
++      if (attribute != "JavaPackage" || java_package) {
++        Error("Unsupported or duplicate Mojom module attribute " + attribute);
++      }
++      java_package = ReadNameAttributeValue(attribute);
++    });
++    return java_package;
++  }
++
+   fs::path ImportPath() {
+     Expect("\"");
+     const auto end = source_.find_first_of("\"\r\n", cursor_);
+@@ -563,7 +570,7 @@
+     return attributes;
+   }
+ 
+-  MojomEnum ParseEnum(DefinitionAttributes attributes) {
++  MojomEnum ParseEnum(DefinitionAttributes attributes, std::string_view namespace_name) {
+     if (attributes.custom_serializer || attributes.renamed_from) {
+       Error("Unsupported Mojom enum attributes");
+     }
+@@ -639,7 +646,11 @@
+       }
+     }
+     Expect(";");
+-    if (Enabled(definition.condition) && definition.extensible && !definition.default_field) {
++    // This is an upstream exception for the extensible flag mask.
++    const bool default_exempt = namespace_name == "network.mojom" &&
++                                definition.name == "WebSandboxFlags";
++    if (Enabled(definition.condition) && definition.extensible &&
++        !definition.default_field && !default_exempt) {
+       Error("An extensible Mojom enum must have a Default field");
+     }
+     return definition;
+@@ -1401,7 +1412,7 @@
+     }
+   });
+   writer.Property("kinds", [&] { WriteKinds(writer, module, enums); });
+-  WriteMetadata(writer, metadata);
++  WriteMetadata(writer, metadata, {}, module.java_package);
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums);
+   });
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -41,6 +41,7 @@
+ struct EnumModule {
+   std::string namespace_name;
+   std::vector<MojomEnum> enums;
++  std::optional<std::string> java_package = std::nullopt;
+ };
+ 
+ enum class MojomOutput {
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -1052,13 +1052,13 @@
+           "--mojom-file-list",
+           rebase_path(rsp_file, root_build_dir),
+         ]
++        foreach(enabled_feature, enabled_features) {
++          args += [
++            "--enable-feature",
++            enabled_feature,
++          ]
++        }
+         if (_filc_struct_ids) {
+-          foreach(enabled_feature, enabled_features) {
+-            args += [
+-              "--enable-feature",
+-              enabled_feature,
+-            ]
+-          }
+           if (!defined(invoker.scramble_message_ids) ||
+               invoker.scramble_message_ids) {
+             inputs += message_scrambling_inputs
+@@ -1178,19 +1178,17 @@
+             "base/component_export.h",
+           ]
+         }
+-        if (_filc_struct_generator) {
+-          if (filc_imports_from_metadata) {
+-            args += [
+-              "--check-imports",
+-              rebase_path(build_metadata_filename, root_build_dir),
+-            ]
+-          }
+-          foreach(enabled_feature, enabled_features) {
+-            args += [
+-              "--enable-feature",
+-              enabled_feature,
+-            ]
+-          }
++        if (_filc_struct_generator && filc_imports_from_metadata) {
++          args += [
++            "--check-imports",
++            rebase_path(build_metadata_filename, root_build_dir),
++          ]
++        }
++        foreach(enabled_feature, enabled_features) {
++          args += [
++            "--enable-feature",
++            enabled_feature,
++          ]
+         }
+       }
+     }
+@@ -1573,7 +1571,7 @@
+         _filc_cpp_typemap = (_filc_enum_variant || _filc_scalar_struct_variant ||
+                              _filc_struct_variant) &&
+                             cpp_typemap_configs != []
+-        not_needed([ "_filc_cpp_typemap" ])
++        not_needed([ "_filc_cpp_typemap", "_filc_struct_variant" ])
+         if (_filc_variant) {
+           script = qt_filc_mojo_files
+           run_script_directly = true
+@@ -1717,13 +1715,11 @@
+           if (_filc_cpp_typemap) {
+             args += [ "--typemap", rebase_path(type_mappings_path, root_build_dir) ]
+           }
+-          if (_filc_struct_variant) {
+-            foreach(enabled_feature, enabled_features) {
+-              args += [
+-                "--enable-feature",
+-                enabled_feature,
+-              ]
+-            }
++          foreach(enabled_feature, enabled_features) {
++            args += [
++              "--enable-feature",
++              enabled_feature,
++            ]
+           }
+           if (defined(bindings_configuration.variant)) {
+             args += [
+@@ -2560,6 +2556,12 @@
+             "--add-module-metadata",
+             "webui_module_path=${invoker.webui_module_path}",
+           ]
++          foreach(enabled_feature, enabled_features) {
++            args += [
++              "--enable-feature",
++              enabled_feature,
++            ]
++          }
+         } else {
+           script = mojom_generator_script
+           inputs = mojom_generator_sources + jinja2_sources
+--- a/src/3rdparty/chromium/sandbox/policy/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/sandbox/policy/mojom/BUILD.gn
+@@ -8,6 +8,7 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("mojom") {
++  filc_enum_parser = true
+   generate_java = true
+   sources = [
+     "context.mojom",
+--- a/src/3rdparty/chromium/components/content_settings/core/common/BUILD.gn
++++ b/src/3rdparty/chromium/components/content_settings/core/common/BUILD.gn
+@@ -87,6 +87,7 @@
+ }
+ 
+ mojom("content_settings_types") {
++  filc_enum_parser = true
+   generate_java = true
+   sources = [ "content_settings_types.mojom" ]
+ 
+@@ -97,6 +98,7 @@
+ }
+ 
+ mojom("content_settings_enums") {
++  filc_enum_parser = true
+   generate_java = true
+   sources = [ "content_settings_enums.mojom" ]
+ 
+--- a/src/3rdparty/chromium/components/os_crypt/async/common/BUILD.gn
++++ b/src/3rdparty/chromium/components/os_crypt/async/common/BUILD.gn
+@@ -44,6 +44,7 @@
+ }
+ 
+ mojom("algorithm_mojom") {
++  filc_enum_parser = true
+   # External code should depend on ":common_mojom" instead.
+   visibility = [ ":*" ]
+ 
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -579,6 +579,7 @@
+ }
+ 
+ mojom("mojom_web_sandbox_flags") {
++  filc_enum_parser = true
+   generate_java = true
+   sources = [ "web_sandbox_flags.mojom" ]
+   if (!is_ios) {

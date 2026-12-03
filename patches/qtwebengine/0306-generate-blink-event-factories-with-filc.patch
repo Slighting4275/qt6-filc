@@ -1,0 +1,190 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1425,6 +1425,8 @@
+     } else if (command == "blink-make-names" && argc >= 5) {
+       qt_filc::GenerateBlinkNames(argv[2], argv[3],
+                                   std::span(argv + 4, argc - 4));
++    } else if (command == "blink-event-factory" && argc >= 4) {
++      qt_filc::GenerateBlinkEventFactory(argv[2], std::span(argv + 3, argc - 3));
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1544,7 +1546,7 @@
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+-          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
++          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, blink-event-factory, "
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -13,6 +13,8 @@
+ void GenerateBlinkNames(const std::filesystem::path& output_dir,
+                         const std::filesystem::path& include_dir,
+                         std::span<char* const> sources);
++void GenerateBlinkEventFactory(const std::filesystem::path& output,
++                               std::span<char* const> sources);
+ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 const std::filesystem::path& include_dir,
+                                 const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -2371,6 +2371,111 @@
+   }
+ }
+ 
++void GenerateBlinkEventFactory(const fs::path& output,
++                               std::span<char* const> sources) {
++  // These are the event interfaces exposed through Document::createEvent().
++  constexpr std::string_view without_counter[]{
++      "HTMLEvents", "Event", "Events", "KeyboardEvent", "MessageEvent", "TouchEvent"};
++  constexpr std::string_view with_counter[]{
++      "AnimationEvent", "BeforeUnloadEvent", "CloseEvent", "CompositionEvent",
++      "DeviceMotionEvent", "DeviceOrientationEvent", "DragEvent", "ErrorEvent",
++      "FocusEvent", "HashChangeEvent", "IDBVersionChangeEvent", "KeyboardEvents",
++      "PageTransitionEvent", "PopStateEvent", "StorageEvent", "SVGEvents",
++      "TextEvent", "TrackEvent", "TransitionEvent", "WebGLContextEvent", "WheelEvent"};
++  std::set<std::string> headers{
++      "third_party/blink/renderer/core/execution_context/execution_context.h",
++      "third_party/blink/renderer/core/frame/deprecation/deprecation.h",
++      "third_party/blink/renderer/platform/instrumentation/use_counter.h",
++      "third_party/blink/renderer/platform/runtime_enabled_features.h"};
++  std::ostringstream cases;
++  std::string suffix;
++  for (const fs::path source : sources) {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    if (const auto* metadata = Member(doc, "metadata")) {
++      if (const auto name_space = MetadataValue(*metadata, "namespace");
++          !name_space.empty() && name_space != "event_interface_names") {
++        throw std::invalid_argument(source.string() + ": unexpected event factory namespace");
++      }
++      if (Member(*metadata, "suffix")) {
++        suffix = MetadataValue(*metadata, "suffix");
++      }
++    }
++    const auto* data = Member(doc, "data");
++    if (!data || !data->IsArray()) {
++      throw std::invalid_argument(source.string() + ": expected an event factory array");
++    }
++    for (const auto& entry : data->GetArray()) {
++      const auto name = entry.IsString() ? std::string(AsString(entry, "name"))
++                                         : StringMember(entry, "name");
++      if (!IsIdentifier(name)) {
++        throw std::invalid_argument(source.string() + ": invalid event name " + name);
++      }
++      const bool unmeasured = std::ranges::contains(without_counter, name) ||
++                              name.starts_with("UIEvent") || name.starts_with("CustomEvent") ||
++                              name.starts_with("MouseEvent");
++      if (!unmeasured && !std::ranges::contains(with_counter, name)) {
++        continue;
++      }
++      const auto runtime_flag = Parameter(doc, entry, "RuntimeEnabled");
++      const auto implementation = Parameter(doc, entry, "ImplementedAs");
++      const auto& cpp_name = implementation.empty() ? name : implementation;
++      if (!IsIdentifier(cpp_name) || (!runtime_flag.empty() && !IsIdentifier(runtime_flag))) {
++        throw std::invalid_argument(source.string() + ": invalid implementation for " + name);
++      }
++      const auto directory = Parameter(doc, entry, "interfaceHeaderDir");
++      if (!directory.empty()) {
++        if (directory.front() == '/' || directory.contains("..") ||
++            !std::ranges::all_of(directory, [](unsigned char c) {
++              return std::isalnum(c) || c == '_' || c == '-' || c == '/' || c == '.';
++            })) {
++          throw std::invalid_argument(source.string() + ": invalid header directory for " + name);
++        }
++        std::string basename;
++        for (const auto& token : NameTokens(cpp_name)) {
++          if (!basename.empty()) {
++            basename += '_';
++          }
++          basename += Lower(token);
++        }
++        headers.insert(directory + '/' + basename + ".h");
++      }
++      cases << "  if (EqualIgnoringASCIICase(type, " << QuoteCString(name) << ')';
++      if (!runtime_flag.empty()) {
++        cases << " && RuntimeEnabledFeatures::" << runtime_flag << "Enabled(execution_context)";
++      }
++      cases << ") {\n";
++      if (!unmeasured) {
++        cases << "    UseCounter::Count(execution_context, WebFeature::kDocumentCreateEvent" << name
++              << ");\n";
++      }
++      cases << "    return " << cpp_name << "::Create(";
++      if (name == "ErrorEvent") {
++        cases << "script_state";
++      }
++      cases << ");\n  }\n";
++    }
++  }
++  if (!suffix.empty() && suffix != "Modules") {
++    throw std::invalid_argument("Expected a Core or Modules event factory suffix");
++  }
++  const auto header = suffix.empty()
++      ? "third_party/blink/renderer/core/events/event_factory.h"
++      : "third_party/blink/renderer/modules/event_modules_factory.h";
++  std::ostringstream code;
++  code << "// Generated by the Fil-C Blink event factory generator. Do not edit.\n"
++       << "#include " << QuoteCString(header) << "\n\n";
++  for (const auto& include : headers) {
++    code << "#include " << QuoteCString(include) << '\n';
++  }
++  code << "\nnamespace blink {\n\n"
++       << "Event* Event" << suffix << "Factory::Create(ScriptState* script_state,\n"
++       << "                            ExecutionContext* execution_context,\n"
++       << "                            const String& type) {\n"
++       << cases.str()
++       << "  return nullptr;\n}\n\n}  // namespace blink\n";
++  WriteGeneratedFile(output, code.str());
++}
++
+ void GenerateBlinkMediaFeatures(const fs::path& output_dir,
+                                 const fs::path& include_dir,
+                                 const fs::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
++++ b/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
+@@ -384,15 +384,32 @@
+ #   deps [optional]
+ #     Dependencies. See process_json5_files for definition.
+ template("make_event_factory") {
+-  process_json5_files(target_name) {
+-    script = "//third_party/blink/renderer/build/scripts/make_event_factory.py"
+-    other_inputs = make_event_factory_files
+-    forward_variables_from(invoker,
+-                           [
+-                             "deps",
+-                             "in_files",
+-                             "outputs",
+-                             "visibility",
+-                           ])
++  if (_filc_blink_names != "") {
++    action(target_name) {
++      script = _filc_blink_names
++      run_script_directly = true
++      inputs = invoker.in_files
++      outputs = invoker.outputs
++      args = [
++               "blink-event-factory",
++               rebase_path(outputs[0], root_build_dir),
++             ] + rebase_path(inputs, root_build_dir)
++      forward_variables_from(invoker, [ "deps", "visibility" ])
++      if (!defined(deps)) {
++        deps = make_core_generated_deps
++      }
++    }
++  } else {
++    process_json5_files(target_name) {
++      script = "//third_party/blink/renderer/build/scripts/make_event_factory.py"
++      other_inputs = make_event_factory_files
++      forward_variables_from(invoker,
++                             [
++                               "deps",
++                               "in_files",
++                               "outputs",
++                               "visibility",
++                             ])
++    }
+   }
+ }

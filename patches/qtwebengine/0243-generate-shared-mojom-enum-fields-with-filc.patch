@@ -1,0 +1,225 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1816,6 +1816,10 @@
+   return {};
+ }
+ 
++bool IsCppEnumField(const StructField& field) {
++  return !field.reference && field.spec.starts_with("x:");
++}
++
+ void WriteStructData(std::ostream& out, const MojomStruct& structure,
+                      const StructLayout& layout, const MojomCppExport& exports) {
+   const auto type = structure.name + "_Data";
+@@ -1841,7 +1845,8 @@
+     } else if (field.spec == "b") {
+       out << "  uint8_t " << field.name << " : 1;\n";
+     } else {
+-      out << "  " << field.cpp_type << ' ' << field.name << ";\n";
++      out << "  " << (IsCppEnumField(field) ? "int32_t" : field.cpp_type)
++          << ' ' << field.name << ";\n";
+     }
+     occupied = offset + field.size;
+   }
+@@ -1876,6 +1881,18 @@
+              "  }\n";
+       continue;
+     }
++    if (IsCppEnumField(field)) {
++      out << "  template <typename UserType>\n"
++             "  [[nodiscard]] bool Read" << suffix << "(UserType* output) const {\n"
++             "    return mojo::internal::Deserialize<" << field.cpp_type
++          << ">(data_->" << field.name << ", output);\n"
++             "  }\n"
++             "  " << field.cpp_type << ' ' << field.name << "() const {\n"
++             "    return mojo::internal::ToKnownEnumValueHelper(static_cast<" << field.cpp_type
++          << ">(data_->" << field.name << "));\n"
++             "  }\n";
++      continue;
++    }
+     if (!field.reference) {
+       out << "  " << field.cpp_type << ' ' << field.name << "() const { return data_->"
+           << field.name << "; }\n";
+@@ -1915,6 +1932,11 @@
+          "    fragment.Allocate();\n";
+   for (const auto& field : structure.fields) {
+     const auto& name = field.name;
++    if (IsCppEnumField(field)) {
++      out << "    mojo::internal::Serialize<::" << cpp_namespace << "::" << field.cpp_type
++          << ">(Traits::" << name << "(input), &fragment->" << name << ");\n";
++      continue;
++    }
+     if (!field.reference) {
+       out << "    fragment->" << name << " = Traits::" << name << "(input);\n";
+       continue;
+@@ -1973,12 +1995,17 @@
+          "  if (!mojo::internal::ValidateUnversionedStructHeaderAndSizeAndClaimMemory(data, "
+       << layout.payload_size + 8 << ", context))\n"
+          "    return false;\n";
+-  if (std::ranges::any_of(structure.fields, &StructField::reference)) {
++  if (std::ranges::any_of(structure.fields, [](const auto& field) {
++        return field.reference || IsCppEnumField(field);
++      })) {
+     out << "  const auto* object = static_cast<const " << type << "*>(data);\n";
+   }
+   for (size_t index = 0; index != structure.fields.size(); ++index) {
+     const auto& field = structure.fields[index];
+-    if (!CppHandleType(field).empty()) {
++    if (IsCppEnumField(field)) {
++      out << "  if (!" << field.cpp_type << "_Data::Validate(object->" << field.name << ", context))\n"
++             "    return false;\n";
++    } else if (!CppHandleType(field).empty()) {
+       out << "  if (";
+       if (!field.type.nullable) {
+         out << "!mojo::internal::ValidateHandleOrInterfaceNonNullable(object->" << field.name
+@@ -2017,9 +2044,13 @@
+   const auto include = [path](std::string_view suffix) {
+     return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
+   };
++  const bool has_enums = !module.enums.empty();
++  const auto enums = has_enums
++      ? WriteSharedEnumBindingBodies({module.namespace_name, module.enums}, path, exports)
++      : SharedEnumBindingBodies{};
+ 
+   std::ostringstream internal;
+-  internal << "#include <stdint.h>\n"
++  internal << enums.internal << "#include <stdint.h>\n"
+               "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/message_fragment.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/serialization.h\"\n";
+@@ -2042,24 +2073,25 @@
+   internal << "\n#pragma pack(push, 1)\n";
+ 
+   std::ostringstream view;
+-  view << include("-shared-internal.h") << "\nnamespace " << cpp_namespace << " {\n";
++  view << (has_enums ? enums.data_view : include("-shared-internal.h"))
++       << "\nnamespace " << cpp_namespace << " {\n";
+   for (const auto& structure : module.structs) {
+     view << "class " << structure.name << "DataView;\n";
+   }
+   std::ostringstream view_definitions;
+ 
+   std::ostringstream shared;
+-  shared << "#include <type_traits>\n"
++  shared << enums.shared << "#include <type_traits>\n"
+             "#include \"mojo/public/cpp/bindings/lib/serialization.h\"\n"
+             "#include \"third_party/perfetto/include/perfetto/tracing/traced_value_forward.h\"\n"
+          << include("-data-view.h") << "\nnamespace mojo::internal {\n";
+ 
+   std::ostringstream source;
+-  source << include("-shared.h")
++  source << (has_enums ? enums.source : include("-shared.h"))
+          << "#include \"mojo/public/cpp/bindings/lib/validation_util.h\"\n"
+             "\nnamespace " << cpp_namespace << "::internal {\n";
+   std::ostringstream validation;
+-  validation << include("-data-view.h")
++  validation << enums.send_validation << include(has_enums ? "-shared.h" : "-data-view.h")
+              << "#include \"mojo/public/cpp/bindings/lib/send_validation.h\"\n"
+                 "\nnamespace mojo::internal {\n";
+   for (const auto& structure : module.structs) {
+@@ -2728,9 +2760,15 @@
+     Parser parser(input, source, options.features);
+     if (output_kind == MojomOutput::kSharedStructCpp) {
+       auto module = parser.ParseStructs(true);
+-      if (!module.import_paths.empty() || !module.enums.empty() ||
+-          !module.unions.empty() || !module.interfaces.empty()) {
+-        throw std::runtime_error(relative + ": expected stand-alone Mojom structs for C++ bindings");
++      if (!module.import_paths.empty() || !module.unions.empty() || !module.interfaces.empty()) {
++        throw std::runtime_error(relative + ": expected local Mojom enums and structs for C++ bindings");
++      }
++      if (module.structs.empty() && !module.enums.empty()) {
++        for (auto& [suffix, contents] :
++             WriteSharedEnumBindings({module.namespace_name, std::move(module.enums)}, relative, exports)) {
++          append(suffix, std::move(contents));
++        }
++        continue;
+       }
+       parser.ResolveStructFields(module);
+       for (auto& [suffix, contents] : WriteSharedStructBindings(module, relative, exports)) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -263,8 +263,7 @@
+                          std::string_view path,
+                          std::string_view cpp_namespace) {
+   std::ostringstream out;
+-  out << kGenerated
+-      << "#include \"" << path << kShared << "\"\n"
++  out << "#include \"" << path << kShared << "\"\n"
+          "\n"
+          "#include <ostream>\n"
+          "#include <string>\n"
+@@ -325,7 +324,7 @@
+ 
+ }  // namespace
+ 
+-std::map<std::string, std::string> WriteSharedEnumBindings(
++SharedEnumBindingBodies WriteSharedEnumBindingBodies(
+     const EnumModule& module,
+     std::string_view path,
+     const MojomCppExport& exports) {
+@@ -334,21 +333,29 @@
+     CheckBindingPath(exports.header);
+   }
+   const auto cpp_namespace = CppNamespace(module.namespace_name);
++  return {InternalHeader(module, cpp_namespace, exports),
++          DataViewHeader(module, path, cpp_namespace, exports),
++          SharedHeader(module, path, cpp_namespace, exports),
++          SendValidationHeader(module, path, cpp_namespace),
++          SharedSource(module, path, cpp_namespace)};
++}
++
++std::map<std::string, std::string> WriteSharedEnumBindings(
++    const EnumModule& module,
++    std::string_view path,
++    const MojomCppExport& exports) {
++  auto bodies = WriteSharedEnumBindingBodies(module, path, exports);
+   return {
+-      {std::string(kDataView), MojomCppHeader(path, kDataView,
+-           DataViewHeader(module, path, cpp_namespace, exports))},
++      {std::string(kDataView), MojomCppHeader(path, kDataView, bodies.data_view)},
+       {std::string(kFeatures), MojomCppHeader(path, kFeatures, {})},
+       {std::string(kParams),
+        MojomCppHeader(path, kParams,
+               "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/buffer.h\"\n")},
+-      {std::string(kSendValidation),
+-       MojomCppHeader(path, kSendValidation, SendValidationHeader(module, path, cpp_namespace))},
+-      {std::string(kInternal), MojomCppHeader(path, kInternal,
+-           InternalHeader(module, cpp_namespace, exports))},
+-      {std::string(kShared), MojomCppHeader(path, kShared,
+-           SharedHeader(module, path, cpp_namespace, exports))},
+-      {std::string(kSource), SharedSource(module, path, cpp_namespace)},
++      {std::string(kSendValidation), MojomCppHeader(path, kSendValidation, bodies.send_validation)},
++      {std::string(kInternal), MojomCppHeader(path, kInternal, bodies.internal)},
++      {std::string(kShared), MojomCppHeader(path, kShared, bodies.shared)},
++      {std::string(kSource), std::string(kGenerated) + std::move(bodies.source)},
+   };
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.h
+@@ -19,11 +19,24 @@
+   std::string header;
+ };
+ 
++struct SharedEnumBindingBodies {
++  std::string internal;
++  std::string data_view;
++  std::string shared;
++  std::string send_validation;
++  std::string source;
++};
++
+ void CheckBindingPath(std::string_view path);
+ std::string CppNamespace(std::string_view name);
+ std::string MojomCppHeader(std::string_view path, std::string_view suffix,
+                            std::string_view contents);
+ 
++SharedEnumBindingBodies WriteSharedEnumBindingBodies(
++    const EnumModule& module,
++    std::string_view path,
++    const MojomCppExport& exports);
++
+ std::map<std::string, std::string> WriteSharedEnumBindings(
+     const EnumModule& module,
+     std::string_view path,

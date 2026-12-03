@@ -1,0 +1,697 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -594,6 +594,7 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_types.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_typedefs.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_extension_features.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -45,6 +45,7 @@
+ #include "toolchain/qt_filc_devtools_collect_strings.h"
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
++#include "toolchain/qt_filc_extension_features.h"
+ #include "toolchain/qt_filc_dafsa.h"
+ #include "toolchain/qt_filc_geolanguage.h"
+ #include "toolchain/qt_filc_grit_preprocess.h"
+@@ -1435,6 +1436,9 @@
+       qt_filc::GenerateBlinkWebIdlTypedefs(argv[2], argv[3], std::span(argv + 4, argc - 4));
+     } else if (command == "blink-web-idl-dictionaries" && argc >= 6) {
+       qt_filc::GenerateBlinkWebIdlDictionaries(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "extension-features" && argc >= 8) {
++      qt_filc::GenerateExtensionFeatures(argv[2], argv[3], argv[4], argv[5], argv[6],
++                                        std::span(argv + 7, argc - 7));
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1568,7 +1572,7 @@
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
+-          "blink-web-idl-typedefs, "
++          "blink-web-idl-typedefs, extension-features, "
+           "blink-web-idl-dictionaries, "
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_features.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_features.gni
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ # Generates the FeatureProviders files for extension features files.
+ # The following variables are required:
+ #   sources: The features.json files to use.
+@@ -18,7 +20,6 @@
+   feature_type = invoker.feature_type
+   method_name = invoker.method_name
+ 
+-  compiler_root = "//tools/json_schema_compiler"
+   base_filename = target_name
+   action_name = "${target_name}_json_features"
+   source_set_name = target_name
+@@ -30,15 +31,23 @@
+   action(action_name) {
+     visibility = [ ":$source_set_name" ]
+     sources = invoker.sources
+-    script = "$compiler_root/feature_compiler.py"
+-    inputs = [
+-      "$compiler_root/code_util.py",
+-      "$compiler_root/json_parse.py",
+-    ]
++    if (qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      operation = "extension-features"
++    } else {
++      compiler_root = "//tools/json_schema_compiler"
++      script = "$compiler_root/feature_compiler.py"
++      inputs = [
++        "$compiler_root/code_util.py",
++        "$compiler_root/json_parse.py",
++      ]
++      operation = "."
++    }
+     outputs = generated_files
+     rebased = rebase_path(sources, root_build_dir)
+     args = [
+-             ".",
++             operation,
+              "$feature_type",
+              "$method_name",
+              rebase_path(target_gen_dir, root_build_dir),
+@@ -74,5 +83,8 @@
+       deps = []
+     }
+     deps += [ "//extensions/common" ]
++    if (qt_filc_mojo_files != "") {
++      deps += [ "//extensions/common:feature_enums" ]
++    }
+   }
+ }
+--- a/src/3rdparty/chromium/extensions/common/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/BUILD.gn
+@@ -79,6 +79,20 @@
+   ]
+ }
+ 
++extension_feature_enum_sources = [
++  "mojom/context_type.mojom",
++  "mojom/feature_session_type.mojom",
++  "mojom/manifest.mojom",
++]
++
++if (qt_filc_mojo_files != "") {
++  mojom("feature_enums") {
++    filc_enum_parser = true
++    disable_variants = true
++    sources = extension_feature_enum_sources
++  }
++}
++
+ mojom("mojom") {
+   # We don't want Blink variants of bindings to be generated.
+   disable_variants = true
+@@ -125,6 +139,11 @@
+     "//url/mojom:url_mojom_gurl",
+   ]
+ 
++  if (qt_filc_mojo_files != "") {
++    sources -= extension_feature_enum_sources
++    public_deps += [ ":feature_enums" ]
++  }
++
+   if (enable_guest_view) {
+     sources += [ "mojom/guest_view.mojom" ]
+   }
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_features.cc
+@@ -0,0 +1,536 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_extension_features.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <deque>
++#include <iterator>
++#include <map>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_c_string.h"
++#include "qt_filc_read_text.h"
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build the extension feature compiler with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using rapidjson::Value;
++using Properties = std::map<std::string, const Value*, std::less<>>;
++using EnumValue = std::pair<std::string_view, std::string_view>;
++
++enum class Kind {
++  kBoolean,
++  kTrue,
++  kString,
++  kStringList,
++  kSha1List,
++  kEnum,
++  kEnumList,
++  kMinimumManifestVersion,
++  kMaximumManifestVersion,
++};
++
++struct Rule {
++  std::string_view name;
++  Kind kind;
++  std::span<const EnumValue> values{};
++  bool allow_empty = false;
++  bool allow_all = false;
++  bool shared = false;
++  bool compile_only = false;
++};
++
++constexpr EnumValue kChannels[]{
++    {"trunk", "version_info::Channel::UNKNOWN"},
++    {"canary", "version_info::Channel::CANARY"},
++    {"dev", "version_info::Channel::DEV"},
++    {"beta", "version_info::Channel::BETA"},
++    {"stable", "version_info::Channel::STABLE"},
++};
++
++constexpr EnumValue kContexts[]{
++    {"privileged_extension", "mojom::ContextType::kPrivilegedExtension"},
++    {"privileged_web_page", "mojom::ContextType::kPrivilegedWebPage"},
++    {"content_script", "mojom::ContextType::kContentScript"},
++    {"offscreen_extension", "mojom::ContextType::kOffscreenExtension"},
++    {"user_script", "mojom::ContextType::kUserScript"},
++    {"web_page", "mojom::ContextType::kWebPage"},
++    {"webui", "mojom::ContextType::kWebUi"},
++    {"webui_untrusted", "mojom::ContextType::kUntrustedWebUi"},
++    {"unprivileged_extension", "mojom::ContextType::kUnprivilegedExtension"},
++};
++
++constexpr EnumValue kExtensionTypes[]{
++    {"extension", "Manifest::TYPE_EXTENSION"},
++    {"hosted_app", "Manifest::TYPE_HOSTED_APP"},
++    {"legacy_packaged_app", "Manifest::TYPE_LEGACY_PACKAGED_APP"},
++    {"platform_app", "Manifest::TYPE_PLATFORM_APP"},
++    {"shared_module", "Manifest::TYPE_SHARED_MODULE"},
++    {"theme", "Manifest::TYPE_THEME"},
++    {"login_screen_extension", "Manifest::TYPE_LOGIN_SCREEN_EXTENSION"},
++    {"chromeos_system_extension", "Manifest::TYPE_CHROMEOS_SYSTEM_EXTENSION"},
++};
++
++constexpr EnumValue kLocations[]{
++    {"component", "SimpleFeature::COMPONENT_LOCATION"},
++    {"external_component", "SimpleFeature::EXTERNAL_COMPONENT_LOCATION"},
++    {"policy", "SimpleFeature::POLICY_LOCATION"},
++    {"unpacked", "SimpleFeature::UNPACKED_LOCATION"},
++};
++
++constexpr EnumValue kPlatforms[]{
++    {"chromeos", "Feature::CHROMEOS_PLATFORM"},
++    {"desktop_android", "Feature::DESKTOP_ANDROID_PLATFORM"},
++    {"linux", "Feature::LINUX_PLATFORM"},
++    {"mac", "Feature::MACOSX_PLATFORM"},
++    {"win", "Feature::WIN_PLATFORM"},
++};
++
++constexpr EnumValue kBuildFlags[]{{"use_cups", "BUILDFLAG(USE_CUPS)"}};
++
++constexpr EnumValue kSessionTypes[]{
++    {"regular", "mojom::FeatureSessionType::kRegular"},
++    {"kiosk", "mojom::FeatureSessionType::kKiosk"},
++    {"kiosk.autolaunched", "mojom::FeatureSessionType::kAutolaunchedKiosk"},
++};
++
++constexpr Rule kRules[]{
++    {.name = "alias", .kind = Kind::kString, .shared = true},
++    {"allowlist", Kind::kSha1List},
++    {"blocklist", Kind::kSha1List},
++    {"channel", Kind::kEnum, kChannels},
++    {"command_line_switch", Kind::kString},
++    {"component_extensions_auto_granted", Kind::kBoolean},
++    {.name = "contexts", .kind = Kind::kEnumList, .values = kContexts,
++     .allow_empty = true, .allow_all = true},
++    {.name = "default_parent", .kind = Kind::kTrue, .compile_only = true},
++    {.name = "dependencies", .kind = Kind::kStringList, .allow_empty = true},
++    {"developer_mode_only", Kind::kBoolean},
++    {"disallow_for_service_workers", Kind::kBoolean},
++    {.name = "extension_types", .kind = Kind::kEnumList, .values = kExtensionTypes,
++     .allow_all = true},
++    {"feature_flag", Kind::kString},
++    {"location", Kind::kEnum, kLocations},
++    {"internal", Kind::kTrue},
++    {"matches", Kind::kStringList},
++    {"max_manifest_version", Kind::kMaximumManifestVersion},
++    {"min_manifest_version", Kind::kMinimumManifestVersion},
++    {"requires_delegated_availability_check", Kind::kTrue},
++    {"noparent", Kind::kTrue},
++    {"platforms", Kind::kEnumList, kPlatforms},
++    {.name = "required_buildflags", .kind = Kind::kEnumList, .values = kBuildFlags,
++     .compile_only = true},
++    {"session_types", Kind::kEnumList, kSessionTypes},
++    {.name = "source", .kind = Kind::kString, .shared = true},
++};
++
++std::string_view Text(const Value& value) {
++  return {value.GetString(), value.GetStringLength()};
++}
++
++std::string_view EnumExpression(const Rule& rule, const Value& value) {
++  if (!value.IsString()) {
++    return {};
++  }
++  const auto found = std::ranges::find(rule.values, Text(value), &EnumValue::first);
++  return found == rule.values.end() ? std::string_view{} : found->second;
++}
++
++bool IsSha1(const Value& value) {
++  return value.IsString() && value.GetStringLength() == 40 &&
++         std::ranges::all_of(Text(value), [](char ch) {
++           return std::string_view("0123456789ABCDEF").contains(ch);
++         });
++}
++
++bool Matches(const Rule& rule, const Value& value) {
++  switch (rule.kind) {
++    case Kind::kBoolean:
++      return value.IsBool();
++    case Kind::kTrue:
++      return value.IsTrue();
++    case Kind::kString:
++      return value.IsString();
++    case Kind::kEnum:
++      return !EnumExpression(rule, value).empty();
++    case Kind::kMinimumManifestVersion:
++      return value.IsInt() && (value.GetInt() == 2 || value.GetInt() == 3);
++    case Kind::kMaximumManifestVersion:
++      return value.IsInt() && (value.GetInt() == 1 || value.GetInt() == 2);
++    case Kind::kStringList:
++    case Kind::kSha1List:
++    case Kind::kEnumList:
++      if (rule.allow_all && value.IsString() && Text(value) == "all") {
++        return true;
++      }
++      return value.IsArray() && (rule.allow_empty || !value.Empty()) &&
++             std::ranges::all_of(value.GetArray(), [&](const Value& item) {
++               switch (rule.kind) {
++                 case Kind::kStringList:
++                   return item.IsString();
++                 case Kind::kSha1List:
++                   return IsSha1(item);
++                 default:
++                   return !EnumExpression(rule, item).empty();
++               }
++             });
++  }
++  return false;
++}
++
++[[noreturn]] void FeatureError(std::string_view name, std::string_view error) {
++  throw std::invalid_argument("Extension feature " + std::string(name) + ": " + std::string(error));
++}
++
++struct Feature {
++  std::vector<Properties> branches;
++  Properties shared;
++  bool complex = false;
++  bool has_parent = false;
++};
++
++const Value* Find(const Properties& properties, std::string_view name) {
++  const auto found = properties.find(name);
++  return found == properties.end() ? nullptr : found->second;
++}
++
++const Value* Find(const Feature& feature, std::string_view property) {
++  if (!feature.complex) {
++    if (const auto* value = Find(feature.branches.front(), property)) {
++      return value;
++    }
++  }
++  return Find(feature.shared, property);
++}
++
++void ValidateBranch(std::string_view name, std::string_view type,
++                    const Properties& options, const Properties& shared) {
++  if (!options.contains("channel") && !options.contains("dependencies")) {
++    FeatureError(name, "specify a channel or dependencies");
++  }
++  if (const auto* allowlist = Find(options, "allowlist")) {
++    if (const auto* types = Find(options, "extension_types");
++        types && (types->IsString() || std::ranges::any_of(types->GetArray(), [](const Value& item) {
++          return Text(item) == "hosted_app";
++        })) && std::ranges::any_of(allowlist->GetArray(), [](const Value& item) {
++          return Text(item) != "B44D08FD98F1523ED5837D78D0A606EA9D6206E5";
++        })) {
++      FeatureError(name, "hosted apps cannot use restricted features");
++    }
++  }
++  if (type == "APIFeature") {
++    if (!options.contains("contexts") || (shared.contains("alias") && shared.contains("source"))) {
++      FeatureError(name, "API features require contexts and may declare either alias or source");
++    }
++  } else if (shared.contains("alias") || shared.contains("source") ||
++             options.contains("required_buildflags")) {
++    FeatureError(name, "alias, source and build flags are restricted to API features");
++  } else if (type != "BehaviorFeature" &&
++             (!options.contains("extension_types") || options.contains("contexts"))) {
++    FeatureError(name, "require extension types and omit API contexts");
++  }
++}
++
++using Features = std::map<std::string, Feature, std::less<>>;
++
++const Feature* FindParent(const Features& features, std::string_view name, bool omit_parent) {
++  if (omit_parent) {
++    return nullptr;
++  }
++  for (auto separator = name.rfind('.'); separator != name.npos; separator = name.rfind('.')) {
++    name = name.substr(0, separator);
++    if (const auto parent = features.find(name); parent != features.end()) {
++      return &parent->second;
++    }
++  }
++  return nullptr;
++}
++
++const Properties& ParentBranch(const Feature& parent, std::string_view child) {
++  if (!parent.complex) {
++    return parent.branches.front();
++  }
++  const auto branch = std::ranges::find_if(parent.branches, [](const auto& options) {
++    return options.contains("default_parent");
++  });
++  if (branch == parent.branches.end()) {
++    FeatureError(child, "complex parent has no default branch");
++  }
++  return *branch;
++}
++
++Feature CompileFeature(const Features& features, std::string_view name,
++                       std::string_view type, const Value& input) {
++  Feature result;
++  result.complex = input.IsArray();
++  std::vector<const Value*> branches;
++  if (result.complex) {
++    if (input.Size() < 2) {
++      FeatureError(name, "a complex feature requires multiple branches");
++    }
++    for (const auto& branch : input.GetArray()) {
++      branches.push_back(&branch);
++    }
++  } else {
++    branches.push_back(&input);
++  }
++  if (!std::ranges::all_of(branches, [](const Value* branch) { return branch->IsObject(); })) {
++    FeatureError(name, "feature entries must be objects");
++  }
++  const bool no_parent = branches.front()->HasMember("noparent");
++  if (std::ranges::any_of(branches, [&](const Value* branch) {
++        return branch->HasMember("noparent") != no_parent;
++      })) {
++    FeatureError(name, "all branches must agree about inheritance");
++  }
++  const auto* parent = FindParent(features, name, no_parent);
++  result.has_parent = parent && !result.complex;
++  for (const auto* branch : branches) {
++    auto& options = result.branches.emplace_back(parent ? ParentBranch(*parent, name) : Properties{});
++    for (const auto& member : branch->GetObject()) {
++      const auto key = Text(member.name);
++      const auto rule = std::ranges::find(kRules, key, &Rule::name);
++      if (rule == std::end(kRules) || !Matches(*rule, member.value)) {
++        FeatureError(name, "invalid value or key " + std::string(key));
++      }
++      if (rule->shared) {
++        if (!result.shared.emplace(key, &member.value).second) {
++          FeatureError(name, "shared property may appear only once: " + std::string(key));
++        }
++      } else {
++        options.insert_or_assign(std::string(key), &member.value);
++      }
++    }
++    ValidateBranch(name, type, options, result.shared);
++  }
++  if (parent && !parent->complex) {
++    result.shared.insert(parent->shared.begin(), parent->shared.end());
++  }
++  return result;
++}
++
++void ValidateFeatures(const Features& features, std::string_view type) {
++  for (const auto& [name, feature] : features) {
++    if (feature.complex && std::ranges::any_of(feature.branches, [](const auto& branch) {
++          return branch.contains("required_buildflags");
++        })) {
++      FeatureError(name, "complex branches cannot restrict build flags");
++    }
++    if (type != "APIFeature") {
++      continue;
++    }
++    for (const auto& [key, reverse] :
++         {std::pair{"alias", "source"}, std::pair{"source", "alias"}}) {
++      if (const auto* value = Find(feature, key)) {
++        const auto target = features.find(Text(*value));
++        const auto* reply = target == features.end() ? nullptr : Find(target->second, reverse);
++        if (!reply || (!feature.has_parent && Text(*reply) != name)) {
++          FeatureError(name, "unmatched " + std::string(key) + " feature reference");
++        }
++      }
++    }
++    if (!Find(feature, "source") && name != "manifestTypes" &&
++        name != "extensionsManifestTypes" && name != "empty_contexts") {
++      for (const auto& branch : feature.branches) {
++        const auto* contexts = Find(branch, "contexts");
++        if (!contexts || (contexts->IsArray() && contexts->Empty())) {
++          FeatureError(name, "API contexts cannot be empty");
++        }
++      }
++    }
++  }
++}
++
++std::string FormatProperty(const Rule& rule, const Value& value) {
++  if (rule.kind == Kind::kEnum) {
++    return std::string(EnumExpression(rule, value));
++  }
++  if (value.IsBool()) {
++    return value.GetBool() ? "true" : "false";
++  }
++  if (value.IsInt()) {
++    return std::to_string(value.GetInt());
++  }
++  if (rule.kind == Kind::kString) {
++    return QuoteCString(Text(value));
++  }
++  std::string result = "{";
++  const auto append = [&](std::string_view item) {
++    if (result.size() > 1) {
++      result += ", ";
++    }
++    result += item;
++  };
++  if (value.IsString()) {
++    for (const auto& [name, expression] : rule.values) {
++      append(expression);
++    }
++  } else {
++    for (const auto& item : value.GetArray()) {
++      if (rule.kind == Kind::kEnumList) {
++        append(EnumExpression(rule, item));
++      } else {
++        append(QuoteCString(Text(item)));
++      }
++    }
++  }
++  return result + '}';
++}
++
++void RenderProperties(std::ostream& source, const Properties& properties, std::string_view indent) {
++  for (const auto& [key, value] : properties) {
++    const auto& rule = *std::ranges::find(kRules, key, &Rule::name);
++    if (!rule.compile_only) {
++      source << indent << "feature->set_" << key << '(' << FormatProperty(rule, *value) << ");\n";
++    }
++  }
++}
++
++void RenderFeature(std::ostream& source, const std::string& name, const Feature& feature,
++                   std::string_view cpp_type) {
++  source << "  {\n";
++  const auto* flags = Find(feature, "required_buildflags");
++  if (flags) {
++    const auto& rule = *std::ranges::find(kRules, "required_buildflags", &Rule::name);
++    source << "#if ";
++    std::string_view delimiter;
++    for (const auto& flag : flags->GetArray()) {
++      source << delimiter << EnumExpression(rule, flag);
++      delimiter = " && ";
++    }
++    source << '\n';
++  }
++  if (feature.complex) {
++    source << "    std::vector<Feature*> features;\n";
++    for (const auto& branch : feature.branches) {
++      source << "    {\n      auto* feature = new " << cpp_type << "();\n"
++             << "      feature->set_name(" << QuoteCString(name) << ");\n";
++      RenderProperties(source, branch, "      ");
++      source << "      features.push_back(feature);\n    }\n";
++    }
++    source << "    auto* feature = new ComplexFeature(&features);\n"
++           << "    feature->set_name(" << QuoteCString(name) << ");\n";
++  } else {
++    source << "    auto* feature = new " << cpp_type << "();\n"
++           << "    feature->set_name(" << QuoteCString(name) << ");\n";
++    RenderProperties(source, feature.branches.front(), "    ");
++  }
++  RenderProperties(source, feature.shared, "    ");
++  source << "    provider->AddFeature(" << QuoteCString(name) << ", feature);\n";
++  if (flags) {
++    source << "#endif\n";
++  }
++  source << "  }\n";
++}
++
++bool Identifier(std::string_view name) {
++  constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
++  return !name.empty() && letters.contains(name.front()) &&
++         std::ranges::all_of(name, [&](char character) {
++           return letters.contains(character) || (character >= '0' && character <= '9');
++         });
++}
++
++}  // namespace
++
++void GenerateExtensionFeatures(std::string_view type,
++                               std::string_view method,
++                               const fs::path& output_dir,
++                               const fs::path& generated_root,
++                               std::string_view filename,
++                               std::span<char* const> inputs) {
++  std::string_view cpp_type = type;
++  if (type == "APIFeature" || type == "BehaviorFeature") {
++    cpp_type = "SimpleFeature";
++  } else if (type != "ManifestFeature" && type != "PermissionFeature") {
++    throw std::invalid_argument("Unknown extension feature kind " + std::string(type));
++  }
++  const auto relative = output_dir.lexically_normal().lexically_relative(generated_root.lexically_normal());
++  if (!Identifier(method) || !Identifier(filename) || relative.empty() || *relative.begin() == "..") {
++    throw std::invalid_argument("Invalid extension feature output name");
++  }
++  std::deque<rapidjson::Document> documents;
++  Properties schemas;
++  for (const auto* input : inputs) {
++    const auto text = ReadBinaryFile(input);
++    auto& json = documents.emplace_back();
++    json.Parse<rapidjson::kParseCommentsFlag | rapidjson::kParseValidateEncodingFlag>(
++        text.data(), text.size());
++    if (json.HasParseError() || !json.IsObject()) {
++      throw std::invalid_argument(std::string(input) + ": " +
++                                  rapidjson::GetParseError_En(json.GetParseError()));
++    }
++    for (const auto& member : json.GetObject()) {
++      const auto name = Text(member.name);
++      if (name.empty() || !schemas.emplace(name, &member.value).second) {
++        FeatureError(name, "empty or duplicate feature key");
++      }
++    }
++  }
++  Features features;
++  for (const auto& [name, value] : schemas) {
++    if (value->IsObject() && value->HasMember("nocompile")) {
++      if (!(*value)["nocompile"].IsTrue()) {
++        FeatureError(name, "nocompile must be true when present");
++      }
++    } else {
++      features.emplace(name, CompileFeature(features, name, type, *value));
++    }
++  }
++  ValidateFeatures(features, type);
++
++  const auto header_name = std::string(filename) + ".h";
++  const auto include = (relative / header_name).lexically_normal().generic_string();
++  std::string guard;
++  for (char character : include) {
++    if (character >= 'a' && character <= 'z') {
++      character = static_cast<char>(character - 'a' + 'A');
++    }
++    const bool alphanumeric = (character >= 'A' && character <= 'Z') ||
++                              (character >= '0' && character <= '9');
++    guard += alphanumeric ? character : '_';
++  }
++  std::ostringstream header;
++  header << "// Generated by the Qt Fil-C extension feature compiler.\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "namespace extensions {\nclass FeatureProvider;\n"
++         << "void " << method << "(FeatureProvider* provider);\n"
++         << "}  // namespace extensions\n\n#endif  // " << guard << '\n';
++  std::ostringstream source;
++  source << "// Generated by the Qt Fil-C extension feature compiler.\n"
++         << "#include " << QuoteCString(include) << "\n\n"
++         << "#include <vector>\n"
++         << "#include \"extensions/common/features/complex_feature.h\"\n"
++         << "#include \"extensions/common/features/feature_provider.h\"\n"
++         << "#include \"extensions/common/features/manifest_feature.h\"\n"
++         << "#include \"extensions/common/features/permission_feature.h\"\n"
++         << "#include \"extensions/common/mojom/context_type.mojom.h\"\n"
++         << "#include \"extensions/common/mojom/feature_session_type.mojom.h\"\n"
++         << "#include \"printing/buildflags/buildflags.h\"\n\n"
++         << "namespace extensions {\n\n"
++         << "void " << method << "(FeatureProvider* provider) {\n";
++  for (const auto& [name, feature] : features) {
++    RenderFeature(source, name, feature, cpp_type);
++  }
++  source << "}\n\n}  // namespace extensions\n";
++  WriteGeneratedFile(output_dir / header_name, header.str());
++  WriteGeneratedFile(output_dir / (std::string(filename) + ".cc"), source.str());
++}
++
++}  // namespace qt_filc
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_features.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_EXTENSION_FEATURES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_EXTENSION_FEATURES_H_
++
++#include <filesystem>
++#include <span>
++#include <string_view>
++
++namespace qt_filc {
++
++void GenerateExtensionFeatures(std::string_view type,
++                               std::string_view method,
++                               const std::filesystem::path& output_dir,
++                               const std::filesystem::path& generated_root,
++                               std::string_view filename,
++                               std::span<char* const> inputs);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_EXTENSION_FEATURES_H_

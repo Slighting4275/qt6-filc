@@ -1,0 +1,223 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -2910,8 +2910,7 @@
+   };
+ }
+ 
+-std::string_view MojomTypemapName(const StructField& field) {
+-  auto spec = std::string_view(field.spec);
++std::string_view MojomTypemapName(std::string_view spec) {
+   if (spec.starts_with('?')) {
+     spec.remove_prefix(1);
+   }
+@@ -2944,33 +2943,46 @@
+   return entry->value.GetBool();
+ }
+ 
+-std::string CppWrapperFieldType(const StructField& field, bool blink,
+-                                const rapidjson::Document* typemap) {
++std::string CppWrapperType(const MojomType& type, std::string_view spec,
++                           std::string_view cpp_type, bool blink,
++                           const rapidjson::Document* typemap, bool reference) {
+   if (typemap) {
+-    if (const auto* mapping = FindCppTypemap(*typemap, MojomTypemapName(field))) {
++    if (const auto* mapping = FindCppTypemap(*typemap, MojomTypemapName(spec))) {
+       const auto name = mapping->FindMember("typename");
+       if (name == mapping->MemberEnd() || !name->value.IsString() ||
+           !name->value.GetStringLength()) {
+-        throw std::runtime_error("Expected a C++ type for Mojom field " + field.name);
++        throw std::runtime_error("Expected a C++ type for Mojom kind " + std::string(spec));
+       }
+-      const std::string type(name->value.GetString(), name->value.GetStringLength());
+-      if (field.type.nullable && !TypemapFlag(*mapping, "nullable_is_same_type")) {
+-        return "std::optional<" + type + '>';
++      const std::string mapped_type(name->value.GetString(), name->value.GetStringLength());
++      if (type.nullable && !TypemapFlag(*mapping, "nullable_is_same_type")) {
++        return "std::optional<" + mapped_type + '>';
+       }
+-      return type;
++      return mapped_type;
+     }
+   }
+-  if (field.type.name == "string") {
++  if (type.name == "string") {
+     if (blink) {
+       return "::blink::String";
+     }
+-    return field.type.nullable ? "std::optional<std::string>" : "std::string";
++    return type.nullable ? "std::optional<std::string>" : "std::string";
++  }
++  if (type.name == "array") {
++    const auto& element = type.parameters.front();
++    const auto& kind = element.resolved;
++    const auto element_type = CppWrapperType(
++        element, kind.spec, kind.cpp_type, blink, typemap, kind.size != 4);
++    const auto vector = (blink ? "::blink::Vector<" : "std::vector<") + element_type + '>';
++    return type.nullable ? "std::optional<" + vector + '>' : vector;
+   }
+-  if (field.type.name == "array") {
+-    const auto type = (blink ? "::blink::Vector<" : "std::vector<") + field.cpp_type + '>';
+-    return field.type.nullable ? "std::optional<" + type + '>' : type;
++  if (reference && !MojomTypemapName(spec).empty()) {
++    return typemap ? std::string(cpp_type) + "Ptr" : "::gfx::" + std::string(cpp_type);
+   }
+-  return field.reference ? "::gfx::" + field.cpp_type : field.cpp_type;
++  return std::string(cpp_type);
++}
++
++std::string CppWrapperFieldType(const StructField& field, bool blink,
++                                const rapidjson::Document* typemap) {
++  return CppWrapperType(field.type, field.spec, field.cpp_type, blink, typemap, field.reference);
+ }
+ 
+ void WriteStructWrapper(std::ostream& header, std::ostream& source,
+@@ -3220,10 +3232,11 @@
+       return std::ranges::any_of(structure.fields, predicate);
+     });
+   };
+-  if (has_field([](const auto& field) { return field.type.nullable; })) {
++  const bool has_array = has_field([](const auto& field) { return field.type.name == "array"; });
++  if (has_array || has_field([](const auto& field) { return field.type.nullable; })) {
+     header << "#include <optional>\n";
+   }
+-  if (has_field([](const auto& field) { return field.type.name == "string"; })) {
++  if (has_array || has_field([](const auto& field) { return field.type.name == "string"; })) {
+     if (blink) {
+       header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n"
+                 "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n";
+@@ -3231,15 +3244,15 @@
+       header << "#include <string>\n";
+     }
+   }
+-  if (blink && has_field([](const auto& field) { return field.type.name == "array"; })) {
++  if (blink && has_array) {
+     header << "#include \"mojo/public/cpp/bindings/lib/wtf_serialization.h\"\n";
+   }
++  header << include("-features.h") << include("-shared.h") << include("-send-validation.h")
++         << include(variant + "-forward.h");
+   for (const auto& public_header : public_headers) {
+     CheckBindingPath(public_header);
+     header << "#include \"" << public_header << "\"\n";
+   }
+-  header << include("-features.h") << include("-shared.h") << include("-send-validation.h")
+-         << include(variant + "-forward.h");
+   if (!exports.header.empty()) {
+     header << "#include \"" << exports.header << "\"\n";
+   }
+@@ -3418,26 +3431,47 @@
+ std::vector<std::string> StructVariantHeaders(const StructModule& module,
+                                                const rapidjson::Document& typemap) {
+   std::set<std::string> headers;
++  const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
++                               bool reference, bool array_element = false) -> void {
++    if (!reference || type.name == "string") {
++      return;
++    }
++    if (type.name == "array") {
++      const auto& element = type.parameters.front();
++      const auto& resolved = element.resolved;
++      if (resolved.size == 4 && !MojomTypemapName(resolved.spec).empty()) {
++        throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ enum array " +
++                                 element.name);
++      }
++      const bool element_reference = resolved.cpp_type.empty() ||
++          (resolved.size != 4 && !MojomTypemapName(resolved.spec).empty());
++      check(check, element, resolved.spec, element_reference, true);
++      return;
++    }
++    const auto kind = MojomTypemapName(spec);
++    const auto* mapping = FindCppTypemap(typemap, kind);
++    if (mapping && !TypemapFlag(*mapping, "move_only") &&
++        !TypemapFlag(*mapping, "non_const_ref") && !TypemapFlag(*mapping, "copyable_pass_by_value") &&
++        !TypemapFlag(*mapping, "non_copyable_non_movable") &&
++        TypemapFlag(*mapping, "default_constructible", true)) {
++      AppendTypemapHeaders(headers, *mapping, kind);
++      return;
++    }
++    if (array_element && !mapping &&
++        std::ranges::any_of(module.structs, [&](const auto& structure) {
++          return kind == module.namespace_name + '.' + structure.name;
++        })) {
++      return;
++    }
++    throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ variant type " + type.name);
++  };
+   for (const auto& structure : module.structs) {
+     const auto name = module.namespace_name + '.' + structure.name;
+     if (const auto* mapping = FindCppTypemap(typemap, name)) {
+       AppendTypemapHeaders(headers, *mapping, name);
+     }
+     for (const auto& field : structure.fields) {
+-      if (!field.reference || field.type.name == "string" ||
+-          (field.type.name == "array" && !field.cpp_type.empty())) {
+-        continue;
+-      }
+-      const auto kind = MojomTypemapName(field);
+-      const auto* mapping = FindCppTypemap(typemap, kind);
+-      if (!mapping || TypemapFlag(*mapping, "move_only") ||
+-          TypemapFlag(*mapping, "non_const_ref") || TypemapFlag(*mapping, "copyable_pass_by_value") ||
+-          TypemapFlag(*mapping, "non_copyable_non_movable") ||
+-          !TypemapFlag(*mapping, "default_constructible", true)) {
+-        throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ variant type " +
+-                                 field.type.name);
+-      }
+-      AppendTypemapHeaders(headers, *mapping, kind);
++      check_type(check_type, field.type, field.spec, field.reference);
+     }
+   }
+   return {headers.begin(), headers.end()};
+--- a/src/3rdparty/chromium/gpu/ipc/common/BUILD.gn
++++ b/src/3rdparty/chromium/gpu/ipc/common/BUILD.gn
+@@ -315,6 +315,8 @@
+ }
+ 
+ mojom("surface_handle") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "surface_handle.mojom" ]
+   cpp_typemaps = [
+--- a/src/3rdparty/chromium/media/mojo/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/media/mojo/mojom/BUILD.gn
+@@ -812,6 +812,8 @@
+ }
+ 
+ mojom("encryption_pattern") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "encryption_pattern.mojom" ]
+   cpp_typemaps = [
+@@ -886,6 +888,8 @@
+ }
+ 
+ mojom("speech_recognition_recognition_context") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "speech_recognition_recognition_context.mojom" ]
+   cpp_typemaps = [
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -1042,6 +1042,9 @@
+ 
+ # Make this a separate target to avoid a circular dependency.
+ mojom("mojom_schemeful_site") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "schemeful_site.mojom" ]
+ 
+--- a/src/3rdparty/chromium/services/viz/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/viz/public/mojom/BUILD.gn
+@@ -563,6 +563,9 @@
+ }
+ 
+ mojom("surfaces") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [
+     "compositing/frame_sink_id.mojom",

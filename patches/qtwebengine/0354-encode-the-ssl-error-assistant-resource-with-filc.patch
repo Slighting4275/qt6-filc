@@ -1,0 +1,281 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -968,6 +968,93 @@
+   qt_filc::WriteGeneratedFile(output, source.str());
+ }
+ 
++uint64_t ReadProtoVarint(std::string_view& proto) {
++  uint64_t number = 0;
++  for (unsigned shift = 0; !proto.empty() && shift < 64; shift += 7) {
++    const auto byte = static_cast<unsigned char>(proto.front());
++    proto.remove_prefix(1);
++    if (shift == 63 && byte > 1) {
++      break;
++    }
++    number |= static_cast<uint64_t>(byte & 0x7f) << shift;
++    if (!(byte & 0x80)) {
++      return number;
++    }
++  }
++  throw std::invalid_argument("Invalid SSL assistant protobuf varint");
++}
++
++struct SslProtoField {
++  uint64_t number;
++  std::optional<uint64_t> integer;
++  std::string_view bytes;
++};
++
++SslProtoField ReadSslProtoField(std::string_view& proto) {
++  const auto tag = ReadProtoVarint(proto);
++  if (tag >> 3 == 0) {
++    throw std::invalid_argument("Invalid SSL assistant protobuf field number");
++  }
++  if ((tag & 7) == 0) {
++    return {tag >> 3, ReadProtoVarint(proto), {}};
++  }
++  if ((tag & 7) == 2) {
++    const auto length = ReadProtoVarint(proto);
++    if (length <= proto.size()) {
++      const auto bytes = proto.substr(0, length);
++      proto.remove_prefix(length);
++      return {tag >> 3, {}, bytes};
++    }
++  }
++  throw std::invalid_argument("Invalid SSL assistant protobuf wire type or size");
++}
++
++void ValidateSslCaptivePortal(std::string_view proto) {
++  constexpr std::string_view prefix = "sha256/";
++  constexpr std::string_view alphabet =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  const auto hash = ReadSslProtoField(proto);
++  if (hash.number != 1 || hash.integer || !proto.empty() || !hash.bytes.starts_with(prefix) ||
++      hash.bytes.size() != prefix.size() + 44 || hash.bytes.back() != '=' ||
++      !std::ranges::all_of(hash.bytes.substr(prefix.size(), 43), [&](char character) {
++        return alphabet.contains(character);
++      })) {
++    throw std::invalid_argument("Expected a base64-encoded SHA-256 captive portal fingerprint");
++  }
++}
++
++void GenerateSslErrorAssistant(const fs::path& protoc, const fs::path& schema,
++                               const fs::path& input, const fs::path& output) {
++  std::string contents;
++  const auto result = qt_filc::Run(
++      {protoc.string(), "--proto_path=" + schema.parent_path().string(),
++       "--encode=chrome_browser_ssl.SSLErrorAssistantConfig", schema.filename().string()},
++      environ, &contents, false, input);
++  if (result) {
++    throw std::runtime_error("SSL error assistant protobuf encoding failed");
++  }
++  std::string_view proto(contents);
++  uint64_t version = 0;
++  size_t portal_count = 0;
++  while (!proto.empty()) {
++    const auto field = ReadSslProtoField(proto);
++    if (field.number == 1 && field.integer) {
++      version = *field.integer;
++    } else if (field.number == 2 && !field.integer && !field.bytes.empty()) {
++      ValidateSslCaptivePortal(field.bytes);
++      ++portal_count;
++    } else if ((field.number != 3 && field.number != 4) || field.integer) {
++      throw std::invalid_argument("Invalid SSL assistant protobuf entry");
++    }
++  }
++  if (!version || version > std::numeric_limits<uint32_t>::max() || !portal_count) {
++    throw std::invalid_argument("SSL assistant protobuf requires a version and captive portal certificates");
++  }
++  const auto copy = output.parent_path() / "gs_copy" / std::to_string(version) / "all" / output.filename();
++  qt_filc::WriteGeneratedFile(copy, contents);
++  qt_filc::WriteGeneratedFile(output, contents);
++}
++
+ void MinifyDevToolsJson(const fs::path& output_dir,
+                         std::span<char* const> files) {
+   // Parse the entire batch before replacing any output.
+@@ -1504,6 +1591,8 @@
+                                         std::span(argv + 7, argc - 7));
+     } else if (command == "baked-domain-configs" && argc == 4) {
+       GenerateBakedDomainConfigs(argv[2], argv[3]);
++    } else if (command == "ssl-error-assistant" && argc == 6) {
++      GenerateSslErrorAssistant(argv[2], argv[3], argv[4], argv[5]);
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1637,7 +1726,7 @@
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
+-          "blink-web-idl-typedefs, extension-features, baked-domain-configs, "
++          "blink-web-idl-typedefs, extension-features, baked-domain-configs, ssl-error-assistant, "
+           "blink-web-idl-dictionaries, "
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_process.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_process.h
+@@ -72,11 +72,17 @@
+ inline int Run(Command command,
+                char* const* environment,
+                std::string* capture = nullptr,
+-               bool quiet_stderr = false) {
+-  if (!capture && !quiet_stderr) {
++               bool quiet_stderr = false,
++               const fs::path& standard_input = {}) {
++  if (!capture && !quiet_stderr && standard_input.empty()) {
+     return WaitForChild(Spawn(std::move(command), environment));
+   }
+   SpawnFileActions actions;
++  if (!standard_input.empty()) {
++    Check(posix_spawn_file_actions_addopen(&actions.native, STDIN_FILENO,
++                                           standard_input.c_str(), O_RDONLY, 0),
++          "redirect stdin from " + standard_input.string());
++  }
+   if (quiet_stderr) {
+     Check(posix_spawn_file_actions_addopen(&actions.native, STDERR_FILENO,
+                                           "/dev/null", O_WRONLY, 0),
+--- a/src/3rdparty/chromium/components/resources/ssl/ssl_error_assistant/BUILD.gn
++++ b/src/3rdparty/chromium/components/resources/ssl/ssl_error_assistant/BUILD.gn
+@@ -2,42 +2,56 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//build/config/python.gni")
+ import("//third_party/protobuf/proto_library.gni")
+ 
+ # Generate the binary proto form of "ssl_error_assistant" from the ascii proto.
+ action("make_ssl_error_assistant_protobuf") {
+-  script = "gen_ssl_error_assistant_proto.py"
+-
+   # The output goes in $target_gen_dir since that's where
+   # components/resources/components_resources.grd will look for it.
+ 
+   input_filename = "ssl_error_assistant.asciipb"
+   output_dir = target_gen_dir
+   output_basename = "ssl_error_assistant.pb"
+-  python_path_ssl =
+-      "$proto_python_root/components/security_interstitials/content/"
+-
+   inputs = [ input_filename ]
+-
+-  deps = [
+-    "//components/security_interstitials/content:proto",
+-    "//third_party/protobuf:py_proto",
+-  ]
+-
+   outputs = [ "$output_dir/$output_basename" ]
+ 
+-  args = [
+-    "-w",
+-    "-i",
+-    rebase_path(input_filename, root_build_dir),
+-    "-d",
+-    rebase_path(output_dir, root_build_dir),
+-    "-o",
+-    output_basename,
+-    "-p",
+-    rebase_path(proto_python_root, root_build_dir),
+-    "-p",
+-    rebase_path(python_path_ssl, root_build_dir),
+-  ]
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    proto = "//components/security_interstitials/content/ssl_error_assistant.proto"
++    protoc_target = "//third_party/protobuf:protoc($host_toolchain)"
++    protoc = get_label_info(protoc_target, "root_out_dir") + "/protoc"
++    inputs += [ proto, protoc ]
++    deps = [ protoc_target ]
++    args = [
++      "ssl-error-assistant",
++      rebase_path(protoc, root_build_dir),
++      rebase_path(proto, root_build_dir),
++      rebase_path(input_filename, root_build_dir),
++      rebase_path(outputs[0], root_build_dir),
++    ]
++  } else {
++    script = "gen_ssl_error_assistant_proto.py"
++    python_path_ssl =
++        "$proto_python_root/components/security_interstitials/content/"
++    deps = [
++      "//components/security_interstitials/content:proto",
++      "//third_party/protobuf:py_proto",
++    ]
++    args = [
++      "-w",
++      "-i",
++      rebase_path(input_filename, root_build_dir),
++      "-d",
++      rebase_path(output_dir, root_build_dir),
++      "-o",
++      output_basename,
++      "-p",
++      rebase_path(proto_python_root, root_build_dir),
++      "-p",
++      rebase_path(python_path_ssl, root_build_dir),
++    ]
++  }
+ }
+--- a/src/3rdparty/chromium/components/resources/ssl/ssl_error_assistant/ssl_error_assistant.asciipb
++++ b/src/3rdparty/chromium/components/resources/ssl/ssl_error_assistant/ssl_error_assistant.asciipb
+@@ -174,7 +174,7 @@
+ 
+ mitm_software {
+   name: "Bitdefender Antivirus",
+-  issuer_common_name_regex: "Bitdefender Personal CA\.Net-Defender",
++  issuer_common_name_regex: "Bitdefender Personal CA\\.Net-Defender",
+   issuer_organization_regex: "Bitdefender"
+ }
+ 
+@@ -192,7 +192,7 @@
+ 
+ mitm_software {
+   name: "ContentKeeper",
+-  issuer_common_name_regex: "ContentKeeper Appliance CA \(\d+\)",
++  issuer_common_name_regex: "ContentKeeper Appliance CA \\(\\d+\\)",
+   issuer_organization_regex: "ContentKeeper Technologies"
+ }
+ 
+@@ -215,7 +215,7 @@
+ 
+ mitm_software {
+   name: "Fortinet",
+-  issuer_organization_regex: "Fortinet( Ltd\.)?"
++  issuer_organization_regex: "Fortinet( Ltd\\.)?"
+ }
+ 
+ mitm_software {
+@@ -230,7 +230,7 @@
+ 
+ mitm_software {
+   name: "NetSpark",
+-  issuer_common_name_regex: "www\.netspark\.com",
++  issuer_common_name_regex: "www\\.netspark\\.com",
+   issuer_organization_regex: "NetSpark"
+ }
+ 
+@@ -246,7 +246,7 @@
+ 
+ mitm_software {
+   name: "Sophos",
+-  issuer_common_name_regex: "Sophos SSL CA_[A-Z0-9\-]+",
++  issuer_common_name_regex: "Sophos SSL CA_[A-Z0-9\\-]+",
+   issuer_organization_regex: "Sophos"
+ }
+ 
+@@ -274,12 +274,12 @@
+ 
+ mitm_software {
+   name: "Trend Micro InterScan Web Security Suite (IWSS)",
+-  issuer_common_name_regex: "IWSS\.TREND"
++  issuer_common_name_regex: "IWSS\\.TREND"
+ }
+ 
+ mitm_software {
+   name: "Zscaler",
+-  issuer_organization_regex: "Zscaler Inc\."
++  issuer_organization_regex: "Zscaler Inc\\."
+ }
+ 
+ ################################################################################

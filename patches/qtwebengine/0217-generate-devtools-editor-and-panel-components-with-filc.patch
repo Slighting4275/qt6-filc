@@ -1,0 +1,454 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -826,7 +826,8 @@
+ 
+ bool HasLocalClass(std::string_view source,
+                    TSNode node,
+-                   std::string_view name) {
++                   std::string_view name,
++                   bool allow_generic = false) {
+   while (!ts_node_is_null(node) && Kind(node) != "program") {
+     node = ts_node_parent(node);
+   }
+@@ -842,7 +843,7 @@
+     if (Kind(declaration) == "class_declaration" &&
+         Kind(class_name) == "type_identifier" &&
+         NodeText(source, class_name) == name &&
+-        ts_node_is_null(Field(declaration, "type_parameters"))) {
++        (allow_generic || ts_node_is_null(Field(declaration, "type_parameters")))) {
+       return true;
+     }
+   }
+@@ -860,7 +861,8 @@
+   const auto name = NodeText(source, constructor);
+   const auto arguments = Field(value, "type_arguments");
+   if (Kind(arguments) == "type_arguments" &&
+-      (name == "Set" || name == "Map" || name == "WeakMap")) {
++      (name == "Set" || name == "Map" || name == "WeakMap" ||
++       HasLocalClass(source, value, name, true))) {
+     return std::string(name) + std::string(NodeText(source, arguments));
+   }
+   if (!ts_node_is_null(arguments)) {
+@@ -1031,7 +1033,7 @@
+     return {};
+   }
+   if (ts_node_named_child_count(Field(call, "arguments")) != 0 &&
+-      !HasLocalClass(source, call, NodeText(source, receiver))) {
++      !HasLocalClass(source, call, NodeText(source, receiver), true)) {
+     return {};
+   }
+   return "ReturnType<typeof " + std::string(NodeText(source, method)) + ">";
+@@ -1274,7 +1276,11 @@
+   return HasLocalClass(source, call, name) ? name : std::string_view{};
+ }
+ 
+-std::string ImportedValueType(std::string_view source,
++std::string InlineClassInstanceType(const fs::path& path, std::string_view source,
++                                    TSNode declaration, std::string_view parameter_name = {},
++                                    TSNode parameter_type = {});
++
++std::string ImportedValueType(const fs::path& path, std::string_view source,
+                               TSNode value,
+                               const std::set<std::string_view>& namespaces) {
+   if (Kind(value) == "member_expression") {
+@@ -1286,8 +1292,24 @@
+   if (const auto directive = DirectiveClass(source, value, callee); !directive.empty()) {
+     return "ReturnType<typeof " + callee + "<typeof " + std::string(directive) + ">>";
+   }
++  const auto type_arguments = Field(value, "type_arguments");
++  if (!HasToken(value, "optional_chain") &&
++      ((Kind(type_arguments) == "type_arguments" &&
++        (callee.ends_with(".StateEffect.define") || callee.ends_with(".Facet.define") ||
++         callee.ends_with(".StateField.define"))) ||
++       (ts_node_is_null(type_arguments) && callee.ends_with(".EditorView.theme")))) {
++    return "ReturnType<typeof " + callee + std::string(NodeText(source, type_arguments)) + ">";
++  }
+   const auto method = Field(function, "object");
+   const auto arguments = Field(value, "arguments");
++  const auto argument = ts_node_named_child(arguments, 0);
++  if (callee.ends_with(".ViewPlugin.fromClass") && !HasToken(value, "optional_chain") &&
++      ts_node_is_null(type_arguments) && Kind(argument) == "class") {
++    const auto instance = InlineClassInstanceType(path, source, argument);
++    if (!instance.empty()) {
++      return callee.substr(0, callee.rfind('.')) + '<' + instance + '>';
++    }
++  }
+   if (Kind(function) != "member_expression" ||
+       Kind(method) != "member_expression" ||
+       HasToken(value, "optional_chain") ||
+@@ -1401,8 +1423,13 @@
+     type = "number";
+   } else if (Kind(value) == "member_expression" ||
+              Kind(value) == "call_expression") {
+-    constructed_type = ImportedValueType(source, value, namespaces);
++    constructed_type = ImportedValueType(path, source, value, namespaces);
+     const auto callee = Field(value, "function");
++    const auto receiver = Field(callee, "object");
++    if (constructed_type.empty() && Kind(receiver) == "identifier" &&
++        HasLocalClass(source, value, NodeText(source, receiver), true)) {
++      constructed_type = FactoryCallType(source, value);
++    }
+     if (Kind(callee) == "identifier" && NodeText(source, callee) == "html" &&
+         Kind(Field(value, "arguments")) == "template_string") {
+       constructed_type = "ReturnType<typeof html>";
+@@ -1513,6 +1540,7 @@
+                             std::string_view source,
+                             TSNode statement,
+                             TSNode declaration,
++                            const std::set<std::string_view>& namespaces,
+                             std::string& declarations) {
+   const auto name = Field(declaration, "name");
+   const auto body = Field(declaration, "body");
+@@ -1627,6 +1655,10 @@
+         declarations += source.substr(start, ts_node_end_byte(value) - start);
+       } else {
+         auto value_type = ConstructedType(source, value);
++        if (value_type.empty() && value_kind == "new_expression" &&
++            ts_node_is_null(Field(value, "type_arguments"))) {
++          value_type = ImportedQualifiedName(source, Field(value, "constructor"), namespaces);
++        }
+         if (value_type.empty() &&
+             (IsNumericLiteral(value) || value_kind == "string" ||
+              value_kind == "true" || value_kind == "false")) {
+@@ -1779,6 +1811,14 @@
+       NodeText(source, name) != NodeText(source, Field(declaration, "name"))) {
+     return {};
+   }
++  const auto type = InlineClassInstanceType(path, source, declaration,
++      NodeText(source, Field(parameter, "pattern")), annotation);
++  return type.empty() ? std::string{} : "new () => " + type;
++}
++
++std::string InlineClassInstanceType(const fs::path& path, std::string_view source,
++                                    TSNode declaration, std::string_view parameter_name,
++                                    TSNode parameter_type) {
+   for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
+     const auto child = ts_node_named_child(declaration, i);
+     if (Kind(child) == "class_heritage" &&
+@@ -1787,8 +1827,7 @@
+     }
+   }
+   const auto members = Field(declaration, "body");
+-  const auto parameter_name = NodeText(source, Field(parameter, "pattern"));
+-  std::string type = "new () => { ";
++  std::string type = "{ ";
+   for (uint32_t i = 0; i < ts_node_named_child_count(members); ++i) {
+     const auto member = ts_node_named_child(members, i);
+     if (Kind(member) == "comment") {
+@@ -1802,10 +1841,13 @@
+     }
+     type += NodeText(source, member_name);
+     if (Kind(member) == "public_field_definition" &&
++        Kind(Field(member, "type")) == "type_annotation") {
++      type += NodeText(source, Field(member, "type"));
++    } else if (Kind(member) == "public_field_definition" && !parameter_name.empty() &&
+         ts_node_is_null(Field(member, "type")) &&
+         Kind(Field(member, "value")) == "identifier" &&
+         NodeText(source, Field(member, "value")) == parameter_name) {
+-      type += NodeText(source, annotation);
++      type += NodeText(source, parameter_type);
+     } else if (Kind(member) == "method_definition" &&
+                Kind(Field(member, "return_type")) == "type_annotation" &&
+                Kind(Field(member, "parameters")) == "formal_parameters" &&
+@@ -4437,7 +4479,7 @@
+     } else if (annotated && IsClassDeclaration(declaration_kind)) {
+       if (exported ||
+           required_local_declarations.contains(NodeText(source, Field(declaration, "name")))) {
+-        AppendClassDeclaration(path, source, statement, declaration,
++        AppendClassDeclaration(path, source, statement, declaration, namespaces,
+                                result.declarations);
+       }
+       CollectScriptEdits(path, source, declaration, enums, edits);
+@@ -4462,6 +4504,7 @@
+                              kind == "generator_function_declaration" ||
+                              kind == "expression_statement" ||
+                              kind == "for_statement" ||
++                             kind == "for_in_statement" ||
+                              (kind == "lexical_declaration" &&
+                               (HasToken(statement, "const") ||
+                                HasToken(statement, "let"))))) {
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/types/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/trace/types/BUILD.gn
+@@ -3,11 +3,14 @@
+ # found in the LICENSE file.
+ 
+ import("../../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+ import("../../visibility.gni")
+ 
+ devtools_module("types") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "Configuration.ts",
+     "Extensions.ts",
+@@ -27,6 +30,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "types.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(get_target_outputs(":types"), [ "*.js" ])
++  }
+   deps = [ ":types" ]
+   visibility = [
+     ":*",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/common/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/ninja/generate_css.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+@@ -18,6 +19,7 @@
+ }
+ 
+ devtools_module("common") {
++  native_annotated_functions = true
+   sources = [
+     "AiCodeCompletionSummaryToolbar.ts",
+     "AiCodeCompletionTeaser.ts",
+@@ -41,6 +43,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "common.ts"
++  native_annotated_functions = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":common") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":common",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/console_counters/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/console_counters/BUILD.gn
+@@ -3,11 +3,13 @@
+ # found in the LICENSE file.
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
+ 
+ devtools_module("console_counters") {
++  native_annotated_functions = true
+   sources = [ "WarningErrorCounter.ts" ]
+ 
+   deps = [
+@@ -26,6 +28,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "console_counters.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(get_target_outputs(":console_counters"), [ "*.js" ])
++  }
+ 
+   deps = [ ":console_counters" ]
+ 
+@@ -44,6 +51,8 @@
+ 
+ devtools_entrypoint("meta") {
+   entrypoint = "console_counters-meta.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = [
+     ":bundle",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/mobile_throttling/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/mobile_throttling/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../scripts/build/ninja/generate_css.gni")
+ import("../../../scripts/build/typescript/typescript.gni")
+@@ -13,6 +14,8 @@
+ }
+ 
+ devtools_module("mobile_throttling") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "CalibrationController.ts",
+     "MobileThrottlingSelector.ts",
+@@ -37,6 +40,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "mobile_throttling.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":mobile_throttling") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+@@ -59,6 +69,8 @@
+ 
+ devtools_entrypoint("meta") {
+   entrypoint = "mobile_throttling-meta.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = [
+     ":bundle",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/settings/emulation/utils/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/settings/emulation/utils/BUILD.gn
+@@ -3,11 +3,14 @@
+ # found in the LICENSE file.
+ 
+ import("../../../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../../scripts/build/typescript/typescript.gni")
+ import("../../../visibility.gni")
+ 
+ devtools_module("ui_utils") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "StructuredHeaders.ts",
+     "UserAgentMetadata.ts",
+@@ -21,6 +24,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "utils.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(get_target_outputs(":ui_utils"), [ "*.js" ])
++  }
+ 
+   deps = [ ":ui_utils" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/text_editor/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/text_editor/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("../../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../scripts/build/ninja/generate_css.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+@@ -13,6 +14,8 @@
+ }
+ 
+ devtools_module("text_editor") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "AutocompleteHistory.ts",
+     "ExecutionPositionHighlighter.ts",
+@@ -43,6 +46,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "text_editor.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":text_editor") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/tree_outline/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/tree_outline/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("../../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
+ import("../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../scripts/build/ninja/generate_css.gni")
+ import("../../../../scripts/build/typescript/typescript.gni")
+@@ -13,6 +14,8 @@
+ }
+ 
+ devtools_module("tree_outline") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "TreeOutline.ts",
+     "TreeOutlineUtils.ts",
+@@ -31,6 +34,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "tree_outline.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":tree_outline") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":css_files",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/cookie_table/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/legacy/components/cookie_table/BUILD.gn
+@@ -3,6 +3,8 @@
+ # found in the LICENSE file.
+ 
+ import("../../../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("//build/config/filc.gni")
++import("../../../../../scripts/build/typescript/typescript.gni")
+ import("../../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../../scripts/build/ninja/generate_css.gni")
+ import("../../visibility.gni")
+@@ -12,6 +14,7 @@
+ }
+ 
+ devtools_module("cookie_table") {
++  native_annotated_functions = true
+   sources = [ "CookiesTable.ts" ]
+ 
+   deps = [
+@@ -30,6 +33,13 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "cookie_table.ts"
++  native_module_entrypoint = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = filter_include(
++        get_target_outputs(":cookie_table") + get_target_outputs(":css_files"),
++        [ "*.js" ])
++  }
+ 
+   deps = [
+     ":cookie_table",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -121,6 +121,14 @@
+                          "front_end/ui/components/copy_to_clipboard/*.js",
+                          "front_end/ui/components/legacy_wrapper/*.js",
+                          "front_end/ui/components/tooltips/*.js",
++                         "front_end/models/trace/types/*.js",
++                         "front_end/panels/common/*.js",
++                         "front_end/panels/console_counters/*.js",
++                         "front_end/panels/mobile_throttling/*.js",
++                         "front_end/panels/settings/emulation/utils/*.js",
++                         "front_end/ui/components/text_editor/*.js",
++                         "front_end/ui/components/tree_outline/*.js",
++                         "front_end/ui/legacy/components/cookie_table/*.js",
+                          "front_end/models/bindings/*.js",
+                          "front_end/models/breakpoints/*.js",
+                          "front_end/models/elements/*.js",

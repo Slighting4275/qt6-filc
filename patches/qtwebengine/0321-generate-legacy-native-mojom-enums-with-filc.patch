@@ -1,0 +1,447 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -31,6 +31,7 @@
+ struct MojomEnum {
+   std::string name;
+   std::vector<EnumField> fields;
++  bool native_only = false;
+   bool stable = false;
+   bool extensible = false;
+   std::optional<size_t> default_field;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -187,6 +187,7 @@
+ };
+ 
+ struct DefinitionAttributes {
++  bool native = false;
+   bool stable = false;
+   bool extensible = false;
+   std::optional<std::string> uuid;
+@@ -266,7 +267,7 @@
+         if (has_definition) {
+           Error("Mojom imports must precede definitions");
+         }
+-        if (attributes.stable || attributes.extensible || attributes.uuid ||
++        if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+             attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
+           Error("Unsupported Mojom import attributes");
+         }
+@@ -282,7 +283,7 @@
+       }
+       has_definition = true;
+       if (for_module && Consume("const")) {
+-        if (attributes.stable || attributes.extensible || attributes.uuid ||
++        if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+             attributes.condition || attributes.custom_serializer || attributes.renamed_from ||
+             attributes.require_context) {
+           Error("Unsupported Mojom constant attributes");
+@@ -769,7 +770,9 @@
+   }
+ 
+   void ReadDefinitionAttribute(const std::string& attribute, DefinitionAttributes& attributes) {
+-    if (attribute == "Stable") {
++    if (attribute == "Native" && !attributes.native) {
++      attributes.native = true;
++    } else if (attribute == "Stable") {
+       attributes.stable = true;
+     } else if (attribute == "Extensible") {
+       attributes.extensible = true;
+@@ -804,6 +807,14 @@
+     definition.extensible = attributes.extensible;
+     definition.uuid = std::move(attributes.uuid);
+     definition.condition = std::move(attributes.condition);
++    if (attributes.native) {
++      if (definition.extensible) {
++        Error("A native Mojom enum cannot define an extensible wire enumeration");
++      }
++      Expect(";");
++      definition.native_only = true;
++      return definition;
++    }
+     Expect("{");
+     std::map<std::string, size_t, std::less<>> names;
+     int64_t previous = -1;
+@@ -877,7 +888,7 @@
+ 
+   MojomStruct ParseStruct(DefinitionAttributes attributes, std::string_view namespace_name,
+                          std::vector<MojomEnum>* nested_enums) {
+-    if (attributes.extensible || attributes.uuid || attributes.require_context) {
++    if (attributes.native || attributes.extensible || attributes.uuid || attributes.require_context) {
+       Error("Unsupported Mojom struct attributes");
+     }
+     MojomStruct definition;
+@@ -892,7 +903,7 @@
+   }
+ 
+   MojomUnion ParseUnion(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.uuid || attributes.custom_serializer ||
++    if (attributes.native || attributes.extensible || attributes.uuid || attributes.custom_serializer ||
+         attributes.renamed_from || attributes.require_context) {
+       Error("Unsupported Mojom union attributes");
+     }
+@@ -962,7 +973,7 @@
+         }
+       });
+       if (Consume("enum")) {
+-        if (!nested_enums || field.minimum_version) {
++        if (!nested_enums || field.minimum_version || attributes.native) {
+           Error("Unsupported nested Mojom enum");
+         }
+         auto enumeration = ParseEnum(std::move(attributes), namespace_name, false);
+@@ -976,7 +987,7 @@
+         }
+         continue;
+       }
+-      if (attributes.stable || attributes.extensible || attributes.uuid ||
++      if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+           attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
+         Error("Unsupported Mojom field attributes");
+       }
+@@ -1054,7 +1065,7 @@
+   }
+ 
+   MojomFeature ParseFeature(DefinitionAttributes attributes) {
+-    if (attributes.stable || attributes.extensible || attributes.uuid ||
++    if (attributes.native || attributes.stable || attributes.extensible || attributes.uuid ||
+         attributes.custom_serializer || attributes.renamed_from || attributes.require_context) {
+       Error("Unsupported Mojom feature attributes");
+     }
+@@ -1093,7 +1104,7 @@
+   }
+ 
+   MojomInterface ParseInterface(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.custom_serializer ||
++    if (attributes.native || attributes.extensible || attributes.custom_serializer ||
+         attributes.renamed_from) {
+       Error("Unsupported Mojom interface attributes");
+     }
+@@ -1760,7 +1771,7 @@
+     }
+     writer.TextProperty("mojom_name", definition.name);
+     writer.NoneProperty("name");
+-    writer.Property("native_only", [&] { writer.Bool(false); });
++    writer.Property("native_only", [&] { writer.Bool(definition.native_only); });
+     writer.Property("fields", [&] {
+       writer.EmptyList();
+       for (const auto& field : definition.fields) {
+@@ -1769,9 +1780,13 @@
+         writer.Append();
+       }
+     });
+-    if (definition.stable || definition.extensible || definition.uuid || definition.condition) {
++    if (definition.native_only || definition.stable || definition.extensible ||
++        definition.uuid || definition.condition) {
+       writer.Property("attributes", [&] {
+         writer.EmptyDict();
++        if (definition.native_only) {
++          writer.Property("Native", [&] { writer.Bool(true); });
++        }
+         if (definition.stable) {
+           writer.Property("Stable", [&] { writer.Bool(true); });
+         }
+@@ -5023,6 +5038,9 @@
+     forward << "#include <stdint.h>\n";
+   }
+   forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
++  if (std::ranges::any_of(module.enums, &MojomEnum::native_only)) {
++    forward << "namespace mojo { enum class NativeEnum : int32_t; }\n\n";
++  }
+   if (!blink || !module.interfaces.empty() || !module.enums.empty()) {
+     forward << "namespace " << shared_namespace << " {\n";
+     if (!blink) {
+@@ -5037,7 +5055,11 @@
+       forward << "class " << interface.name << "InterfaceBase;\n";
+     }
+     for (const auto& definition : module.enums) {
+-      forward << "enum class " << definition.name << " : int32_t;\n";
++      if (definition.native_only) {
++        forward << "using " << definition.name << " = ::mojo::NativeEnum;\n";
++      } else {
++        forward << "enum class " << definition.name << " : int32_t;\n";
++      }
+     }
+     forward << "}  // namespace " << shared_namespace << "\n\n";
+   }
+@@ -5549,6 +5571,10 @@
+   std::ostringstream result;
+   result << "// Generated from Mojom. Do not edit.\n\n" << kWebUiMojoImport;
+   for (const auto& definition : module.enums) {
++    if (definition.native_only) {
++      throw std::runtime_error("Native Mojom enum " + definition.name +
++                               " requires C++ IPC traits");
++    }
+     result << "\nexport const " << definition.name
+            << "Spec: { $: mojo.internal.MojomType } = { $: mojo.internal.Enum() };\n\n"
+               "export enum " << definition.name << " {\n";
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_bindings.cc
+@@ -77,6 +77,10 @@
+ 
+ using ValueGroups = std::map<int32_t, std::vector<std::string_view>>;
+ 
++bool HasNativeEnums(const EnumModule& module) {
++  return std::ranges::any_of(module.enums, &MojomEnum::native_only);
++}
++
+ ValueGroups GroupValues(const MojomEnum& declaration) {
+   ValueGroups result;
+   for (const auto& field : declaration.fields) {
+@@ -102,10 +106,18 @@
+   out << "#include <stdint.h>\n"
+          "\n"
+          "#include \"mojo/public/cpp/bindings/lib/validation_errors.h\"\n";
++  if (HasNativeEnums(module)) {
++    out << "#include \"mojo/public/cpp/bindings/lib/native_enum_data.h\"\n";
++  }
+   IncludeExportHeader(out, exports);
+   out << "\n"
+          "namespace " << cpp_namespace << "::internal {\n";
+   for (const auto& declaration : module.enums) {
++    if (declaration.native_only) {
++      out << "\nusing " << declaration.name
++          << "_Data = ::mojo::internal::NativeEnum_Data;\n";
++      continue;
++    }
+     const auto values = GroupValues(declaration);
+     out << "\nstruct " << declaration.name << "_Data {\n"
+            "  static constexpr bool kIsExtensible = "
+@@ -149,9 +161,16 @@
+          "#include <iosfwd>\n"
+          "\n"
+          "#include \"" << path << kInternal << "\"\n"
+-         "\n"
+-         "namespace " << cpp_namespace << " {\n";
++         "\n";
++  if (HasNativeEnums(module)) {
++    out << "#include \"mojo/public/cpp/bindings/native_enum.h\"\n";
++  }
++  out << "namespace " << cpp_namespace << " {\n";
+   for (const auto& declaration : module.enums) {
++    if (declaration.native_only) {
++      out << "\nusing " << declaration.name << " = ::mojo::NativeEnum;\n";
++      continue;
++    }
+     out << "\nenum class " << declaration.name << " : int32_t {\n";
+     for (const auto& field : declaration.fields) {
+       if (field.name == "kMinValue" || field.name == "kMaxValue" ||
+@@ -204,8 +223,14 @@
+          "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+          "#include \"mojo/public/cpp/bindings/lib/serialization_forward.h\"\n"
+          "#include \"third_party/perfetto/include/perfetto/tracing/traced_value_forward.h\"\n";
++  if (HasNativeEnums(module)) {
++    out << "#include \"mojo/public/cpp/bindings/lib/native_enum_serialization.h\"\n";
++  }
+   IncludeExportHeader(out, exports);
+   for (const auto& declaration : module.enums) {
++    if (declaration.native_only) {
++      continue;
++    }
+     const auto type = "::" + std::string(cpp_namespace) + "::" + declaration.name;
+     out << "\nnamespace std {\n"
+            "template <>\n"
+@@ -251,6 +276,9 @@
+          "\n"
+          "namespace mojo::internal {\n";
+   for (const auto& declaration : module.enums) {
++    if (declaration.native_only) {
++      continue;
++    }
+     out << "\ntemplate <typename MaybeConstUserType>\n"
+            "struct HasSendValidationSerialize<::" << cpp_namespace << "::"
+         << declaration.name << ", MaybeConstUserType> : std::false_type {};\n";
+@@ -274,6 +302,9 @@
+          "\n"
+          "namespace " << cpp_namespace << " {\n";
+   for (const auto& declaration : module.enums) {
++    if (declaration.native_only) {
++      continue;
++    }
+     const auto& name = declaration.name;
+     out << "\nNOINLINE static const char* " << name << "ToStringHelper(" << name << " value) {\n"
+            "  switch (static_cast<int32_t>(value)) {\n";
+@@ -312,6 +343,9 @@
+          "\n"
+          "namespace perfetto {\n";
+   for (const auto& declaration : module.enums) {
++    if (declaration.native_only) {
++      continue;
++    }
+     const auto type = "::" + std::string(cpp_namespace) + "::" + declaration.name;
+     out << "\nvoid TraceFormatTraits<" << type << ">::WriteIntoTrace(\n"
+            "    TracedValue context, " << type << " value) {\n"
+@@ -374,10 +408,17 @@
+   const auto cpp_namespace = CppNamespace(module.namespace_name);
+ 
+   std::ostringstream forward;
+-  forward << "#include <stdint.h>\n\n"
+-             "namespace " << cpp_namespace << " {\n";
++  forward << "#include <stdint.h>\n\n";
++  if (HasNativeEnums(module)) {
++    forward << "namespace mojo { enum class NativeEnum : int32_t; }\n\n";
++  }
++  forward << "namespace " << cpp_namespace << " {\n";
+   for (const auto& definition : module.enums) {
+-    forward << "enum class " << definition.name << " : int32_t;\n";
++    if (definition.native_only) {
++      forward << "using " << definition.name << " = ::mojo::NativeEnum;\n";
++    } else {
++      forward << "enum class " << definition.name << " : int32_t;\n";
++    }
+   }
+   forward << "}  // namespace " << cpp_namespace << "\n";
+   if (blink) {
+--- a/src/3rdparty/chromium/cc/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/cc/mojom/BUILD.gn
+@@ -4,6 +4,40 @@
+ 
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
++cc_native_enum_sources = [
++  "browser_controls_state.mojom",
++  "touch_action.mojom",
++]
++cc_native_enum_typemap = {
++  types = [
++    {
++      mojom = "cc.mojom.BrowserControlsState"
++      cpp = "::cc::BrowserControlsState"
++    },
++    {
++      mojom = "cc.mojom.TouchAction"
++      cpp = "::cc::TouchAction"
++    },
++  ]
++  traits_headers = [ "//cc/ipc/cc_param_traits_macros.h" ]
++  traits_public_deps = [ "//cc/ipc" ]
++}
++
++if (qt_filc_mojo_files != "") {
++  mojom("native_enums") {
++    filc_struct_parser = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = cc_native_enum_sources
++    cpp_typemaps = [ cc_native_enum_typemap ]
++    blink_cpp_typemaps = cpp_typemaps
++
++    export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++    export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++    export_header_blink = "third_party/blink/public/platform/web_common.h"
++  }
++}
++
+ component("shared_mojom_traits") {
+   output_name = "cc_shared_mojom_traits"
+   defines = [ "IS_CC_SHARED_MOJOM_TRAITS_IMPL" ]
+@@ -35,6 +69,10 @@
+     "//skia/public/mojom",
+     "//ui/gfx/geometry/mojom",
+   ]
++  if (qt_filc_mojo_files != "") {
++    sources -= cc_native_enum_sources
++    public_deps += [ ":native_enums" ]
++  }
+ 
+   export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
+   export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
+@@ -44,26 +82,6 @@
+     {
+       types = [
+         {
+-          mojom = "cc.mojom.BrowserControlsState"
+-          cpp = "::cc::BrowserControlsState"
+-        },
+-      ]
+-      traits_headers = [ "//cc/ipc/cc_param_traits_macros.h" ]
+-      traits_public_deps = [ "//cc/ipc" ]
+-    },
+-    {
+-      types = [
+-        {
+-          mojom = "cc.mojom.TouchAction"
+-          cpp = "::cc::TouchAction"
+-        },
+-      ]
+-      traits_headers = [ "//cc/ipc/cc_param_traits_macros.h" ]
+-      traits_public_deps = [ "//cc/ipc" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "cc.mojom.OverscrollBehavior"
+           cpp = "::cc::OverscrollBehavior"
+         },
+@@ -82,6 +100,9 @@
+       traits_public_deps = [ ":shared_mojom_traits" ]
+     },
+   ]
++  if (qt_filc_mojo_files == "") {
++    shared_typemap += [ cc_native_enum_typemap ]
++  }
+ 
+   cpp_typemaps = shared_typemap
+   blink_cpp_typemaps = shared_typemap
+--- a/src/3rdparty/chromium/ui/events/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/events/mojom/BUILD.gn
+@@ -4,6 +4,30 @@
+ 
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
++scroll_granularity_typemap = {
++  types = [
++    {
++      mojom = "ui.mojom.ScrollGranularity"
++      cpp = "::ui::ScrollGranularity"
++    },
++  ]
++  traits_headers = [ "//ui/events/ipc/ui_events_param_traits_macros.h" ]
++  traits_public_deps = [ "//ui/events/ipc" ]
++}
++
++if (qt_filc_mojo_files != "") {
++  mojom("scroll_granularity") {
++    filc_struct_parser = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = [ "scroll_granularity.mojom" ]
++    cpp_typemaps = [ scroll_granularity_typemap ]
++    blink_cpp_typemaps = cpp_typemaps
++    webui_module_path = "chrome://resources/mojo/ui/events/mojom"
++    generate_legacy_js_bindings = true
++  }
++}
++
+ mojom("mojom") {
+   generate_java = true
+   sources = [
+@@ -18,6 +42,10 @@
+     "//ui/gfx/geometry/mojom",
+     "//ui/latency/mojom",
+   ]
++  if (qt_filc_mojo_files != "") {
++    sources -= [ "scroll_granularity.mojom" ]
++    public_deps += [ ":scroll_granularity" ]
++  }
+ 
+   shared_cpp_typemaps = [
+     {
+@@ -26,15 +54,14 @@
+           mojom = "ui.mojom.EventPointerType"
+           cpp = "::ui::EventPointerType"
+         },
+-        {
+-          mojom = "ui.mojom.ScrollGranularity"
+-          cpp = "::ui::ScrollGranularity"
+-        },
+       ]
+       traits_headers = [ "//ui/events/ipc/ui_events_param_traits_macros.h" ]
+       traits_public_deps = [ "//ui/events/ipc" ]
+     },
+   ]
++  if (qt_filc_mojo_files == "") {
++    shared_cpp_typemaps += [ scroll_granularity_typemap ]
++  }
+ 
+   cpp_typemaps = shared_cpp_typemaps
+   cpp_typemaps += [

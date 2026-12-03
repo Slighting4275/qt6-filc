@@ -1,0 +1,133 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -1795,6 +1795,27 @@
+   return {field.cpp_type + "_Data", field.cpp_type + "DataView", {}};
+ }
+ 
++std::string_view CppHandleType(const StructField& field) {
++  constexpr std::pair<std::string_view, std::string_view> handles[]{
++      {"h", "::mojo::ScopedHandle"},
++      {"h:d:c", "::mojo::ScopedDataPipeConsumerHandle"},
++      {"h:d:p", "::mojo::ScopedDataPipeProducerHandle"},
++      {"h:m", "::mojo::ScopedMessagePipeHandle"},
++      {"h:s", "::mojo::ScopedSharedBufferHandle"},
++      {"h:p", "::mojo::PlatformHandle"},
++  };
++  auto spec = std::string_view(field.spec);
++  if (spec.starts_with('?')) {
++    spec.remove_prefix(1);
++  }
++  for (const auto& [kind, type] : handles) {
++    if (kind == spec) {
++      return type;
++    }
++  }
++  return {};
++}
++
+ void WriteStructData(std::ostream& out, const MojomStruct& structure,
+                      const StructLayout& layout, const MojomCppExport& exports) {
+   const auto type = structure.name + "_Data";
+@@ -1812,7 +1833,9 @@
+     if (offset > occupied) {
+       out << "  uint8_t pad" << index << "_[" << offset - occupied << "];\n";
+     }
+-    if (field.reference) {
++    if (!CppHandleType(field).empty()) {
++      out << "  mojo::internal::Handle_Data " << field.name << ";\n";
++    } else if (field.reference) {
+       out << "  mojo::internal::Pointer<" << DescribePointerField(field).data << "> "
+           << field.name << ";\n";
+     } else if (field.spec == "b") {
+@@ -1842,12 +1865,22 @@
+       << (uses_message ? " message) : data_(data), message_(message)" : ") : data_(data)")
+       << " {}\n  bool is_null() const { return !data_; }\n";
+   for (const auto& field : structure.fields) {
++    const auto suffix = MojomAccessorSuffix(field.name);
++    if (const auto handle = CppHandleType(field); !handle.empty()) {
++      out << "  " << handle << " Take" << suffix << "() {\n"
++             "    " << handle << " result;\n"
++             "    [[maybe_unused]] const bool decoded = mojo::internal::Deserialize<" << handle << ">(\n"
++             "        &data_->" << field.name << ", &result, message_);\n"
++             "    DCHECK(decoded);\n"
++             "    return result;\n"
++             "  }\n";
++      continue;
++    }
+     if (!field.reference) {
+       out << "  " << field.cpp_type << ' ' << field.name << "() const { return data_->"
+           << field.name << "; }\n";
+       continue;
+     }
+-    const auto suffix = MojomAccessorSuffix(field.name);
+     const auto view_type = DescribePointerField(field).view;
+     out << "  inline void Get" << suffix << "DataView(" << view_type << "* output);\n"
+            "  template <typename UserType>\n"
+@@ -1886,12 +1919,24 @@
+       out << "    fragment->" << name << " = Traits::" << name << "(input);\n";
+       continue;
+     }
++    out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n";
++    if (const auto handle = CppHandleType(field); !handle.empty()) {
++      out << "    mojo::internal::Serialize<" << handle << ">(in_" << name << ", &fragment->"
++          << name << ", &fragment.message());\n";
++      if (!field.type.nullable) {
++        out << "    MOJO_INTERNAL_CHECK_SERIALIZATION("
++            << (send_validation ? "send_validation" : "SendValidation::kDefault")
++            << ", mojo::internal::IsHandleOrInterfaceValid(fragment->" << name << "),\n"
++               "        VALIDATION_ERROR_UNEXPECTED_INVALID_HANDLE, \"invalid " << name
++            << " in " << structure.name << " struct\");\n";
++      }
++      continue;
++    }
+     auto pointer = DescribePointerField(field);
+     if (!pointer.view.starts_with("::")) {
+       pointer.view = "::" + std::string(cpp_namespace) + "::" + pointer.view;
+     }
+-    out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n"
+-           "    MessageFragment<typename decltype(fragment->" << name << ")::BaseType> "
++    out << "    MessageFragment<typename decltype(fragment->" << name << ")::BaseType> "
+         << name << "_fragment(fragment.message());\n"
+            "    mojo::internal::Serialize<" << pointer.view
+         << (send_validation ? ", send_validation" : "") << ">(in_"
+@@ -1933,7 +1978,15 @@
+   }
+   for (size_t index = 0; index != structure.fields.size(); ++index) {
+     const auto& field = structure.fields[index];
+-    if (field.reference) {
++    if (!CppHandleType(field).empty()) {
++      out << "  if (";
++      if (!field.type.nullable) {
++        out << "!mojo::internal::ValidateHandleOrInterfaceNonNullable(object->" << field.name
++            << ", " << index + 1 << ", context) ||\n      ";
++      }
++      out << "!mojo::internal::ValidateHandleOrInterface(object->" << field.name << ", context))\n"
++             "    return false;\n";
++    } else if (field.reference) {
+       const auto pointer = DescribePointerField(field);
+       out << "  if (";
+       if (!field.type.nullable) {
+@@ -1970,6 +2023,14 @@
+               "#include \"mojo/public/cpp/bindings/lib/bindings_internal.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/message_fragment.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/serialization.h\"\n";
++  if (std::ranges::any_of(module.structs, [](const auto& structure) {
++        return std::ranges::any_of(structure.fields, [](const auto& field) {
++          return !CppHandleType(field).empty();
++        });
++      })) {
++    internal << "#include \"mojo/public/cpp/system/buffer.h\"\n"
++                "#include \"mojo/public/cpp/system/data_pipe.h\"\n";
++  }
+   if (!exports.header.empty()) {
+     internal << "#include \"" << exports.header << "\"\n";
+   }
+@@ -2044,7 +2105,7 @@
+   shared << "\n}  // namespace mojo::internal\n\nnamespace " << cpp_namespace << " {\n";
+   for (const auto& structure : module.structs) {
+     for (const auto& field : structure.fields) {
+-      if (field.reference) {
++      if (field.reference && CppHandleType(field).empty()) {
+         const auto view_type = DescribePointerField(field).view;
+         shared << "\ninline void " << structure.name << "DataView::Get" << MojomAccessorSuffix(field.name)
+                << "DataView(" << view_type << "* output) {\n"

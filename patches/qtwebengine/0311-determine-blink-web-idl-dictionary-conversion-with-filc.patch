@@ -1,0 +1,164 @@
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_dictionary_usage.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_DICTIONARY_USAGE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_DICTIONARY_USAGE_H_
++
++#include "qt_filc_web_idl_definitions.h"
++
++namespace qt_filc::web_idl {
++
++struct DictionaryUsage {
++  bool input = false;
++  bool output = false;
++};
++
++using DictionaryUsages = std::map<std::string, DictionaryUsage, std::less<>>;
++DictionaryUsages DetermineDictionaryUsage(const DefinitionGraph& graph);
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_DICTIONARY_USAGE_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_dictionary_usage.cc
+@@ -0,0 +1,136 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_dictionary_usage.h"
++
++#include "qt_filc_web_idl_types.h"
++
++#include <algorithm>
++#include <utility>
++
++namespace qt_filc::web_idl {
++namespace {
++
++using Direction = bool DictionaryUsage::*;
++constexpr Direction kInput = &DictionaryUsage::input;
++constexpr Direction kOutput = &DictionaryUsage::output;
++
++bool HasAttribute(const std::vector<AstNode>& attributes, std::string_view name) {
++  return std::ranges::contains(attributes, name, &AstNode::Name);
++}
++
++class UsageCollector {
++ public:
++  explicit UsageCollector(const DefinitionGraph& graph) : graph_(graph) {}
++
++  DictionaryUsages Collect() {
++    for (const auto& [name, definition] : graph_.definitions) {
++      if (definition.kind == DefinitionKind::kDictionary) {
++        usage_.try_emplace(name);
++      }
++    }
++    for (const auto& [name, definition] : graph_.definitions) {
++      switch (definition.kind) {
++        case DefinitionKind::kInterface:
++        case DefinitionKind::kCallbackInterface:
++          for (const auto member : definition.own_members) {
++            VisitInterfaceMember(member.fragment, graph_.Get(member),
++                                 definition.kind == DefinitionKind::kCallbackInterface);
++          }
++          break;
++        case DefinitionKind::kCallbackFunction:
++          VisitFunction(definition.primary, graph_.Get(definition.primary), kInput, kOutput);
++          break;
++        default:
++          break;
++      }
++    }
++    // Blink treats an otherwise unreferenced dictionary as an output type.
++    for (const auto& [name, usage] : usage_) {
++      if (!usage.input && !usage.output) {
++        VisitDictionary(name, kOutput);
++      }
++    }
++    return std::move(usage_);
++  }
++
++ private:
++  void VisitInterfaceMember(Fragment origin, const AstNode& node, bool callback) {
++    if (node.node_class == "Operation") {
++      VisitFunction(origin, node, callback ? kInput : kOutput, callback ? kOutput : kInput);
++    } else if (!callback && node.node_class == "Attribute") {
++      const auto type = ResolveType(graph_, origin, node);
++      VisitType(type, kInput);
++      VisitType(type, kOutput);
++    } else if (!callback && (node.node_class == "Constructor" || node.node_class == "AsyncIterable")) {
++      VisitArguments(origin, node, kInput);
++    } else if (!callback && node.node_class == "Stringifier") {
++      for (const auto& child : node.children) {
++        VisitInterfaceMember(origin, child, false);
++      }
++    }
++  }
++
++  void VisitFunction(Fragment origin, const AstNode& node, Direction result, Direction arguments) {
++    VisitType(ResolveType(graph_, origin, node), result);
++    VisitArguments(origin, node, arguments);
++  }
++
++  void VisitArguments(Fragment origin, const AstNode& declaration, Direction direction) {
++    if (const auto* arguments = declaration.FindChild("Arguments")) {
++      for (const auto& argument : arguments->children) {
++        VisitType(ResolveType(graph_, origin, argument), direction);
++      }
++    }
++  }
++
++  void VisitType(const ResolvedType& type, Direction direction) {
++    if (type.kind == TypeKind::kDefinition && usage_.contains(type.name)) {
++      VisitDictionary(type.name, direction);
++    }
++    for (const auto& operand : type.operands) {
++      VisitType(operand, direction);
++    }
++    // Promise conversion may also need to return its value to V8.
++    if (direction == kInput &&
++        (type.kind == TypeKind::kPromise ||
++         (type.kind == TypeKind::kUnion && HasAttribute(type.extended_attributes, "ConvertibleToObject")))) {
++      for (const auto& operand : type.operands) {
++        VisitType(operand, kOutput);
++      }
++    }
++  }
++
++  void VisitDictionary(const std::string& name, Direction direction) {
++    auto& usage = usage_.at(name);
++    if (usage.*direction) {
++      return;
++    }
++    usage.*direction = true;
++    const auto& dictionary = graph_.definitions.at(name);
++    const auto& declaration = graph_.Get(dictionary.primary);
++    if (const auto* attributes = declaration.FindChild("ExtAttributes");
++        direction == kInput && attributes &&
++        HasAttribute(attributes->children, "ConvertibleToObject")) {
++      VisitDictionary(name, kOutput);
++    }
++    if (!dictionary.ancestors.empty()) {
++      VisitDictionary(dictionary.ancestors.front(), direction);
++    }
++    for (const auto member : dictionary.own_members) {
++      VisitType(ResolveType(graph_, member.fragment, graph_.Get(member)), direction);
++    }
++  }
++
++  const DefinitionGraph& graph_;
++  DictionaryUsages usage_;
++};
++
++}  // namespace
++
++DictionaryUsages DetermineDictionaryUsage(const DefinitionGraph& graph) {
++  return UsageCollector(graph).Collect();
++}
++
++}  // namespace qt_filc::web_idl

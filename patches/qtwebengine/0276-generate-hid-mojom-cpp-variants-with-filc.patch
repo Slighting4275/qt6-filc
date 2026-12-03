@@ -1,0 +1,152 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -3231,6 +3231,12 @@
+   return entry->value.GetBool();
+ }
+ 
++bool IsLocalStructKind(const StructModule& module, std::string_view kind) {
++  return !kind.empty() && std::ranges::any_of(module.structs, [&](const auto& structure) {
++    return kind == module.namespace_name + '.' + structure.name;
++  });
++}
++
+ std::string CppWrapperType(const MojomType& type, std::string_view spec,
+                            std::string_view cpp_type, bool blink,
+                            const rapidjson::Document* typemap, bool reference) {
+@@ -3300,8 +3306,11 @@
+       clones << ", ";
+     }
+     const auto type = CppWrapperFieldType(field, blink, typemap);
++    const auto kind = MojomTypemapName(field.spec);
++    const bool use_struct_ptr =
++        typemap && field.reference && !kind.empty() && !FindCppTypemap(*typemap, kind);
+     const bool move_field = field.type.name == "array" || field.type.name == "map" ||
+-                            IsOwnedCppHandle(field);
++                            IsOwnedCppHandle(field) || use_struct_ptr;
+     if (field.reference && !move_field) {
+       parameters << "const " << type << "& ";
+     } else {
+@@ -3519,6 +3528,20 @@
+   bool blink;
+ };
+ 
++bool CppArrayMovesElements(const MojomType& array, const CppMethodContext& context) {
++  const auto& element = array.parameters.front();
++  if (element.name == "array") {
++    return CppArrayMovesElements(element, context);
++  }
++  const auto kind = MojomTypemapName(element.resolved.spec);
++  if (context.typemap) {
++    if (const auto* mapping = FindCppTypemap(*context.typemap, kind)) {
++      return TypemapFlag(*mapping, "move_only");
++    }
++  }
++  return IsLocalStructKind(context.module, kind);
++}
++
+ CppMethodParameter DescribeMethodParameter(const StructField& field, const CppMethodContext& context) {
+   const auto& [module, typemap, blink] = context;
+   const auto kind = MojomTypemapName(field.spec);
+@@ -3539,7 +3562,7 @@
+     const auto spec = std::string_view(field.type.parameters.front().resolved.spec);
+     const auto name_space = spec.substr(2, spec.rfind('.') - 2);
+     const auto name = spec.substr(spec.rfind('.') + 1);
+-    if (!endpoint->associated && name_space == module.namespace_name &&
++    if (name_space == module.namespace_name &&
+         std::ranges::find(module.interfaces, name, &MojomInterface::name) != module.interfaces.end()) {
+       return {"::mojo::" + std::string(endpoint->object_type) + '<' + std::string(name) + '>', true};
+     }
+@@ -3547,17 +3570,28 @@
+     return {CppWrapperFieldType(field, blink, typemap), true};
+   } else if (field.type.name == "string") {
+     return {CppWrapperFieldType(field, blink, typemap), false};
++  } else if (field.type.name == "array") {
++    return {CppWrapperFieldType(field, blink, typemap), CppArrayMovesElements(field.type, context)};
+   } else if (!field.reference) {
+     return {field.cpp_type, true};
+-  } else if (!kind.empty() &&
+-             std::ranges::any_of(module.structs, [&](const auto& structure) {
+-               return kind == module.namespace_name + '.' + structure.name;
+-             })) {
++  } else if (IsLocalStructKind(module, kind)) {
+     return {field.cpp_type + "Ptr", true};
+   }
+   throw std::runtime_error(module.path.string() + ": unsupported C++ parameter kind " + field.type.name);
+ }
+ 
++bool PassesAssociatedEndpoints(const MojomInterface& interface) {
++  const auto has_endpoint = [](std::span<const StructField> fields) {
++    return std::ranges::any_of(fields, [](const auto& field) {
++      const auto* endpoint = FindEndpointKind(field.type.name);
++      return endpoint && endpoint->associated;
++    });
++  };
++  return std::ranges::any_of(interface.methods, [&](const auto& method) {
++    return has_endpoint(method.parameters) || (method.response && has_endpoint(*method.response));
++  });
++}
++
+ std::string MethodParameters(std::span<const StructField> fields, const CppMethodContext& context,
+                              bool names = true) {
+   std::ostringstream result;
+@@ -3908,7 +3942,8 @@
+            << "ULL, 0x" << uuid.substr(16) << "ULL};\n";
+   }
+   header << "  static constexpr uint32_t Version_ = " << InterfaceVersion(definition) << ";\n"
+-         << "  static constexpr bool PassesAssociatedKinds_ = false;\n";
++         << "  static constexpr bool PassesAssociatedKinds_ = "
++         << (PassesAssociatedEndpoints(definition) ? "true" : "false") << ";\n";
+   if (has_sync) {
+     header << "  static inline constexpr uint32_t kSyncMethodOrdinals[] = {\n";
+     for (const auto& method : definition.methods) {
+@@ -4224,6 +4259,10 @@
+               "#include \"mojo/public/cpp/bindings/pending_receiver.h\"\n"
+               "#include \"mojo/public/cpp/bindings/pending_remote.h\"\n"
+               "#include \"mojo/public/cpp/bindings/raw_ptr_impl_ref_traits.h\"\n";
++    if (std::ranges::any_of(module.interfaces, PassesAssociatedEndpoints)) {
++      header << "#include \"mojo/public/cpp/bindings/pending_associated_receiver.h\"\n"
++                "#include \"mojo/public/cpp/bindings/pending_associated_remote.h\"\n";
++    }
+     if (std::ranges::any_of(module.interfaces, [](const auto& interface) {
+           return interface.uuid.has_value();
+         })) {
+@@ -4439,7 +4478,7 @@
+   const auto enum_headers = TypemapPublicHeaders(module.namespace_name, module.enums, typemap);
+   std::set<std::string> headers(enum_headers.begin(), enum_headers.end());
+   const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
+-                               bool reference, bool container_element = false) -> void {
++                               bool reference) -> void {
+     if (!reference || type.name == "string") {
+       return;
+     }
+@@ -4452,7 +4491,7 @@
+                                    element.name);
+         }
+         const bool element_reference = resolved.cpp_type.empty() || named;
+-        check(check, element, resolved.spec, element_reference, true);
++        check(check, element, resolved.spec, element_reference);
+       }
+       return;
+     }
+@@ -4465,10 +4504,7 @@
+       AppendTypemapHeaders(headers, *mapping, kind);
+       return;
+     }
+-    if (container_element && !mapping &&
+-        std::ranges::any_of(module.structs, [&](const auto& structure) {
+-          return kind == module.namespace_name + '.' + structure.name;
+-        })) {
++    if (!mapping && IsLocalStructKind(module, kind)) {
+       return;
+     }
+     throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ variant type " + type.name);
+--- a/src/3rdparty/chromium/services/device/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/device/public/mojom/BUILD.gn
+@@ -30,6 +30,7 @@
+ if (use_filc_hid) {
+   mojom("hid") {
+     filc_struct_parser = true
++    filc_struct_variants = true
+     generate_java = true
+     sources = [ "hid.mojom" ]
+     if (use_blink) {

@@ -1,0 +1,184 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -783,6 +783,7 @@
+                                size_t depth = 0);
+ 
+ TSNode TopLevelConstant(std::string_view source, TSNode node, std::string_view name);
++TSNode TopLevelFunction(std::string_view source, TSNode node, std::string_view name);
+ 
+ std::string_view EnclosingClassStaticFieldType(std::string_view source, TSNode value) {
+   const auto object = Field(value, "object");
+@@ -950,6 +951,9 @@
+   if (HasLocalClass(source, value, name)) {
+     return std::string(name);
+   }
++  if (name == "RegExp") {
++    return "RegExp";
++  }
+   if (name == "EventTarget" && ts_node_named_child_count(Field(value, "arguments")) == 0) {
+     return "EventTarget";
+   }
+@@ -1198,8 +1202,18 @@
+     const bool method = member_kind == "method_definition";
+     const auto key = shorthand ? member : Field(member, method ? "name" : "key");
+     const auto name = NodeText(source, key);
+-    const auto value = shorthand ? Field(TopLevelConstant(source, member, name), "value")
+-                                 : (method ? member : Field(member, "value"));
++    auto value = shorthand ? Field(TopLevelConstant(source, member, name), "value")
++                           : (method ? member : Field(member, "value"));
++    if (shorthand && ts_node_is_null(value)) {
++      value = TopLevelFunction(source, member, name);
++      const auto parameters = Field(value, "parameters");
++      for (uint32_t j = 0; j < ts_node_named_child_count(parameters); ++j) {
++        const auto parameter = ts_node_named_child(parameters, j);
++        if (Kind(parameter) != "comment" && !IsTypeAnnotation(Kind(Field(parameter, "type")))) {
++          Unsupported(path, parameter);
++        }
++      }
++    }
+     const auto key_kind = Kind(key);
+     const bool computed = key_kind == "computed_property_name" &&
+                           ts_node_named_child_count(key) == 1 &&
+@@ -1261,7 +1275,8 @@
+         inferred_type = element_type.empty() ? "never[]" : element_type + "[]";
+       }
+     }
+-    if (method || Kind(value) == "function_expression" || Kind(value) == "arrow_function") {
++    if (method || Kind(value) == "function_declaration" ||
++        Kind(value) == "function_expression" || Kind(value) == "arrow_function") {
+       const auto parameters = Field(value, "parameters");
+       const auto result = Field(value, "return_type");
+       if (Kind(parameters) == "formal_parameters" && IsTypeAnnotation(Kind(result)) &&
+@@ -2128,6 +2143,11 @@
+       if (inferred_result.empty()) {
+         inferred_result = LocalClassReturnType(path, source, function);
+       }
++      const auto body = Field(function, "body");
++      if (inferred_result.empty() && Kind(function) == "function_declaration" &&
++          Kind(body) == "statement_block" && !HasValueReturn(body)) {
++        inferred_result = HasToken(function, "async") ? "Promise<void>" : "void";
++      }
+     } else if (Kind(function) == "arrow_function" &&
+                Kind(Field(function, "body")) == "arrow_function" &&
+                !HasToken(function, "async")) {
+@@ -2378,13 +2398,16 @@
+   return true;
+ }
+ 
+-std::string_view NamespaceImportName(std::string_view source,
++std::string_view QualifiedImportName(std::string_view source,
+                                      TSNode statement) {
+   for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
+     const auto clause = ts_node_named_child(statement, i);
+     if (Kind(clause) == "import_clause" &&
+         ts_node_named_child_count(clause) == 1) {
+       const auto binding = ts_node_named_child(clause, 0);
++      if (Kind(binding) == "identifier") {
++        return NodeText(source, binding);
++      }
+       if (Kind(binding) == "namespace_import") {
+         const auto name = ts_node_named_child(binding, 0);
+         if (Kind(name) == "identifier") {
+@@ -4511,7 +4534,7 @@
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       auto declaration = ts_node_named_child(root, i);
+       if (Kind(declaration) == "import_statement") {
+-        const auto name = NamespaceImportName(source, declaration);
++        const auto name = QualifiedImportName(source, declaration);
+         if (name.empty()) {
+           ReadNamedImports(source, declaration, type_bindings, value_bindings);
+         } else if (HasToken(declaration, "type")) {
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/json5/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/json5/BUILD.gn
+@@ -4,7 +4,9 @@
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../scripts/build/ninja/devtools_pre_built.gni")
++import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_pre_built("json5") {
+   sources_are_release = false
+@@ -22,6 +24,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "json5.ts"
++  native_annotated_functions = true
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    unbundled_modules = [ "$target_gen_dir/lib/index.js" ]
++  }
+ 
+   deps = [ ":json5" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/csp_evaluator/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/csp_evaluator/BUILD.gn
+@@ -3,12 +3,20 @@
+ # found in the LICENSE file.
+ 
+ import("../../../scripts/build/ninja/devtools_entrypoint.gni")
++import("../../../scripts/build/typescript/typescript.gni")
+ import("../visibility.gni")
++import("//build/config/filc.gni")
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "csp_evaluator.ts"
++  native_module_entrypoint = true
+ 
+   deps = [ "./package:csp_evaluator" ]
++  if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++      !devtools_skip_typecheck) {
++    native_unbundled_entrypoint = true
++    deps += [ "./package:runtime_resources" ]
++  }
+ 
+   visibility = [ "../../panels/application/components/*" ]
+ 
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/csp_evaluator/package/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/csp_evaluator/package/BUILD.gn
+@@ -6,6 +6,7 @@
+ import("../../visibility.gni")
+ 
+ devtools_module("csp_evaluator") {
++  native_annotated_functions = true
+   sources = [
+     "allowlist_bypasses/angular.ts",
+     "allowlist_bypasses/flash.ts",
+@@ -23,3 +24,11 @@
+ 
+   visibility = [ "../*" ]
+ }
++
++group("runtime_resources") {
++  deps = [ ":csp_evaluator" ]
++  visibility = [ "../*" ]
++  metadata = {
++    grd_files = filter_include(get_target_outputs(":csp_evaluator"), [ "*.js" ])
++  }
++}
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/lighthouse/report/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/third_party/lighthouse/report/BUILD.gn
+@@ -18,6 +18,8 @@
+ 
+ devtools_entrypoint("report") {
+   entrypoint = "report.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":bundle" ]
+ 
+   deps = [ ":bundle" ]
+   visibility = [
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -228,6 +228,11 @@
+       "front_end/services/puppeteer",
+       "front_end/services/trace_bounds",
+       "front_end/services/tracing",
++      "front_end/third_party/csp_evaluator/package",
++      "front_end/third_party/csp_evaluator/package/allowlist_bypasses",
++      "front_end/third_party/csp_evaluator/package/checks",
++      "front_end/third_party/json5/lib",
++      "front_end/third_party/lighthouse/report",
+       "front_end/ui/components/dialogs",
+       "front_end/ui/components/markdown_view",
+       "front_end/ui/components/menus",

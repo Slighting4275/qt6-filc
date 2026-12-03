@@ -1,0 +1,280 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -1565,13 +1565,13 @@
+   }
+ }
+ 
+-template <typename Visitor>
+-void VisitLinuxGritChildren(xmlNode* node, bool active, const Visitor& visit) {
+-  static const qt_filc::GritDefines defines{
++struct LocalizedPackOptions {
++  qt_filc::GritDefines defines{
+       {"_google_chrome", false}, {"_is_chrome_for_testing_branded", false},
+       {"use_titlecase", false}};
+-  VisitGritChildren(node, active, defines, visit);
+-}
++  bool translate_genders = false;
++  bool allowlist = false;
++};
+ 
+ struct LocalizedMessage {
+   std::string name;
+@@ -1594,9 +1594,10 @@
+   size_t id_count = 0;
+ };
+ 
+-void ReadLocalizedOutputs(xmlNode* outputs, LocalizedPack& pack) {
++void ReadLocalizedOutputs(xmlNode* outputs, LocalizedPack& pack,
++                          const qt_filc::GritDefines& defines) {
+   CheckAttributes(outputs, {});
+-  VisitLinuxGritChildren(outputs, true, [&](xmlNode* node, bool active) {
++  VisitGritChildren(outputs, true, defines, [&](xmlNode* node, bool active) {
+     if (!active) {
+       return;
+     }
+@@ -1738,7 +1739,8 @@
+   return message;
+ }
+ 
+-void ReadLocalizedMessages(xmlNode* group, LocalizedPack& pack, bool allow_pseudo) {
++void ReadLocalizedMessages(xmlNode* group, LocalizedPack& pack, bool allow_pseudo,
++                           const qt_filc::GritDefines& defines) {
+   CheckAttributes(group, {"fallback_to_english"});
+   if (Attribute(group, "fallback_to_english") != "true") {
+     throw std::runtime_error("Localized GRIT messages require English fallback");
+@@ -1747,7 +1749,7 @@
+   // declarations of the same GRIT name on other platforms.
+   std::map<std::string, size_t> offsets;
+   std::set<std::string> active_names;
+-  VisitLinuxGritChildren(group, true, [&](xmlNode* node, bool active) {
++  VisitGritChildren(group, true, defines, [&](xmlNode* node, bool active) {
+     CheckAttributes(node, {"name", "desc", "meaning", "use_name_for_id",
+                            "translateable", "is_accessibility_with_no_ui"});
+     auto name = Attribute(node, "name");
+@@ -1772,11 +1774,12 @@
+ 
+ void ReadLocalizedIncludes(xmlNode* group,
+                            const fs::path& source_dir,
+-                           LocalizedPack& pack) {
++                           LocalizedPack& pack,
++                           const qt_filc::GritDefines& defines) {
+   CheckAttributes(group, {});
+   std::map<std::string, size_t> offsets;
+   std::set<std::string> active_names;
+-  VisitLinuxGritChildren(group, true, [&](xmlNode* node, bool active) {
++  VisitGritChildren(group, true, defines, [&](xmlNode* node, bool active) {
+     auto resource = ReadPackInclude(node, source_dir, {});
+     if (!ResourceIdentifier(resource.name)) {
+       throw std::runtime_error("Invalid GRIT include: " + resource.name);
+@@ -1794,7 +1797,7 @@
+   pack.include_count = offsets.size();
+ }
+ 
+-LocalizedPack ParseLocalizedPack(const fs::path& path) {
++LocalizedPack ParseLocalizedPack(const fs::path& path, const qt_filc::GritDefines& defines) {
+   const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+       xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
+   auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+@@ -1820,7 +1823,7 @@
+       FileError("Repeated localized GRIT section", path);
+     }
+     if (name == "outputs") {
+-      ReadLocalizedOutputs(child, pack);
++      ReadLocalizedOutputs(child, pack, defines);
+     } else if (name == "translations") {
+       CheckAttributes(child, {});
+       for (auto* file = xmlFirstElementChild(child); file;
+@@ -1838,7 +1841,7 @@
+       CheckAttributes(child, {"seq", "allow_pseudo"});
+       auto* messages = xmlFirstElementChild(child);
+       if (messages && Tag(messages) == "includes") {
+-        ReadLocalizedIncludes(messages, path.parent_path(), pack);
++        ReadLocalizedIncludes(messages, path.parent_path(), pack, defines);
+         messages = xmlNextElementSibling(messages);
+       }
+       const auto allow_pseudo = Attribute(child, "allow_pseudo");
+@@ -1847,7 +1850,7 @@
+           Tag(messages) != "messages" || xmlNextElementSibling(messages)) {
+         FileError("Expected the current GRIT message release", path);
+       }
+-      ReadLocalizedMessages(messages, pack, allow_pseudo != "false");
++      ReadLocalizedMessages(messages, pack, allow_pseudo != "false", defines);
+     } else {
+       FileError("Unsupported element in localized GRIT XML", path);
+     }
+@@ -1863,7 +1866,8 @@
+ 
+ GritTranslations ReadGritTranslations(const fs::path& path,
+                                       const std::string& lang,
+-                                      const std::set<std::string_view>& active_ids) {
++                                      const std::set<std::string_view>& active_ids,
++                                      const qt_filc::GritDefines& defines) {
+   const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+       xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
+   auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+@@ -1882,7 +1886,7 @@
+     FileError("GRIT translation bundle has the wrong language", path);
+   }
+   GritTranslations translations;
+-  VisitLinuxGritChildren(root, true, [&](xmlNode* node, bool active) {
++  VisitGritChildren(root, true, defines, [&](xmlNode* node, bool active) {
+     if (!active) {
+       return;
+     }
+@@ -1941,9 +1945,10 @@
+                         const fs::path& ids,
+                         const fs::path& expected,
+                         const fs::path& depfile,
+-                        bool translate_genders,
+-                        bool allowlist) {
+-  const auto pack = ParseLocalizedPack(grd);
++                        const LocalizedPackOptions& options) {
++  const auto pack = ParseLocalizedPack(grd, options.defines);
++  const auto [translate_genders, allowlist] =
++      std::pair{options.translate_genders, options.allowlist};
+   const auto header_path = (directory / pack.header).lexically_normal();
+   const std::string_view gender_suffixes[]{"_MASCULINE", "_FEMININE", "_NEUTER"};
+   std::set<fs::path> outputs{header_path};
+@@ -1992,7 +1997,7 @@
+   std::map<std::string, GritTranslations> translations;
+   for (const auto& [lang, file] : pack.translations) {
+     dependencies.insert(file);
+-    translations.emplace(lang, ReadGritTranslations(file, lang, active_ids));
++    translations.emplace(lang, ReadGritTranslations(file, lang, active_ids, options.defines));
+   }
+   constexpr uint8_t utf8 = 1;
+   const auto empty_pack = qt_filc::BuildDataPack({}, utf8);
+@@ -2044,36 +2049,39 @@
+ 
+ int Run(int argc, char** argv) {
+ #if defined(QT_FILC_GRIT_PACKS)
+-  if (argc == 3 && std::string_view(argv[1]) == "--analyze-localized-data-pack") {
+-    const auto pack = ParseLocalizedPack(argv[2]);
+-    std::set<fs::path> inputs;
+-    for (const auto& [_, file] : pack.translations) {
+-      inputs.insert(file);
+-    }
+-    for (const auto& [_, resource] : pack.includes) {
+-      inputs.insert(resource.file);
+-    }
+-    for (const auto& file : inputs) {
+-      std::cout << file.generic_string() << '\n';
+-    }
+-    return 0;
+-  }
+-  if (argc >= 7 && std::string_view(argv[1]) == "--build-localized-data-pack") {
+-    bool translate_genders = false;
+-    bool allowlist = false;
+-    for (int i = 7; i < argc; ++i) {
++  const bool analyze_localized =
++      argc >= 3 && std::string_view(argv[1]) == "--analyze-localized-data-pack";
++  if (analyze_localized ||
++      (argc >= 7 && std::string_view(argv[1]) == "--build-localized-data-pack")) {
++    LocalizedPackOptions options;
++    for (int i = analyze_localized ? 3 : 7; i < argc; ++i) {
+       const std::string_view option = argv[i];
+-      if (option == "--translate-genders" && !translate_genders) {
+-        translate_genders = true;
+-      } else if (option == "--allowlist" && !allowlist) {
+-        allowlist = true;
++      if (option == "--define" && i + 1 < argc && !std::string_view(argv[i + 1]).starts_with("--")) {
++        qt_filc::SetGritDefine(options.defines, argv[++i]);
++      } else if (!analyze_localized && option == "--translate-genders" && !options.translate_genders) {
++        options.translate_genders = true;
++      } else if (!analyze_localized && option == "--allowlist" && !options.allowlist) {
++        options.allowlist = true;
+       } else {
+         throw std::invalid_argument("Invalid localized GRIT option: " +
+                                     std::string(option));
+       }
+     }
+-    BuildLocalizedPack(argv[2], argv[3], argv[4], argv[5], argv[6],
+-                       translate_genders, allowlist);
++    if (analyze_localized) {
++      const auto pack = ParseLocalizedPack(argv[2], options.defines);
++      std::set<fs::path> inputs;
++      for (const auto& [_, file] : pack.translations) {
++        inputs.insert(file);
++      }
++      for (const auto& [_, resource] : pack.includes) {
++        inputs.insert(resource.file);
++      }
++      for (const auto& file : inputs) {
++        std::cout << file.generic_string() << '\n';
++      }
++    } else {
++      BuildLocalizedPack(argv[2], argv[3], argv[4], argv[5], argv[6], options);
++    }
+     return 0;
+   }
+   if (argc >= 7 && std::string_view(argv[1]) == "--build-data-pack") {
+@@ -2116,8 +2124,8 @@
+                  "[--generated-root DIR] [--source-root DIR] [--define NAME=VALUE] "
+                  "[--use-aura=true|false] [--allowlist]\n"
+                  "       qt_filc_grit_resource_ids --build-localized-data-pack "
+-                 "INPUT DIR IDS EXPECTED DEPFILE [--translate-genders] [--allowlist]\n"
+-                 "       qt_filc_grit_resource_ids --analyze-localized-data-pack INPUT\n";
++                 "INPUT DIR IDS EXPECTED DEPFILE [--define NAME=VALUE] [--translate-genders] [--allowlist]\n"
++                 "       qt_filc_grit_resource_ids --analyze-localized-data-pack INPUT [--define NAME=VALUE]\n";
+ #endif
+     return 2;
+   }
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -214,6 +214,18 @@
+ 
+     _grit_flags += _extra_grit_flags
+ 
++    if (_native_data_pack && _pack_mode == "--build-localized-data-pack") {
++      _localized_defines = []
++      if (defined(invoker.defines)) {
++        foreach(define, invoker.defines) {
++          _localized_defines += [
++            "--define",
++            define,
++          ]
++        }
++      }
++    }
++
+     _rebased_source_path = rebase_path(invoker.source, root_build_dir)
+     _enable_grit_info =
+         !defined(invoker.enable_input_discovery_for_gn_analyze) ||
+@@ -235,7 +247,7 @@
+                                   [
+                                     "--analyze-localized-data-pack",
+                                     _rebased_source_path,
+-                                  ],
++                                  ] + _localized_defines,
+                                   "list lines",
+                                   [ invoker.source ],
+                                   true)
+@@ -353,7 +365,7 @@
+         rebase_path(depfile, root_build_dir),
+       ]
+       if (_pack_mode == "--build-localized-data-pack") {
+-        args += _extra_grit_flags
++        args += _extra_grit_flags + _localized_defines
+       } else {
+         args += [
+           "--generated-root",
+--- a/src/3rdparty/chromium/services/strings/BUILD.gn
++++ b/src/3rdparty/chromium/services/strings/BUILD.gn
+@@ -9,6 +9,7 @@
+ 
+ grit_strings("strings") {
+   source = "../services_strings.grd"
++  filc_localized_data_pack = true
+   defines = [ "enable_screen_ai_service=$enable_screen_ai_service" ]
+   outputs = [ "grit/services_strings.h" ]
+   output_prefix = "services_strings_"
+--- a/src/3rdparty/chromium/extensions/strings/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/strings/BUILD.gn
+@@ -10,6 +10,7 @@
+ 
+ grit_strings("strings") {
+   source = "extensions_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/extensions_strings.h" ]
+   output_prefix = "extensions_strings_"
+ }

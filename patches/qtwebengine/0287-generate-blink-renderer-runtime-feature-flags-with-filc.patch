@@ -1,0 +1,622 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1469,6 +1469,8 @@
+       qt_filc::GenerateBlinkOriginTrials(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-renderer-runtime-state" && argc == 5) {
+       qt_filc::GenerateBlinkRendererRuntimeState(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-runtime-features" && argc == 5) {
++      qt_filc::GenerateBlinkRuntimeFeatures(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-internal-settings" && argc == 4) {
+       qt_filc::GenerateBlinkInternalSettings(argv[2], argv[3]);
+     } else if (command == "blink-settings-base" && argc == 4) {
+@@ -1551,6 +1553,7 @@
+           "blink-common-runtime-features, "
+           "blink-runtime-state-headers, blink-runtime-state-implementation, "
+           "blink-origin-trials, blink-renderer-runtime-state, "
++          "blink-runtime-features, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, permissions-policy-features, "
+           "permissions-policy-public-names, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -413,6 +413,8 @@
+   bool implied;
+   bool settable_from_internals;
+   bool public_access;
++  bool protected_storage;
++  bool copy_only_when_overridden;
+ };
+ 
+ RuntimeFeature ReadRuntimeFeature(const Value& parameters,
+@@ -479,6 +481,15 @@
+   }
+   const bool settable = enabled("settable_from_internals");
+   const bool public_access = enabled("public");
++  // The pinned protected origin trial examples also use the legacy string "true".
++  const auto* protection = property("is_protected_feature");
++  const bool protected_storage =
++      (protection && protection->IsString() && AsString(*protection, "is_protected_feature") == "true") ||
++      enabled("is_protected_feature");
++  const auto copy_rule = text("copied_from_base_feature_if");
++  if (!copy_rule.empty() && copy_rule != "enabled_or_overridden" && copy_rule != "overridden") {
++    throw std::invalid_argument(name + ": invalid rule for copying the base feature state");
++  }
+   auto base_feature = std::string(text("base_feature"));
+   if (base_feature.empty()) {
+     base_feature = name;
+@@ -545,7 +556,9 @@
+           .in_origin_trial = origin_trial,
+           .implied = implied,
+           .settable_from_internals = settable,
+-          .public_access = public_access};
++          .public_access = public_access,
++          .protected_storage = protected_storage,
++          .copy_only_when_overridden = copy_rule == "overridden"};
+ }
+ 
+ std::vector<RuntimeFeature> ReadRuntimeFeatures(const Value& doc,
+@@ -3119,6 +3132,431 @@
+   WriteGeneratedFile(output_dir / (basename + ".cc"), implementation);
+ }
+ 
++void GenerateBlinkRuntimeFeatures(const fs::path& source,
++                                 const fs::path& overrides,
++                                 const fs::path& output_dir) {
++  auto features = LoadRuntimeFeatures(source, overrides);
++  std::ranges::sort(features, {}, &RuntimeFeature::name);
++  const auto member_name = [](const RuntimeFeature& feature) {
++    return "is_" + feature.name + "_enabled_";
++  };
++  const auto member_value = [&](const RuntimeFeature& feature) {
++    const auto name = member_name(feature);
++    return feature.protected_storage ? "get_" + name + "()" : name;
++  };
++  const auto condition_checks = [](const RuntimeFeature& feature, std::string_view args,
++                                   std::string_view indent) {
++    std::string text;
++    for (const auto& prerequisite : feature.prerequisites) {
++      text += indent;
++      text += feature.implied ? "if (" : "if (!";
++      text += prerequisite + "Enabled(";
++      text += args;
++      text += feature.implied ? ")) return true;\n" : ")) return false;\n";
++    }
++    return text;
++  };
++  const auto render_status = [](const RuntimeFeature& feature, auto render) {
++    const auto fallback = render(feature.status);
++    std::string text;
++    for (const auto platform : runtime_platforms) {
++      const auto entry = feature.platform_status.find(platform);
++      if (entry == feature.platform_status.end()) {
++        continue;
++      }
++      const auto on_platform = render(entry->second);
++      if (on_platform == fallback) {
++        continue;
++      }
++      text += text.empty() ? "#if BUILDFLAG(IS_" : "#elif BUILDFLAG(IS_";
++      for (const unsigned char chr : platform) {
++        text += static_cast<char>(std::toupper(chr));
++      }
++      text += ")\n" + on_platform;
++    }
++    if (text.empty()) {
++      return fallback;
++    }
++    if (!fallback.empty()) {
++      text += "#else\n" + fallback;
++    }
++    text += "#endif\n";
++    return text;
++  };
++
++  const auto header_guard = HeaderGuard(
++      "third_party/blink/renderer/platform/runtime_enabled_features.h");
++  auto header = Preamble("templates/runtime_enabled_features.h.tmpl", source) +
++                "#ifndef " + header_guard + "\n#define " + header_guard + "\n\n";
++  header += R"CPP(#include <string>
++#include <type_traits>
++
++#include "base/gtest_prod_util.h"
++#include "base/memory/protected_memory.h"
++#include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++
++#define ASSERT_ORIGIN_TRIAL(feature)                                             \
++  static_assert(std::is_same_v<decltype(::blink::RuntimeEnabledFeatures::           \
++                                            feature##EnabledByRuntimeFlag()),    \
++                               bool>, #feature " must be part of an origin trial");
++
++namespace blink {
++
++class FeatureContext;
++
++class PLATFORM_EXPORT RuntimeEnabledFeaturesBase {
++  STATIC_ONLY(RuntimeEnabledFeaturesBase);
++
++ public:
++  class PLATFORM_EXPORT Backup {
++   public:
++    explicit Backup();
++    void Restore();
++
++   private:
++)CPP";
++  for (const auto& feature : features) {
++    header += "    bool " + member_name(feature) + ";\n";
++  }
++  header += "  };\n\n";
++  for (const auto& feature : features) {
++    if (feature.protected_storage) {
++      header += "  static bool get_" + member_name(feature) + "();\n";
++    }
++    if (feature.in_origin_trial) {
++      header += "  static bool " + feature.name + "EnabledByRuntimeFlag() {\n"
++                "    return " + feature.name + "Enabled(nullptr);\n  }\n";
++    } else {
++      header += "  static bool " + feature.name + "Enabled() {\n";
++      header += condition_checks(feature, {}, "    ");
++      header += "    return " + member_value(feature) + ";\n  }\n";
++    }
++    if (feature.in_origin_trial || feature.browser_access) {
++      header += "  static bool " + feature.name + "Enabled(const FeatureContext*);\n";
++    } else {
++      header += "  static bool " + feature.name + "Enabled(const FeatureContext*) {\n"
++                "    return " + feature.name + "Enabled();\n  }\n";
++    }
++  }
++  header += R"CPP(
++  static bool IsFeatureEnabledFromString(const std::string& name);
++
++ protected:
++  static void SetStableFeaturesEnabled(bool enabled);
++  static void SetExperimentalFeaturesEnabled(bool enabled);
++  static void SetTestFeaturesEnabled(bool enabled);
++  static void SetOriginTrialControlledFeaturesEnabled(bool enabled);
++  static void SetFeatureEnabledFromString(const std::string& name, bool enabled);
++  static void UpdateStatusFromBaseFeatures();
++
++)CPP";
++  for (const auto& feature : features) {
++    header += "  static void Set" + feature.name + "Enabled(bool enabled)";
++    header += feature.protected_storage ? ";\n" : " { " + member_name(feature) + " = enabled; }\n";
++  }
++  header += "\n private:\n  friend class RuntimeEnabledFeaturesTestHelpers;\n\n";
++  for (const auto& feature : features) {
++    header += feature.protected_storage ? "  static DECLARE_PROTECTED_DATA base::ProtectedMemory<bool> "
++                                        : "  static bool ";
++    header += member_name(feature) + ";\n";
++  }
++  header += R"CPP(};
++
++class PLATFORM_EXPORT RuntimeEnabledFeatures : public RuntimeEnabledFeaturesBase {
++  STATIC_ONLY(RuntimeEnabledFeatures);
++
++  friend class DevToolsEmulator;
++  friend class InternalRuntimeFlags;
++  friend class V8ContextSnapshotImpl;
++  friend class WebRuntimeFeaturesBase;
++  friend class WebRuntimeFeatures;
++  friend class WebView;
++  friend class RuntimeEnabledFeaturesTestTraits;
++  friend class RuntimeProtectedEnabledFeaturesTestTraits;
++};
++
++}  // namespace blink
++
++)CPP";
++  header += "#endif  // " + header_guard + '\n';
++
++  auto implementation = Preamble("templates/runtime_enabled_features.cc.tmpl", source);
++  implementation += R"CPP(#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++#include <algorithm>
++#include <array>
++#include <string_view>
++
++#include "base/logging.h"
++#include "base/notreached.h"
++#include "build/build_config.h"
++#include "third_party/blink/public/common/features.h"
++#include "third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom-shared.h"
++#include "third_party/blink/renderer/platform/feature_context.h"
++#include "third_party/blink/renderer/platform/runtime_feature_state/runtime_feature_state_override_context.h"
++
++namespace blink {
++
++RuntimeEnabledFeaturesBase::Backup::Backup()
++)CPP";
++  if (features.empty()) {
++    implementation += "    = default;\n\n";
++  } else {
++    std::string_view prefix = "    : ";
++    for (const auto& feature : features) {
++      implementation += prefix;
++      implementation += member_name(feature) + "(RuntimeEnabledFeaturesBase::" + member_value(feature) + ')';
++      prefix = ",\n      ";
++    }
++    implementation += " {}\n\n";
++  }
++  implementation += "void RuntimeEnabledFeaturesBase::Backup::Restore() {\n";
++  for (const auto& feature : features) {
++    implementation += "  RuntimeEnabledFeaturesBase::Set" + feature.name + "Enabled(" +
++                      member_name(feature) + ");\n";
++  }
++  implementation += "}\n\n";
++  constexpr std::pair<RuntimeStatus, std::string_view> feature_sets[]{
++      {RuntimeStatus::kStable, "Stable"}, {RuntimeStatus::kExperimental, "Experimental"},
++      {RuntimeStatus::kTest, "Test"}};
++  for (const auto [status, set_name] : feature_sets) {
++    implementation += "void RuntimeEnabledFeaturesBase::Set" + std::string(set_name) +
++                      "FeaturesEnabled(bool enable) {\n";
++    for (const auto& feature : features) {
++      implementation += render_status(feature, [&](RuntimeStatus candidate) {
++        return status == candidate ? "  Set" + feature.name + "Enabled(enable);\n" : std::string{};
++      });
++    }
++    implementation += "}\n\n";
++  }
++  implementation += "void RuntimeEnabledFeaturesBase::SetOriginTrialControlledFeaturesEnabled(bool enable) {\n";
++  for (const auto& feature : features) {
++    if (feature.in_origin_trial) {
++      implementation += "  Set" + feature.name + "Enabled(enable);\n";
++    }
++  }
++  implementation += "}\n\n";
++
++  implementation += R"CPP(void RuntimeEnabledFeaturesBase::SetFeatureEnabledFromString(
++    const std::string& name, bool enabled) {
++  struct Setter {
++    std::string_view name;
++    void (*set)(bool);
++  };
++)CPP";
++  implementation += "  static constexpr std::array<Setter, " + std::to_string(features.size()) + "> setters{{\n";
++  for (const auto& feature : features) {
++    implementation += "    {\"" + feature.name + "\", Set" + feature.name + "Enabled},\n";
++  }
++  implementation += R"CPP(  }};
++  const auto entry = std::ranges::lower_bound(setters, std::string_view(name), {}, &Setter::name);
++  if (entry != setters.end() && entry->name == name) {
++    entry->set(enabled);
++  } else {
++    DLOG(ERROR) << "RuntimeEnabledFeature not recognized: " << name;
++  }
++}
++
++bool RuntimeEnabledFeaturesBase::IsFeatureEnabledFromString(const std::string& name) {
++  struct Getter {
++    std::string_view name;
++    bool (*get)();
++  };
++)CPP";
++  const auto non_trial_count = std::ranges::count(features, false, &RuntimeFeature::in_origin_trial);
++  implementation += "  static constexpr std::array<Getter, " + std::to_string(non_trial_count) + "> getters{{\n";
++  for (const auto& feature : features) {
++    if (!feature.in_origin_trial) {
++      implementation += "    {\"" + feature.name + "\", " + feature.name + "Enabled},\n";
++    }
++  }
++  implementation += R"CPP(  }};
++  const auto entry = std::ranges::lower_bound(getters, std::string_view(name), {}, &Getter::name);
++  if (entry != getters.end() && entry->name == name) {
++    return entry->get();
++  }
++  NOTREACHED() << "RuntimeEnabledFeature not recognized: " << name;
++}
++
++void RuntimeEnabledFeaturesBase::UpdateStatusFromBaseFeatures() {
++  struct Mapping {
++    const base::Feature& feature;
++    void (*enable)(bool);
++    bool only_if_overridden;
++  };
++)CPP";
++  const auto mapped_count = std::ranges::count_if(features, [](const auto& feature) {
++    return !feature.base_feature.empty();
++  });
++  implementation += "  const std::array<Mapping, " + std::to_string(mapped_count) + "> mappings{{\n";
++  for (const auto& feature : features) {
++    if (!feature.base_feature.empty()) {
++      implementation += "    {blink::features::k" + feature.base_feature + ", Set" + feature.name + "Enabled, ";
++      implementation += feature.copy_only_when_overridden ? "true},\n" : "false},\n";
++    }
++  }
++  implementation += R"CPP(  }};
++  for (const auto& mapping : mappings) {
++    const bool enabled = base::FeatureList::IsEnabled(mapping.feature);
++    const bool overridden = base::FeatureList::GetStateIfOverridden(mapping.feature).has_value();
++    if (overridden || (enabled && !mapping.only_if_overridden)) {
++      mapping.enable(enabled);
++    }
++  }
++}
++
++)CPP";
++
++  for (const auto& feature : features) {
++    const auto member = member_name(feature);
++    if (feature.protected_storage) {
++      implementation += "DEFINE_PROTECTED_DATA base::ProtectedMemory<bool> RuntimeEnabledFeaturesBase::" +
++                        member + ";\n\n";
++      implementation += "bool RuntimeEnabledFeaturesBase::get_" + member + "() {\n";
++      implementation += render_status(feature, [&](RuntimeStatus status) {
++        return "  static base::ProtectedMemoryInitializer initializer(" + member + ", " +
++               (status == RuntimeStatus::kStable ? "true" : "false") + ");\n";
++      });
++      implementation += "  return *" + member + ";\n}\n\n";
++      implementation += "void RuntimeEnabledFeaturesBase::Set" + feature.name + "Enabled(bool enabled) {\n"
++                        "  if (get_" + member + "() == enabled) return;\n"
++                        "  base::AutoWritableMemory writable(" + member + ");\n"
++                        "  writable.GetProtectedData() = enabled;\n}\n\n";
++    } else {
++      implementation += render_status(feature, [&](RuntimeStatus status) {
++        return "bool RuntimeEnabledFeaturesBase::" + member + " = " +
++               (status == RuntimeStatus::kStable ? "true" : "false") + ";\n";
++      });
++    }
++    if (!feature.in_origin_trial && !feature.browser_access) {
++      continue;
++    }
++    implementation += "\nbool RuntimeEnabledFeaturesBase::" + feature.name + "Enabled(const FeatureContext* context) {\n";
++    if (feature.browser_access) {
++      implementation += "  if (context) {\n"
++                        "    const auto* state = context->GetRuntimeFeatureStateOverrideContext();\n"
++                        "    if (state->Is" + feature.name + "ForceEnabled()) return true;\n"
++                        "    if (state->Is" + feature.name + "ForceDisabled()) return false;\n"
++                        "  }\n";
++    }
++    if (feature.in_origin_trial) {
++      implementation += condition_checks(feature, "context", "  ");
++      implementation += "  if (" + member_value(feature) + ") return true;\n";
++      if (feature.origin_trial) {
++        implementation += "  return context && context->FeatureEnabled(mojom::blink::OriginTrialFeature::k" +
++                          feature.name + ");\n";
++      } else {
++        implementation += "  return false;\n";
++      }
++    } else {
++      implementation += "  return " + feature.name + "Enabled();\n";
++    }
++    implementation += "}\n\n";
++  }
++  implementation += "\n}  // namespace blink\n";
++
++  auto web = Preamble("templates/web_runtime_features_base.cc.tmpl", source);
++  web += R"CPP(#include "third_party/blink/public/platform/web_runtime_features_base.h"
++
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++namespace blink {
++
++)CPP";
++  for (const auto& feature : features) {
++    if (feature.public_access) {
++      const auto getter = feature.name + (feature.in_origin_trial ? "EnabledByRuntimeFlag" : "Enabled");
++      web += "void WebRuntimeFeaturesBase::Enable" + feature.name + "(bool enabled) {\n"
++             "  RuntimeEnabledFeatures::Set" + feature.name + "Enabled(enabled);\n}\n\n"
++             "bool WebRuntimeFeaturesBase::Is" + getter + "() {\n"
++             "  return RuntimeEnabledFeatures::" + getter + "();\n}\n\n";
++    }
++  }
++  web += "}  // namespace blink\n";
++
++  const auto helpers_guard = HeaderGuard(
++      "third_party/blink/renderer/platform/testing/runtime_enabled_features_test_helpers.h");
++  auto helpers = Preamble("templates/runtime_enabled_features_test_helpers.h.tmpl", source) +
++                 "#ifndef " + helpers_guard + "\n#define " + helpers_guard + "\n\n";
++  helpers += R"CPP(#include "base/check_op.h"
++#include "base/memory/protected_memory.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++namespace blink {
++
++class RuntimeEnabledFeaturesTestHelpers {
++ public:
++  template <bool& data_member>
++  class [[nodiscard]] ScopedRuntimeEnabledFeature {
++   public:
++    ScopedRuntimeEnabledFeature(bool enabled)
++        : enabled_(enabled), original_(data_member) { data_member = enabled; }
++    ~ScopedRuntimeEnabledFeature() {
++      CHECK_EQ(enabled_, data_member);
++      data_member = original_;
++    }
++
++   private:
++    bool enabled_;
++    bool original_;
++  };
++
++  template <base::ProtectedMemory<bool>& data_member>
++  class [[nodiscard]] ScopedRuntimeEnabledProtectedFeature {
++   public:
++    ScopedRuntimeEnabledProtectedFeature(bool enabled)
++        : enabled_(enabled), original_(*data_member) {
++      base::AutoWritableMemory writable(data_member);
++      writable.GetProtectedData() = enabled;
++    }
++    ~ScopedRuntimeEnabledProtectedFeature() {
++      CHECK_EQ(enabled_, *data_member);
++      base::AutoWritableMemory writable(data_member);
++      writable.GetProtectedData() = original_;
++    }
++
++   private:
++    bool enabled_;
++    bool original_;
++  };
++
++)CPP";
++  std::string aliases;
++  for (const auto& feature : features) {
++    helpers += "  using Scoped" + feature.name + " = ";
++    helpers += feature.protected_storage ? "ScopedRuntimeEnabledProtectedFeature<" : "ScopedRuntimeEnabledFeature<";
++    helpers += "RuntimeEnabledFeaturesBase::" + member_name(feature) + ">;\n";
++    aliases += "using Scoped" + feature.name + "ForTest = RuntimeEnabledFeaturesTestHelpers::Scoped" + feature.name + ";\n";
++  }
++  helpers += "};\n\n" + aliases + "\n}  // namespace blink\n\n#endif  // " + helpers_guard + '\n';
++
++  // Protocol 2 keeps the existing Blink Web IDL metadata readable by its consumers.
++  std::string metadata{"\x80\x02}"};
++  const auto write_text = [&](std::string_view text) {
++    metadata += 'X';  // BINUNICODE
++    const auto size = static_cast<uint32_t>(text.size());
++    for (const unsigned shift : {0, 8, 16, 24}) {
++      metadata += static_cast<char>(size >> shift);
++    }
++    metadata += text;
++  };
++  for (const auto& feature : features) {
++    write_text(feature.name);
++    metadata += '}';
++    write_text("in_origin_trial");
++    metadata += feature.in_origin_trial ? '\x88' : '\x89';
++    metadata += "ss";  // Set the nested item, then insert the dictionary.
++  }
++  metadata += '.';  // STOP
++
++  WriteGeneratedFile(output_dir / "runtime_enabled_features.h", header);
++  WriteGeneratedFile(output_dir / "runtime_enabled_features.cc", implementation);
++  WriteGeneratedFile(output_dir / "exported/web_runtime_features_base.cc", web);
++  WriteGeneratedFile(output_dir / "testing/runtime_enabled_features_test_helpers.h", helpers);
++  WriteGeneratedFile(output_dir / "../build/scripts/runtime_enabled_features.pickle", metadata);
++}
++
+ void GenerateBlinkInternalSettings(const fs::path& source,
+                                     const fs::path& output_dir) {
+   try {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -48,6 +48,9 @@
+ void GenerateBlinkRendererRuntimeState(const std::filesystem::path& source,
+                                        const std::filesystem::path& overrides,
+                                        const std::filesystem::path& output_dir);
++void GenerateBlinkRuntimeFeatures(const std::filesystem::path& source,
++                                 const std::filesystem::path& overrides,
++                                 const std::filesystem::path& output_dir);
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
+ void GenerateBlinkSettingsBase(const std::filesystem::path& source,
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/platform/BUILD.gn
+@@ -47,45 +47,51 @@
+   output_dir = blink_platform_output_dir
+ }
+ 
+-blink_python_runner("runtime_enabled_features") {
+-  script = "../build/scripts/make_runtime_features.py"
+-
+-  runtime_enabled_features_json5 = "runtime_enabled_features.json5"
+-  inputs = scripts_for_json5_files + [
+-             runtime_enabled_features_json5,
+-             "runtime_enabled_features.override.json5",
+-             "../build/scripts/make_runtime_features_utilities.py",
+-             "../build/scripts/templates/runtime_enabled_features.cc.tmpl",
+-             "../build/scripts/templates/runtime_enabled_features.h.tmpl",
+-             "../build/scripts/templates/runtime_enabled_features_test_helpers.h.tmpl",
+-             "../build/scripts/templates/web_runtime_features_base.cc.tmpl",
+-           ]
+-
+-  build_scripts_output_dir = "$blink_platform_output_dir/../build/scripts"
+-  outputs = [
+-    "$blink_platform_output_dir/exported/web_runtime_features_base.cc",
+-    "$blink_platform_output_dir/runtime_enabled_features.cc",
+-    "$blink_platform_output_dir/runtime_enabled_features.h",
+-    "$blink_platform_output_dir/testing/runtime_enabled_features_test_helpers.h",
+-    "$build_scripts_output_dir/runtime_enabled_features.pickle",
+-  ]
+-
+-  args = [
+-    rebase_path(runtime_enabled_features_json5, root_build_dir),
+-    "--output_dir",
+-    rebase_path(blink_platform_output_dir, root_build_dir),
+-  ]
+-
+-  visibility += [
+-    "//third_party/blink/renderer/bindings/core:interfaces_info_core",
+-    "//third_party/blink/renderer/bindings/modules:interfaces_info_modules",
+-  ]
+-}
+-
+-runtime_state_override_data = [
++runtime_features_data = [
+   "runtime_enabled_features.json5",
+   "runtime_enabled_features.override.json5",
+ ]
++runtime_features_outputs = [
++  "$blink_platform_output_dir/exported/web_runtime_features_base.cc",
++  "$blink_platform_output_dir/runtime_enabled_features.cc",
++  "$blink_platform_output_dir/runtime_enabled_features.h",
++  "$blink_platform_output_dir/testing/runtime_enabled_features_test_helpers.h",
++  "$blink_platform_output_dir/../build/scripts/runtime_enabled_features.pickle",
++]
++runtime_features_visibility = [
++  "//third_party/blink/renderer/bindings/core:interfaces_info_core",
++  "//third_party/blink/renderer/bindings/modules:interfaces_info_modules",
++]
++if (qt_filc_header_generators != "") {
++  action("runtime_enabled_features") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = runtime_features_data
++    outputs = runtime_features_outputs
++    args = [ "blink-runtime-features" ] +
++           rebase_path(inputs + [ blink_platform_output_dir ], root_build_dir)
++    visibility += runtime_features_visibility
++  }
++} else {
++  blink_python_runner("runtime_enabled_features") {
++    script = "../build/scripts/make_runtime_features.py"
++    inputs = scripts_for_json5_files + runtime_features_data + [
++               "../build/scripts/make_runtime_features_utilities.py",
++               "../build/scripts/templates/runtime_enabled_features.cc.tmpl",
++               "../build/scripts/templates/runtime_enabled_features.h.tmpl",
++               "../build/scripts/templates/runtime_enabled_features_test_helpers.h.tmpl",
++               "../build/scripts/templates/web_runtime_features_base.cc.tmpl",
++             ]
++    outputs = runtime_features_outputs
++    args = [
++      rebase_path(runtime_features_data[0], root_build_dir),
++      "--output_dir",
++      rebase_path(blink_platform_output_dir, root_build_dir),
++    ]
++    visibility += runtime_features_visibility
++  }
++}
++
+ runtime_state_override_dir = "$blink_platform_output_dir/runtime_feature_state"
+ runtime_state_override_outputs = [
+   "$runtime_state_override_dir/runtime_feature_state_override_context.cc",
+@@ -95,7 +101,7 @@
+   action("runtime_feature_state_override_context") {
+     script = qt_filc_header_generators
+     run_script_directly = true
+-    inputs = runtime_state_override_data
++    inputs = runtime_features_data
+     outputs = runtime_state_override_outputs
+     args = [ "blink-renderer-runtime-state" ] +
+            rebase_path(inputs + [ runtime_state_override_dir ], root_build_dir)
+@@ -103,7 +109,7 @@
+ } else {
+   blink_python_runner("runtime_feature_state_override_context") {
+     script = "../build/scripts/make_runtime_feature_state_override_context.py"
+-    inputs = scripts_for_json5_files + runtime_state_override_data + [
++    inputs = scripts_for_json5_files + runtime_features_data + [
+                "../build/scripts/make_runtime_features_utilities.py",
+                "../build/scripts/make_runtime_features.py",
+                "../build/scripts/templates/runtime_feature_state_override_context.h.tmpl",
+@@ -111,7 +117,7 @@
+              ]
+     outputs = runtime_state_override_outputs
+     args = [
+-      rebase_path(runtime_state_override_data[0], root_build_dir),
++      rebase_path(runtime_features_data[0], root_build_dir),
+       "--output_dir",
+       rebase_path(runtime_state_override_dir, root_build_dir),
+     ]

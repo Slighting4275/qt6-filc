@@ -1,0 +1,134 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -121,6 +121,11 @@
+   return kind == std::end(endpoint_kinds) ? nullptr : kind;
+ }
+ 
++struct MojomConstant {
++  std::string name;
++  std::string literal;
++};
++
+ struct StructModule {
+   struct ContainerKind {
+     std::string spec;
+@@ -135,6 +140,7 @@
+   std::vector<MojomEnum> enums;
+   std::vector<MojomUnion> unions;
+   std::vector<MojomInterface> interfaces;
++  std::vector<MojomConstant> constants;
+   std::vector<ContainerKind> containers;
+   fs::path path;
+   std::vector<fs::path> import_paths;
+@@ -212,7 +218,23 @@
+     const bool has_definition = cursor_ < source_.size();
+     while (cursor_ < source_.size()) {
+       auto attributes = ReadDefinitionAttributes();
+-      if (for_module && Consume("enum")) {
++      if (for_module && Consume("const")) {
++        if (attributes.stable || attributes.extensible || attributes.uuid || attributes.condition) {
++          Error("Unsupported Mojom constant attributes");
++        }
++        Expect("uint32");
++        auto name = Identifier();
++        Expect("=");
++        auto [literal, value] = Integer();
++        Expect(";");
++        if (value < 0 || value > std::numeric_limits<uint32_t>::max()) {
++          Error("Mojom uint32 constant is out of range");
++        }
++        if (!names.insert(name).second) {
++          Error("Duplicate Mojom definition " + name);
++        }
++        module.constants.push_back({std::move(name), std::move(literal)});
++      } else if (for_module && Consume("enum")) {
+         auto definition = ParseEnum(std::move(attributes));
+         if (Enabled(definition.condition)) {
+           if (!names.insert(definition.name).second) {
+@@ -388,17 +410,17 @@
+       digits.remove_prefix(2);
+       base = 16;
+     } else if (digits.starts_with('0') && digits.find_first_not_of('0') != digits.npos) {
+-      Error("Leading zeros are invalid in a decimal Mojom enum value");
++      Error("Leading zeros are invalid in a decimal Mojom integer");
+     }
+     if (digits.empty()) {
+-      Error("Expected an integer Mojom enum value");
++      Error("Expected a Mojom integer");
+     }
+     int64_t magnitude = 0;
+     const auto result = std::from_chars(digits.data(),
+                                         digits.data() + digits.size(), magnitude,
+                                         base);
+     if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
+-      Error("Invalid integer Mojom enum value");
++      Error("Invalid Mojom integer");
+     }
+     return {negative ? "-" + std::string(token) : std::string(token),
+             negative ? -magnitude : magnitude};
+@@ -1648,8 +1670,9 @@
+   if (module.interfaces.empty()) {
+     writer.Property("interfaces", [&] { writer.EmptyList(); });
+   }
+-  for (const auto* property : {"features", "constants"}) {
+-    writer.Property(property, [&] { writer.EmptyList(); });
++  writer.Property("features", [&] { writer.EmptyList(); });
++  if (module.constants.empty()) {
++    writer.Property("constants", [&] { writer.EmptyList(); });
+   }
+   writer.Property("imports", [&] {
+     writer.EmptyList();
+@@ -1740,6 +1763,23 @@
+       writer.Append();
+     }
+   });
++  std::vector<ModuleWriter::Reference> constants;
++  if (!module.constants.empty()) {
++    writer.Property("constants", [&] {
++      writer.EmptyList();
++      for (const auto& constant : module.constants) {
++        constants.push_back(writer.New("Constant"));
++        writer.EmptyDict();
++        writer.TextProperty("mojom_name", constant.name);
++        writer.NoneProperty("name");
++        writer.ReferenceProperty("kind", kinds.at("u32"));
++        writer.TextProperty("value", constant.literal);
++        writer.NoneProperty("parent_kind");
++        writer.Build();
++        writer.Append();
++      }
++    });
++  }
+   if (!module.unions.empty()) {
+     writer.Property("unions", [&] {
+       writer.EmptyList();
+@@ -1769,6 +1809,19 @@
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
+                 &references.values, imported_values);
++    for (size_t index = 0; index < constants.size(); ++index) {
++      const auto& name = module.constants[index].name;
++      const auto key = module.namespace_name + '.' + name;
++      writer.Property(key, [&] {
++        references.values.emplace(key, writer.New("ConstantValue"));
++        writer.EmptyDict();
++        writer.ReferenceProperty("module", module_reference);
++        writer.NoneProperty("parent_kind");
++        writer.TextProperty("mojom_name", name);
++        writer.ReferenceProperty("constant", constants[index]);
++        writer.Build();
++      });
++    }
+   });
+   writer.Build();
+ }
+--- a/src/3rdparty/chromium/url/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/url/mojom/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("url_mojom_gurl") {
++  filc_struct_parser = true
+   generate_java = true
+   sources = [ "url.mojom" ]
+ 

@@ -1,0 +1,242 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -4311,6 +4311,7 @@
+ struct CppMethodParameter {
+   std::string type;
+   bool by_value;
++  bool non_const_ref = false;
+ };
+ 
+ struct CppMethodContext {
+@@ -4342,14 +4343,14 @@
+   const auto kind = MojomTypemapName(field.spec);
+   if (typemap) {
+     if (const auto* mapping = FindCppTypemap(*typemap, kind)) {
+-      if (TypemapFlag(*mapping, "non_const_ref") ||
+-          TypemapFlag(*mapping, "non_copyable_non_movable")) {
++      if (TypemapFlag(*mapping, "non_copyable_non_movable")) {
+         throw std::runtime_error(module.path.string() + ": unsupported method typemap " +
+                                  std::string(kind));
+       }
+-      return {CppWrapperFieldType(field, blink, typemap),
+-              IsCppEnumField(field) || TypemapFlag(*mapping, "move_only") ||
+-                  TypemapFlag(*mapping, "copyable_pass_by_value")};
++      const bool by_value = IsCppEnumField(field) || TypemapFlag(*mapping, "move_only") ||
++                            TypemapFlag(*mapping, "copyable_pass_by_value");
++      return {CppWrapperFieldType(field, blink, typemap), by_value,
++              !by_value && TypemapFlag(*mapping, "non_const_ref")};
+     }
+   }
+   if (const auto* endpoint = FindEndpointKind(field.type.name)) {
+@@ -4410,7 +4411,8 @@
+   }
+   for (size_t index = 0; index < definition.fields.size(); ++index) {
+     const auto& field = definition.fields[index];
+-    const auto& [type, by_value] = parameters[index];
++    const auto& type = parameters[index].type;
++    const bool by_value = parameters[index].by_value;
+     const auto suffix = MojomAccessorSuffix(field.name);
+     const auto parameter = by_value ? type : "const " + type + '&';
+     const auto tag = "Tag::k" + suffix;
+@@ -4563,7 +4565,7 @@
+ }
+ 
+ std::string MethodParameters(std::span<const StructField> fields, const CppMethodContext& context,
+-                             bool names = true) {
++                             bool names = true, bool allow_non_const_ref = false) {
+   std::ostringstream result;
+   for (const auto& field : fields) {
+     const auto parameter = DescribeMethodParameter(field, context);
+@@ -4572,6 +4574,8 @@
+     }
+     if (parameter.by_value) {
+       result << parameter.type;
++    } else if (allow_non_const_ref && parameter.non_const_ref) {
++      result << parameter.type << '&';
+     } else {
+       result << "const " << parameter.type << '&';
+     }
+@@ -4583,8 +4587,9 @@
+ }
+ 
+ std::string RequestParameters(const MojomMethod& method, const CppMethodContext& context,
+-                              std::string_view callback_scope = {}) {
+-  auto result = MethodParameters(method.parameters, context);
++                              std::string_view callback_scope = {},
++                              bool allow_non_const_ref = false) {
++  auto result = MethodParameters(method.parameters, context, true, allow_non_const_ref);
+   if (method.response) {
+     if (!result.empty()) {
+       result += ", ";
+@@ -4609,13 +4614,21 @@
+   return result;
+ }
+ 
+-std::string ForwardMethodParameters(std::span<const StructField> fields, std::string_view prefix) {
++std::string ForwardMethodParameters(std::span<const StructField> fields,
++                                    const CppMethodContext& context, std::string_view prefix,
++                                    bool force_const_ref = false) {
+   std::ostringstream result;
+   for (const auto& field : fields) {
+     if (result.tellp() > 0) {
+       result << ", ";
+     }
+-    result << "std::move(" << prefix << field.name << ')';
++    if (!DescribeMethodParameter(field, context).non_const_ref) {
++      result << "std::move(" << prefix << field.name << ')';
++    } else if (force_const_ref) {
++      result << "std::as_const(" << prefix << field.name << ')';
++    } else {
++      result << prefix << field.name;
++    }
+   }
+   return std::move(result).str();
+ }
+@@ -4738,7 +4751,7 @@
+   WriteMethodArguments(source, params, interface, method.ordinal, *method.response,
+                        context, true);
+   source << "    if (callback_)\n      std::move(callback_).Run("
+-         << ForwardMethodParameters(*method.response, "decoded_") << ");\n"
++         << ForwardMethodParameters(*method.response, context, "decoded_") << ");\n"
+          << "    return true;\n  }\n\n private:\n  " << callback << " callback_;\n};\n"
+          << "\nclass " << proxy << " final : public mojo::internal::ProxyToResponder {\n public:\n"
+          << "  static " << callback << " CreateCallback(\n"
+@@ -4854,7 +4867,7 @@
+       const auto params = name + '_' + method.name + "_Params";
+       WriteMethodArguments(source, params, name, method.ordinal, method.parameters,
+                            context, false);
+-      auto arguments = ForwardMethodParameters(method.parameters, "decoded_");
++      auto arguments = ForwardMethodParameters(method.parameters, context, "decoded_");
+       if (respond) {
+         source << "      auto callback = " << name << '_' << method.name
+                << "_ProxyToResponder::CreateCallback(*message, std::move(responder));\n";
+@@ -4968,6 +4981,17 @@
+     }
+     header << "  virtual void " << method.name << '(' << RequestParameters(method, context)
+            << ") = 0;\n";
++    if (std::ranges::any_of(method.parameters, [&](const auto& field) {
++          return DescribeMethodParameter(field, context).non_const_ref;
++        })) {
++      auto arguments = ForwardMethodParameters(method.parameters, context, "param_", true);
++      if (method.response) {
++        arguments += ", std::move(callback)";
++      }
++      header << "  virtual void " << method.name << '('
++             << RequestParameters(method, context, {}, true) << ") {\n"
++             << "    " << method.name << '(' << arguments << ");\n  }\n";
++    }
+   }
+   header << "};\n\nclass " << prefix << proxy << " : public " << name << " {\n public:\n"
+          << "  using InterfaceType = " << name << ";\n"
+@@ -5099,7 +5123,7 @@
+   test_utils << "\nclass " << name << "InterceptorForTesting : public " << name << " {\n public:\n"
+              << "  virtual " << name << "* GetForwardingInterface() = 0;\n";
+   for (const auto& method : definition.methods) {
+-    auto arguments = ForwardMethodParameters(method.parameters, "param_");
++    auto arguments = ForwardMethodParameters(method.parameters, context, "param_");
+     if (method.sync.value_or(false)) {
+       auto synchronous_arguments = arguments;
+       for (const auto& field : *method.response) {
+@@ -5561,10 +5585,10 @@
+   for (const auto* import : module.imports) {
+     headers.insert(import->path.generic_string() + (blink ? "-blink-forward.h" : "-forward.h"));
+   }
+-  const auto add_record_header = [&](std::string_view kind) {
++  const auto add_record_header = [&](std::string_view kind, std::set<std::string>& includes) {
+     const auto* owner = FindRecordOwner(module, kind);
+     if (owner && owner != &module) {
+-      headers.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
++      includes.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
+     }
+     return owner != nullptr;
+   };
+@@ -5604,10 +5628,10 @@
+         !TypemapFlag(*mapping, "non_copyable_non_movable")) {
+       append_mapping(*mapping, kind);
+       // Serialization of the native record can use traits for its own fields.
+-      add_record_header(kind);
++      add_record_header(kind, headers);
+       return;
+     }
+-    if (!mapping && add_record_header(kind)) {
++    if (!mapping && add_record_header(kind, headers)) {
+       return;
+     }
+     throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ variant type " + type.name);
+@@ -5645,11 +5669,11 @@
+     if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+       append_mapping(*mapping, kind);
+       const auto forward = mapping->FindMember("forward_declaration");
+-      if (forward == mapping->MemberEnd() || !forward->value.IsString() ||
+-          forward->value.GetStringLength() == 0) {
+-        add_record_header(kind);
+-      }
+-    } else if (add_record_header(kind)) {
++      const bool has_forward_declaration = forward != mapping->MemberEnd() &&
++          forward->value.IsString() && forward->value.GetStringLength() != 0;
++      // The implementation instantiates the serializers for the imported record's fields.
++      add_record_header(kind, has_forward_declaration ? trait_headers : headers);
++    } else if (add_record_header(kind, headers)) {
+       return;
+     } else if (blink && !kind.empty() && type.resolved.size == 4) {
+       for (const auto* import : module.imports) {
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -217,6 +217,9 @@
+ # Separate from |mojom_ip_address| because a bunch of other consumers are
+ # depending on that and don't need this.
+ mojom("mojom_network_isolation_key") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "network_isolation_key.mojom" ]
+ 
+@@ -1112,6 +1115,9 @@
+ # which comes from the fact that the typemap for url_loader.mojom
+ # (ResourceRequest) depends on them.
+ mojom("url_loader_base") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [
+     "accept_ch_frame_observer.mojom",
+@@ -2046,6 +2052,25 @@
+   scramble_message_ids = false
+ }
+ 
++if (qt_filc_mojo_files != "") {
++  mojom("url_loader_factory") {
++    filc_struct_parser = true
++    filc_imports_from_metadata = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = [ "url_loader_factory.mojom" ]
++    public_deps = [
++      ":mojom_proxy_config",
++      ":url_loader_base",
++    ]
++    if (!is_ios) {
++      export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++      export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++      export_header_blink = "third_party/blink/public/platform/web_common.h"
++    }
++  }
++}
++
+ mojom("mojom") {
+   generate_java = true
+   sources = [
+@@ -2115,6 +2140,11 @@
+     "//url/mojom:url_mojom_scheme_host_port",
+   ]
+ 
++  if (qt_filc_mojo_files != "") {
++    sources -= [ "url_loader_factory.mojom" ]
++    public_deps += [ ":url_loader_factory" ]
++  }
++
+   if (is_win) {
+     public_deps += [ "//services/proxy_resolver_win/public/mojom" ]
+   }

@@ -1,0 +1,341 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -100,13 +100,20 @@
+   std::string_view prefix;
+   std::string_view object_type;
+   int32_t size;
++  std::string_view cpp_data;
++  std::string_view view_suffix;
++  bool associated = false;
+ };
+ 
+ constexpr EndpointKind endpoint_kinds[]{
+-    {"pending_remote", "rmt:", "PendingRemote", 8},
+-    {"pending_receiver", "rcv:", "PendingReceiver", 4},
+-    {"pending_associated_remote", "rma:", "PendingAssociatedRemote", 8},
+-    {"pending_associated_receiver", "rca:", "PendingAssociatedReceiver", 4},
++    {"pending_remote", "rmt:", "PendingRemote", 8,
++     "mojo::internal::Interface_Data", "PtrDataView"},
++    {"pending_receiver", "rcv:", "PendingReceiver", 4,
++     "mojo::internal::Handle_Data", "RequestDataView"},
++    {"pending_associated_remote", "rma:", "PendingAssociatedRemote", 8,
++     "mojo::internal::AssociatedInterface_Data", "AssociatedPtrInfoDataView", true},
++    {"pending_associated_receiver", "rca:", "PendingAssociatedReceiver", 4,
++     "mojo::internal::AssociatedEndpointHandle_Data", "AssociatedRequestDataView", true},
+ };
+ 
+ const EndpointKind* FindEndpointKind(std::string_view name) {
+@@ -1896,7 +1903,21 @@
+           CppNamedField(field, cpp_namespace, "DataView"), {}};
+ }
+ 
+-std::string_view CppHandleType(const StructField& field) {
++struct CppHandleField {
++  std::string_view data;
++  std::string view;
++  bool is_endpoint = false;
++  bool associated = false;
++};
++
++std::optional<CppHandleField> DescribeCppHandle(const StructField& field) {
++  if (const auto* endpoint = FindEndpointKind(field.type.name)) {
++    const auto spec = std::string_view(field.type.parameters.front().resolved.spec);
++    const auto name = spec.substr(spec.rfind('.') + 1);
++    return CppHandleField{
++        endpoint->cpp_data, CppNamedType(spec, name, {}, endpoint->view_suffix),
++        true, endpoint->associated};
++  }
+   constexpr std::pair<std::string_view, std::string_view> handles[]{
+       {"h", "::mojo::ScopedHandle"},
+       {"h:d:c", "::mojo::ScopedDataPipeConsumerHandle"},
+@@ -1911,10 +1932,10 @@
+   }
+   for (const auto& [kind, type] : handles) {
+     if (kind == spec) {
+-      return type;
++      return CppHandleField{"mojo::internal::Handle_Data", std::string(type)};
+     }
+   }
+-  return {};
++  return std::nullopt;
+ }
+ 
+ bool IsCppEnumField(const StructField& field) {
+@@ -1939,8 +1960,8 @@
+     if (offset > occupied) {
+       out << "  uint8_t pad" << index << "_[" << offset - occupied << "];\n";
+     }
+-    if (!CppHandleType(field).empty()) {
+-      out << "  mojo::internal::Handle_Data " << field.name << ";\n";
++    if (const auto handle = DescribeCppHandle(field)) {
++      out << "  " << handle->data << ' ' << field.name << ";\n";
+     } else if (IsCppUnionField(field)) {
+       out << "  " << CppNamedField(field, cpp_namespace, "_Data", true)
+           << ' ' << field.name << ";\n";
+@@ -1988,8 +2009,8 @@
+          "    Union_() : unknown(0) {}\n";
+   for (const auto& field : definition.fields) {
+     const auto name = "f_" + field.name;
+-    if (!CppHandleType(field).empty()) {
+-      out << "    mojo::internal::Handle_Data " << name << ";\n";
++    if (const auto handle = DescribeCppHandle(field)) {
++      out << "    " << handle->data << ' ' << name << ";\n";
+     } else if (field.reference) {
+       out << "    mojo::internal::Pointer<" << DescribePointerField(field, cpp_namespace).data
+           << "> " << name << ";\n";
+@@ -2019,10 +2040,14 @@
+       << " {}\n  bool is_null() const { return !data_; }\n";
+   for (const auto& field : structure.fields) {
+     const auto suffix = MojomAccessorSuffix(field.name);
+-    if (const auto handle = CppHandleType(field); !handle.empty()) {
+-      out << "  " << handle << " Take" << suffix << "() {\n"
+-             "    " << handle << " result;\n"
+-             "    [[maybe_unused]] const bool decoded = mojo::internal::Deserialize<" << handle << ">(\n"
++    if (const auto handle = DescribeCppHandle(field)) {
++      const auto result_type = handle->is_endpoint ? "UserType" : handle->view;
++      if (handle->is_endpoint) {
++        out << "  template <typename UserType>\n";
++      }
++      out << "  " << result_type << " Take" << suffix << "() {\n"
++             "    " << result_type << " result;\n"
++             "    [[maybe_unused]] const bool decoded = mojo::internal::Deserialize<" << handle->view << ">(\n"
+              "        &data_->" << field.name << ", &result, message_);\n"
+              "    DCHECK(decoded);\n"
+              "    return result;\n"
+@@ -2081,11 +2106,15 @@
+     const auto check = "CHECK(is_" + field.name + "());";
+     const auto value = "data_->data.f_" + field.name;
+     out << "  bool is_" << field.name << "() const { return tag() == Tag::k" << suffix << "; }\n";
+-    if (const auto handle = CppHandleType(field); !handle.empty()) {
+-      out << "  " << handle << " Take" << suffix << "() {\n"
++    if (const auto handle = DescribeCppHandle(field)) {
++      const auto result_type = handle->is_endpoint ? "UserType" : handle->view;
++      if (handle->is_endpoint) {
++        out << "  template <typename UserType>\n";
++      }
++      out << "  " << result_type << " Take" << suffix << "() {\n"
+              "    " << check << "\n"
+-             "    " << handle << " result;\n"
+-             "    const bool decoded = mojo::internal::Deserialize<" << handle << ">(\n"
++             "    " << result_type << " result;\n"
++             "    const bool decoded = mojo::internal::Deserialize<" << handle->view << ">(\n"
+              "        &" << value << ", &result, message_);\n"
+              "    CHECK(decoded);\n"
+              "    return result;\n"
+@@ -2141,13 +2170,15 @@
+     return;
+   }
+   out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n";
+-  if (const auto handle = CppHandleType(field); !handle.empty()) {
+-    out << "    mojo::internal::Serialize<" << handle << ">(in_" << name << ", &"
++  if (const auto handle = DescribeCppHandle(field)) {
++    const auto error = handle->associated ? "VALIDATION_ERROR_UNEXPECTED_INVALID_INTERFACE_ID"
++                                          : "VALIDATION_ERROR_UNEXPECTED_INVALID_HANDLE";
++    out << "    mojo::internal::Serialize<" << handle->view << ">(in_" << name << ", &"
+         << slot << ", &fragment.message());\n";
+     if (!field.type.nullable) {
+       out << "    MOJO_INTERNAL_CHECK_SERIALIZATION(" << setting
+           << ", mojo::internal::IsHandleOrInterfaceValid(" << slot << "),\n"
+-             "        VALIDATION_ERROR_UNEXPECTED_INVALID_HANDLE, \"invalid " << name
++             "        " << error << ", \"invalid " << name
+           << " in " << owner << owner_kind << "\");\n";
+     }
+     return;
+@@ -2264,7 +2295,7 @@
+     const auto type = CppNamedField(field, cpp_namespace, "_Data", true);
+     out << indent << "if (!" << type << "::Validate(" << slot << ", context))\n"
+         << indent << "  return false;\n";
+-  } else if (!CppHandleType(field).empty()) {
++  } else if (DescribeCppHandle(field)) {
+     out << indent << "if (";
+     if (!field.type.nullable) {
+       out << "!mojo::internal::ValidateHandleOrInterfaceNonNullable(" << slot
+@@ -2348,6 +2379,49 @@
+          "}\n";
+ }
+ 
++void WriteStructViewDefinitions(std::ostream& out, const MojomStruct& structure,
++                                std::string_view cpp_namespace) {
++  for (const auto& field : structure.fields) {
++    if (field.reference && !DescribeCppHandle(field)) {
++      const auto view = DescribePointerField(field, cpp_namespace).view;
++      const auto value = IsCppUnionField(field) ? "&data_->" + field.name
++                                               : "data_->" + field.name + ".Get()";
++      out << "\ninline void " << structure.name << "DataView::Get" << MojomAccessorSuffix(field.name)
++          << "DataView(" << view << "* output) {\n"
++             "  *output = " << view << "(" << value << ", message_);\n"
++             "}\n";
++    }
++  }
++}
++
++std::vector<MojomStruct> MethodParameterStructs(const StructModule& module) {
++  std::vector<MojomStruct> parameters;
++  for (const auto& interface : module.interfaces) {
++    for (const auto& method : interface.methods) {
++      const auto base = interface.name + '_' + method.name;
++      parameters.push_back({base + "_Params", method.parameters, false, std::nullopt});
++      if (method.response) {
++        parameters.push_back({base + "_ResponseParams", *method.response, false, std::nullopt});
++      }
++    }
++  }
++  return parameters;
++}
++
++void WriteInterfaceDataViews(std::ostream& out, const MojomInterface& interface) {
++  const auto base = interface.name + "InterfaceBase";
++  out << "class " << base << " {};\n";
++  constexpr std::pair<std::string_view, std::string_view> views[]{
++      {"PtrDataView", "InterfacePtrDataView"},
++      {"RequestDataView", "InterfaceRequestDataView"},
++      {"AssociatedPtrInfoDataView", "AssociatedInterfacePtrInfoDataView"},
++      {"AssociatedRequestDataView", "AssociatedInterfaceRequestDataView"},
++  };
++  for (const auto& [suffix, view] : views) {
++    out << "using " << interface.name << suffix << " = ::mojo::" << view << '<' << base << ">;\n";
++  }
++}
++
+ std::map<std::string, std::string> WriteSharedStructBindings(
+     const StructModule& module, std::string_view path, const MojomCppExport& exports) {
+   CheckBindingPath(path);
+@@ -2369,6 +2443,16 @@
+   const auto enums = has_enums
+       ? WriteSharedEnumBindingBodies({module.namespace_name, module.enums}, path, exports)
+       : SharedEnumBindingBodies{};
++  const auto parameters = MethodParameterStructs(module);
++  const auto has_endpoint = [](const auto& definition) {
++    return std::ranges::any_of(definition.fields, [](const auto& field) {
++      return FindEndpointKind(field.type.name) != nullptr;
++    });
++  };
++  const bool uses_interfaces = !module.interfaces.empty() ||
++      std::ranges::any_of(module.structs, has_endpoint) ||
++      std::ranges::any_of(module.unions, has_endpoint) ||
++      std::ranges::any_of(parameters, has_endpoint);
+ 
+   std::ostringstream internal;
+   internal << enums.internal << "#include <stdint.h>\n"
+@@ -2377,10 +2461,11 @@
+               "#include \"mojo/public/cpp/bindings/lib/serialization.h\"\n";
+   const auto has_handle = [](const auto& definition) {
+     return std::ranges::any_of(definition.fields, [](const auto& field) {
+-      return !CppHandleType(field).empty();
++      return DescribeCppHandle(field).has_value();
+     });
+   };
+-  if (std::ranges::any_of(module.structs, has_handle) || std::ranges::any_of(module.unions, has_handle)) {
++  if (std::ranges::any_of(module.structs, has_handle) || std::ranges::any_of(module.unions, has_handle) ||
++      std::ranges::any_of(parameters, has_handle)) {
+     internal << "#include \"mojo/public/cpp/system/buffer.h\"\n"
+                 "#include \"mojo/public/cpp/system/data_pipe.h\"\n";
+   }
+@@ -2400,8 +2485,14 @@
+ 
+   std::ostringstream view;
+   view << (has_enums ? enums.data_view : include("-shared-internal.h"));
++  if (uses_interfaces) {
++    view << "#include \"mojo/public/cpp/bindings/lib/interface_serialization.h\"\n";
++  }
+   include_imports(view, "-data-view.h");
+   view << "\nnamespace " << cpp_namespace << " {\n";
++  for (const auto& interface : module.interfaces) {
++    WriteInterfaceDataViews(view, interface);
++  }
+   for (const auto& structure : module.structs) {
+     view << "class " << structure.name << "DataView;\n";
+   }
+@@ -2419,12 +2510,18 @@
+   shared << "\nnamespace mojo::internal {\n";
+ 
+   std::ostringstream source;
+-  source << (has_enums ? enums.source : include("-shared.h"))
+-         << "#include \"mojo/public/cpp/bindings/lib/validation_util.h\"\n"
++  source << (has_enums ? enums.source : include("-shared.h"));
++  if (!parameters.empty()) {
++    source << include("-params-data.h");
++  }
++  source << "#include \"mojo/public/cpp/bindings/lib/validation_util.h\"\n"
+             "\nnamespace " << cpp_namespace << "::internal {\n";
+   std::ostringstream validation;
+   validation << enums.send_validation << include(has_enums ? "-shared.h" : "-data-view.h")
+              << "#include \"mojo/public/cpp/bindings/lib/send_validation.h\"\n";
++  if (uses_interfaces) {
++    validation << "#include \"mojo/public/cpp/bindings/lib/interface_serialization_send_validation.h\"\n";
++  }
+   include_imports(validation, "-send-validation.h");
+   validation << "\nnamespace mojo::internal {\n";
+   for (const auto& definition : module.unions) {
+@@ -2483,21 +2580,11 @@
+        << view_definitions.str() << "\n}  // namespace " << cpp_namespace << "\n";
+   shared << "\n}  // namespace mojo::internal\n\nnamespace " << cpp_namespace << " {\n";
+   for (const auto& structure : module.structs) {
+-    for (const auto& field : structure.fields) {
+-      if (field.reference && CppHandleType(field).empty()) {
+-        const auto view_type = DescribePointerField(field, cpp_namespace).view;
+-        const auto value = IsCppUnionField(field) ? "&data_->" + field.name
+-                                                 : "data_->" + field.name + ".Get()";
+-        shared << "\ninline void " << structure.name << "DataView::Get" << MojomAccessorSuffix(field.name)
+-               << "DataView(" << view_type << "* output) {\n"
+-                  "  *output = " << view_type << "(" << value << ", message_);\n"
+-                  "}\n";
+-      }
+-    }
++    WriteStructViewDefinitions(shared, structure, cpp_namespace);
+   }
+   for (const auto& definition : module.unions) {
+     for (const auto& field : definition.fields) {
+-      if (field.reference && CppHandleType(field).empty()) {
++      if (field.reference && !DescribeCppHandle(field)) {
+         const auto view_type = DescribePointerField(field, cpp_namespace).view;
+         shared << "\ninline void " << definition.name << "DataView::Get" << MojomAccessorSuffix(field.name)
+                << "DataView(" << view_type << "* output) const {\n"
+@@ -2508,12 +2595,32 @@
+     }
+   }
+   shared << "\n}  // namespace " << cpp_namespace << "\n";
++  std::ostringstream params;
++  if (parameters.empty()) {
++    params << include("-shared-internal.h");
++  } else {
++    params << include("-shared.h") << "\nnamespace " << cpp_namespace << "::internal {\n"
++           << "\n#pragma pack(push, 1)\n";
++    for (const auto& parameter : parameters) {
++      const auto layout = PackFields(parameter.fields);
++      WriteStructData(params, parameter, layout, cpp_namespace, exports);
++      WriteStructValidation(source, parameter, layout, cpp_namespace);
++    }
++    params << "\n#pragma pack(pop)\n"
++              "\n}  // namespace " << cpp_namespace << "::internal\n"
++              "\nnamespace " << cpp_namespace << " {\n";
++    for (const auto& parameter : parameters) {
++      WriteStructView(params, parameter, cpp_namespace);
++      WriteStructViewDefinitions(params, parameter, cpp_namespace);
++    }
++    params << "\n}  // namespace " << cpp_namespace << "\n";
++  }
+   source << "\n}  // namespace " << cpp_namespace << "::internal\n";
+   validation << "\n}  // namespace mojo::internal\n";
+   return {
+       {"-data-view.h", MojomCppHeader(path, "-data-view.h", view.str())},
+       {"-features.h", MojomCppHeader(path, "-features.h", {})},
+-      {"-params-data.h", MojomCppHeader(path, "-params-data.h", include("-shared-internal.h"))},
++      {"-params-data.h", MojomCppHeader(path, "-params-data.h", params.str())},
+       {"-send-validation.h", MojomCppHeader(path, "-send-validation.h", validation.str())},
+       {"-shared-internal.h", MojomCppHeader(path, "-shared-internal.h", internal.str())},
+       {"-shared.h", MojomCppHeader(path, "-shared.h", shared.str())},
+@@ -3087,10 +3194,9 @@
+   std::map<fs::path, std::string> outputs;
+   for (const auto& [path, module] : modules) {
+     const auto relative = path.generic_string();
+-    if (!module->interfaces.empty()) {
+-      throw std::runtime_error(relative + ": expected Mojom enums, structs and unions for C++ bindings");
+-    }
+-    auto bindings = module->structs.empty() && module->unions.empty() && !module->enums.empty()
++    const bool only_enums = module->structs.empty() && module->unions.empty() &&
++                            module->interfaces.empty() && !module->enums.empty();
++    auto bindings = only_enums
+         ? WriteSharedEnumBindings({module->namespace_name, module->enums}, relative, options.exports)
+         : WriteSharedStructBindings(*module, relative, options.exports);
+     for (auto& [suffix, contents] : bindings) {

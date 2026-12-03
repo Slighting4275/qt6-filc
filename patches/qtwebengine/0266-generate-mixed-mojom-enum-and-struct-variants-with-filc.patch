@@ -1,0 +1,113 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -3176,12 +3176,14 @@
+   header << "  static bool Read(" << type << "::DataView input, " << type << "Ptr* output);\n};\n";
+   definitions << "\nbool " << traits << "::Read(" << type << "::DataView input, "
+               << type << "Ptr* output) {\n  auto result = " << type << "::New();\n";
+-  const bool can_fail = std::ranges::any_of(structure.fields, &StructField::reference);
++  const bool can_fail = std::ranges::any_of(structure.fields, [](const auto& field) {
++    return field.reference || IsCppEnumField(field);
++  });
+   if (can_fail) {
+     definitions << "  bool success = true;\n";
+   }
+   for (const auto& field : structure.fields) {
+-    if (field.reference) {
++    if (field.reference || IsCppEnumField(field)) {
+       definitions << "  if (success && !input.Read" << MojomAccessorSuffix(field.name)
+                   << "(&result->" << field.name << "))\n    success = false;\n";
+     } else {
+@@ -3652,11 +3654,11 @@
+     return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
+   };
+   std::ostringstream forward;
+-  if (!module.constants.empty()) {
++  if (!module.constants.empty() || !module.enums.empty()) {
+     forward << "#include <stdint.h>\n";
+   }
+   forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
+-  if (!blink || !module.interfaces.empty()) {
++  if (!blink || !module.interfaces.empty() || !module.enums.empty()) {
+     forward << "namespace " << shared_namespace << " {\n";
+     if (!blink) {
+       for (const auto& structure : module.structs) {
+@@ -3666,9 +3668,18 @@
+     for (const auto& interface : module.interfaces) {
+       forward << "class " << interface.name << "InterfaceBase;\n";
+     }
++    for (const auto& definition : module.enums) {
++      forward << "enum class " << definition.name << " : int32_t;\n";
++    }
+     forward << "}  // namespace " << shared_namespace << "\n\n";
+   }
+   forward << "namespace " << cpp_namespace << " {\n";
++  if (blink) {
++    for (const auto& definition : module.enums) {
++      forward << "using " << definition.name << " = ::" << shared_namespace
++              << "::" << definition.name << ";\n";
++    }
++  }
+   for (const auto& interface : module.interfaces) {
+     if (blink) {
+       forward << "using " << interface.name << "InterfaceBase = ::" << shared_namespace
+@@ -3938,7 +3949,8 @@
+ 
+ std::vector<std::string> StructVariantHeaders(const StructModule& module,
+                                                const rapidjson::Document& typemap) {
+-  std::set<std::string> headers;
++  const auto enum_headers = TypemapPublicHeaders(module.namespace_name, module.enums, typemap);
++  std::set<std::string> headers(enum_headers.begin(), enum_headers.end());
+   const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
+                                bool reference, bool container_element = false) -> void {
+     if (!reference || type.name == "string") {
+@@ -3980,6 +3992,17 @@
+       AppendTypemapHeaders(headers, *mapping, name);
+     }
+     for (const auto& field : structure.fields) {
++      if (IsCppEnumField(field)) {
++        const auto kind = MojomTypemapName(field.spec);
++        if (const auto* mapping = FindCppTypemap(typemap, kind)) {
++          AppendTypemapHeaders(headers, *mapping, kind);
++        } else if (std::ranges::none_of(module.enums, [&](const auto& definition) {
++                     return kind == module.namespace_name + '.' + definition.name;
++                   })) {
++          throw std::runtime_error(module.path.string() + ": unsupported C++ field enum " +
++                                   field.type.name);
++        }
++      }
+       check_type(check_type, field.type, field.spec, field.reference);
+     }
+   }
+@@ -4375,8 +4398,8 @@
+     };
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
+-      if (!module.unions.empty() || !module.enums.empty()) {
+-        throw std::runtime_error(relative + ": expected Mojom structs or interfaces for C++ variants");
++      if (!module.unions.empty()) {
++        throw std::runtime_error(relative + ": unsupported C++ union variant");
+       }
+       const auto headers = StructVariantHeaders(module, typemap);
+       for (auto& [suffix, contents] :
+--- a/src/3rdparty/chromium/ui/gl/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/gl/mojom/BUILD.gn
+@@ -5,6 +5,8 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom_component("mojom") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   output_prefix = "gl_mojom"
+   macro_prefix = "GL_MOJOM"
+ 
+--- a/src/3rdparty/chromium/ui/base/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/base/mojom/BUILD.gn
+@@ -5,6 +5,8 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("mojom") {
++  filc_struct_parser = is_linux
++  filc_struct_variants = is_linux
+   generate_java = true
+   sources = [
+     "themes.mojom",

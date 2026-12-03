@@ -1,0 +1,322 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1629,6 +1629,8 @@
+       qt_filc::GenerateBlinkCssPropertyNames(argv[2], argv[3]);
+     } else if ((command == "blink-css-property-instances" || command == "blink-css-property-bitsets") && argc == 4) {
+       qt_filc::GenerateBlinkCssPropertyTables(argv[2], argv[3], command == "blink-css-property-bitsets");
++    } else if (command == "blink-css-property-declarations" && argc == 5) {
++      qt_filc::GenerateBlinkCssPropertyDeclarations(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-css-value-keywords" && argc == 4) {
+       qt_filc::GenerateBlinkCssValueKeywords(argv[2], argv[3]);
+     } else if (command == "blink-css-unit-trie" && argc == 4) {
+@@ -1753,7 +1755,8 @@
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+           "blink-css-property-names, blink-css-value-keywords, "
+-          "blink-css-property-instances, blink-css-property-bitsets, blink-css-unit-trie, blink-html-tag-trie, "
++          "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
++          "blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+           "blink-internal-runtime-flags, blink-public-runtime-features, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -5245,6 +5245,198 @@
+   WriteGeneratedFile(output, header.str());
+ }
+ 
++void GenerateBlinkCssPropertyDeclarations(const fs::path& output_dir, const fs::path& input,
++                                          const fs::path& methods_path) {
++  const auto document = ParseBlinkJson5(ReadNormalizedText(input));
++  const auto methods_doc = ParseBlinkJson5(ReadNormalizedText(methods_path));
++  auto properties = ReadCssPropertyNames(document);
++  std::ranges::stable_sort(properties, [](const CssPropertyName& left, const CssPropertyName& right) {
++    if (left.alias_for.empty() != right.alias_for.empty()) {
++      return left.alias_for.empty();
++    }
++    return left.alias_for.empty() && CssPropertyResolvedSortKey(left) < CssPropertyResolvedSortKey(right);
++  });
++  const auto* definitions = Member(document, "data");
++  const auto* method_data = Member(methods_doc, "data");
++  if (!method_data || !method_data->IsArray()) {
++    throw std::invalid_argument("Expected the Blink CSS property methods table");
++  }
++  std::map<std::string, std::string, std::less<>> methods;
++  for (const auto& row : method_data->GetArray()) {
++    const auto name = StringMember(row, "name");
++    const auto result = StringMember(row, "return_type");
++    const auto args = StringMember(row, "parameters");
++    if (!IsIdentifier(name) || result.empty() || !args.starts_with('(') || !args.ends_with(')') ||
++        !methods.emplace(name, result + ' ' + name + args).second) {
++      throw std::invalid_argument("Invalid Blink CSS property method " + name);
++    }
++  }
++  std::map<std::string_view, const CssPropertyName*, std::less<>> by_name;
++  std::map<std::string_view, const CssPropertyName*, std::less<>> alternatives;
++  std::set<std::string_view> visited;
++  for (const auto& property : properties) {
++    by_name.emplace(property.name, &property);
++    if (!property.alternative_of.empty() && !alternatives.emplace(property.alternative_of, &property).second) {
++      throw std::invalid_argument("Multiple Blink CSS property alternatives for " + property.alternative_of);
++    }
++    if (!property.visited_property_for.empty()) {
++      visited.insert(property.visited_property_for);
++    }
++  }
++  std::map<std::string, const Value*, std::less<>> rows;
++  for (const auto& row : definitions->GetArray()) {
++    rows.emplace(StringMember(row, "name"), &row);
++  }
++
++  constexpr std::pair<std::string_view, const char*> property_flags[] = {
++      {"kInterpolable", "interpolable"},
++      {"kDescriptor", "is_descriptor"},
++      {"kCompositableProperty", "compositable"},
++      {"kProperty", "is_property"},
++      {"kInherited", "inherited"},
++      {"kSupportsIncrementalStyle", "supports_incremental_style"},
++      {"kIdempotent", "idempotent"},
++      {"kAcceptsNumericLiteral", "accepts_numeric_literal"},
++      {"kValidForFirstLetter", "valid_for_first_letter"},
++      {"kValidForFirstLine", "valid_for_first_line"},
++      {"kValidForCue", "valid_for_cue"},
++      {"kValidForMarker", "valid_for_marker"},
++      {"kValidForKeyframe", "valid_for_keyframe"},
++      {"kValidForPositionTry", "valid_for_position_try"},
++      {"kValidForPageContext", "valid_for_page_context"},
++      {"kValidForPermissionElement", "valid_for_permission_element"},
++      {"kValidForPermissionIcon", "valid_for_permission_icon"},
++      {"kAffectsFont", "font"},
++      {"kBackground", "is_background"},
++      {"kBorder", "is_border"},
++      {"kBorderRadius", "is_border_radius"},
++      {"kHighlightColors", "is_highlight_colors"},
++      {"kVisitedHighlightColors", "is_visited_highlight_colors"},
++      {"kValidForHighlight", "valid_for_highlight"},
++  };
++
++  for (const bool shorthand : {false, true}) {
++    const std::string_view space = shorthand ? "css_shorthand" : "css_longhand";
++    const std::string basename = shorthand ? "shorthands" : "longhands";
++    const auto guard = std::string("THIRD_PARTY_BLINK_RENDERER_CORE_CSS_PROPERTIES_CSS_PROPERTIES_") +
++        (shorthand ? "SHORTHANDS_H_" : "LONGHANDS_H_");
++    std::ostringstream header;
++    header << Preamble("core/css/properties/templates/css_properties.h.tmpl", input)
++           << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++           << "#include \"third_party/blink/renderer/core/css/properties/"
++           << (shorthand ? "shorthand.h" : "longhand.h") << "\"\n\n"
++           << "namespace blink {\n\nclass ComputedStyle;\nclass CSSParserContext;\nclass CSSParserLocalContext;\n"
++           << "class CSSValue;\nclass LayoutObject;\nclass Node;\n\nnamespace " << space << " {\n\n";
++    for (const auto& property : properties) {
++      const auto alias = !property.alias_for.empty();
++      const auto& canonical = alias ? *by_name.at(property.alias_for) : property;
++      if ((canonical.longhand_count != 0) != shorthand) {
++        continue;
++      }
++      const auto& row = *rows.at(property.name);
++      const auto flag = [&](const char* key) {
++        const auto* value = ParameterValue(document, row, key);
++        if (!value || value->IsNull()) {
++          return false;
++        }
++        if (!value->IsBool()) {
++          throw std::invalid_argument(property.name + ": invalid Blink CSS property flag " + key);
++        }
++        return value->GetBool();
++      };
++      const auto name = std::string_view(property.symbol).substr(alias ? 6 : 1);
++      const auto base = alias ? "CSSUnresolvedProperty" : shorthand ? "Shorthand" : "Longhand";
++      const auto alternative = alternatives.find(property.name);
++      const bool surrogate = property.in_logical_group || !property.surrogate_for.empty();
++      const auto* group = ParameterValue(document, row, "logical_property_group");
++      const bool has_group = group && group->IsObject();
++      header << "// " << property.name << "\nclass CORE_EXPORT " << name << " final : public " << base
++             << " {\n public:\n  constexpr " << name << "() : " << base << '(';
++      if (!alias) {
++        header << "CSSPropertyID::" << property.symbol << ", "
++               << (!property.visited_property_for.empty() ? "kVisited" : "kNotVisited")
++               << (flag("is_animation_property") ? " | kAnimation" : " | kNotAnimation")
++               << (flag("legacy_overlapping") ? " | kLegacyOverlapping" : " | kNotLegacyOverlapping");
++        for (const auto& [constant, key] : property_flags) {
++          if (flag(key)) {
++            header << " | " << constant;
++          }
++        }
++        for (const auto& [enabled, constant] : {
++                 std::pair{property.IsInternal(), "kInternal"},
++                 std::pair{flag("overlapping") || flag("legacy_overlapping"), "kOverlapping"},
++                 std::pair{visited.contains(property.name) || flag("valid_for_visited"), "kValidForVisited"},
++                 std::pair{surrogate, "kSurrogate"}, std::pair{has_group, "kInLogicalPropertyGroup"},
++             }) {
++          if (enabled) {
++            header << " | " << constant;
++          }
++        }
++        const auto separator = Parameter(document, row, "separator");
++        if (separator.size() > 1) {
++          throw std::invalid_argument("Invalid Blink CSS property separator for " + property.name);
++        }
++        header << ", static_cast<char>(" << (separator.empty() ? 0 : static_cast<unsigned char>(separator[0]))
++               << ')';
++      }
++      header << ") {}\n  const char* GetPropertyName() const override;\n"
++             << "  const AtomicString& GetPropertyNameAtomicString() const override;\n"
++             << "  const char* GetJSPropertyName() const override;\n";
++      if (property.IsInternal() || !canonical.runtime_flag.empty() || alternative != alternatives.end()) {
++        header << "  CSSExposure Exposure(const ExecutionContext*) const override;\n";
++      }
++      if (alternative != alternatives.end()) {
++        header << "  CSSPropertyID GetAlternative() const override {\n"
++               << "    return CSSPropertyID::" << alternative->second->symbol << ";\n  }\n";
++      }
++      if (!alias) {
++        if (!flag("affected_by_all")) {
++          header << "  bool IsAffectedByAll() const override { return false; }\n";
++        }
++        if (flag("layout_dependent")) {
++          header << "  bool IsLayoutDependentProperty() const override { return true; }\n"
++                 << "  bool IsLayoutDependent(const ComputedStyle*, LayoutObject*) const override;\n";
++        }
++        if (surrogate) {
++          header << "  const CSSProperty* SurrogateFor(WritingDirectionMode) const override;\n";
++        }
++        if (const auto* overrides = ParameterValue(document, row, "property_methods"); overrides && overrides->IsArray()) {
++          for (const auto& entry : overrides->GetArray()) {
++            const auto method = AsString(entry, "property_methods");
++            const auto found = methods.find(method);
++            if (found == methods.end()) {
++              throw std::invalid_argument("Unknown Blink CSS property method " + std::string(method));
++            }
++            header << "  " << found->second << " const override;\n";
++          }
++        }
++        if (has_group) {
++          header << "  bool IsInSameLogicalPropertyGroupWithDifferentMappingLogic(CSSPropertyID) const override;\n";
++          if (property.in_logical_group) {
++            header << "  const CSSProperty& ToPhysicalInternal(WritingDirectionMode) const override;\n"
++                   << "  const CSSValue* CSSValueFromComputedStyleInternal(\n"
++                   << "      const ComputedStyle&, const LayoutObject*, bool, CSSValuePhase) const override {\n"
++                   << "    NOTREACHED();\n  }\n";
++          } else {
++            header << "  const CSSProperty& ToLogicalInternal(WritingDirectionMode) const override;\n";
++          }
++        }
++        if (property.is_property && !shorthand && !surrogate) {
++          header << "  void ApplyInitial(StyleResolverState&) const override;\n"
++                 << "  void ApplyInherit(StyleResolverState&) const override;\n"
++                 << "  void ApplyValue(StyleResolverState&, const CSSValue&, ValueMode) const override;\n";
++        }
++        if (property.includes_currentcolor) {
++          header << "  [[nodiscard]] bool IsAffectedByCurrentColor(const ComputedStyle&) const override;\n";
++        }
++      }
++      header << "};\n\n";
++    }
++    header << "}  // namespace " << space << "\n}  // namespace blink\n\n#endif\n";
++    WriteGeneratedFile(output_dir / (basename + ".h"), header.str());
++  }
++}
++
+ void GenerateBlinkCssValueKeywords(const fs::path& output_dir, const fs::path& input) {
+   const auto doc = ParseBlinkJson5(ReadNormalizedText(input));
+   const auto* data = Member(doc, "data");
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -56,6 +56,9 @@
+ void GenerateBlinkCssPropertyTables(const std::filesystem::path& output_dir,
+                                     const std::filesystem::path& input,
+                                     bool bitsets);
++void GenerateBlinkCssPropertyDeclarations(const std::filesystem::path& output_dir,
++                                          const std::filesystem::path& input,
++                                          const std::filesystem::path& methods);
+ void GenerateBlinkComputedStyleConstants(const std::filesystem::path& output_dir,
+                                          const std::filesystem::path& properties,
+                                          const std::filesystem::path& aliases,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -938,20 +938,59 @@
+   }
+ }
+ 
+-css_properties("make_core_generated_css_subclasses") {
+-  script =
+-      "../build/scripts/core/css/properties/make_css_property_subclasses.py"
+-  in_files = [ "css/properties/css_property_methods.json5" ]
+-  other_inputs = [
+-    "../build/scripts/core/css/properties/templates/css_properties.h.tmpl",
+-    "../build/scripts/core/css/properties/templates/css_properties.cc.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/css/properties/longhands.cc",
+-    "$blink_core_output_dir/css/properties/longhands.h",
+-    "$blink_core_output_dir/css/properties/shorthands.cc",
+-    "$blink_core_output_dir/css/properties/shorthands.h",
+-  ]
++template("blink_css_subclasses_generator") {
++  css_properties(target_name) {
++    script =
++        "../build/scripts/core/css/properties/make_css_property_subclasses.py"
++    in_files = [ "css/properties/css_property_methods.json5" ]
++    other_inputs = [
++      "../build/scripts/core/css/properties/templates/css_properties.h.tmpl",
++      "../build/scripts/core/css/properties/templates/css_properties.cc.tmpl",
++    ]
++    _output_dir = invoker.output_dir
++    outputs = [
++      "$_output_dir/longhands.cc",
++      "$_output_dir/longhands.h",
++      "$_output_dir/shorthands.cc",
++      "$_output_dir/shorthands.h",
++    ]
++  }
++}
++
++if (qt_filc_header_generators != "") {
++  _css_subclasses_legacy_dir = "$blink_core_output_dir/css/properties/legacy"
++  blink_css_subclasses_generator("make_core_generated_css_subclasses_legacy") {
++    output_dir = _css_subclasses_legacy_dir
++  }
++  copy("make_core_generated_css_subclasses") {
++    sources = [
++      "$_css_subclasses_legacy_dir/longhands.cc",
++      "$_css_subclasses_legacy_dir/shorthands.cc",
++    ]
++    outputs = [ "$blink_core_output_dir/css/properties/{{source_file_part}}" ]
++    deps = [ ":make_core_generated_css_subclasses_legacy" ]
++  }
++  action("make_core_generated_css_property_declarations") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "css/css_properties.json5",
++      "css/properties/css_property_methods.json5",
++    ]
++    _output_dir = "$blink_core_output_dir/css/properties"
++    outputs = [
++      "$_output_dir/longhands.h",
++      "$_output_dir/shorthands.h",
++    ]
++    args = [
++             "blink-css-property-declarations",
++             rebase_path(_output_dir, root_build_dir),
++           ] + rebase_path(inputs, root_build_dir)
++  }
++} else {
++  blink_css_subclasses_generator("make_core_generated_css_subclasses") {
++    output_dir = "$blink_core_output_dir/css/properties"
++  }
+ }
+ 
+ if (qt_filc_header_generators != "") {
+@@ -1599,7 +1638,10 @@
+   ":make_core_generated_xml_ns_names",
+ ]
+ if (qt_filc_header_generators != "") {
+-  targets_generating_sources += [ ":make_core_generated_computed_style_constants" ]
++  targets_generating_sources += [
++    ":make_core_generated_computed_style_constants",
++    ":make_core_generated_css_property_declarations",
++  ]
+ }
+ 
+ group("all_generators") {

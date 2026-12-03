@@ -1,0 +1,135 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -5,6 +5,7 @@
+ #include "qt_filc_mojom_enum_parser.h"
+ 
+ #define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <openssl/evp.h>
+ #include <rapidjson/document.h>
+ 
+ #include <algorithm>
+@@ -2459,6 +2460,7 @@
+   fs::path output_root;
+   fs::path file_list;
+   fs::path typemap;
++  std::vector<fs::path> message_id_salts;
+   Metadata metadata;
+   std::set<std::string, std::less<>> features;
+   MojomCppExport exports;
+@@ -2491,6 +2493,8 @@
+       options.file_list = value;
+     } else if (flag == "--typemap" && options.typemap.empty()) {
+       options.typemap = value;
++    } else if (flag == "--scrambled_message_id_salt_path") {
++      options.message_id_salts.emplace_back(value);
+     } else if (flag == "--variant" && value == "blink" && !options.blink) {
+       options.blink = true;
+     } else if (flag == "--export_attribute" && options.exports.attribute.empty()) {
+@@ -2775,10 +2779,63 @@
+   }
+ }
+ 
++uint32_t ScrambledMethodOrdinal(std::string_view input) {
++  unsigned char digest[EVP_MAX_MD_SIZE];
++  size_t length = 0;
++  if (!EVP_Q_digest(nullptr, "SHA256", nullptr, input.data(), input.size(),
++                    digest, &length) || length != 32) {
++    throw std::runtime_error("Could not compute Mojom message ID digest");
++  }
++  return uint32_t{digest[0]} | (uint32_t{digest[1]} << 8) |
++         (uint32_t{digest[2]} << 16) | (uint32_t{digest[3] & 0x7fu} << 24);
++}
++
++std::string WriteStructMessageIds(const StructModule& module, std::string_view path,
++                                  const std::optional<std::string>& salt) {
++  if (module.interfaces.empty()) {
++    return WriteEmptyMessageIds(module.namespace_name, path);
++  }
++  CheckBindingPath(path);
++  const auto name_space = CppNamespace(module.namespace_name) + "::messages";
++  std::ostringstream out;
++  out << "#include <stdint.h>\n\nnamespace " << name_space << " {\n";
++  for (const auto& interface : module.interfaces) {
++    out << "\nenum class " << interface.name << " : uint32_t {\n";
++    std::set<uint32_t> assigned;
++    const std::string prefix = salt ? *salt + interface.name : std::string{};
++    uint32_t index = 0;
++    for (const auto& method : interface.methods) {
++      auto ordinal = static_cast<uint32_t>(method.ordinal);
++      if (salt && !method.explicit_ordinal) {
++        do {
++          if (++index == 1'000'000) {
++            throw std::runtime_error("Could not assign Mojom message IDs for " + interface.name);
++          }
++          ordinal = ScrambledMethodOrdinal(prefix + std::to_string(index));
++        } while (!assigned.insert(ordinal).second);
++      }
++      out << "  k" << method.name << " = " << ordinal << ",\n";
++    }
++    out << "};\n";
++  }
++  out << "\n}  // namespace " << name_space << "\n";
++  return MojomCppHeader(path, "-shared-message-ids.h", out.str());
++}
++
+ }  // namespace
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
++  std::optional<std::string> message_id_salt;
++  if (!options.message_id_salts.empty()) {
++    if (output_kind != MojomOutput::kStructMessageIds) {
++      throw std::runtime_error("Only struct and interface message IDs accept a Mojom salt");
++    }
++    message_id_salt.emplace();
++    for (const auto& salt : options.message_id_salts) {
++      message_id_salt->append(ReadSource(salt));
++    }
++  }
+   const bool scalar_struct_variant = output_kind == MojomOutput::kVariantScalarStructCpp;
+   const bool geometry_variant = output_kind == MojomOutput::kVariantGeometryCpp;
+   const bool variant_bindings = output_kind == MojomOutput::kVariantCpp ||
+@@ -2853,7 +2910,7 @@
+     }
+     if (output_kind == MojomOutput::kStructMessageIds) {
+       append("-shared-message-ids.h",
+-             WriteEmptyMessageIds(parser.ParseStructs().namespace_name, relative));
++             WriteStructMessageIds(parser.ParseStructs(true), relative, message_id_salt));
+       continue;
+     }
+     if (output_kind == MojomOutput::kScalarStructWebUi) {
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -1032,6 +1032,19 @@
+           "--mojom-file-list",
+           rebase_path(rsp_file, root_build_dir),
+         ]
++        if (_filc_struct_ids) {
++          foreach(enabled_feature, enabled_features) {
++            args += [
++              "--enable-feature",
++              enabled_feature,
++            ]
++          }
++          if (!defined(invoker.scramble_message_ids) ||
++              invoker.scramble_message_ids) {
++            inputs += message_scrambling_inputs
++            args += message_scrambling_args
++          }
++        }
+       } else if (!defined(invoker.scramble_message_ids) ||
+                  invoker.scramble_message_ids) {
+         inputs += message_scrambling_inputs
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -745,7 +745,10 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc")
+             target_compile_features(${filc_mojo_files_target} PRIVATE cxx_std_23)
+             target_include_directories(${filc_mojo_files_target} SYSTEM PRIVATE
++                "${filc_toolchain_dir}/include"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
++            target_link_libraries(${filc_mojo_files_target} PRIVATE
++                "${filc_toolchain_dir}/lib/libcrypto.so")
+             set_target_properties(${filc_mojo_files_target} PROPERTIES
+                 AUTOMOC OFF
+                 RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"

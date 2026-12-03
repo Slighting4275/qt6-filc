@@ -1,0 +1,333 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -4898,7 +4898,8 @@
+ std::map<std::string, std::string> WriteStructVariantBindings(
+     const StructModule& module, std::string_view path, const MojomCppExport& exports,
+     bool blink, std::span<const std::string> public_headers,
+-    const rapidjson::Document* typemap = nullptr) {
++    const rapidjson::Document* typemap = nullptr,
++    std::span<const std::string> trait_headers = {}) {
+   if (!exports.header.empty()) {
+     CheckBindingPath(exports.header);
+   }
+@@ -5069,6 +5070,10 @@
+   source << "// Generated from Mojom. Do not edit.\n\n" << include(variant + ".h")
+          << "#include \"mojo/public/cpp/bindings/mojo_buildflags.h\"\n"
+             "#include \"third_party/perfetto/include/perfetto/tracing/traced_value.h\"\n";
++  for (const auto& trait_header : trait_headers) {
++    CheckBindingPath(trait_header);
++    source << "#include \"" << trait_header << "\"\n";
++  }
+   if (!module.interfaces.empty()) {
+     source << "#include \"base/debug/alias.h\"\n"
+               "#include \"base/functional/bind.h\"\n"
+@@ -5253,17 +5258,17 @@
+ }
+ 
+ void AppendTypemapHeaders(std::set<std::string>& headers, const rapidjson::Value& mapping,
+-                          std::string_view name) {
+-  const auto includes = mapping.FindMember("public_headers");
++                          std::string_view name, const char* property = "public_headers") {
++  const auto includes = mapping.FindMember(property);
+   if (includes == mapping.MemberEnd()) {
+     return;
+   }
+   if (!includes->value.IsArray()) {
+-    throw std::runtime_error(std::string(name) + ": expected a public_headers array");
++    throw std::runtime_error(std::string(name) + ": expected a " + property + " array");
+   }
+   for (const auto& header : includes->value.GetArray()) {
+     if (!header.IsString()) {
+-      throw std::runtime_error(std::string(name) + ": expected a public header path");
++      throw std::runtime_error(std::string(name) + ": expected a header path in " + property);
+     }
+     headers.emplace(header.GetString(), header.GetStringLength());
+   }
+@@ -5283,11 +5288,26 @@
+   return {headers.begin(), headers.end()};
+ }
+ 
+-std::vector<std::string> StructVariantHeaders(const StructModule& module,
+-                                               const rapidjson::Document& typemap,
+-                                               bool blink) {
+-  const auto enum_headers = TypemapPublicHeaders(module.namespace_name, module.enums, typemap);
+-  std::set<std::string> headers(enum_headers.begin(), enum_headers.end());
++struct StructVariantIncludes {
++  std::vector<std::string> public_headers;
++  std::vector<std::string> source_headers;
++};
++
++StructVariantIncludes StructVariantHeaders(const StructModule& module,
++                                          const rapidjson::Document& typemap,
++                                          bool blink) {
++  std::set<std::string> headers;
++  std::set<std::string> trait_headers;
++  const auto append_mapping = [&](const rapidjson::Value& mapping, std::string_view name) {
++    AppendTypemapHeaders(headers, mapping, name);
++    AppendTypemapHeaders(trait_headers, mapping, name, "traits_headers");
++  };
++  for (const auto& definition : module.enums) {
++    const auto name = module.namespace_name + '.' + definition.name;
++    if (const auto* mapping = FindCppTypemap(typemap, name)) {
++      append_mapping(*mapping, name);
++    }
++  }
+   const auto add_record_header = [&](std::string_view kind) {
+     const auto* owner = FindRecordOwner(module, kind);
+     if (owner && owner != &module) {
+@@ -5316,7 +5336,7 @@
+         const bool named = !name.empty();
+         if (resolved.size == 4 && named) {
+           if (const auto* mapping = FindCppTypemap(typemap, name)) {
+-            AppendTypemapHeaders(headers, *mapping, name);
++            append_mapping(*mapping, name);
+           }
+           continue;
+         }
+@@ -5329,7 +5349,7 @@
+     const auto* mapping = FindCppTypemap(typemap, kind);
+     if (mapping && !TypemapFlag(*mapping, "non_const_ref") &&
+         !TypemapFlag(*mapping, "non_copyable_non_movable")) {
+-      AppendTypemapHeaders(headers, *mapping, kind);
++      append_mapping(*mapping, kind);
+       return;
+     }
+     if (!mapping && add_record_header(kind)) {
+@@ -5340,7 +5360,7 @@
+   const auto append_record_headers = [&](const auto& record) {
+     const auto name = module.namespace_name + '.' + record.name;
+     if (const auto* mapping = FindCppTypemap(typemap, name)) {
+-      AppendTypemapHeaders(headers, *mapping, name);
++      append_mapping(*mapping, name);
+     }
+     for (const auto& field : record.fields) {
+       if (IsOwnedCppHandle(field)) {
+@@ -5349,7 +5369,7 @@
+       if (IsCppEnumField(field)) {
+         const auto kind = MojomTypemapName(field.spec);
+         if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+-          AppendTypemapHeaders(headers, *mapping, kind);
++          append_mapping(*mapping, kind);
+         }
+       }
+       check_type(check_type, field.type, field.spec, field.reference);
+@@ -5368,7 +5388,7 @@
+     }
+     const auto kind = MojomTypemapName(spec);
+     if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+-      AppendTypemapHeaders(headers, *mapping, kind);
++      append_mapping(*mapping, kind);
+     } else if (add_record_header(kind)) {
+       return;
+     } else if (blink && !kind.empty() && type.resolved.size == 4) {
+@@ -5400,7 +5420,7 @@
+       }
+     }
+   }
+-  return {headers.begin(), headers.end()};
++  return {{headers.begin(), headers.end()}, {trait_headers.begin(), trait_headers.end()}};
+ }
+ 
+ constexpr std::string_view kWebUiMojoImport =
+@@ -5792,9 +5812,10 @@
+     };
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
+-      const auto headers = StructVariantHeaders(module, typemap, options.blink);
++      const auto includes = StructVariantHeaders(module, typemap, options.blink);
+       for (auto& [suffix, contents] :
+-           WriteStructVariantBindings(module, relative, exports, options.blink, headers, &typemap)) {
++           WriteStructVariantBindings(module, relative, exports, options.blink,
++                                      includes.public_headers, &typemap, includes.source_headers)) {
+         append(suffix, std::move(contents));
+       }
+       continue;
+--- a/src/3rdparty/chromium/services/viz/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/viz/public/mojom/BUILD.gn
+@@ -3,6 +3,34 @@
+ # found in the LICENSE file.
+ import("//build/config/ui.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
++
++view_transition_resource_typemap = {
++  types = [
++    {
++      mojom = "viz.mojom.ViewTransitionElementResourceId"
++      cpp = "::viz::ViewTransitionElementResourceId"
++    },
++  ]
++  traits_headers = [ "//services/viz/public/cpp/compositing/view_transition_element_resource_id_mojom_traits.h" ]
++  traits_public_deps = [ "//components/viz/common" ]
++}
++
++if (qt_filc_mojo_files != "") {
++  mojom("view_transition_resource_id") {
++    filc_struct_parser = true
++    filc_imports_from_metadata = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = [ "compositing/view_transition_element_resource_id.mojom" ]
++    public_deps = [ "//third_party/blink/public/mojom/tokens" ]
++    cpp_typemaps = [ view_transition_resource_typemap ]
++
++    export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++    export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++    export_header_blink = "third_party/blink/public/platform/web_common.h"
++  }
++}
++
+ mojom("mojom") {
+   generate_java = true
+   sources = [
+@@ -77,6 +105,10 @@
+   if (is_chromeos) {
+     public_deps += [ "//components/chromeos_camera/common" ]
+   }
++  if (qt_filc_mojo_files != "") {
++    sources -= [ "compositing/view_transition_element_resource_id.mojom" ]
++    public_deps += [ ":view_transition_resource_id" ]
++  }
+   export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
+   export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
+   export_header_blink = "third_party/blink/public/platform/web_common.h"
+@@ -403,16 +435,6 @@
+     {
+       types = [
+         {
+-          mojom = "viz.mojom.ViewTransitionElementResourceId"
+-          cpp = "::viz::ViewTransitionElementResourceId"
+-        },
+-      ]
+-      traits_headers = [ "//services/viz/public/cpp/compositing/view_transition_element_resource_id_mojom_traits.h" ]
+-      traits_public_deps = [ "//components/viz/common" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "viz.mojom.SharedQuadState"
+           cpp = "::viz::SharedQuadState"
+         },
+@@ -449,6 +471,10 @@
+       traits_public_deps = [ "//components/viz/common" ]
+     },
+   ]
++  if (qt_filc_mojo_files == "") {
++    cpp_typemaps += [ view_transition_resource_typemap ]
++  }
++
+   blink_cpp_typemaps = shared_cpp_typemaps
+   blink_cpp_typemaps += [
+     {
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
+@@ -13,7 +13,46 @@
+   import("//build/config/android/config.gni")
+ }
+ 
++view_transition_state_typemap = {
++  types = [
++    {
++      mojom = "blink.mojom.ViewTransitionState"
++      cpp = "::blink::ViewTransitionState"
++    },
++    {
++      mojom = "blink.mojom.ViewTransitionElement"
++      cpp = "::blink::ViewTransitionElement"
++    },
++  ]
++  traits_headers = [ "//third_party/blink/public/common/frame/view_transition_state.h" ]
++  traits_private_headers = [ "//third_party/blink/public/common/frame/view_transition_state_mojom_traits.h" ]
++}
++
+ if (qt_filc_mojo_files != "") {
++  mojom("view_transition_state") {
++    filc_struct_parser = true
++    filc_imports_from_metadata = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = [ "frame/view_transition_state.mojom" ]
++    public_deps = [
++      "//services/viz/public/mojom:view_transition_resource_id",
++      "//third_party/blink/public/mojom/tokens",
++      "//ui/gfx/geometry/mojom",
++      "//ui/gfx/mojom",
++    ]
++    cpp_typemaps = [ view_transition_state_typemap ]
++    blink_cpp_typemaps = cpp_typemaps
++
++    export_class_attribute = "BLINK_COMMON_EXPORT"
++    export_define = "BLINK_COMMON_IMPLEMENTATION=1"
++    export_header = "third_party/blink/public/common/common_export.h"
++
++    export_class_attribute_blink = "CORE_EXPORT"
++    export_define_blink = "BLINK_CORE_IMPLEMENTATION=1"
++    export_header_blink = "third_party/blink/renderer/core/core_export.h"
++  }
++
+   blink_document_enum_sources = [
+     "css/preferred_color_scheme.mojom",
+     "css/preferred_contrast.mojom",
+@@ -1500,6 +1539,11 @@
+     ]
+   }
+ 
++  if (qt_filc_mojo_files != "") {
++    sources -= [ "frame/view_transition_state.mojom" ]
++    public_deps += [ ":view_transition_state" ]
++  }
++
+   enabled_features = []
+   if (use_aura) {
+     enabled_features += [ "use_aura" ]
+@@ -1599,21 +1643,6 @@
+     {
+       types = [
+         {
+-          mojom = "blink.mojom.ViewTransitionState"
+-          cpp = "::blink::ViewTransitionState"
+-        },
+-        {
+-          mojom = "blink.mojom.ViewTransitionElement"
+-          cpp = "::blink::ViewTransitionElement"
+-        },
+-      ]
+-      traits_headers =
+-          [ "//third_party/blink/public/common/frame/view_transition_state.h" ]
+-      traits_private_headers = [ "//third_party/blink/public/common/frame/view_transition_state_mojom_traits.h" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "blink.mojom.TransferableMessage"
+           cpp = "::blink::TransferableMessage"
+           move_only = true
+@@ -1659,24 +1688,14 @@
+         "//third_party/blink/renderer/platform/wtf",
+       ]
+     },
+-    {
+-      types = [
+-        {
+-          mojom = "blink.mojom.ViewTransitionState"
+-          cpp = "::blink::ViewTransitionState"
+-        },
+-        {
+-          mojom = "blink.mojom.ViewTransitionElement"
+-          cpp = "::blink::ViewTransitionElement"
+-        },
+-      ]
+-      traits_headers =
+-          [ "//third_party/blink/public/common/frame/view_transition_state.h" ]
+-      traits_private_headers = [ "//third_party/blink/public/common/frame/view_transition_state_mojom_traits.h" ]
+-    },
+   ]
+   blink_cpp_typemaps += shared_cpp_typemaps
+ 
++  if (qt_filc_mojo_files == "") {
++    cpp_typemaps += [ view_transition_state_typemap ]
++    blink_cpp_typemaps += [ view_transition_state_typemap ]
++  }
++
+   overridden_deps_blink = [
+     ":android_mojo_bindings",
+     ":mojom_platform",

@@ -1,0 +1,270 @@
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_types.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_TYPES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_TYPES_H_
++
++#include "qt_filc_web_idl_definitions.h"
++
++namespace qt_filc::web_idl {
++
++enum class TypeKind {
++  kAny,
++  kUndefined,
++  kPrimitive,
++  kString,
++  kBufferSource,
++  kDefinition,
++  kTypedef,
++  kSequence,
++  kFrozenArray,
++  kObservableArray,
++  kPromise,
++  kRecord,
++  kUnion,
++};
++
++struct ResolvedType {
++  TypeKind kind;
++  std::string name;
++  std::vector<ResolvedType> operands;
++  std::vector<AstNode> extended_attributes;
++  bool nullable = false;
++  bool optional = false;
++  bool variadic = false;
++};
++
++// |declaration| may be a type expression or a declaration containing one.
++ResolvedType ResolveType(const DefinitionGraph& graph, Fragment origin, const AstNode& declaration);
++
++// Checks the type expressions in the original fragments, once per source.
++size_t ValidateDefinitionTypes(const DefinitionGraph& graph);
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_TYPES_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_types.cc
+@@ -0,0 +1,218 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_types.h"
++
++#include <algorithm>
++#include <stdexcept>
++#include <utility>
++
++namespace qt_filc::web_idl {
++namespace {
++
++bool HasFlag(const AstNode& node, std::string_view key) {
++  const auto* flag = node.GetProperty(key);
++  return flag && std::get<bool>(*flag);
++}
++
++void AppendAttributes(const AstNode& node, ResolvedType& type) {
++  if (const auto* attributes = node.FindChild("ExtAttributes")) {
++    type.extended_attributes.insert(type.extended_attributes.end(),
++                                    attributes->children.begin(), attributes->children.end());
++  }
++}
++
++TypeKind CompoundKind(const AstNode& body) {
++  constexpr std::pair<std::string_view, TypeKind> kinds[]{
++      {"Sequence", TypeKind::kSequence},
++      {"FrozenArray", TypeKind::kFrozenArray},
++      {"ObservableArray", TypeKind::kObservableArray},
++      {"Promise", TypeKind::kPromise},
++      {"Record", TypeKind::kRecord},
++      {"UnionType", TypeKind::kUnion},
++  };
++  for (const auto& [name, kind] : kinds) {
++    if (body.node_class == name) {
++      return kind;
++    }
++  }
++  throw std::runtime_error("Unknown Web IDL type class " + body.node_class);
++}
++
++class TypeResolver {
++ public:
++  explicit TypeResolver(const DefinitionGraph& graph) : graph_(graph) {}
++
++  ResolvedType Resolve(Fragment origin, const AstNode& declaration) {
++    const auto* type_node = declaration.FindChild("Type");
++    if (type_node && declaration.node_class == "Type") {
++      Fail(origin, declaration, "Invalid nested type wrapper");
++    }
++    if (!type_node && declaration.node_class == "Const") {
++      const auto body = std::ranges::find_if(declaration.children, [](const AstNode& node) {
++        return node.node_class != "Value" && node.node_class != "ExtAttributes";
++      });
++      if (body == declaration.children.end()) {
++        Fail(origin, declaration, "Constant is missing its type");
++      }
++      type_node = &*body;
++    }
++    auto type = ResolveTree(origin, type_node ? *type_node : declaration);
++    if (declaration.node_class == "Argument") {
++      type.optional = HasFlag(declaration, "OPTIONAL");
++      const auto* ellipsis = declaration.FindChild("Argument");
++      type.variadic = ellipsis && HasFlag(*ellipsis, "ELLIPSIS");
++      if (type.optional && type.variadic) {
++        Fail(origin, declaration, "Argument cannot be optional and variadic");
++      }
++      AppendAttributes(declaration, type);
++    } else if (declaration.node_class == "Key") {
++      type.optional = !HasFlag(declaration, "REQUIRED");
++    }
++    return type;
++  }
++
++ private:
++  ResolvedType ResolveTree(Fragment origin, const AstNode& type) {
++    if (type.node_class == "Type") {
++      const auto body = std::ranges::find_if(type.children, [](const AstNode& node) {
++        return node.node_class != "ExtAttributes";
++      });
++      if (body == type.children.end()) {
++        Fail(origin, type, "Type wrapper has no type");
++      }
++      auto resolved = ResolveTree(origin, *body);
++      resolved.nullable = HasFlag(type, "NULLABLE");
++      AppendAttributes(type, resolved);
++      return resolved;
++    }
++
++    const auto& kind = type.node_class;
++    const auto name = type.Name();
++    if (kind == "Typeref") {
++      return ResolveReference(origin, type);
++    }
++    if (kind == "Any") {
++      return {TypeKind::kAny, "any", {}, {}};
++    }
++    if (kind == "Undefined" || (kind == "PrimitiveType" && name == "void")) {
++      return {TypeKind::kUndefined, "undefined", {}, {}};
++    }
++    if (kind == "PrimitiveType" || kind == "StringType") {
++      std::string spelling;
++      if (HasFlag(type, "UNRESTRICTED")) {
++        spelling = "unrestricted ";
++      }
++      spelling += name;
++      return {kind == "PrimitiveType" ? TypeKind::kPrimitive : TypeKind::kString,
++              std::move(spelling), {}, {}, HasFlag(type, "NULLABLE")};
++    }
++
++    const auto compound_kind = CompoundKind(type);
++    const auto size = type.children.size();
++    if ((compound_kind == TypeKind::kRecord && size != 2) ||
++        (compound_kind == TypeKind::kUnion && size < 2) ||
++        (compound_kind != TypeKind::kRecord && compound_kind != TypeKind::kUnion && size != 1)) {
++      Fail(origin, type, "Wrong number of operands in " + kind);
++    }
++    ResolvedType compound{compound_kind, {}, {}, {}};
++    for (const auto& operand : type.children) {
++      compound.operands.push_back(ResolveTree(origin, operand));
++    }
++    if (compound_kind == TypeKind::kRecord && compound.operands[0].kind != TypeKind::kString) {
++      Fail(origin, type, "A record key must be a Web IDL string");
++    }
++    return compound;
++  }
++
++  ResolvedType ResolveReference(Fragment origin, const AstNode& node) {
++    const auto name = node.Name();
++    constexpr std::string_view buffer_types[]{
++        "ArrayBuffer", "ArrayBufferView", "DataView", "Int8Array", "Int16Array", "Int32Array",
++        "BigInt64Array", "Uint8Array", "Uint16Array", "Uint32Array", "BigUint64Array",
++        "Uint8ClampedArray", "Float16Array", "Float32Array", "Float64Array"};
++    if (std::ranges::contains(buffer_types, name)) {
++      return {TypeKind::kBufferSource, std::string(name), {}, {}};
++    }
++    if (name == "symbol") {
++      return {TypeKind::kPrimitive, std::string(name), {}, {}};
++    }
++    const auto definition = graph_.definitions.find(name);
++    if (definition == graph_.definitions.end()) {
++      Fail(origin, node, "Unresolved Web IDL type " + std::string(name));
++    }
++    const auto target_kind = definition->second.kind;
++    if (target_kind == DefinitionKind::kMixin || target_kind == DefinitionKind::kNamespace) {
++      Fail(origin, node, "Web IDL " + std::string(NameOf(target_kind)) +
++                             " cannot be used as a type: " + std::string(name));
++    }
++    if (target_kind != DefinitionKind::kTypedef) {
++      return {TypeKind::kDefinition, std::string(name), {}, {}, HasFlag(node, "NULLABLE")};
++    }
++    if (std::ranges::contains(active_typedefs_, name) || active_typedefs_.size() == 512) {
++      Fail(origin, node, "Recursive or excessively nested typedef " + std::string(name));
++    }
++    active_typedefs_.push_back(definition->first);
++    const auto primary = definition->second.primary;
++    const auto* type = graph_.Get(primary).FindChild("Type");
++    if (!type) {
++      Fail(primary, graph_.Get(primary), "Missing typedef type expression");
++    }
++    auto target = ResolveTree(primary, *type);
++    active_typedefs_.pop_back();
++    ResolvedType resolved{TypeKind::kTypedef, std::string(name), {}, {}, HasFlag(node, "NULLABLE")};
++    resolved.operands.push_back(std::move(target));
++    return resolved;
++  }
++
++  [[noreturn]] void Fail(Fragment origin, const AstNode& node, std::string_view message) const {
++    const auto filename = graph_.groups.at(origin.group).files.at(origin.file).Name();
++    const auto line = node.line == 0 ? graph_.Get(origin).line : node.line;
++    throw std::runtime_error(std::string(filename) + ':' + std::to_string(line) +
++                             ": " + std::string(message));
++  }
++
++  const DefinitionGraph& graph_;
++  std::vector<std::string_view> active_typedefs_;
++};
++
++size_t ValidateTypes(TypeResolver& resolver, Fragment origin, const AstNode& node) {
++  // Exposed and similar attributes use argument syntax for non-type metadata.
++  if (node.node_class == "ExtAttribute" && node.Name() != "LegacyFactoryFunction") {
++    return 0;
++  }
++  if (node.node_class == "Type" || node.node_class == "Const" || node.node_class == "Key" ||
++      (node.node_class == "Argument" && node.FindChild("Type"))) {
++    resolver.Resolve(origin, node);
++    return 1;
++  }
++  size_t count = 0;
++  for (const auto& child : node.children) {
++    count += ValidateTypes(resolver, origin, child);
++  }
++  return count;
++}
++
++}  // namespace
++
++ResolvedType ResolveType(const DefinitionGraph& graph, Fragment origin, const AstNode& declaration) {
++  return TypeResolver(graph).Resolve(origin, declaration);
++}
++
++size_t ValidateDefinitionTypes(const DefinitionGraph& graph) {
++  TypeResolver resolver(graph);
++  size_t count = 0;
++  for (size_t group = 0; group < graph.groups.size(); ++group) {
++    const auto& files = graph.groups[group].files;
++    for (size_t file = 0; file < files.size(); ++file) {
++      const auto& declarations = files[file].children;
++      for (size_t index = 0; index < declarations.size(); ++index) {
++        count += ValidateTypes(resolver, {group, file, index}, declarations[index]);
++      }
++    }
++  }
++  return count;
++}
++
++}  // namespace qt_filc::web_idl

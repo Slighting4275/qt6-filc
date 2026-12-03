@@ -1,0 +1,190 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -3000,6 +3000,7 @@
+   std::string native_type;
+   std::string gc_class;
+   std::string include;
++  std::string enum_header;
+   std::string initializer;
+   bool required;
+ 
+@@ -3035,17 +3036,30 @@
+   const auto& declaration = graph.Get(member);
+   const auto type = web_idl::ResolveType(graph, member.fragment, declaration);
+   const auto name = std::string(declaration.Name());
+-  if (!IsIdentifier(name) || declaration.FindChild("ExtAttributes") || !type.extended_attributes.empty()) {
++  const bool is_unsigned_long = type.kind == web_idl::TypeKind::kPrimitive &&
++                                !type.nullable && type.name == "unsigned long";
++  const bool enforce_range = is_unsigned_long && type.extended_attributes.size() == 1 &&
++                             type.extended_attributes.front().Name() == "EnforceRange";
++  if (!IsIdentifier(name) || declaration.FindChild("ExtAttributes") ||
++      (!type.extended_attributes.empty() && !enforce_range)) {
+     throw std::invalid_argument("Unsupported dictionary member annotations for " + name);
+   }
+   DictionaryMemberBinding result{name, SymbolFor(name).substr(1), "member_" + SnakeName(name) + '_',
+-                                 {}, {}, {}, {}, {}, {}, !type.optional};
++                                 {}, {}, {}, {}, {}, {}, {}, !type.optional};
+   if (type.kind == web_idl::TypeKind::kPrimitive && !type.nullable && type.name == "boolean") {
+     result.storage_type = result.api_type = "bool";
+     result.native_type = "IDLBoolean";
+   } else if (type.kind == web_idl::TypeKind::kPrimitive && !type.nullable && type.name == "long") {
+     result.storage_type = result.api_type = "int32_t";
+     result.native_type = "IDLLong";
++  } else if (is_unsigned_long) {
++    result.storage_type = result.api_type = "uint32_t";
++    result.native_type = enforce_range ? "IDLUnsignedLongEnforceRange" : "IDLUnsignedLong";
++  } else if (type.kind == web_idl::TypeKind::kDefinition && !type.nullable &&
++             graph.definitions.at(type.name).kind == web_idl::DefinitionKind::kEnumeration) {
++    const auto origin = graph.definitions.at(type.name).primary;
++    result.storage_type = result.api_type = result.native_type = "V8" + type.name;
++    result.enum_header = BindingStem(graph.groups.at(origin.group), type.name) + ".h";
+   } else if (type.kind == web_idl::TypeKind::kDefinition &&
+              graph.definitions.at(type.name).kind == web_idl::DefinitionKind::kInterface) {
+     const auto& target = graph.definitions.at(type.name);
+@@ -3062,13 +3076,23 @@
+     const auto* value = default_value->GetProperty("VALUE");
+     if (value && result.native_type == "IDLBoolean" && std::holds_alternative<bool>(*value)) {
+       result.initializer = std::get<bool>(*value) ? "true" : "false";
+-    } else if (value && result.native_type == "IDLLong" && std::holds_alternative<std::string>(*value)) {
++    } else if (value && (result.native_type == "IDLLong" || is_unsigned_long) &&
++               std::holds_alternative<std::string>(*value)) {
+       const auto& spelling = std::get<std::string>(*value);
+-      int32_t number = 0;
++      int64_t number = 0;
+       const auto parsed = std::from_chars(spelling.data(), spelling.data() + spelling.size(), number);
+-      if (parsed.ec == std::errc{} && parsed.ptr == spelling.data() + spelling.size()) {
++      if (parsed.ec == std::errc{} && parsed.ptr == spelling.data() + spelling.size() &&
++          (is_unsigned_long ? std::in_range<uint32_t>(number) : std::in_range<int32_t>(number))) {
+         result.initializer = std::to_string(number);
+       }
++    } else if (value && !result.enum_header.empty() && std::holds_alternative<std::string>(*value)) {
++      const auto& literal = std::get<std::string>(*value);
++      const auto& enumeration = graph.Get(graph.definitions.at(type.name).primary);
++      if (std::ranges::any_of(enumeration.children, [&](const web_idl::AstNode& item) {
++            return item.node_class == "EnumItem" && item.Name() == literal;
++          })) {
++        result.initializer = result.native_type + "::Enum::" + EnumValueName(literal);
++      }
+     } else if (type.nullable && !result.gc_class.empty() && value &&
+                std::holds_alternative<std::string>(*value) && std::get<std::string>(*value) == "NULL") {
+       result.initializer = "nullptr";
+@@ -3096,6 +3120,7 @@
+       : output ? "bindings::DictionaryBase" : "bindings::InputDictionaryBase";
+   std::vector<DictionaryMemberBinding> members;
+   std::set<std::string, std::less<>> pointer_types;
++  std::set<std::string, std::less<>> enum_headers;
+   std::set<std::string, std::less<>> source_headers;
+   bool required = false;
+   for (const auto member : definition.own_members) {
+@@ -3104,6 +3129,9 @@
+       pointer_types.insert(binding.gc_class);
+       source_headers.insert(binding.include);
+     }
++    if (!binding.enum_header.empty()) {
++      enum_headers.insert(binding.enum_header);
++    }
+     required |= binding.required;
+     members.push_back(std::move(binding));
+   }
+@@ -3134,6 +3162,9 @@
+   if (!pointer_types.empty()) {
+     header << "#include \"third_party/blink/renderer/platform/heap/member.h\"\n";
+   }
++  for (const auto& dependency : enum_headers) {
++    header << "#include " << QuoteCString(dependency) << '\n';
++  }
+   header << "\nnamespace blink {\n\nclass ExceptionState;\n";
+   for (const auto& pointer : pointer_types) {
+     header << "class " << pointer << ";\n";
+@@ -3176,6 +3207,11 @@
+       header << "    DCHECK(" << member.field << ");\n";
+     }
+     header << "  }\n\n";
++    if (!member.enum_header.empty()) {
++      header << "  void set" << member.suffix << '(' << member.native_type
++             << "::Enum value) { set" << member.suffix << '(' << member.native_type
++             << "(value)); }\n\n";
++    }
+   }
+   header << " protected:\n"
+          << "  static constexpr size_t kBasePropertyCount = "
+@@ -3196,7 +3232,13 @@
+     if (member.HasPresenceFlag()) {
+       header << "  bool has_" << SnakeName(member.name) << "_ = false;\n";
+     }
+-    header << "  " << member.storage_type << ' ' << member.field << '{' << member.initializer << "};\n";
++    header << "  " << member.storage_type << ' ' << member.field << '{';
++    if (member.initializer.empty() && !member.enum_header.empty()) {
++      header << "static_cast<" << member.native_type << "::Enum>(0)";
++    } else {
++      header << member.initializer;
++    }
++    header << "};\n";
+   }
+   header << "};\n\n}  // namespace blink\n\n#endif  // " << guard << '\n';
+ 
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -161,6 +161,11 @@
+     generated_typedef_sources_in_core + generated_typedef_sources_in_modules
+ 
+ if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
++  image_bitmap_options_outputs = [
++    "$bindings_gen_dir/core/v8/v8_image_bitmap_options.cc",
++    "$bindings_gen_dir/core/v8/v8_image_bitmap_options.h",
++  ]
++
+   action("generate_web_idl_enumerations") {
+     script = qt_filc_header_generators
+     run_script_directly = true
+@@ -198,6 +203,24 @@
+            ] + rebase_path(ast_inputs, root_build_dir) + [ "--" ] +
+            rebase_path(outputs, root_gen_dir)
+   }
++
++  action("generate_web_idl_image_bitmap_options") {
++    visibility += [ "//third_party/blink/public/mojom:*" ]
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = []
++    deps = [ ":generate_web_idl_enumerations" ]
++    foreach(idl_group, web_idl_group_names) {
++      inputs += get_target_outputs(":web_idl_in_$idl_group")
++      deps += [ ":web_idl_in_$idl_group" ]
++    }
++    outputs = image_bitmap_options_outputs
++    args = [
++             "blink-web-idl-dictionaries",
++             rebase_path(root_gen_dir, root_build_dir),
++           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
++           rebase_path(outputs, root_gen_dir)
++  }
+ }
+ 
+ template("generate_bindings") {
+@@ -289,8 +312,10 @@
+     outputs += generated_dictionary_sources_in_extensions_webview
+   }
+   if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
++    outputs -= image_bitmap_options_outputs
+     public_deps = [
+       ":generate_web_idl_enumerations",
++      ":generate_web_idl_image_bitmap_options",
+       ":generate_web_idl_typedefs",
+     ]
+   } else {
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
+@@ -324,8 +324,10 @@
+       "//third_party/blink/renderer/platform/wtf",
+     ]
+     if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
+-      traits_public_deps +=
+-          [ "//third_party/blink/renderer/bindings:generate_web_idl_typedefs" ]
++      traits_public_deps += [
++        "//third_party/blink/renderer/bindings:generate_web_idl_image_bitmap_options",
++        "//third_party/blink/renderer/bindings:generate_web_idl_typedefs",
++      ]
+     }
+   },
+ ]

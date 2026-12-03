@@ -1,0 +1,344 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1465,6 +1465,8 @@
+       qt_filc::GenerateBlinkRuntimeStateHeaders(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-runtime-state-implementation" && argc == 5) {
+       qt_filc::GenerateBlinkRuntimeStateImplementation(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-origin-trials" && argc == 5) {
++      qt_filc::GenerateBlinkOriginTrials(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-internal-settings" && argc == 4) {
+       qt_filc::GenerateBlinkInternalSettings(argv[2], argv[3]);
+     } else if (command == "blink-settings-base" && argc == 4) {
+@@ -1546,6 +1548,7 @@
+           "blink-internal-runtime-flags, blink-public-runtime-features, "
+           "blink-common-runtime-features, "
+           "blink-runtime-state-headers, blink-runtime-state-implementation, "
++          "blink-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, permissions-policy-features, "
+           "permissions-policy-public-names, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -396,6 +396,9 @@
+ struct RuntimeFeature {
+   std::string name;
+   std::string base_feature;
++  std::string origin_trial_name;
++  std::string origin_trial_type;
++  std::vector<std::string> origin_trial_os;
+   RuntimeStatus status;
+   std::map<std::string, RuntimeStatus, std::less<>> platform_status;
+   std::optional<bool> base_default;
+@@ -403,6 +406,7 @@
+   std::vector<std::string> prerequisites;
+   bool browser_access;
+   bool browser_write_access;
++  bool origin_trial_allows_insecure;
+   bool origin_trial_allows_third_party;
+   bool origin_trial;
+   bool in_origin_trial;
+@@ -453,8 +457,26 @@
+   };
+   const bool read = enabled("browser_process_read_access");
+   const bool write = enabled("browser_process_read_write_access");
+-  const bool origin_trial = !text("origin_trial_feature_name").empty();
++  const auto trial_name = text("origin_trial_feature_name");
++  const bool origin_trial = !trial_name.empty();
++  const auto trial_type = text("origin_trial_type");
++  const bool allows_insecure = enabled("origin_trial_allows_insecure");
+   const bool allows_third_party = enabled("origin_trial_allows_third_party");
++  const std::array<std::string_view, 9> trial_platforms{
++      "android", "chromeos", "fuchsia", "invalid", "ios", "linux", "mac", "win", "bsd"};
++  auto trial_os = names("origin_trial_os");
++  for (const auto& platform : trial_os) {
++    if (!std::ranges::contains(trial_platforms, platform)) {
++      throw std::invalid_argument(name + ": invalid origin trial platform " + platform);
++    }
++  }
++  if (trial_name.contains('\0') ||
++      (!trial_type.empty() && trial_type != "deprecation" && trial_type != "intervention")) {
++    throw std::invalid_argument(name + ": invalid origin trial name or type");
++  }
++  if (allows_insecure && trial_type != "deprecation") {
++    throw std::invalid_argument(name + ": only deprecation trials can allow insecure contexts");
++  }
+   const bool settable = enabled("settable_from_internals");
+   const bool public_access = enabled("public");
+   auto base_feature = std::string(text("base_feature"));
+@@ -507,6 +529,9 @@
+   const bool implied = !implied_by.empty();
+   return {.name = std::move(name),
+           .base_feature = std::move(base_feature),
++          .origin_trial_name = std::string(trial_name),
++          .origin_trial_type = std::string(trial_type),
++          .origin_trial_os = std::move(trial_os),
+           .status = status,
+           .platform_status = std::move(platform_status),
+           .base_default = base_default,
+@@ -514,6 +539,7 @@
+           .prerequisites = implied ? std::move(implied_by) : std::move(depends_on),
+           .browser_access = read || write,
+           .browser_write_access = write,
++          .origin_trial_allows_insecure = allows_insecure,
+           .origin_trial_allows_third_party = allows_third_party,
+           .origin_trial = origin_trial,
+           .in_origin_trial = origin_trial,
+@@ -2703,6 +2729,187 @@
+   write_header("runtime_feature_state_context", write);
+ }
+ 
++void GenerateBlinkOriginTrials(const fs::path& source,
++                              const fs::path& overrides,
++                              const fs::path& output) {
++  const auto features = LoadRuntimeFeatures(source, overrides);
++  std::map<std::string_view, std::vector<const RuntimeFeature*>, std::less<>> trials;
++  std::set<std::string_view> trial_features;
++  for (const auto& feature : features) {
++    if (feature.origin_trial) {
++      trials[feature.origin_trial_name].push_back(&feature);
++      trial_features.insert(feature.name);
++    }
++  }
++  size_t max_features = 1;
++  std::map<std::string_view, std::set<std::string_view>, std::less<>> implied;
++  for (const auto& [name, entries] : trials) {
++    if (name == "This trial does not exist") {
++      throw std::invalid_argument("Blink origin trial conflicts with the test trial name");
++    }
++    max_features = std::max(max_features, entries.size());
++    for (const auto* feature : entries) {
++      if (!feature->implied) {
++        continue;
++      }
++      for (const auto& source_feature : feature->prerequisites) {
++        if (trial_features.contains(source_feature)) {
++          implied[source_feature].insert(feature->name);
++        }
++      }
++    }
++  }
++
++  auto contents = Preamble("templates/origin_trials.cc.tmpl", source, "2019");
++  contents += R"CPP(#include "third_party/blink/public/common/origin_trials/origin_trials.h"
++
++#include <algorithm>
++#include <array>
++#include <iterator>
++
++#include "base/check.h"
++#include "build/build_config.h"
++#include "build/buildflag.h"
++#include "third_party/blink/public/mojom/origin_trials/origin_trial_feature.mojom-shared.h"
++
++// For testing. See OriginTrialsSampleAPIInvalidOS.
++#define BUILDFLAG_INTERNAL_IS_INVALID() (0)
++
++namespace blink {
++namespace {
++
++)CPP";
++  contents += "constexpr size_t kMaxFeaturesPerTrial = " + std::to_string(max_features) + ";\n";
++  contents += R"CPP(struct TrialToFeatures {
++  std::string_view name;
++  size_t feature_count;
++  std::array<mojom::OriginTrialFeature, kMaxFeaturesPerTrial> features;
++  bool insecure;
++  bool third_party;
++  bool browser_read;
++};
++
++constexpr TrialToFeatures kTrials[] = {
++)CPP";
++  const auto any_flag = [](const auto& entries, auto member) {
++    return std::ranges::any_of(entries, member) ? "true" : "false";
++  };
++  for (const auto& [name, entries] : trials) {
++    contents += "    { " + CppString(name) + ", " + std::to_string(entries.size()) + ", {";
++    for (const auto* feature : entries) {
++      contents += " mojom::OriginTrialFeature::k" + feature->name + ',';
++    }
++    contents += " }, ";
++    contents += any_flag(entries, &RuntimeFeature::origin_trial_allows_insecure);
++    contents += ", ";
++    contents += any_flag(entries, &RuntimeFeature::origin_trial_allows_third_party);
++    contents += ", ";
++    contents += any_flag(entries, &RuntimeFeature::browser_access);
++    contents += " },\n";
++  }
++  contents += R"CPP(    { "This trial does not exist", 1, { mojom::OriginTrialFeature::kNonExisting },
++      false, false, false },
++};
++
++const TrialToFeatures* FindTrial(std::string_view name) {
++  const auto* trial = std::ranges::find(kTrials, name, &TrialToFeatures::name);
++  return trial == std::end(kTrials) ? nullptr : trial;
++}
++
++}  // namespace
++
++bool origin_trials::IsTrialValid(std::string_view trial_name) {
++  return FindTrial(trial_name) != nullptr;
++}
++
++bool origin_trials::IsTrialEnabledForInsecureContext(std::string_view trial_name) {
++  const auto* trial = FindTrial(trial_name);
++  return trial && trial->insecure;
++}
++
++bool origin_trials::IsTrialEnabledForThirdPartyOrigins(std::string_view trial_name) {
++  const auto* trial = FindTrial(trial_name);
++  return trial && trial->third_party;
++}
++
++bool origin_trials::IsTrialEnabledForBrowserProcessReadAccess(std::string_view trial_name) {
++  const auto* trial = FindTrial(trial_name);
++  return trial && trial->browser_read;
++}
++
++bool origin_trials::IsDeprecationTrial(std::string_view trial_name) {
++  return std::ranges::any_of(FeaturesForTrial(trial_name), [](const auto feature) {
++    return GetTrialType(feature) == OriginTrialType::kDeprecation;
++  });
++}
++
++base::span<const mojom::OriginTrialFeature> origin_trials::FeaturesForTrial(
++    std::string_view trial_name) {
++  const auto* trial = FindTrial(trial_name);
++  DCHECK(trial);
++  return {trial->features.data(), trial->feature_count};
++}
++
++OriginTrialType origin_trials::GetTrialType(mojom::OriginTrialFeature feature) {
++  switch (feature) {
++)CPP";
++  for (const auto& feature : features) {
++    if (feature.origin_trial && !feature.origin_trial_type.empty()) {
++      contents += "    case mojom::OriginTrialFeature::k" + feature.name + ":\n";
++      contents += feature.origin_trial_type == "deprecation"
++          ? "      return OriginTrialType::kDeprecation;\n"
++          : "      return OriginTrialType::kIntervention;\n";
++    }
++  }
++  contents += R"CPP(    default:
++      return OriginTrialType::kDefault;
++  }
++}
++
++base::span<const mojom::OriginTrialFeature> origin_trials::GetImpliedFeatures(
++    mojom::OriginTrialFeature feature) {
++)CPP";
++  for (const auto& [parent, children] : implied) {
++    contents += "  if (feature == mojom::OriginTrialFeature::k" + std::string(parent) + ") {\n";
++    contents += "    static constexpr mojom::OriginTrialFeature kImplied[] = {\n";
++    for (const auto child : children) {
++      contents += "        mojom::OriginTrialFeature::k" + std::string(child) + ",\n";
++    }
++    contents += "    };\n    return kImplied;\n  }\n";
++  }
++  contents += R"CPP(  return {};
++}
++
++bool origin_trials::FeatureEnabledForOS(mojom::OriginTrialFeature feature) {
++  switch (feature) {
++    case mojom::OriginTrialFeature::kNonExisting:
++      return true;
++)CPP";
++  for (const auto& feature : features) {
++    if (!feature.origin_trial) {
++      continue;
++    }
++    contents += "    case mojom::OriginTrialFeature::k" + feature.name + ":\n";
++    if (feature.origin_trial_os.empty()) {
++      contents += "      return true;\n";
++      continue;
++    }
++    std::string_view prefix = "      return ";
++    for (const auto& platform : feature.origin_trial_os) {
++      contents += prefix;
++      contents += "BUILDFLAG(IS_";
++      for (const unsigned char value : platform) {
++        contents += static_cast<char>(std::toupper(value));
++      }
++      contents += ')';
++      prefix = " || ";
++    }
++    contents += ";\n";
++  }
++  contents += "  }\n  return false;\n}\n\n}  // namespace blink\n";
++  WriteGeneratedFile(output, contents);
++}
++
+ void GenerateBlinkRuntimeStateImplementation(const fs::path& source,
+                                              const fs::path& overrides,
+                                              const fs::path& output) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -42,6 +42,9 @@
+ void GenerateBlinkRuntimeStateImplementation(const std::filesystem::path& source,
+                                              const std::filesystem::path& overrides,
+                                              const std::filesystem::path& output);
++void GenerateBlinkOriginTrials(const std::filesystem::path& source,
++                              const std::filesystem::path& overrides,
++                              const std::filesystem::path& output);
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
+ void GenerateBlinkSettingsBase(const std::filesystem::path& source,
+diff --git a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+@@ -92,27 +92,31 @@
+   }
+ }
+ 
+-blink_python_runner("make_generated_origin_trials") {
+-  script = "../renderer/build/scripts/make_origin_trials.py"
+-
+-  inputs = scripts_for_json5_files + [
+-             "../renderer/build/scripts/make_runtime_features_utilities.py",
+-             "../renderer/build/scripts/make_runtime_features.py",
+-             "../renderer/build/scripts/templates/origin_trials.cc.tmpl",
+-             "../renderer/platform/runtime_enabled_features.json5",
+-             "../renderer/platform/runtime_enabled_features.override.json5",
+-           ]
+-  outputs = [
+-    "$root_gen_dir/third_party/blink/common/origin_trials/origin_trials.cc",
+-  ]
+-
+-  args = [
+-    rebase_path("../renderer/platform/runtime_enabled_features.json5",
+-                root_build_dir),
+-    "--output_dir",
+-    rebase_path("$root_gen_dir/third_party/blink/common/origin_trials",
+-                root_build_dir),
+-  ]
++origin_trials_outputs =
++    [ "$root_gen_dir/third_party/blink/common/origin_trials/origin_trials.cc" ]
++if (qt_filc_header_generators != "") {
++  action("make_generated_origin_trials") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = runtime_features_data
++    outputs = origin_trials_outputs
++    args = [ "blink-origin-trials" ] + rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_generated_origin_trials") {
++    script = "../renderer/build/scripts/make_origin_trials.py"
++    inputs = scripts_for_json5_files + runtime_features_data + [
++               "../renderer/build/scripts/make_runtime_features_utilities.py",
++               "../renderer/build/scripts/make_runtime_features.py",
++               "../renderer/build/scripts/templates/origin_trials.cc.tmpl",
++             ]
++    outputs = origin_trials_outputs
++    args = [
++      rebase_path(runtime_features_data[0], root_build_dir),
++      "--output_dir",
++      rebase_path(get_path_info(outputs[0], "dir"), root_build_dir),
++    ]
++  }
+ }
+ 
+ runtime_state_impl_outputs = [ "$root_gen_dir/third_party/blink/common/runtime_feature_state/runtime_feature_state_context.cc" ]

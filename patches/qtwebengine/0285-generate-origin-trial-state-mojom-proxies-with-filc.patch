@@ -1,0 +1,171 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -3275,8 +3275,11 @@
+                            wrapper_element(type.parameters.back()) + '>';
+     return type.nullable ? "std::optional<" + container + '>' : container;
+   }
+-  if (reference && !MojomTypemapName(spec).empty()) {
+-    return typemap ? std::string(cpp_type) + "Ptr" : "::gfx::" + std::string(cpp_type);
++  if (!MojomTypemapName(spec).empty()) {
++    if (reference) {
++      return typemap ? std::string(cpp_type) + "Ptr" : "::gfx::" + std::string(cpp_type);
++    }
++    return CppNamedType(spec, cpp_type, {});
+   }
+   return std::string(cpp_type);
+ }
+@@ -3528,12 +3531,13 @@
+   bool blink;
+ };
+ 
+-bool CppArrayMovesElements(const MojomType& array, const CppMethodContext& context) {
+-  const auto& element = array.parameters.front();
+-  if (element.name == "array") {
+-    return CppArrayMovesElements(element, context);
++bool CppContainerMovesElements(const MojomType& type, const CppMethodContext& context) {
++  if (type.name == "array" || type.name == "map") {
++    return std::ranges::any_of(type.parameters, [&](const auto& element) {
++      return CppContainerMovesElements(element, context);
++    });
+   }
+-  const auto kind = MojomTypemapName(element.resolved.spec);
++  const auto kind = MojomTypemapName(type.resolved.spec);
+   if (context.typemap) {
+     if (const auto* mapping = FindCppTypemap(*context.typemap, kind)) {
+       return TypemapFlag(*mapping, "move_only");
+@@ -3570,8 +3574,8 @@
+     return {CppWrapperFieldType(field, blink, typemap), true};
+   } else if (field.type.name == "string") {
+     return {CppWrapperFieldType(field, blink, typemap), false};
+-  } else if (field.type.name == "array") {
+-    return {CppWrapperFieldType(field, blink, typemap), CppArrayMovesElements(field.type, context)};
++  } else if (field.type.name == "array" || field.type.name == "map") {
++    return {CppWrapperFieldType(field, blink, typemap), CppContainerMovesElements(field.type, context)};
+   } else if (!field.reference) {
+     return {field.cpp_type, true};
+   } else if (IsLocalStructKind(module, kind)) {
+@@ -4215,19 +4219,18 @@
+       return std::ranges::any_of(structure.fields, predicate);
+     });
+   };
+-  const bool has_container = has_field([](const auto& field) {
+-    return field.type.name == "array" || field.type.name == "map";
+-  });
+-  const bool has_string_parameter = std::ranges::any_of(module.interfaces, [](const auto& interface) {
+-    const auto has_string = [](std::span<const StructField> fields) {
+-      return std::ranges::any_of(fields, [](const auto& field) {
+-        return field.type.name == "string";
++  const auto has_parameter = [&module](auto predicate) {
++    return std::ranges::any_of(module.interfaces, [&](const auto& interface) {
++      return std::ranges::any_of(interface.methods, [&](const auto& method) {
++        return std::ranges::any_of(method.parameters, predicate) ||
++               (method.response && std::ranges::any_of(*method.response, predicate));
+       });
+-    };
+-    return std::ranges::any_of(interface.methods, [&](const auto& method) {
+-      return has_string(method.parameters) || (method.response && has_string(*method.response));
+     });
+-  });
++  };
++  const auto is_container = [](const auto& field) {
++    return field.type.name == "array" || field.type.name == "map";
++  };
++  const bool has_container = has_field(is_container) || has_parameter(is_container);
+   const bool has_sync_methods = std::ranges::any_of(module.interfaces, [](const auto& interface) {
+     return std::ranges::any_of(interface.methods, [](const auto& method) {
+       return method.sync.value_or(false);
+@@ -4236,7 +4239,7 @@
+   if (has_container || has_field([](const auto& field) { return field.type.nullable; })) {
+     header << "#include <optional>\n";
+   }
+-  if (has_container || has_string_parameter ||
++  if (has_container || has_parameter([](const auto& field) { return field.type.name == "string"; }) ||
+       has_field([](const auto& field) { return field.type.name == "string"; })) {
+     if (blink) {
+       header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n"
+@@ -4474,7 +4477,8 @@
+ }
+ 
+ std::vector<std::string> StructVariantHeaders(const StructModule& module,
+-                                               const rapidjson::Document& typemap) {
++                                               const rapidjson::Document& typemap,
++                                               bool blink) {
+   const auto enum_headers = TypemapPublicHeaders(module.namespace_name, module.enums, typemap);
+   std::set<std::string> headers(enum_headers.begin(), enum_headers.end());
+   const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
+@@ -4532,12 +4536,30 @@
+       check_type(check_type, field.type, field.spec, field.reference);
+     }
+   }
++  const auto append_method_type = [&](auto&& append, const MojomType& type,
++                                     std::string_view spec) -> void {
++    const auto kind = MojomTypemapName(spec);
++    if (const auto* mapping = FindCppTypemap(typemap, kind)) {
++      AppendTypemapHeaders(headers, *mapping, kind);
++    } else if (blink && !kind.empty() && type.resolved.size == 4) {
++      for (const auto* import : module.imports) {
++        if (std::ranges::any_of(import->enums, [&](const auto& definition) {
++              return kind == import->namespace_name + '.' + definition.name;
++            })) {
++          headers.insert(import->path.generic_string() + "-blink.h");
++          break;
++        }
++      }
++    }
++    if (type.name == "array" || type.name == "map") {
++      for (const auto& element : type.parameters) {
++        append(append, element, element.resolved.spec);
++      }
++    }
++  };
+   const auto append_method_headers = [&](std::span<const StructField> parameters) {
+     for (const auto& field : parameters) {
+-      const auto kind = MojomTypemapName(field.spec);
+-      if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+-        AppendTypemapHeaders(headers, *mapping, kind);
+-      }
++      append_method_type(append_method_type, field.type, field.spec);
+     }
+   };
+   for (const auto& interface : module.interfaces) {
+@@ -4943,7 +4965,7 @@
+       if (!module.unions.empty()) {
+         throw std::runtime_error(relative + ": unsupported C++ union variant");
+       }
+-      const auto headers = StructVariantHeaders(module, typemap);
++      const auto headers = StructVariantHeaders(module, typemap, options.blink);
+       for (auto& [suffix, contents] :
+            WriteStructVariantBindings(module, relative, exports, options.blink, headers, &typemap)) {
+         append(suffix, std::move(contents));
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -1568,9 +1568,11 @@
+              bindings_configuration.variant == "blink") &&
+             (!generate_mojolpm_fuzzing || defined(bindings_configuration.variant))
+         sources = sources_list
+-        _filc_cpp_typemap = (_filc_enum_variant || _filc_scalar_struct_variant ||
+-                             _filc_struct_variant) &&
+-                            cpp_typemap_configs != []
++        # The merged typemap also carries mappings from imported schemas.
++        _filc_cpp_typemap = ((_filc_enum_variant || _filc_scalar_struct_variant ||
++                              _filc_struct_variant) &&
++                             cpp_typemap_configs != []) ||
++                            (_filc_struct_variant && filc_imports_from_metadata)
+         not_needed([ "_filc_cpp_typemap", "_filc_struct_variant" ])
+         if (_filc_variant) {
+           script = qt_filc_mojo_files
+diff --git a/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/origin_trials/BUILD.gn
+@@ -29,6 +29,9 @@
+ }
+ 
+ mojom("origin_trial_state") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   sources = [ "origin_trial_state_host.mojom" ]
+ 
+   public_deps = [

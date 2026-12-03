@@ -1,0 +1,175 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -845,10 +845,15 @@
+     std::string spec;
+     std::string key_spec;
+     std::string_view object_type;
++    std::string_view cpp_type;
+     int32_t size = 8;
+     int32_t alignment = 8;
+     if (type.name == "array") {
+       object_type = "Array";
++      if (type.parameters.front().parameters.empty() && !type.parameters.front().nullable &&
++          !value.reference && !value.spec.starts_with("x:")) {
++        cpp_type = value.cpp_type;
++      }
+       spec = "a";
+       if (type.length) {
+         spec += std::to_string(*type.length);
+@@ -882,13 +887,13 @@
+       spec.insert(0, 1, '?');
+       register_kind(spec);
+     }
+-    return {std::move(spec), {}, size, true, false, alignment};
++    return {std::move(spec), cpp_type, size, true, false, alignment};
+   }
+ 
+   void ResolveStructField(StructModule& module, bool stable, StructField& field,
+                           bool for_module) const {
+     const auto kind = ResolveFieldType(module, stable, field.type);
+-    if (!for_module && (field.type.nullable || kind.cpp_type.empty())) {
++    if (!for_module && (field.type.nullable || !field.type.parameters.empty() || kind.cpp_type.empty())) {
+       Error("Unsupported Mojom C++ binding field type " + field.type.name);
+     }
+     field.spec = kind.spec;
+@@ -1765,6 +1770,31 @@
+   return result;
+ }
+ 
++struct CppPointerField {
++  std::string data;
++  std::string view;
++  std::string validator;
++  bool serialize_array = false;
++};
++
++CppPointerField DescribePointerField(const StructField& field) {
++  if (field.type.name == "string") {
++    return {"mojo::internal::String_Data", "::mojo::StringDataView",
++            "mojo::internal::GetArrayValidator<0, false, nullptr>()"};
++  }
++  if (field.type.name == "array" && !field.cpp_type.empty()) {
++    return {"mojo::internal::Array_Data<" + field.cpp_type + '>',
++            "::mojo::ArrayDataView<" + field.cpp_type + '>',
++            "mojo::internal::GetArrayValidator<" +
++                std::to_string(field.type.length.value_or(0)) + ", false, nullptr>()",
++            true};
++  }
++  if (field.cpp_type.empty() || !field.type.parameters.empty() || field.size != 8) {
++    throw std::runtime_error("Unsupported shared Mojom C++ field type " + field.type.name);
++  }
++  return {field.cpp_type + "_Data", field.cpp_type + "DataView", {}};
++}
++
+ void WriteStructData(std::ostream& out, const MojomStruct& structure,
+                      const StructLayout& layout, const MojomCppExport& exports) {
+   const auto type = structure.name + "_Data";
+@@ -1783,7 +1813,8 @@
+       out << "  uint8_t pad" << index << "_[" << offset - occupied << "];\n";
+     }
+     if (field.reference) {
+-      out << "  mojo::internal::Pointer<" << field.cpp_type << "_Data> " << field.name << ";\n";
++      out << "  mojo::internal::Pointer<" << DescribePointerField(field).data << "> "
++          << field.name << ";\n";
+     } else if (field.spec == "b") {
+       out << "  uint8_t " << field.name << " : 1;\n";
+     } else {
+@@ -1817,10 +1848,11 @@
+       continue;
+     }
+     const auto suffix = MojomAccessorSuffix(field.name);
+-    out << "  inline void Get" << suffix << "DataView(" << field.cpp_type << "DataView* output);\n"
++    const auto view_type = DescribePointerField(field).view;
++    out << "  inline void Get" << suffix << "DataView(" << view_type << "* output);\n"
+            "  template <typename UserType>\n"
+            "  [[nodiscard]] bool Read" << suffix << "(UserType* output) {\n"
+-           "    return mojo::internal::Deserialize<" << field.cpp_type << "DataView>(\n"
++           "    return mojo::internal::Deserialize<" << view_type << ">(\n"
+            "        data_->" << field.name << ".Get(), output, message_);\n"
+            "  }\n";
+   }
+@@ -1854,18 +1886,28 @@
+       out << "    fragment->" << name << " = Traits::" << name << "(input);\n";
+       continue;
+     }
++    auto pointer = DescribePointerField(field);
++    if (!pointer.view.starts_with("::")) {
++      pointer.view = "::" + std::string(cpp_namespace) + "::" + pointer.view;
++    }
+     out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n"
+            "    MessageFragment<typename decltype(fragment->" << name << ")::BaseType> "
+         << name << "_fragment(fragment.message());\n"
+-           "    mojo::internal::Serialize<::" << cpp_namespace << "::" << field.cpp_type << "DataView"
++           "    mojo::internal::Serialize<" << pointer.view
+         << (send_validation ? ", send_validation" : "") << ">(in_"
+-        << name << ", " << name << "_fragment);\n"
++        << name << ", " << name << "_fragment";
++    if (pointer.serialize_array) {
++      out << ", &" << pointer.validator;
++    }
++    out << ");\n"
+            "    fragment->" << name << ".Set(" << name << "_fragment.is_null() ? nullptr : "
+-        << name << "_fragment.data());\n"
+-           "    MOJO_INTERNAL_CHECK_SERIALIZATION("
++        << name << "_fragment.data());\n";
++    if (!field.type.nullable) {
++      out << "    MOJO_INTERNAL_CHECK_SERIALIZATION("
+         << (send_validation ? "send_validation" : "SendValidation::kDefault")
+         << ", !fragment->" << name << ".is_null(),\n"
+            "        VALIDATION_ERROR_UNEXPECTED_NULL_POINTER, \"null " << name << " in " << structure.name << " struct\");\n";
++    }
+   }
+   out << "  }\n";
+   if (!send_validation) {
+@@ -1892,10 +1934,19 @@
+   for (size_t index = 0; index != structure.fields.size(); ++index) {
+     const auto& field = structure.fields[index];
+     if (field.reference) {
+-      out << "  if (!mojo::internal::ValidatePointerNonNullable(object->" << field.name
+-          << ", " << index + 1 << ", context) ||\n"
+-             "      !mojo::internal::ValidateStruct(object->" << field.name << ", context))\n"
+-             "    return false;\n";
++      const auto pointer = DescribePointerField(field);
++      out << "  if (";
++      if (!field.type.nullable) {
++        out << "!mojo::internal::ValidatePointerNonNullable(object->" << field.name
++            << ", " << index + 1 << ", context) ||\n      ";
++      }
++      if (pointer.validator.empty()) {
++        out << "!mojo::internal::ValidateStruct(object->" << field.name << ", context))\n";
++      } else {
++        out << "!mojo::internal::ValidateContainer(object->" << field.name << ", context, &"
++            << pointer.validator << "))\n";
++      }
++      out << "    return false;\n";
+     }
+   }
+   out << "  return true;\n"
+@@ -1994,9 +2045,10 @@
+   for (const auto& structure : module.structs) {
+     for (const auto& field : structure.fields) {
+       if (field.reference) {
++        const auto view_type = DescribePointerField(field).view;
+         shared << "\ninline void " << structure.name << "DataView::Get" << MojomAccessorSuffix(field.name)
+-               << "DataView(" << field.cpp_type << "DataView* output) {\n"
+-                  "  *output = " << field.cpp_type << "DataView(data_->" << field.name << ".Get(), message_);\n"
++               << "DataView(" << view_type << "* output) {\n"
++                  "  *output = " << view_type << "(data_->" << field.name << ".Get(), message_);\n"
+                   "}\n";
+       }
+     }
+@@ -2614,7 +2666,13 @@
+     };
+     Parser parser(input, source, options.features);
+     if (output_kind == MojomOutput::kSharedStructCpp) {
+-      for (auto& [suffix, contents] : WriteSharedStructBindings(parser.ParseStructs(), relative, exports)) {
++      auto module = parser.ParseStructs(true);
++      if (!module.import_paths.empty() || !module.enums.empty() ||
++          !module.unions.empty() || !module.interfaces.empty()) {
++        throw std::runtime_error(relative + ": expected stand-alone Mojom structs for C++ bindings");
++      }
++      parser.ResolveStructFields(module);
++      for (auto& [suffix, contents] : WriteSharedStructBindings(module, relative, exports)) {
+         append(suffix, std::move(contents));
+       }
+       continue;

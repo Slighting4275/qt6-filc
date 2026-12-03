@@ -1,0 +1,385 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -50,12 +50,14 @@
+   bool reference = false;
+   bool nullable = false;
+   std::vector<ArrayExtent> arrays;
++  std::optional<MojomCondition> condition;
+ };
+ 
+ struct MojomStruct {
+   std::string name;
+   std::vector<StructField> fields;
+   bool stable = false;
++  std::optional<MojomCondition> condition;
+ };
+ 
+ struct StructModule {
+@@ -88,22 +90,26 @@
+ 
+ class Parser {
+  public:
+-  Parser(const fs::path& input, std::string_view source)
+-      : input_(input), source_(source) {}
++  Parser(const fs::path& input, std::string_view source,
++         const std::set<std::string, std::less<>>& features)
++      : input_(input), source_(source), features_(features) {}
+ 
+   EnumModule Parse() {
+     EnumModule module{ParseNamespace(), {}};
+     std::set<std::string> names;
+     SkipWhitespace();
++    const bool has_definition = cursor_ < source_.size();
+     while (cursor_ < source_.size()) {
+       auto definition = ParseEnum();
+-      if (!names.insert(definition.name).second) {
+-        Error("Duplicate enum " + definition.name);
++      if (Enabled(definition.condition)) {
++        if (!names.insert(definition.name).second) {
++          Error("Duplicate enum " + definition.name);
++        }
++        module.enums.push_back(std::move(definition));
+       }
+-      module.enums.push_back(std::move(definition));
+       SkipWhitespace();
+     }
+-    if (module.enums.empty()) {
++    if (!has_definition) {
+       Error("Expected at least one enum definition");
+     }
+     return module;
+@@ -113,15 +119,18 @@
+     StructModule module{ParseNamespace(), {}, {}};
+     std::set<std::string> names;
+     SkipWhitespace();
++    const bool has_definition = cursor_ < source_.size();
+     while (cursor_ < source_.size()) {
+       auto definition = ParseStruct();
+-      if (!names.insert(definition.name).second) {
+-        Error("Duplicate Mojom struct " + definition.name);
++      if (Enabled(definition.condition)) {
++        if (!names.insert(definition.name).second) {
++          Error("Duplicate Mojom struct " + definition.name);
++        }
++        module.structs.push_back(std::move(definition));
+       }
+-      module.structs.push_back(std::move(definition));
+       SkipWhitespace();
+     }
+-    if (module.structs.empty()) {
++    if (!has_definition) {
+       Error("Expected at least one struct definition");
+     }
+     for (auto& definition : module.structs) {
+@@ -272,6 +281,22 @@
+     Expect("]");
+   }
+ 
++  bool ReadCondition(std::string_view attribute, std::optional<MojomCondition>& condition) {
++    if (attribute != "EnableIf" && attribute != "EnableIfNot") {
++      return false;
++    }
++    if (condition) {
++      Error("Only one Mojom feature condition is allowed per definition");
++    }
++    Expect("=");
++    condition = MojomCondition{Identifier(), attribute == "EnableIfNot"};
++    return true;
++  }
++
++  bool Enabled(const std::optional<MojomCondition>& condition) const {
++    return !condition || (features_.contains(condition->feature) != condition->negated);
++  }
++
+   MojomEnum ParseEnum() {
+     MojomEnum definition;
+     ReadAttributes([&](const std::string& attribute) {
+@@ -281,7 +306,7 @@
+         definition.extensible = true;
+       } else if (attribute == "Uuid") {
+         definition.uuid = Uuid();
+-      } else {
++      } else if (!ReadCondition(attribute, definition.condition)) {
+         Error("Unsupported Mojom enum attribute " + attribute);
+       }
+     });
+@@ -294,11 +319,7 @@
+       EnumField field;
+       ReadAttributes([&](const std::string& attribute) {
+         if (attribute == "Default") {
+-          if (!definition.extensible || definition.default_field) {
+-            Error("Only a single field of an extensible enum can be Default");
+-          }
+           field.is_default = true;
+-          definition.default_field = definition.fields.size();
+         } else if (attribute == "MinVersion") {
+           Expect("=");
+           const auto minimum_version = Integer().second;
+@@ -307,48 +328,57 @@
+             Error("Invalid Mojom enum field version");
+           }
+           field.minimum_version = static_cast<int32_t>(minimum_version);
+-        } else {
++        } else if (!ReadCondition(attribute, field.condition)) {
+           Error("Unsupported Mojom enum field attribute " + attribute);
+         }
+       });
+       field.name = Identifier();
+-      if (names.contains(field.name)) {
+-        Error("Duplicate Mojom enum field " + field.name);
+-      }
++      const bool enabled = Enabled(definition.condition) && Enabled(field.condition);
+       int64_t value = previous + 1;
+       if (Consume("=")) {
+         SkipWhitespace();
+         if (cursor_ != source_.size() && IsIdentifierStart(source_[cursor_])) {
+           const auto alias = Identifier();
+-          const auto earlier = names.find(alias);
+-          if (earlier == names.end()) {
+-            Error("Expected a previously declared value for enum alias " +
+-                  alias);
++          if (enabled) {
++            const auto earlier = names.find(alias);
++            if (earlier == names.end()) {
++              Error("Expected a previously declared value for enum alias " + alias);
++            }
++            field.alias_field = earlier->second;
++            value = definition.fields[earlier->second].numeric_value;
+           }
+-          field.alias_field = earlier->second;
+-          value = definition.fields[earlier->second].numeric_value;
+         } else {
+           auto [token, parsed_value] = Integer();
+           field.initializer = std::move(token);
+           value = parsed_value;
+         }
+       }
+-      if (value < std::numeric_limits<int32_t>::min() ||
+-          value > std::numeric_limits<int32_t>::max() || value == -128 ||
+-          value == -127) {
+-        Error("Mojom enum value is out of range or reserved");
+-      }
+-      field.numeric_value = static_cast<int32_t>(value);
+-      names.emplace(field.name, definition.fields.size());
+-      definition.fields.push_back(std::move(field));
+-      previous = value;
++      if (enabled) {
++        if (!names.emplace(field.name, definition.fields.size()).second) {
++          Error("Duplicate Mojom enum field " + field.name);
++        }
++        if (field.is_default) {
++          if (!definition.extensible || definition.default_field) {
++            Error("Only a single field of an extensible enum can be Default");
++          }
++          definition.default_field = definition.fields.size();
++        }
++        if (value < std::numeric_limits<int32_t>::min() ||
++            value > std::numeric_limits<int32_t>::max() || value == -128 ||
++            value == -127) {
++          Error("Mojom enum value is out of range or reserved");
++        }
++        field.numeric_value = static_cast<int32_t>(value);
++        definition.fields.push_back(std::move(field));
++        previous = value;
++      }
+       if (!Consume(",")) {
+         Expect("}");
+         break;
+       }
+     }
+     Expect(";");
+-    if (definition.extensible && !definition.default_field) {
++    if (Enabled(definition.condition) && definition.extensible && !definition.default_field) {
+       Error("An extensible Mojom enum must have a Default field");
+     }
+     return definition;
+@@ -357,10 +387,11 @@
+   MojomStruct ParseStruct() {
+     MojomStruct definition;
+     ReadAttributes([&](const std::string& attribute) {
+-      if (attribute != "Stable") {
++      if (attribute == "Stable") {
++        definition.stable = true;
++      } else if (!ReadCondition(attribute, definition.condition)) {
+         Error("Unsupported Mojom struct attribute " + attribute);
+       }
+-      definition.stable = true;
+     });
+     Expect("struct");
+     definition.name = Identifier();
+@@ -368,6 +399,11 @@
+     std::set<std::string> names;
+     while (!Consume("}")) {
+       StructField field;
++      ReadAttributes([&](const std::string& attribute) {
++        if (!ReadCondition(attribute, field.condition)) {
++          Error("Unsupported Mojom struct field attribute " + attribute);
++        }
++      });
+       size_t dimensions = 0;
+       while (Consume("array")) {
+         Expect("<");
+@@ -385,11 +421,13 @@
+         field.arrays.push_back({length, Consume("?")});
+       }
+       field.name = Identifier();
+-      if (!names.insert(field.name).second) {
+-        Error("Duplicate Mojom struct field " + field.name);
+-      }
+       Expect(";");
+-      definition.fields.push_back(std::move(field));
++      if (Enabled(definition.condition) && Enabled(field.condition)) {
++        if (!names.insert(field.name).second) {
++          Error("Duplicate Mojom struct field " + field.name);
++        }
++        definition.fields.push_back(std::move(field));
++      }
+     }
+     Expect(";");
+     return definition;
+@@ -491,6 +529,7 @@
+ 
+   const fs::path& input_;
+   const std::string_view source_;
++  const std::set<std::string, std::less<>>& features_;
+   size_t cursor_ = 0;
+ };
+ 
+@@ -622,6 +661,13 @@
+   writer.Property("is_nullable", [&] { writer.Bool(spec.starts_with('?')); });
+ }
+ 
++void WriteCondition(ModuleWriter& writer, const std::optional<MojomCondition>& condition) {
++  if (condition) {
++    writer.TextProperty(condition->negated ? "EnableIfNot" : "EnableIf",
++                        condition->feature);
++  }
++}
++
+ std::string EnumSpec(const EnumModule& module, const MojomEnum& definition) {
+   return "x:" + module.namespace_name + '.' + definition.name;
+ }
+@@ -664,7 +710,7 @@
+   } else {
+     writer.NoneProperty("value");
+   }
+-  if (field.is_default || field.minimum_version) {
++  if (field.is_default || field.minimum_version || field.condition) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (field.is_default) {
+@@ -673,6 +719,7 @@
+       if (field.minimum_version) {
+         writer.Property("MinVersion", [&] { writer.Number(*field.minimum_version); });
+       }
++      WriteCondition(writer, field.condition);
+     });
+   } else {
+     writer.NoneProperty("attributes");
+@@ -703,7 +750,7 @@
+         writer.Append();
+       }
+     });
+-    if (definition.stable || definition.extensible || definition.uuid) {
++    if (definition.stable || definition.extensible || definition.uuid || definition.condition) {
+       writer.Property("attributes", [&] {
+         writer.EmptyDict();
+         if (definition.stable) {
+@@ -715,6 +762,7 @@
+         if (definition.uuid) {
+           writer.TextProperty("Uuid", *definition.uuid);
+         }
++        WriteCondition(writer, definition.condition);
+       });
+     } else {
+       writer.NoneProperty("attributes");
+@@ -1001,17 +1049,27 @@
+         writer.ReferenceProperty("kind", kinds.at(field.spec));
+         writer.NumberProperty("ordinal", static_cast<int32_t>(field_references.size() - 1));
+         writer.NoneProperty("default");
+-        writer.NoneProperty("attributes");
++        if (field.condition) {
++          writer.Property("attributes", [&] {
++            writer.EmptyDict();
++            WriteCondition(writer, field.condition);
++          });
++        } else {
++          writer.NoneProperty("attributes");
++        }
+         writer.Build();
+         writer.Append();
+       }
+     });
+     writer.Property("enums", [&] { writer.EmptyList(); });
+     writer.Property("constants", [&] { writer.EmptyList(); });
+-    if (definition.stable) {
++    if (definition.stable || definition.condition) {
+       writer.Property("attributes", [&] {
+         writer.EmptyDict();
+-        writer.Property("Stable", [&] { writer.Bool(true); });
++        if (definition.stable) {
++          writer.Property("Stable", [&] { writer.Bool(true); });
++        }
++        WriteCondition(writer, definition.condition);
+       });
+     } else {
+       writer.NoneProperty("attributes");
+@@ -1614,6 +1672,7 @@
+   fs::path file_list;
+   fs::path typemap;
+   Metadata metadata;
++  std::set<std::string, std::less<>> features;
+   MojomCppExport exports;
+   bool blink = false;
+ };
+@@ -1650,6 +1709,11 @@
+       options.exports.attribute = value;
+     } else if (flag == "--export_header" && options.exports.header.empty()) {
+       options.exports.header = value;
++    } else if (flag == "--enable-feature") {
++      if (!IsIdentifierStart(value.front()) || !std::ranges::all_of(value, IsIdentifierCharacter)) {
++        throw std::runtime_error("Invalid Mojom feature name: " + std::string(value));
++      }
++      options.features.emplace(value);
+     } else if (flag == "--add-module-metadata") {
+       const auto equal = value.find('=');
+       if (equal == 0 || equal == value.npos ||
+@@ -1879,7 +1943,7 @@
+         throw std::runtime_error("Repeated Mojom output " + output.string());
+       }
+     };
+-    Parser parser(input, source);
++    Parser parser(input, source, options.features);
+     if (output_kind == MojomOutput::kStructModule) {
+       append("-module", WriteStructModule(parser.ParseStructs(true), relative,
+                                            options.metadata));
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -13,6 +13,11 @@
+ 
+ namespace qt_filc {
+ 
++struct MojomCondition {
++  std::string feature;
++  bool negated;
++};
++
+ struct EnumField {
+   std::string name;
+   std::optional<std::string> initializer;
+@@ -20,6 +25,7 @@
+   bool is_default = false;
+   std::optional<int32_t> minimum_version;
+   std::optional<size_t> alias_field;
++  std::optional<MojomCondition> condition;
+ };
+ 
+ struct MojomEnum {
+@@ -29,6 +35,7 @@
+   bool extensible = false;
+   std::optional<size_t> default_field;
+   std::optional<std::string> uuid;
++  std::optional<MojomCondition> condition;
+ };
+ 
+ struct EnumModule {

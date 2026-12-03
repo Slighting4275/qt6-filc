@@ -1,0 +1,640 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -8,14 +8,17 @@
+ #include <libxml/tree.h>
+ 
+ #if defined(QT_FILC_GRIT_PACKS)
++#include <openssl/evp.h>
+ #include <zlib.h>
+ 
+ #include "qt_filc_data_pack.h"
+ #include "qt_filc_grit_preprocess.h"
++#include "qt_filc_grit_pseudolocales.h"
+ #endif
+ 
+ #include <algorithm>
+ #include <array>
++#include <bit>
+ #include <charconv>
+ #include <cstdint>
+ #include <filesystem>
+@@ -1161,15 +1164,19 @@
+ template <typename Visitor>
+ void VisitLinuxGritChildren(xmlNode* node, bool active, const Visitor& visit) {
+   static const qt_filc::GritDefines defines{
+-      {"_google_chrome", false}, {"_is_chrome_for_testing_branded", false}};
++      {"_google_chrome", false}, {"_is_chrome_for_testing_branded", false},
++      {"use_titlecase", false}};
+   VisitGritChildren(node, active, defines, visit);
+ }
+ 
+-struct NamedGritMessage {
++struct LocalizedMessage {
+   std::string name;
++  std::string translation_id;
+   std::string text;
++  std::map<std::string, std::string, std::less<>> placeholders;
+   size_t id_offset;
+   bool translateable;
++  std::optional<std::array<std::string, 2>> pseudolocales;
+ };
+ 
+ struct LocalizedPack {
+@@ -1177,7 +1184,7 @@
+   std::vector<std::string> header_preludes;
+   std::map<fs::path, std::string> locales;
+   std::map<std::string, fs::path> translations;
+-  std::vector<NamedGritMessage> messages;
++  std::vector<LocalizedMessage> messages;
+   std::vector<std::pair<size_t, BinaryPackResource>> includes;
+   size_t include_count = 0;
+   size_t id_count = 0;
+@@ -1207,27 +1214,145 @@
+   });
+ }
+ 
+-void ReadNamedGritMessages(xmlNode* group, LocalizedPack& pack) {
++uint64_t MessageFingerprint(std::string_view text) {
++  std::array<unsigned char, EVP_MAX_MD_SIZE> digest;
++  unsigned int size;
++  if (EVP_Digest(text.data(), text.size(), digest.data(), &size,
++                 EVP_md5(), nullptr) != 1 || size != 16) {
++    throw std::runtime_error("Could not fingerprint GRIT message text");
++  }
++  uint64_t value = 0;
++  for (size_t index = 0; index < sizeof(value); ++index) {
++    value = (value << 8) | digest[index];
++  }
++  return value;
++}
++
++std::string_view GritMessageBody(std::string_view text) {
++  const auto start = text.find_first_not_of(kMessageWhitespace);
++  if (start == text.npos) {
++    return "";
++  }
++  return text.substr(start, text.find_last_not_of(kMessageWhitespace) - start + 1);
++}
++
++std::string MessageTranslationId(std::string_view text, std::string_view meaning) {
++  auto value = MessageFingerprint(GritMessageBody(text));
++  if (!meaning.empty()) {
++    value = std::rotl(value, 1) + MessageFingerprint(meaning);
++  }
++  // The XTB catalog uses the low 63 bits of Chromium's translation fingerprint.
++  return std::to_string(value & 0x7fff'ffff'ffff'ffffULL);
++}
++
++struct TranslationPart {
++  std::string text;
++  bool placeholder;
++};
++
++std::vector<TranslationPart> ReadTranslationParts(const xmlNode* node) {
++  std::vector<TranslationPart> parts;
++  for (auto* part = node->children; part; part = part->next) {
++    if (part->type == XML_TEXT_NODE || part->type == XML_CDATA_SECTION_NODE) {
++      parts.push_back({XmlText(part), false});
++    } else if (part->type == XML_ELEMENT_NODE && Tag(part) == "ph") {
++      CheckAttributes(part, {"name"});
++      auto name = Attribute(part, "name");
++      if (name.empty() || part->children) {
++        throw std::runtime_error("Invalid GRIT translation placeholder");
++      }
++      parts.push_back({std::move(name), true});
++    } else if (part->type != XML_COMMENT_NODE) {
++      throw std::runtime_error("Unsupported GRIT translation content");
++    }
++  }
++  return parts;
++}
++
++LocalizedMessage ReadLocalizedMessage(xmlNode* node, std::string name,
++                                      size_t offset, bool translateable,
++                                      bool allow_pseudo) {
++  LocalizedMessage message{std::move(name), {}, {}, {}, offset, translateable, {}};
++  std::string presentation;
++  std::string source;
++  std::string pseudo_source;
++  std::vector<std::string> pseudo_placeholders;
++  for (auto* part = node->children; part; part = part->next) {
++    if (part->type == XML_TEXT_NODE || part->type == XML_CDATA_SECTION_NODE) {
++      const auto text = XmlText(part);
++      presentation += text;
++      source += text;
++      pseudo_source += text;
++    } else if (part->type == XML_ELEMENT_NODE && Tag(part) == "ph") {
++      CheckAttributes(part, {"name"});
++      auto placeholder = Attribute(part, "name");
++      for (char& letter : placeholder) {
++        if (letter >= 'a' && letter <= 'z') {
++          letter = static_cast<char>(letter - 'a' + 'A');
++        }
++      }
++      std::string original;
++      for (auto* content = part->children; content; content = content->next) {
++        if (content->type == XML_TEXT_NODE || content->type == XML_CDATA_SECTION_NODE) {
++          original += XmlText(content);
++        } else if (content->type != XML_COMMENT_NODE &&
++                   (content->type != XML_ELEMENT_NODE || Tag(content) != "ex")) {
++          throw std::runtime_error("Unsupported GRIT source placeholder content");
++        }
++      }
++      original = ReadMessageText(std::move(original));
++      const auto entry = message.placeholders.emplace(placeholder, original).first;
++      if (placeholder.empty() || entry->second != original) {
++        throw std::runtime_error("Invalid GRIT source placeholder");
++      }
++      presentation += placeholder;
++      source += original;
++      pseudo_source += qt_filc::kGritPlaceholder;
++      pseudo_placeholders.push_back(std::move(original));
++    } else if (part->type != XML_COMMENT_NODE) {
++      throw std::runtime_error("Unsupported GRIT source message content");
++    }
++  }
++  message.text = ReadMessageText(std::move(source));
++  message.translation_id = Attribute(node, "use_name_for_id") == "true"
++                               ? message.name
++                               : MessageTranslationId(ReadMessageText(std::move(presentation)),
++                                                      Attribute(node, "meaning"));
++  if (allow_pseudo && translateable) {
++    const auto pseudo_text = ReadMessageText(std::move(pseudo_source));
++    const auto body = GritMessageBody(pseudo_text);
++    if (!body.empty()) {
++      try {
++        message.pseudolocales.emplace(std::array{
++            qt_filc::GritPseudoMessage(body, false).Render(pseudo_placeholders),
++            qt_filc::GritPseudoMessage(body, true).Render(pseudo_placeholders)});
++      } catch (const std::runtime_error& error) {
++        throw std::runtime_error(message.name + ": " + error.what());
++      }
++    }
++  }
++  return message;
++}
++
++void ReadLocalizedMessages(xmlNode* group, LocalizedPack& pack, bool allow_pseudo) {
+   CheckAttributes(group, {"fallback_to_english"});
+   if (Attribute(group, "fallback_to_english") != "true") {
+-    throw std::runtime_error("Named GRIT messages require English fallback");
++    throw std::runtime_error("Localized GRIT messages require English fallback");
+   }
+   // GRIT assigns IDs before filtering conditions and reuses IDs for subsequent
+   // declarations of the same GRIT name on other platforms.
+   std::map<std::string, size_t> offsets;
+   std::set<std::string> active_names;
+   VisitLinuxGritChildren(group, true, [&](xmlNode* node, bool active) {
+-    CheckAttributes(node, {"name", "desc", "use_name_for_id", "translateable"});
++    CheckAttributes(node, {"name", "desc", "meaning", "use_name_for_id",
++                           "translateable", "is_accessibility_with_no_ui"});
+     auto name = Attribute(node, "name");
+     const auto translation_policy = Attribute(node, "translateable");
+     const bool translateable = translation_policy != "false";
+     if (Tag(node) != "message" || !ResourceIdentifier(name) ||
+-        (translateable && Attribute(node, "use_name_for_id") != "true") ||
+-        (translateable && !translation_policy.empty() &&
+-         translation_policy != "true") ||
+-        xmlFirstElementChild(node)) {
+-      throw std::runtime_error(
+-          "Expected a named GRIT message without placeholders");
++        (!translation_policy.empty() && translation_policy != "true" &&
++         translation_policy != "false")) {
++      throw std::runtime_error("Expected a named GRIT message element");
+     }
+     const auto offset = offsets.emplace(name, offsets.size()).first->second;
+     if (active) {
+@@ -1235,8 +1360,7 @@
+         throw std::runtime_error("Duplicate active GRIT message: " + name);
+       }
+       pack.messages.push_back(
+-          {std::move(name), ReadMessageText(XmlText(node)), offset,
+-           translateable});
++          ReadLocalizedMessage(node, std::move(name), offset, translateable, allow_pseudo));
+     }
+   });
+   pack.id_count = offsets.size();
+@@ -1273,7 +1397,16 @@
+   if (!root || Tag(root) != "grit" || doc->intSubset || doc->extSubset) {
+     FileError("Invalid localized GRIT XML", path);
+   }
+-  CheckAttributes(root, {"current_release", "latest_public_release"});
++  CheckAttributes(root, {"current_release", "latest_public_release", "base_dir",
++                         "source_lang_id", "enc_check"});
++  const auto base_dir = Attribute(root, "base_dir");
++  const auto source_lang = Attribute(root, "source_lang_id");
++  const auto encoding_check = Attribute(root, "enc_check");
++  if ((!base_dir.empty() && base_dir != ".") ||
++      (!source_lang.empty() && source_lang != "en") ||
++      (!encoding_check.empty() && encoding_check != "möl")) {
++    FileError("Unsupported localized GRIT source settings", path);
++  }
+   LocalizedPack pack;
+   std::set<std::string_view> sections;
+   for (auto* child = xmlFirstElementChild(root); child;
+@@ -1304,12 +1437,13 @@
+         ReadLocalizedIncludes(messages, path.parent_path(), pack);
+         messages = xmlNextElementSibling(messages);
+       }
++      const auto allow_pseudo = Attribute(child, "allow_pseudo");
+       if (Attribute(child, "seq") != Attribute(root, "current_release") ||
+-          Attribute(child, "allow_pseudo") != "false" || !messages ||
++          (!allow_pseudo.empty() && allow_pseudo != "true" && allow_pseudo != "false") || !messages ||
+           Tag(messages) != "messages" || xmlNextElementSibling(messages)) {
+-        FileError("Expected named GRIT messages without pseudotranslation", path);
++        FileError("Expected the current GRIT message release", path);
+       }
+-      ReadNamedGritMessages(messages, pack);
++      ReadLocalizedMessages(messages, pack, allow_pseudo != "false");
+     } else {
+       FileError("Unsupported element in localized GRIT XML", path);
+     }
+@@ -1321,11 +1455,11 @@
+   return pack;
+ }
+ 
+-using NamedTranslations = std::map<std::string, std::string>;
++using GritTranslations = std::map<std::string, std::vector<TranslationPart>>;
+ 
+-NamedTranslations ReadNamedTranslations(const fs::path& path,
+-                                        const std::string& lang,
+-                                        const LocalizedPack& pack) {
++GritTranslations ReadGritTranslations(const fs::path& path,
++                                      const std::string& lang,
++                                      const std::set<std::string_view>& active_ids) {
+   const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+       xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
+   auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+@@ -1343,7 +1477,7 @@
+       !(lang == "nb" && actual == "no")) {
+     FileError("GRIT translation bundle has the wrong language", path);
+   }
+-  NamedTranslations translations;
++  GritTranslations translations;
+   VisitLinuxGritChildren(root, true, [&](xmlNode* node, bool active) {
+     if (!active) {
+       return;
+@@ -1354,28 +1488,42 @@
+       FileError("Expected a GRIT translation", path);
+     }
+     // XTB files may retain obsolete messages that no longer have a GRD entry.
+-    const auto message =
+-        std::ranges::find(pack.messages, id, &NamedGritMessage::name);
+-    if (message == pack.messages.end() || !message->translateable) {
++    if (!active_ids.contains(id)) {
+       return;
+     }
+-    if (xmlFirstElementChild(node) ||
+-        !translations.emplace(id, XmlText(node)).second) {
+-      FileError("Unsupported or repeated GRIT named translation", path);
++    if (!translations.emplace(id, ReadTranslationParts(node)).second) {
++      FileError("Repeated GRIT translation", path);
+     }
+   });
+   return translations;
+ }
+ 
+-std::string FormatNamedTranslation(const std::string& source,
+-                                   const std::string& translation,
+-                                   std::string_view lang) {
++std::string RenderTranslation(const LocalizedMessage& message,
++                               const std::vector<TranslationPart>& parts) {
++  std::string text;
++  for (const auto& part : parts) {
++    if (part.placeholder) {
++      const auto placeholder = message.placeholders.find(part.text);
++      if (placeholder == message.placeholders.end()) {
++        throw std::runtime_error("Unknown GRIT translation placeholder " + part.text +
++                                 " in " + message.name);
++      }
++      text += placeholder->second;
++    } else {
++      text += part.text;
++    }
++  }
++  return text;
++}
++
++std::string FormatTranslation(const std::string& source, std::string translation,
++                              std::string_view lang) {
+   const auto start = source.find_first_not_of(kMessageWhitespace);
+   if (start == source.npos) {
+-    return FormatMessage(translation, lang);
++    return FormatMessage(std::move(translation), lang);
+   }
+   const auto end = source.find_last_not_of(kMessageWhitespace) + 1;
+-  return source.substr(0, start) + FormatMessage(translation, lang) +
++  return source.substr(0, start) + FormatMessage(std::move(translation), lang) +
+          source.substr(end);
+ }
+ 
+@@ -1431,10 +1579,16 @@
+     info += message.name + ',' + std::to_string(id) + ',' +
+             grd.generic_string() + '\n';
+   }
+-  std::map<std::string, NamedTranslations> translations;
++  std::set<std::string_view> active_ids;
++  for (const auto& message : pack.messages) {
++    if (message.translateable) {
++      active_ids.insert(message.translation_id);
++    }
++  }
++  std::map<std::string, GritTranslations> translations;
+   for (const auto& [lang, file] : pack.translations) {
+     dependencies.insert(file);
+-    translations.emplace(lang, ReadNamedTranslations(file, lang, pack));
++    translations.emplace(lang, ReadGritTranslations(file, lang, active_ids));
+   }
+   constexpr uint8_t utf8 = 1;
+   const auto empty_pack = qt_filc::BuildDataPack({}, utf8);
+@@ -1445,16 +1599,20 @@
+     auto payloads = includes;
+     const auto bundle = translations.find(lang);
+     for (const auto& message : pack.messages) {
+-      const std::string* translation = nullptr;
+-      if (bundle != translations.end()) {
+-        const auto entry = bundle->second.find(message.name);
++      const std::vector<TranslationPart>* translation = nullptr;
++      if (message.translateable && bundle != translations.end()) {
++        const auto entry = bundle->second.find(message.translation_id);
+         if (entry != bundle->second.end()) {
+           translation = &entry->second;
+         }
+       }
+-      contents.push_back(
+-          translation ? FormatNamedTranslation(message.text, *translation, lang)
+-                      : FormatMessage(message.text, lang));
++      if (translation) {
++        contents.push_back(FormatTranslation(message.text, RenderTranslation(message, *translation), lang));
++      } else if (message.pseudolocales && (lang == "en-XA" || lang == "ar-XB")) {
++        contents.push_back(FormatTranslation(message.text, message.pseudolocales->at(lang == "ar-XB"), lang));
++      } else {
++        contents.push_back(FormatMessage(message.text, lang));
++      }
+       const auto id = static_cast<uint16_t>(first_id + message.id_offset);
+       if (!payloads.emplace(id, contents.back()).second) {
+         FileError("GRIT messages and includes use the same resource ID", grd);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_pseudolocales.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_pseudolocales.h
+@@ -0,0 +1,207 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_GRIT_PSEUDOLOCALES_H_
++#define BUILD_TOOLCHAIN_QT_FILC_GRIT_PSEUDOLOCALES_H_
++
++#include <libxml/xmlstring.h>
++
++#include <algorithm>
++#include <array>
++#include <locale.h>
++#include <regex>
++#include <span>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <wctype.h>
++
++namespace qt_filc {
++
++inline constexpr std::string_view kGritPlaceholder = "{PLACEHOLDER_VARIABLE}";
++
++class GritPseudoMessage {
++ public:
++  GritPseudoMessage(std::string_view input, bool rtl)
++      : remaining_(input), rtl_(rtl) {}
++
++  std::string Render(std::span<const std::string> placeholders) {
++    const auto words = Sequence();
++    if (!remaining_.empty()) {
++      throw std::runtime_error("Unsupported GRIT pseudolocale message: " +
++                               std::string(remaining_));
++    }
++    if (!rtl_) {
++      static constexpr std::string_view numbers[]{
++          "- one", "two", "three", "four", "five",
++          "six", "seven", "eight", "nine", "ten"};
++      output_ += ' ';
++      for (size_t word = 0; word < words; ++word) {
++        if (word) {
++          output_ += ' ';
++        }
++        output_ += numbers[word % std::size(numbers)];
++      }
++    }
++    size_t start = 0;
++    std::string rendered;
++    for (const auto& placeholder : placeholders) {
++      const auto pos = output_.find(kGritPlaceholder, start);
++      if (pos == output_.npos) {
++        throw std::runtime_error("Missing GRIT pseudolocale placeholder");
++      }
++      rendered.append(output_, start, pos - start);
++      rendered += placeholder;
++      start = pos + kGritPlaceholder.size();
++    }
++    if (output_.find(kGritPlaceholder, start) != output_.npos) {
++      throw std::runtime_error("Unexpected GRIT pseudolocale placeholder");
++    }
++    return rendered.append(output_, start);
++  }
++
++ private:
++  static locale_t UnicodeLocale() {
++    struct Locale {
++      locale_t value = newlocale(LC_CTYPE_MASK, "C.UTF-8", nullptr);
++      ~Locale() {
++        if (value) {
++          freelocale(value);
++        }
++      }
++    };
++    static const Locale locale;
++    if (!locale.value) {
++      throw std::runtime_error("GRIT pseudolocales require the C.UTF-8 locale");
++    }
++    return locale.value;
++  }
++
++  static std::string_view Accent(int codepoint) {
++    static constexpr std::pair<int, std::string_view> accents[]{
++        {'!', "¡"}, {'$', "€"}, {'?', "¿"}, {'A', "Å"}, {'C', "Ç"}, {'D', "Ð"},
++        {'E', "É"}, {'G', "Ĝ"}, {'H', "Ĥ"}, {'I', "Î"}, {'J', "Ĵ"}, {'K', "Ķ"},
++        {'L', "Ļ"}, {'N', "Ñ"}, {'O', "Ö"}, {'P', "Þ"}, {'R', "®"}, {'S', "Š"},
++        {'T', "Ţ"}, {'U', "Û"}, {'W', "Ŵ"}, {'Y', "Ý"}, {'Z', "Ž"}, {'a', "å"},
++        {'c', "ç"}, {'d', "ð"}, {'e', "é"}, {'f', "ƒ"}, {'g', "ĝ"}, {'h', "ĥ"},
++        {'i', "î"}, {'j', "ĵ"}, {'k', "ķ"}, {'l', "ļ"}, {'n', "ñ"}, {'o', "ö"},
++        {'p', "þ"}, {'s', "š"}, {'t', "ţ"}, {'u', "û"}, {'w', "ŵ"}, {'y', "ý"},
++        {'z', "ž"},
++    };
++    const auto match = std::ranges::lower_bound(
++        accents, codepoint, {}, &std::pair<int, std::string_view>::first);
++    return match != std::end(accents) && match->first == codepoint
++               ? match->second : std::string_view{};
++  }
++
++  size_t RawText(std::string_view text) {
++    auto locale = UnicodeLocale();
++    bool in_word = false;
++    bool in_rtl_run = false;
++    size_t words = 0;
++    while (!text.empty()) {
++      int size = static_cast<int>(std::min<size_t>(text.size(), 4));
++      const auto* bytes = reinterpret_cast<const unsigned char*>(text.data());
++      const auto codepoint = xmlGetUTF8Char(bytes, &size);
++      if (codepoint < 0) {
++        throw std::runtime_error("Invalid UTF-8 in GRIT pseudolocale message");
++      }
++      const bool alphanumeric = iswalnum_l(codepoint, locale);
++      if (rtl_) {
++        const bool rtl_run = alphanumeric && (codepoint < '0' || codepoint > '9');
++        if (rtl_run != in_rtl_run) {
++          output_ += rtl_run ? "\u202e" : "\u202c";
++          in_rtl_run = rtl_run;
++        }
++        output_ += text.substr(0, size);
++      } else {
++        if (iswspace_l(codepoint, locale)) {
++          in_word = false;
++        } else if (!in_word && (alphanumeric || codepoint == '_')) {
++          ++words;
++          in_word = true;
++        }
++        const auto replacement = Accent(codepoint);
++        output_ += replacement.empty() ? text.substr(0, size) : replacement;
++      }
++      text.remove_prefix(size);
++    }
++    if (in_rtl_run) {
++      output_ += "\u202c";
++    }
++    return words;
++  }
++
++  std::string_view Take(const std::regex& pattern) {
++    std::match_results<std::string_view::const_iterator> result;
++    if (!std::regex_search(remaining_.begin(), remaining_.end(), result,
++                           pattern, std::regex_constants::match_continuous)) {
++      return {};
++    }
++    const auto match = remaining_.substr(0, result.length());
++    remaining_.remove_prefix(match.size());
++    return match;
++  }
++
++  size_t Plural() {
++    static const std::regex option(R"((?:=[0-9]+|other)\s*\{)");
++    constexpr std::string_view whitespace = " \t\r\n\v\f";
++    size_t words = 0;
++    while (!remaining_.starts_with('}')) {
++      const auto prefix = Take(option);
++      if (prefix.empty()) {
++        throw std::runtime_error("Unsupported GRIT plural option");
++      }
++      output_ += prefix;
++      words = std::max(words, Sequence());
++      if (!remaining_.starts_with('}')) {
++        throw std::runtime_error("Missing GRIT plural option closing brace");
++      }
++      output_ += "}\n";
++      remaining_.remove_prefix(1);
++      const auto next = remaining_.find_first_not_of(whitespace);
++      remaining_.remove_prefix(std::min(next, remaining_.size()));
++    }
++    remaining_.remove_prefix(1);
++    output_ += '}';
++    return words;
++  }
++
++  size_t Sequence() {
++    static const std::regex html(R"grit(</?[a-z]\w*(?:\s+\w+(?:\s*=\s*(?:[^\s"'>]+|"[^"]*"|'[^']*'))?)*\s*/?>)grit",
++                                 std::regex_constants::icase);
++    static const std::regex variable(R"(\$?\{[a-zA-Z0-9_]+\})");
++    static const std::regex plural(R"(\{[a-zA-Z0-9_]+,\s*plural,\s*(?:offset:[0-9]+\s*)?)");
++    size_t words = 0;
++    while (!remaining_.empty() && !remaining_.starts_with('}')) {
++      if (const auto tag = Take(html); !tag.empty()) {
++        output_ += tag;
++      } else if (const auto token = Take(variable); !token.empty()) {
++        output_ += token;
++        ++words;
++      } else if (const auto prefix = Take(plural); !prefix.empty()) {
++        output_ += prefix;
++        words += Plural();
++      } else {
++        if (remaining_.starts_with('{')) {
++          throw std::runtime_error("Unsupported GRIT pseudolocale arguments");
++        }
++        const auto size = remaining_.find_first_of("{}<$", 1);
++        const auto raw = remaining_.substr(0, size);
++        words += RawText(raw);
++        remaining_.remove_prefix(raw.size());
++      }
++    }
++    return words;
++  }
++
++  std::string_view remaining_;
++  bool rtl_;
++  std::string output_;
++};
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_GRIT_PSEUDOLOCALES_H_
+--- a/src/3rdparty/chromium/ui/strings/BUILD.gn
++++ b/src/3rdparty/chromium/ui/strings/BUILD.gn
+@@ -18,16 +18,19 @@
+ 
+ grit_strings("ax_strings") {
+   source = "ax_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/ax_strings.h" ]
+ }
+ 
+ grit_strings("auto_image_annotation_strings") {
+   source = "auto_image_annotation_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/auto_image_annotation_strings.h" ]
+ }
+ 
+ grit_strings("ui_strings") {
+   source = "ui_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/ui_strings.h" ]
+ }
+ 
+--- a/src/3rdparty/chromium/device/bluetooth/strings/BUILD.gn
++++ b/src/3rdparty/chromium/device/bluetooth/strings/BUILD.gn
+@@ -8,6 +8,7 @@
+ 
+ grit_strings("strings") {
+   source = "../bluetooth_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/bluetooth_strings.h" ]
+   output_prefix = "bluetooth_strings_"
+ }
+--- a/src/3rdparty/chromium/device/fido/strings/BUILD.gn
++++ b/src/3rdparty/chromium/device/fido/strings/BUILD.gn
+@@ -8,6 +8,7 @@
+ 
+ grit_strings("strings") {
+   source = "../fido_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/fido_strings.h" ]
+   output_prefix = "fido_strings_"
+ }
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -901,7 +901,8 @@
+                     target_include_directories(${filc_grit_resource_ids_target}
+                         SYSTEM PRIVATE "${filc_toolchain_dir}/include")
+                     target_link_libraries(${filc_grit_resource_ids_target}
+-                        PRIVATE "${filc_toolchain_dir}/lib/libz.so")
++                        PRIVATE "${filc_toolchain_dir}/lib/libz.so"
++                                "${filc_toolchain_dir}/lib/libcrypto.so")
+                 endif()
+                 set_target_properties(${filc_grit_resource_ids_target} PROPERTIES
+                     AUTOMOC OFF

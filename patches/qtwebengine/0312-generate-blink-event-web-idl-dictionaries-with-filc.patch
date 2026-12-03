@@ -1,0 +1,571 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -589,8 +589,10 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_ast_reader.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_dictionary_usage.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_lexer.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_types.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1431,6 +1431,8 @@
+       qt_filc::GenerateBlinkPolicyHelper(argv[2], argv[3], argv[4], argv[5], argv[6]);
+     } else if (command == "blink-web-idl-enumerations" && argc >= 6) {
+       qt_filc::GenerateBlinkWebIdlEnumerations(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "blink-web-idl-dictionaries" && argc >= 6) {
++      qt_filc::GenerateBlinkWebIdlDictionaries(argv[2], std::span(argv + 3, argc - 3));
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1564,6 +1566,7 @@
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
++          "blink-web-idl-dictionaries, "
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -22,6 +22,8 @@
+                                const std::filesystem::path& output);
+ void GenerateBlinkWebIdlEnumerations(const std::filesystem::path& output_dir,
+                                      std::span<char* const> arguments);
++void GenerateBlinkWebIdlDictionaries(const std::filesystem::path& output_dir,
++                                     std::span<char* const> arguments);
+ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 const std::filesystem::path& include_dir,
+                                 const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -28,6 +28,8 @@
+ #include "toolchain/qt_filc_read_text.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+ #include "toolchain/qt_filc_web_idl_definitions.h"
++#include "toolchain/qt_filc_web_idl_dictionary_usage.h"
++#include "toolchain/qt_filc_web_idl_types.h"
+ 
+ #ifndef __FILC__
+ #error Build this generator with Fil-C.
+@@ -2736,35 +2738,35 @@
+   return NameTokens(value).empty() ? "k" : SymbolFor(value);
+ }
+ 
+-struct EnumerationComponent {
++struct BindingComponent {
+   std::string_view name;
+   std::string_view export_macro;
+   std::string_view export_header;
+ };
+ 
+-const EnumerationComponent& ComponentFor(std::string_view name) {
+-  static constexpr EnumerationComponent components[]{
++const BindingComponent& ComponentFor(std::string_view name) {
++  static constexpr BindingComponent components[]{
+       {"core", "CORE_EXPORT", "core/core_export.h"},
+       {"modules", "MODULES_EXPORT", "modules/modules_export.h"},
+       {"extensions_chromeos", "EXTENSIONS_CHROMEOS_EXPORT", "extensions/chromeos/extensions_chromeos_export.h"},
+       {"extensions_webview", "EXTENSIONS_WEBVIEW_EXPORT", "extensions/webview/extensions_webview_export.h"},
+   };
+-  const auto selected = std::ranges::find(components, name, &EnumerationComponent::name);
++  const auto selected = std::ranges::find(components, name, &BindingComponent::name);
+   if (selected == std::end(components)) {
+-    throw std::invalid_argument("Unknown Blink enumeration component " + std::string(name));
++    throw std::invalid_argument("Unknown Blink binding component " + std::string(name));
+   }
+   return *selected;
+ }
+ 
+-struct EnumerationOutput {
++struct BindingOutput {
+   std::string header;
+   std::string source;
+ };
+ 
+-EnumerationOutput RenderEnumeration(const web_idl::AstNode& node,
++BindingOutput RenderEnumeration(const web_idl::AstNode& node,
+                                     std::string_view class_name,
+                                     const std::string& include,
+-                                    const EnumerationComponent& component,
++                                    const BindingComponent& component,
+                                     bool for_testing) {
+   std::vector<std::string> names;
+   std::vector<std::string_view> values;
+@@ -2867,9 +2869,27 @@
+   return {header.str(), source.str()};
+ }
+ 
+-}  // namespace
++std::string SnakeName(const std::string& name) {
++  std::string result;
++  for (const auto& token : NameTokens(name)) {
++    if (!result.empty()) {
++      result += '_';
++    }
++    result += Lower(token);
++  }
++  return result;
++}
+ 
+-void GenerateBlinkWebIdlEnumerations(const fs::path& output_dir, std::span<char* const> arguments) {
++std::string BindingStem(const web_idl::AstGroup& group, const std::string& name) {
++  return "third_party/blink/renderer/bindings/" + group.component + "/v8/v8_" + SnakeName(name);
++}
++
++struct BindingRequest {
++  web_idl::DefinitionGraph graph;
++  std::set<std::string, std::less<>> expected;
++};
++
++BindingRequest ReadBindingRequest(std::span<char* const> arguments) {
+   const auto separator = std::ranges::find_if(arguments, [](const char* argument) {
+     return std::string_view(argument) == "--";
+   });
+@@ -2880,35 +2900,34 @@
+   for (const fs::path input : std::ranges::subrange(arguments.begin(), separator)) {
+     groups.push_back(web_idl::ReadAstGroup(ReadBinaryFile(input), input.string()));
+   }
+-  const auto graph = web_idl::BuildDefinitionGraph(std::move(groups));
+-  std::map<std::string, std::string, std::less<>> outputs;
+-  for (const auto& [name, definition] : graph.definitions) {
+-    if (definition.kind != web_idl::DefinitionKind::kEnumeration) {
+-      continue;
+-    }
+-    const auto& group = graph.groups.at(definition.primary.group);
+-    const auto& component = ComponentFor(group.component);
+-    auto stem = "third_party/blink/renderer/bindings/" + group.component + "/v8/v8";
+-    for (const auto& token : NameTokens(name)) {
+-      stem += '_' + Lower(token);
+-    }
+-    const auto include = stem + ".h";
+-    const auto& node = graph.Get(definition.primary);
+-    auto generated = RenderEnumeration(node, "V8" + name, include, component, group.for_testing);
+-    if (!outputs.emplace(include, std::move(generated.header)).second ||
+-        !outputs.emplace(stem + ".cc", std::move(generated.source)).second) {
+-      throw std::invalid_argument("Conflicting Blink enumeration outputs for " + name);
++  BindingRequest request{web_idl::BuildDefinitionGraph(std::move(groups)), {}};
++  for (const char* path : std::ranges::subrange(separator + 1, arguments.end())) {
++    if (!request.expected.emplace(path).second) {
++      throw std::invalid_argument("Duplicate Blink binding output " + std::string(path));
+     }
+   }
+-  std::set<std::string> expected;
+-  for (const char* path : std::ranges::subrange(separator + 1, arguments.end())) {
+-    if (!expected.emplace(path).second || !outputs.contains(path)) {
+-      throw std::invalid_argument("Duplicate or missing Blink enumeration output " + std::string(path));
++  return request;
++}
++
++using BindingFiles = std::map<std::string, std::string, std::less<>>;
++
++void AddBindingFiles(BindingFiles& outputs, const std::string& stem, BindingOutput generated) {
++  if (!outputs.emplace(stem + ".h", std::move(generated.header)).second ||
++      !outputs.emplace(stem + ".cc", std::move(generated.source)).second) {
++    throw std::invalid_argument("Conflicting Blink binding outputs for " + stem);
++  }
++}
++
++void WriteBindingFiles(const fs::path& output_dir, const BindingFiles& outputs,
++                       const std::set<std::string, std::less<>>& expected) {
++  for (const auto& path : expected) {
++    if (!outputs.contains(path)) {
++      throw std::invalid_argument("Missing Blink binding output " + path);
+     }
+   }
+   for (const auto& [path, contents] : outputs) {
+     if (!expected.contains(path)) {
+-      throw std::invalid_argument("Undeclared Blink enumeration output " + path);
++      throw std::invalid_argument("Undeclared Blink binding output " + path);
+     }
+   }
+   for (const auto& [path, contents] : outputs) {
+@@ -2916,6 +2935,367 @@
+   }
+ }
+ 
++}  // namespace
++
++void GenerateBlinkWebIdlEnumerations(const fs::path& output_dir, std::span<char* const> arguments) {
++  const auto request = ReadBindingRequest(arguments);
++  BindingFiles outputs;
++  for (const auto& [name, definition] : request.graph.definitions) {
++    if (definition.kind != web_idl::DefinitionKind::kEnumeration) {
++      continue;
++    }
++    const auto& group = request.graph.groups.at(definition.primary.group);
++    const auto stem = BindingStem(group, name);
++    AddBindingFiles(outputs, stem,
++                    RenderEnumeration(request.graph.Get(definition.primary), "V8" + name,
++                                      stem + ".h", ComponentFor(group.component), group.for_testing));
++  }
++  WriteBindingFiles(output_dir, outputs, request.expected);
++}
++
++namespace {
++
++struct DictionaryMemberBinding {
++  std::string name;
++  std::string suffix;
++  std::string field;
++  std::string storage_type;
++  std::string api_type;
++  std::string native_type;
++  std::string gc_class;
++  std::string include;
++  std::string initializer;
++  bool required;
++
++  bool HasPresenceFlag() const { return !required && initializer.empty(); }
++  std::string Value() const { return gc_class.empty() ? field : field + ".Get()"; }
++};
++
++std::string InterfaceClassName(const web_idl::AstNode& interface) {
++  if (const auto* attributes = interface.FindChild("ExtAttributes")) {
++    for (const auto& attribute : attributes->children) {
++      if (attribute.Name() == "ImplementedAs") {
++        if (const auto* property = attribute.GetProperty("VALUE")) {
++          return std::get<std::string>(*property);
++        }
++      }
++    }
++  }
++  return std::string(interface.Name());
++}
++
++std::string BlinkImplementationHeader(const web_idl::DefinitionGraph& graph,
++                                       web_idl::Fragment origin, const std::string& class_name) {
++  const auto& group = graph.groups.at(origin.group);
++  auto source = group.files.at(origin.file).Name();
++  constexpr auto blink = std::string_view("third_party/blink/renderer/");
++  if (const auto offset = source.find(blink); offset != std::string_view::npos) {
++    source.remove_prefix(offset);
++  }
++  return std::string(source.substr(0, source.rfind('/') + 1)) + SnakeName(class_name) + ".h";
++}
++
++DictionaryMemberBinding BindDictionaryMember(const web_idl::DefinitionGraph& graph, web_idl::Member member) {
++  const auto& declaration = graph.Get(member);
++  const auto type = web_idl::ResolveType(graph, member.fragment, declaration);
++  const auto name = std::string(declaration.Name());
++  if (!IsIdentifier(name) || declaration.FindChild("ExtAttributes") || !type.extended_attributes.empty()) {
++    throw std::invalid_argument("Unsupported dictionary member annotations for " + name);
++  }
++  DictionaryMemberBinding result{name, SymbolFor(name).substr(1), "member_" + SnakeName(name) + '_',
++                                 {}, {}, {}, {}, {}, {}, !type.optional};
++  if (type.kind == web_idl::TypeKind::kPrimitive && !type.nullable && type.name == "boolean") {
++    result.storage_type = result.api_type = "bool";
++    result.native_type = "IDLBoolean";
++  } else if (type.kind == web_idl::TypeKind::kPrimitive && !type.nullable && type.name == "long") {
++    result.storage_type = result.api_type = "int32_t";
++    result.native_type = "IDLLong";
++  } else if (type.kind == web_idl::TypeKind::kDefinition &&
++             graph.definitions.at(type.name).kind == web_idl::DefinitionKind::kInterface) {
++    const auto& target = graph.definitions.at(type.name);
++    result.gc_class = InterfaceClassName(graph.Get(target.primary));
++    result.include = BlinkImplementationHeader(graph, target.primary, result.gc_class);
++    result.storage_type = "Member<" + result.gc_class + '>';
++    result.api_type = result.gc_class + '*';
++    result.native_type = type.nullable ? "IDLNullable<" + result.gc_class + '>' : result.gc_class;
++  } else {
++    throw std::invalid_argument("Unsupported Blink dictionary member type for " +
++                                graph.Location(member.fragment) + " " + name);
++  }
++  if (const auto* default_value = declaration.FindChild("Default")) {
++    const auto* value = default_value->GetProperty("VALUE");
++    if (value && result.native_type == "IDLBoolean" && std::holds_alternative<bool>(*value)) {
++      result.initializer = std::get<bool>(*value) ? "true" : "false";
++    } else if (value && result.native_type == "IDLLong" && std::holds_alternative<std::string>(*value)) {
++      const auto& spelling = std::get<std::string>(*value);
++      int32_t number = 0;
++      const auto parsed = std::from_chars(spelling.data(), spelling.data() + spelling.size(), number);
++      if (parsed.ec == std::errc{} && parsed.ptr == spelling.data() + spelling.size()) {
++        result.initializer = std::to_string(number);
++      }
++    } else if (type.nullable && !result.gc_class.empty() && value &&
++               std::holds_alternative<std::string>(*value) && std::get<std::string>(*value) == "NULL") {
++      result.initializer = "nullptr";
++    }
++    if (result.initializer.empty()) {
++      throw std::invalid_argument("Unsupported Blink dictionary default for " + name);
++    }
++  }
++  return result;
++}
++
++BindingOutput RenderDictionary(const BindingRequest& request, const web_idl::DictionaryUsages& usage,
++                               const std::string& name, const web_idl::Definition& definition,
++                               const std::string& include) {
++  const auto& graph = request.graph;
++  const auto& group = graph.groups.at(definition.primary.group);
++  const auto& component = ComponentFor(group.component);
++  const auto& declaration = graph.Get(definition.primary);
++  const bool output = usage.at(name).output;
++  const bool derived = !definition.ancestors.empty();
++  if (declaration.FindChild("ExtAttributes")) {
++    throw std::invalid_argument("Unsupported attributes on dictionary " + name);
++  }
++  const auto base = derived ? definition.ancestors.front()
++      : output ? "bindings::DictionaryBase" : "bindings::InputDictionaryBase";
++  std::vector<DictionaryMemberBinding> members;
++  std::set<std::string, std::less<>> pointer_types;
++  std::set<std::string, std::less<>> source_headers;
++  bool required = false;
++  for (const auto member : definition.own_members) {
++    auto binding = BindDictionaryMember(graph, member);
++    if (!binding.gc_class.empty()) {
++      pointer_types.insert(binding.gc_class);
++      source_headers.insert(binding.include);
++    }
++    required |= binding.required;
++    members.push_back(std::move(binding));
++  }
++  for (const auto& ancestor : definition.ancestors) {
++    for (const auto member : graph.definitions.at(ancestor).own_members) {
++      const auto* flag = graph.Get(member).GetProperty("REQUIRED");
++      required |= flag && std::get<bool>(*flag);
++    }
++  }
++
++  const auto guard = HeaderGuard(include);
++  std::ostringstream header;
++  header << "// Generated from Web IDL. Do not edit.\n\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include <cstdint>\n\n"
++         << "#include \"base/check.h\"\n"
++         << "#include \"base/containers/span.h\"\n";
++  if (!group.for_testing) {
++    header << "#include \"third_party/blink/renderer/" << component.export_header << "\"\n";
++  }
++  if (derived) {
++    const auto& parent = graph.definitions.at(base);
++    const auto& parent_group = graph.groups.at(parent.primary.group);
++    header << "#include " << QuoteCString(BindingStem(parent_group, base) + ".h") << '\n';
++  } else {
++    header << "#include \"third_party/blink/renderer/platform/bindings/dictionary_base.h\"\n";
++  }
++  if (!pointer_types.empty()) {
++    header << "#include \"third_party/blink/renderer/platform/heap/member.h\"\n";
++  }
++  header << "\nnamespace blink {\n\nclass ExceptionState;\n";
++  for (const auto& pointer : pointer_types) {
++    header << "class " << pointer << ";\n";
++  }
++  header << "\nclass ";
++  if (!group.for_testing) {
++    header << component.export_macro << ' ';
++  }
++  header << name << " : public " << base << " {\n public:\n"
++         << "  static " << name << "* Create() { return MakeGarbageCollected<" << name << ">(); }\n"
++         << "  static " << name << "* Create(v8::Isolate* isolate) {\n"
++         << "    return MakeGarbageCollected<" << name << ">(isolate);\n"
++         << "  }\n"
++         << "  static " << name << "* Create(v8::Isolate*, v8::Local<v8::Value>, ExceptionState&);\n"
++         << "  explicit " << name << "();\n"
++         << "  explicit " << name << "(v8::Isolate*);\n"
++         << "  void Trace(Visitor*) const override;\n\n";
++  for (const auto& member : members) {
++    const auto presence = "has_" + SnakeName(member.name) + '_';
++    header << "  bool has" << member.suffix << "() const { return "
++           << (member.HasPresenceFlag() ? presence : "true") << "; }\n"
++           << "  " << member.api_type << ' ' << member.name << "() const {\n";
++    if (member.HasPresenceFlag()) {
++      header << "    DCHECK(has" << member.suffix << "());\n";
++    }
++    header << "    return " << member.Value() << ";\n"
++           << "  }\n";
++    if (member.HasPresenceFlag()) {
++      header << "  " << member.api_type << " get" << member.suffix << "Or(" << member.api_type
++             << " fallback) const {\n"
++             << "    return has" << member.suffix << "() ? " << member.Value() << " : fallback;\n"
++             << "  }\n";
++    }
++    header << "  void set" << member.suffix << '(' << member.api_type << " value) {\n"
++           << "    " << member.field << " = value;\n";
++    if (member.HasPresenceFlag()) {
++      header << "    " << presence << " = true;\n";
++    }
++    if (!member.gc_class.empty() && !member.native_type.starts_with("IDLNullable<")) {
++      header << "    DCHECK(" << member.field << ");\n";
++    }
++    header << "  }\n\n";
++  }
++  header << " protected:\n"
++         << "  static constexpr size_t kBasePropertyCount = "
++         << (derived ? base + "::kTotalPropertyCount" : "0") << ";\n"
++         << "  static constexpr size_t kOwnPropertyCount = " << members.size() << ";\n"
++         << "  static constexpr size_t kTotalPropertyCount = kBasePropertyCount + kOwnPropertyCount;\n"
++         << "  void FillMembersFromV8Object(v8::Isolate*, v8::Local<v8::Object>, ExceptionState&);\n";
++  if (output) {
++    header << "  void FillTemplateProperties(WTF::Vector<std::string_view>&) const override;\n"
++           << "  void FillValuesImpl(ScriptState*, base::span<v8::MaybeLocal<v8::Value>>) const;\n";
++  }
++  header << "\n private:\n";
++  if (output) {
++    header << "  const void* TemplateKey() const override;\n"
++           << "  v8::Local<v8::Object> FillValues(ScriptState*, v8::Local<v8::DictionaryTemplate>) const override;\n";
++  }
++  for (const auto& member : members) {
++    if (member.HasPresenceFlag()) {
++      header << "  bool has_" << SnakeName(member.name) << "_ = false;\n";
++    }
++    header << "  " << member.storage_type << ' ' << member.field << '{' << member.initializer << "};\n";
++  }
++  header << "};\n\n}  // namespace blink\n\n#endif  // " << guard << '\n';
++
++  std::ostringstream source;
++  source << "// Generated from Web IDL. Do not edit.\n\n"
++         << "#include " << QuoteCString(include) << "\n\n"
++         << "#include <array>\n#include <string_view>\n\n"
++         << "#include \"third_party/blink/renderer/bindings/core/v8/generated_code_helper.h\"\n"
++         << "#include \"third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h\"\n"
++         << "#include \"third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/bindings/exception_messages.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/bindings/exception_state.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/bindings/v8_per_isolate_data.h\"\n";
++  if (output) {
++    source << "#include \"third_party/blink/renderer/bindings/core/v8/to_v8_traits.h\"\n";
++  }
++  for (const auto& dependency : source_headers) {
++    source << "#include " << QuoteCString(dependency) << '\n';
++  }
++  const auto properties = "kOwnPropertyNames" + name;
++  source << "\nnamespace blink {\nnamespace {\n\n"
++         << "constexpr std::array<std::string_view, " << members.size() << "> " << properties << "{\n";
++  for (const auto& member : members) {
++    source << "  " << CppString(member.name) << ",\n";
++  }
++  source << "};\n\n}  // namespace\n\n"
++         << name << "::" << name << "() = default;\n"
++         << name << "::" << name << "(v8::Isolate* isolate)";
++  if (derived) {
++    source << " : " << base << "(isolate)";
++  }
++  source << " {}\n\n"
++         << name << "* " << name << "::Create(v8::Isolate* isolate, v8::Local<v8::Value> value,\n"
++         << "                         ExceptionState& exception_state) {\n"
++         << "  auto* dictionary = MakeGarbageCollected<" << name << ">(isolate);\n";
++  if (!required) {
++    source << "  if (value->IsNullOrUndefined())\n    return dictionary;\n";
++  }
++  source << "  if (!value->IsObject()) {\n"
++         << "    exception_state.ThrowTypeError(ExceptionMessages::ValueNotOfType(" << CppString(name)
++         << "));\n"
++         << "    return nullptr;\n"
++         << "  }\n"
++         << "  dictionary->FillMembersFromV8Object(isolate, value.As<v8::Object>(), exception_state);\n"
++         << "  return exception_state.HadException() ? nullptr : dictionary;\n"
++         << "}\n\n"
++         << "void " << name << "::Trace(Visitor* visitor) const {\n";
++  for (const auto& member : members) {
++    if (!member.gc_class.empty()) {
++      source << "  visitor->Trace(" << member.field << ");\n";
++    }
++  }
++  source << "  " << base << "::Trace(visitor);\n}\n\n"
++         << "void " << name << "::FillMembersFromV8Object(v8::Isolate* isolate, v8::Local<v8::Object> object,\n"
++         << "                                  ExceptionState& exception_state) {\n"
++         << "  TryRethrowScope rethrow_scope(isolate, exception_state);\n";
++  if (derived) {
++    source << "  " << base << "::FillMembersFromV8Object(isolate, object, exception_state);\n"
++           << "  if (exception_state.HadException())\n    return;\n";
++  }
++  if (!members.empty()) {
++    source << "  const char* const dictionary_name = " << CppString(name) << ";\n"
++           << "  DictionaryConversionContext conversion(isolate, dictionary_name);\n"
++           << "  const auto context = isolate->GetCurrentContext();\n"
++           << "  const auto names = V8PerIsolateData::From(isolate)->FindOrCreateEternalNameCache(\n"
++           << "      " << properties << ".data(), " << properties << ");\n"
++           << "  [[maybe_unused]] bool presence = false;\n";
++  }
++  for (size_t index = 0; index < members.size(); ++index) {
++    const auto& member = members[index];
++    const auto presence = member.HasPresenceFlag() ? "has_" + SnakeName(member.name) + '_' : "presence";
++    source << "  conversion.SetCurrentPropertyName(" << CppString(member.name) << ");\n"
++           << "  if (!bindings::GetDictionaryMemberFromV8Object<" << member.native_type << ", "
++           << (member.required ? "true" : "false") << ">(\n"
++           << "          isolate, context, object, names[" << index << "].Get(isolate), "
++           << presence << ", " << member.field << ",\n"
++           << "          dictionary_name, exception_state))\n    return;\n";
++  }
++  source << "}\n\n";
++  if (output) {
++    source << "const void* " << name << "::TemplateKey() const {\n"
++           << "  static const void* key = &key;\n"
++           << "  return key;\n}\n\n"
++           << "void " << name << "::FillTemplateProperties(WTF::Vector<std::string_view>& properties) const {\n";
++    if (derived) {
++      source << "  " << base << "::FillTemplateProperties(properties);\n";
++    }
++    source << "  properties.AppendRange(" << properties << ".begin(), " << properties << ".end());\n"
++           << "}\n\n"
++           << "v8::Local<v8::Object> " << name << "::FillValues(\n"
++           << "    ScriptState* script_state, v8::Local<v8::DictionaryTemplate> dictionary) const {\n"
++           << "  std::array<v8::MaybeLocal<v8::Value>, kTotalPropertyCount> values;\n"
++           << "  FillValuesImpl(script_state, values);\n"
++           << "  return dictionary->NewInstance(script_state->GetContext(), values);\n}\n\n"
++           << "void " << name << "::FillValuesImpl(\n"
++           << "    ScriptState* script_state, base::span<v8::MaybeLocal<v8::Value>> values) const {\n";
++    if (derived) {
++      source << "  " << base << "::FillValuesImpl(script_state, values.first(kBasePropertyCount));\n"
++             << "  values = values.subspan(kBasePropertyCount);\n";
++    }
++    source << "  CHECK_EQ(values.size(), kOwnPropertyCount);\n";
++    for (size_t index = 0; index < members.size(); ++index) {
++      const auto& member = members[index];
++      source << "  if (has" << member.suffix << "()) {\n"
++             << "    values[" << index << "] = ToV8Traits<" << member.native_type
++             << ">::ToV8(script_state, " << member.Value() << ");\n"
++             << "    DCHECK(!values[" << index << "].IsEmpty());\n"
++             << "  }\n";
++    }
++    source << "}\n\n";
++  }
++  source << "}  // namespace blink\n";
++  return {header.str(), source.str()};
++}
++
++}  // namespace
++
++void GenerateBlinkWebIdlDictionaries(const fs::path& output_dir, std::span<char* const> arguments) {
++  const auto request = ReadBindingRequest(arguments);
++  const auto usage = web_idl::DetermineDictionaryUsage(request.graph);
++  BindingFiles outputs;
++  for (const auto& [name, definition] : request.graph.definitions) {
++    if (definition.kind != web_idl::DefinitionKind::kDictionary) {
++      continue;
++    }
++    const auto& group = request.graph.groups.at(definition.primary.group);
++    const auto stem = BindingStem(group, name);
++    const auto include = stem + ".h";
++    if (request.expected.contains(include)) {
++      AddBindingFiles(outputs, stem, RenderDictionary(request, usage, name, definition, include));
++    }
++  }
++  WriteBindingFiles(output_dir, outputs, request.expected);
++}
++
+ void GenerateBlinkMediaFeatures(const fs::path& output_dir,
+                                 const fs::path& include_dir,
+                                 const fs::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h
+@@ -15,14 +15,10 @@
+ #include "third_party/blink/renderer/bindings/core/v8/script_iterator.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_value.h"
+ #include "third_party/blink/renderer/bindings/core/v8/v8_binding_for_core.h"
+-#include "third_party/blink/renderer/bindings/core/v8/v8_trusted_html.h"
+-#include "third_party/blink/renderer/bindings/core/v8/v8_trusted_script.h"
+-#include "third_party/blink/renderer/bindings/core/v8/v8_trusted_script_url.h"
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/trustedtypes/trusted_html.h"
+ #include "third_party/blink/renderer/core/trustedtypes/trusted_script.h"
+ #include "third_party/blink/renderer/core/trustedtypes/trusted_script_url.h"
+-#include "third_party/blink/renderer/core/trustedtypes/trusted_types_util.h"
+ #include "third_party/blink/renderer/core/typed_arrays/array_buffer_view_helpers.h"
+ #include "third_party/blink/renderer/core/typed_arrays/dom_data_view.h"
+ #include "third_party/blink/renderer/core/typed_arrays/dom_typed_array.h"

@@ -1,0 +1,282 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -140,6 +140,12 @@
+   MojomLiteral literal;
+ };
+ 
++struct MojomFeature {
++  std::string name;
++  std::vector<MojomConstant> constants;
++  std::optional<MojomCondition> condition;
++};
++
+ struct StructModule {
+   struct ContainerKind {
+     std::string spec;
+@@ -156,6 +162,7 @@
+   std::vector<MojomUnion> unions;
+   std::vector<MojomInterface> interfaces;
+   std::vector<MojomConstant> constants;
++  std::vector<MojomFeature> features;
+   std::vector<ContainerKind> containers;
+   std::map<std::string, std::string> nullable_records;
+   fs::path path;
+@@ -279,6 +286,14 @@
+           }
+           module.interfaces.push_back(std::move(definition));
+         }
++      } else if (for_module && Consume("feature")) {
++        auto feature = ParseFeature(std::move(attributes));
++        if (Enabled(feature.condition)) {
++          if (!names.insert(feature.name).second) {
++            Error("Duplicate Mojom definition " + feature.name);
++          }
++          module.features.push_back(std::move(feature));
++        }
+       } else {
+         Expect("struct");
+         auto definition = ParseStruct(std::move(attributes));
+@@ -514,6 +529,13 @@
+       const auto literal = ReadStringLiteral();
+       return {"s", "char", literal, literal};
+     }
++    if (type == "bool") {
++      if (Consume("true")) {
++        return {"b", "bool", "true", "true"};
++      }
++      Expect("false");
++      return {"b", "bool", "false", "false"};
++    }
+     struct IntegralKind {
+       std::string_view name;
+       std::string_view spec;
+@@ -864,6 +886,45 @@
+     return parameters;
+   }
+ 
++  MojomFeature ParseFeature(DefinitionAttributes attributes) {
++    if (attributes.stable || attributes.extensible || attributes.uuid ||
++        attributes.custom_serializer || attributes.renamed_from) {
++      Error("Unsupported Mojom feature attributes");
++    }
++    MojomFeature feature{Identifier(), {}, std::move(attributes.condition)};
++    Expect("{");
++    while (!Consume("}")) {
++      std::optional<MojomCondition> condition;
++      ReadAttributes([&](const std::string& attribute) {
++        if (!ReadCondition(attribute, condition)) {
++          Error("Unsupported Mojom feature constant attribute " + attribute);
++        }
++      });
++      Expect("const");
++      const auto type = Identifier();
++      auto name = Identifier();
++      Expect("=");
++      auto literal = ReadLiteral(type);
++      Expect(";");
++      if (Enabled(feature.condition) && Enabled(condition)) {
++        if ((name != "name" || type != "string") &&
++            (name != "default_state" || type != "bool")) {
++          Error("Unexpected Mojom feature constant " + name);
++        }
++        if (std::ranges::find(feature.constants, name, &MojomConstant::name) !=
++            feature.constants.end()) {
++          Error("Duplicate Mojom feature constant " + name);
++        }
++        feature.constants.push_back({std::move(name), std::move(literal)});
++      }
++    }
++    Expect(";");
++    if (Enabled(feature.condition) && feature.constants.size() != 2) {
++      Error("A Mojom feature requires an active name and default state");
++    }
++    return feature;
++  }
++
+   MojomInterface ParseInterface(DefinitionAttributes attributes) {
+     if (attributes.extensible || attributes.uuid || attributes.custom_serializer ||
+         attributes.renamed_from) {
+@@ -1873,7 +1934,9 @@
+   if (module.interfaces.empty()) {
+     writer.Property("interfaces", [&] { writer.EmptyList(); });
+   }
+-  writer.Property("features", [&] { writer.EmptyList(); });
++  if (module.features.empty()) {
++    writer.Property("features", [&] { writer.EmptyList(); });
++  }
+   if (module.constants.empty()) {
+     writer.Property("constants", [&] { writer.EmptyList(); });
+   }
+@@ -1924,6 +1987,9 @@
+     for (const auto& definition : module.interfaces) {
+       add_record_kind(definition.name, "Interface");
+     }
++    for (const auto& feature : module.features) {
++      add_record_kind(feature.name, "Feature");
++    }
+     for (const auto& [spec, type] : module.nullable_records) {
+       writer.Property(spec, [&] { kinds.emplace(spec, writer.New(type)); });
+     }
+@@ -1970,18 +2036,60 @@
+       writer.Append();
+     }
+   });
+-  std::vector<ModuleWriter::Reference> constants;
++  struct ConstantReference {
++    std::string key;
++    std::string_view name;
++    ModuleWriter::Reference definition;
++    std::optional<ModuleWriter::Reference> parent;
++  };
++  std::vector<ConstantReference> constants;
++  const auto write_constant = [&](const MojomConstant& constant, const std::string& scope,
++                                   std::optional<ModuleWriter::Reference> parent) {
++    const auto reference = writer.New("Constant");
++    constants.push_back({scope + '.' + constant.name, constant.name, reference, parent});
++    writer.EmptyDict();
++    writer.TextProperty("mojom_name", constant.name);
++    writer.NoneProperty("name");
++    writer.ReferenceProperty("kind", kinds.at(std::string(constant.literal.spec)));
++    writer.TextProperty("value", constant.literal.text);
++    if (parent) {
++      writer.ReferenceProperty("parent_kind", *parent);
++    } else {
++      writer.NoneProperty("parent_kind");
++    }
++    writer.Build();
++    writer.Append();
++  };
+   if (!module.constants.empty()) {
+     writer.Property("constants", [&] {
+       writer.EmptyList();
+       for (const auto& constant : module.constants) {
+-        constants.push_back(writer.New("Constant"));
++        write_constant(constant, module.namespace_name, std::nullopt);
++      }
++    });
++  }
++  if (!module.features.empty()) {
++    writer.Property("features", [&] {
++      writer.EmptyList();
++      for (const auto& feature : module.features) {
++        const auto spec = StructSpec(module, feature.name);
++        const auto reference = kinds.at(spec);
++        writer.ObjectReference(reference);
+         writer.EmptyDict();
+-        writer.TextProperty("mojom_name", constant.name);
+-        writer.NoneProperty("name");
+-        writer.ReferenceProperty("kind", kinds.at(std::string(constant.literal.spec)));
+-        writer.TextProperty("value", constant.literal.text);
+-        writer.NoneProperty("parent_kind");
++        WriteKindState(writer, spec, module_reference);
++        writer.Property("shared_definition", [&] {
++          writer.EmptyDict();
++          writer.TextProperty("mojom_name", feature.name);
++          writer.NoneProperty("name");
++          WriteRecordAttributes(writer, false, feature.condition);
++          writer.Property("constants", [&] {
++            writer.EmptyList();
++            const auto scope = module.namespace_name + '.' + feature.name;
++            for (const auto& constant : feature.constants) {
++              write_constant(constant, scope, reference);
++            }
++          });
++        });
+         writer.Build();
+         writer.Append();
+       }
+@@ -2036,16 +2144,18 @@
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
+                 &references.values, imported_values);
+-    for (size_t index = 0; index < constants.size(); ++index) {
+-      const auto& name = module.constants[index].name;
+-      const auto key = module.namespace_name + '.' + name;
+-      writer.Property(key, [&] {
+-        references.values.emplace(key, writer.New("ConstantValue"));
++    for (const auto& constant : constants) {
++      writer.Property(constant.key, [&] {
++        references.values.emplace(constant.key, writer.New("ConstantValue"));
+         writer.EmptyDict();
+         writer.ReferenceProperty("module", module_reference);
+-        writer.NoneProperty("parent_kind");
+-        writer.TextProperty("mojom_name", name);
+-        writer.ReferenceProperty("constant", constants[index]);
++        if (constant.parent) {
++          writer.ReferenceProperty("parent_kind", *constant.parent);
++        } else {
++          writer.NoneProperty("parent_kind");
++        }
++        writer.TextProperty("mojom_name", constant.name);
++        writer.ReferenceProperty("constant", constant.definition);
+         writer.Build();
+       });
+     }
+@@ -2796,6 +2906,9 @@
+ 
+   std::ostringstream source;
+   source << (has_enums ? enums.source : include("-shared.h"));
++  if (!module.features.empty()) {
++    source << include("-features.h");
++  }
+   if (!parameters.empty()) {
+     source << include("-params-data.h");
+   }
+@@ -2903,10 +3016,34 @@
+     params << "\n}  // namespace " << cpp_namespace << "\n";
+   }
+   source << "\n}  // namespace " << cpp_namespace << "::internal\n";
++  std::ostringstream features;
++  if (!module.features.empty()) {
++    features << "#include \"base/feature_list.h\"\n"
++                "#include \"mojo/public/cpp/bindings/runtime_features.h\"\n";
++    if (!exports.header.empty()) {
++      features << "#include \"" << exports.header << "\"\n";
++    }
++    features << "\nnamespace " << cpp_namespace << " {\n";
++    source << "\nnamespace " << cpp_namespace << " {\n";
++    for (const auto& feature : module.features) {
++      if (!exports.attribute.empty()) {
++        features << exports.attribute << ' ';
++      }
++      features << "BASE_DECLARE_FEATURE(" << feature.name << ");\n";
++      const auto name = std::ranges::find(feature.constants, "name", &MojomConstant::name);
++      const auto state = std::ranges::find(feature.constants, "default_state", &MojomConstant::name);
++      source << "BASE_FEATURE(" << feature.name << ", " << name->literal.cpp << ", base::"
++             << (state->literal.cpp == "true" ? "FEATURE_ENABLED_BY_DEFAULT" :
++                                                 "FEATURE_DISABLED_BY_DEFAULT")
++             << ");\n";
++    }
++    features << "\n}  // namespace " << cpp_namespace << '\n';
++    source << "\n}  // namespace " << cpp_namespace << '\n';
++  }
+   validation << "\n}  // namespace mojo::internal\n";
+   return {
+       {"-data-view.h", MojomCppHeader(path, "-data-view.h", view.str())},
+-      {"-features.h", MojomCppHeader(path, "-features.h", {})},
++      {"-features.h", MojomCppHeader(path, "-features.h", features.str())},
+       {"-params-data.h", MojomCppHeader(path, "-params-data.h", params.str())},
+       {"-send-validation.h", MojomCppHeader(path, "-send-validation.h", validation.str())},
+       {"-shared-internal.h", MojomCppHeader(path, "-shared-internal.h", internal.str())},
+--- a/src/3rdparty/chromium/ui/accessibility/BUILD.gn
++++ b/src/3rdparty/chromium/ui/accessibility/BUILD.gn
+@@ -36,6 +36,8 @@
+ }
+ 
+ mojom_component("ax_features_mojo") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   sources = [ "ax_features.mojom" ]
+ 
+   macro_prefix = "UI_ACCESSIBILITY_AX_FEATURES_MOJOM"
+--- a/src/3rdparty/chromium/services/webnn/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/webnn/public/mojom/BUILD.gn
+@@ -9,6 +9,8 @@
+ # allows WebNN-dependent components to use features without importing the
+ # rest of WebNN (ex. //gpu/config).
+ mojom_component("features") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   output_prefix = "webnn_mojom_features"
+   macro_prefix = "WEBNN_MOJOM_FEATURES"
+ 

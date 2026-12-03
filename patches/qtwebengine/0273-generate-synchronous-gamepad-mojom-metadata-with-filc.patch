@@ -1,0 +1,89 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -100,6 +100,8 @@
+   std::vector<StructField> parameters;
+   std::optional<std::vector<StructField>> response;
+   std::optional<MojomCondition> condition;
++  std::optional<bool> sync;
++  std::optional<bool> no_interrupt;
+ };
+ 
+ struct MojomInterface {
+@@ -939,7 +941,17 @@
+     while (!Consume("}")) {
+       MojomMethod method;
+       ReadAttributes([&](const std::string& attribute) {
+-        if (!ReadCondition(attribute, method.condition)) {
++        if (attribute == "Sync" || attribute == "NoInterrupt") {
++          bool value = true;
++          if (Consume("=")) {
++            const auto boolean = Identifier();
++            if (boolean != "true" && boolean != "false") {
++              Error("Expected a Mojom Boolean attribute " + attribute);
++            }
++            value = boolean == "true";
++          }
++          (attribute == "Sync" ? method.sync : method.no_interrupt) = value;
++        } else if (!ReadCondition(attribute, method.condition)) {
+           Error("Unsupported Mojom method attribute " + attribute);
+         }
+       });
+@@ -953,6 +965,12 @@
+       }
+       Expect(";");
+       if (Enabled(definition.condition) && Enabled(method.condition)) {
++        if (method.sync.value_or(false) && !method.response) {
++          Error("A synchronous Mojom method requires a response");
++        }
++        if (method.no_interrupt.value_or(false) && !method.sync.value_or(false)) {
++          Error("NoInterrupt requires a synchronous Mojom method");
++        }
+         if (!names.insert(method.name).second) {
+           Error("Duplicate Mojom method " + method.name);
+         }
+@@ -1866,7 +1884,20 @@
+     writer.NoneProperty("response_param_struct");
+   }
+   writer.NoneProperty("result_response");
+-  WriteRecordAttributes(writer, false, method.condition);
++  if (method.sync || method.no_interrupt || method.condition) {
++    writer.Property("attributes", [&] {
++      writer.EmptyDict();
++      if (method.sync) {
++        writer.Property("Sync", [&] { writer.Bool(*method.sync); });
++      }
++      if (method.no_interrupt) {
++        writer.Property("NoInterrupt", [&] { writer.Bool(*method.no_interrupt); });
++      }
++      WriteCondition(writer, method.condition);
++    });
++  } else {
++    writer.NoneProperty("attributes");
++  }
+   writer.Build();
+ }
+ 
+@@ -3594,6 +3625,12 @@
+                           const StructModule& module, std::string_view cpp_namespace,
+                           const MojomCppExport& exports, bool blink) {
+   const auto& name = definition.name;
++  if (std::ranges::any_of(definition.methods, [](const auto& method) {
++        return method.sync.value_or(false);
++      })) {
++    throw std::runtime_error(module.path.string() +
++                             ": synchronous methods require the existing Mojo variant generator");
++  }
+   const std::string ipc_name = module.namespace_name + '.' + name;
+   const std::string cpp_name = std::string(cpp_namespace) + "::" + name;
+   const std::string base = name + "InterfaceBase";
+--- a/src/3rdparty/chromium/device/gamepad/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/device/gamepad/public/mojom/BUILD.gn
+@@ -6,6 +6,8 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom_component("mojom") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   sources = [ "gamepad.mojom" ]
+ 
+   deps = [ "//mojo/public/mojom/base" ]

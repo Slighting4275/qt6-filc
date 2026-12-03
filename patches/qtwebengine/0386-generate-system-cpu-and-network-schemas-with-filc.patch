@@ -1,0 +1,216 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -439,6 +439,7 @@
+   bool optional;
+   ParameterKind kind = ParameterKind::kScalar;
+   std::string enum_element{};
++  bool array_of_dictionaries = false;
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -546,11 +547,12 @@
+       throw std::invalid_argument("Unsupported extension array item type " + name);
+     }
+     const auto item = ReadParameter(*items, "item", enums, dictionaries, aliases, true);
+-    if ((item.kind != ParameterKind::kScalar && item.kind != ParameterKind::kEnum) || item.optional) {
++    if (item.kind == ParameterKind::kArray || item.optional) {
+       throw std::invalid_argument("Unsupported extension array item type " + name);
+     }
+     return {std::move(name), "std::vector<" + item.type + '>', "GetList", "is_list", optional,
+-            ParameterKind::kArray, item.kind == ParameterKind::kEnum ? item.type : std::string()};
++            ParameterKind::kArray, item.kind == ParameterKind::kEnum ? item.type : std::string(),
++            item.kind == ParameterKind::kDictionary};
+   }
+   throw std::invalid_argument("Unsupported extension schema parameter " + std::string(type));
+ }
+@@ -606,10 +608,10 @@
+            << indent << "converted.reserve(" << input << ".GetList().size());\n"
+            << indent << "for (const auto& element : " << input << ".GetList()) {\n"
+            << indent << "  if (!element.is_string())\n" << indent << "    return " << failure << ";\n"
+-           << indent << "  const auto parsed = Parse" << parameter.enum_element << "(element.GetString());\n"
+-           << indent << "  if (parsed == " << parameter.enum_element << "::kNone)\n"
++           << indent << "  const auto enum_value = Parse" << parameter.enum_element << "(element.GetString());\n"
++           << indent << "  if (enum_value == " << parameter.enum_element << "::kNone)\n"
+            << indent << "    return " << failure << ";\n"
+-           << indent << "  converted.push_back(parsed);\n" << indent << "}\n"
++           << indent << "  converted.push_back(enum_value);\n" << indent << "}\n"
+            << indent << destination << " = std::move(converted);\n";
+   } else if (parameter.kind == ParameterKind::kArray) {
+     source << indent << "if (!json_schema_compiler::util::Populate"
+@@ -625,7 +627,7 @@
+     return "ToString(" + variable + ')';
+   }
+   if (parameter.kind == ParameterKind::kDictionary) {
+-    return variable + ".ToValue()";
++    return '(' + variable + ").ToValue()";
+   }
+   if (!parameter.enum_element.empty()) {
+     return "[](const auto& values) {\n"
+@@ -642,7 +644,8 @@
+ }
+ 
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+-                      const Value& properties, const Enums& enums, const ScalarAliases& aliases) {
++                      const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
++                      const ScalarAliases& aliases) {
+   const auto type = ClassName(id);
+   header << "struct " << type << " {\n"
+          << "  " << type << "();\n  ~" << type << "();\n"
+@@ -669,7 +672,7 @@
+   std::set<std::string> names;
+   for (const auto& property : properties.GetObject()) {
+     const auto key = Text(property.name);
+-    const auto member = ReadParameter(property.value, key, enums, {}, aliases);
++    const auto member = ReadParameter(property.value, key, enums, dictionaries, aliases);
+     if (!names.insert(member.name).second) {
+       throw std::invalid_argument("Repeated extension dictionary field " + member.name);
+     }
+@@ -682,8 +685,29 @@
+       source << " else {\n    return false;\n  }";
+     }
+     source << '\n';
+-    clone << "  copy." << member.name << " = this->" << member.name << ";\n";
+     const auto field = "this->" + member.name;
++    const auto copied = "copy." + member.name;
++    if (member.kind == ParameterKind::kDictionary) {
++      if (member.optional) {
++        clone << "  if (" << field << ")\n    " << copied << " = " << field << "->Clone();\n";
++      } else {
++        clone << "  " << copied << " = " << field << ".Clone();\n";
++      }
++    } else if (member.array_of_dictionaries) {
++      if (member.optional) {
++        clone << "  if (" << field << ") {\n"
++              << "    auto& elements = " << copied << ".emplace();\n"
++              << "    elements.reserve(" << field << "->size());\n"
++              << "    for (const auto& element : *" << field << ")\n"
++              << "      elements.push_back(element.Clone());\n  }\n";
++      } else {
++        clone << "  " << copied << ".reserve(" << field << ".size());\n"
++              << "  for (const auto& element : " << field << ")\n"
++              << "    " << copied << ".push_back(element.Clone());\n";
++      }
++    } else {
++      clone << "  " << copied << " = " << field << ";\n";
++    }
+     const bool enum_field = member.kind == ParameterKind::kEnum;
+     const std::string_view indent = member.optional ? "    " : "  ";
+     if (member.optional) {
+@@ -712,6 +736,40 @@
+          << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n";
+ }
+ 
++void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums& enums,
++                        const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
++  std::set<std::string_view> active;
++  std::set<std::string_view> complete;
++  const auto visit = [&](const auto& recurse, std::string_view id, const Value& properties) -> void {
++    if (complete.contains(id)) {
++      return;
++    }
++    if (!active.insert(id).second) {
++      throw std::invalid_argument("Recursive extension dictionary " + std::string(id));
++    }
++    for (const auto& property : properties.GetObject()) {
++      const auto* reference = Find(property.value, "$ref");
++      if (!reference) {
++        if (const auto* items = Find(property.value, "items"); items && items->IsObject()) {
++          reference = Find(*items, "$ref");
++        }
++      }
++      if (reference) {
++        const auto dependency = dictionaries.find(Text(*reference));
++        if (dependency != dictionaries.end()) {
++          recurse(recurse, dependency->first, *dependency->second);
++        }
++      }
++    }
++    RenderDictionary(header, source, id, properties, enums, dictionaries, aliases);
++    active.erase(id);
++    complete.insert(id);
++  };
++  for (const auto& [id, properties] : dictionaries) {
++    visit(visit, id, *properties);
++  }
++}
++
+ void RenderEnum(std::ostream& header, std::ostream& source, const std::string& identifier,
+                 const EnumValues& values) {
+   const auto type = ClassName(identifier);
+@@ -937,9 +995,7 @@
+   for (const auto& [id, values] : enums) {
+     RenderEnum(header, source, id, values);
+   }
+-  for (const auto& [id, dictionary] : dictionaries) {
+-    RenderDictionary(header, source, id, *dictionary, enums, aliases);
+-  }
++  RenderDictionaries(header, source, enums, dictionaries, aliases);
+   if (manifest) {
+     RenderManifestKeys(header, source, *manifest, enums);
+   }
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -60,7 +60,9 @@
+                                        "incognito.json",
+                                        "offscreen.idl",
+                                        "power.idl",
++                                       "system_cpu.idl",
+                                        "system_memory.idl",
++                                       "system_network.idl",
+                                      ],
+                                      "abspath")
+   filc_scalar_smoke_sources = [ "qt_filc_scalar_schema_smoke.cc" ]
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -8,7 +8,9 @@
+ #include "extensions/common/api/incognito.h"
+ #include "extensions/common/api/offscreen.h"
+ #include "extensions/common/api/power.h"
++#include "extensions/common/api/system_cpu.h"
+ #include "extensions/common/api/system_memory.h"
++#include "extensions/common/api/system_network.h"
+ 
+ #include <string_view>
+ #include <type_traits>
+@@ -19,7 +21,9 @@
+ namespace incognito = extensions::api::incognito;
+ namespace offscreen = extensions::api::offscreen;
+ namespace power = extensions::api::power;
++namespace system_cpu = extensions::api::system_cpu;
+ namespace system_memory = extensions::api::system_memory;
++namespace system_network = extensions::api::system_network;
+ 
+ static_assert(idle::IdleState::kNone == static_cast<idle::IdleState>(0));
+ static_assert(idle::IdleState::kMaxValue == idle::IdleState::kLocked);
+@@ -142,4 +146,31 @@
+     if (offscreen::CreateDocument::Params::Create(offscreen_arguments) ||
+         has_document.size() != 1 || !has_document[0].GetBool())
+         return 16;
++
++    system_cpu::CpuInfo cpu;
++    cpu.num_of_processors = 1;
++    cpu.arch_name = "x86-64";
++    cpu.model_name = "Test CPU";
++    cpu.features = {"sse2"};
++    cpu.processors.emplace_back().usage.user = 12.5;
++    const auto cpu_result = system_cpu::GetInfo::Results::Create(cpu.Clone());
++    if (cpu_result.size() != 1)
++        return 17;
++    const auto parsed_cpu = system_cpu::CpuInfo::FromValue(cpu_result[0]);
++    if (!parsed_cpu || parsed_cpu->features != cpu.features || parsed_cpu->processors.size() != 1 ||
++        parsed_cpu->processors[0].usage.user != 12.5 || parsed_cpu->num_of_processors != 1)
++        return 18;
++
++    std::vector<system_network::NetworkInterface> interfaces;
++    auto &adapter = interfaces.emplace_back();
++    adapter.name = "mock0";
++    adapter.address = "192.0.2.10";
++    adapter.prefix_length = 24;
++    const auto interface_result = system_network::GetNetworkInterfaces::Results::Create(interfaces);
++    if (interface_result.size() != 1 || !interface_result[0].is_list() ||
++        interface_result[0].GetList().size() != 1)
++        return 19;
++    const auto parsed_interface = system_network::NetworkInterface::FromValue(interface_result[0].GetList()[0]);
++    if (!parsed_interface || parsed_interface->address != "192.0.2.10" || parsed_interface->prefix_length != 24)
++        return 20;
+ }

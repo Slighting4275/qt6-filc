@@ -1,0 +1,366 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -372,6 +372,9 @@
+     for (auto& definition : module.unions) {
+       for (auto& field : definition.fields) {
+         ResolveStructField(module, definition.stable, field, true);
++        if (field.type.nullable && !field.reference) {
++          Error("Unsupported nullable Mojom union value field " + field.name);
++        }
+         if (field.spec == StructSpec(module, definition.name)) {
+           Error("A Mojom union cannot contain itself directly");
+         }
+@@ -1149,7 +1152,7 @@
+   };
+ 
+   FieldKind ResolveScalarKind(StructModule& module, bool stable,
+-                             const MojomType& type, bool container_element) const {
++                             const MojomType& type) const {
+     struct Primitive {
+       std::string_view name;
+       std::string_view spec;
+@@ -1174,9 +1177,6 @@
+     const auto primitive = std::ranges::find(primitives, type.name, &Primitive::name);
+     const auto reference = std::ranges::find(reference_types, type.name, &Primitive::name);
+     if (primitive != std::end(primitives)) {
+-      if (type.nullable && !container_element) {
+-        Error("Unsupported nullable Mojom value field type " + type.name);
+-      }
+       const auto spec = std::string(type.nullable ? "?" : "") + std::string(primitive->spec);
+       return {spec, primitive->cpp_type, primitive->size, false, !type.nullable};
+     }
+@@ -1256,13 +1256,12 @@
+             kind->interface_type};
+   }
+ 
+-  FieldKind ResolveFieldType(StructModule& module, bool stable, MojomType& type,
+-                            bool container_element = false) const {
++  FieldKind ResolveFieldType(StructModule& module, bool stable, MojomType& type) const {
+     if (type.parameters.empty()) {
+-      return ResolveScalarKind(module, stable, type, container_element);
++      return ResolveScalarKind(module, stable, type);
+     }
+     const auto resolve_element = [&](MojomType& element) {
+-      auto kind = ResolveFieldType(module, stable, element, true);
++      auto kind = ResolveFieldType(module, stable, element);
+       element.resolved = {kind.spec, std::string(kind.cpp_type), kind.size};
+       return kind;
+     };
+@@ -1881,14 +1880,29 @@
+   int32_t bit = 0;
+ };
+ 
++bool IsNullableValueField(const StructField& field) {
++  return field.type.nullable && !field.reference;
++}
++
++struct WireField {
++  enum class Part { kField, kPresence, kValue };
++
++  StructField field;
++  size_t source_index;
++  Part part;
++};
++
+ struct StructVersion {
+   int32_t version = 0;
+   int32_t fields = 0;
++  int32_t packed_fields = 0;
+   int32_t bytes = 8;
+ };
+ 
+ struct StructLayout {
++  std::vector<WireField> wire_fields;
+   std::vector<FieldPlacement> placements;
++  std::vector<size_t> value_indices;
+   std::vector<size_t> ordinal_order;
+   std::vector<size_t> packed_order;
+   std::vector<StructVersion> versions{{}};
+@@ -1900,42 +1914,74 @@
+ }
+ 
+ StructLayout PackFields(const std::vector<StructField>& fields) {
+-  if (fields.size() > static_cast<size_t>((std::numeric_limits<int32_t>::max() - 15) / 16)) {
++  const size_t wire_count = fields.size() + std::ranges::count_if(fields, IsNullableValueField);
++  if (wire_count > static_cast<size_t>((std::numeric_limits<int32_t>::max() - 15) / 16)) {
+     throw std::runtime_error("Mojom struct is too large");
+   }
+   StructLayout layout;
+-  layout.placements.resize(fields.size());
++  layout.wire_fields.reserve(wire_count);
++  layout.placements.resize(wire_count);
++  layout.value_indices.resize(fields.size());
+   layout.ordinal_order.resize(fields.size());
+   for (size_t index = 0; index < fields.size(); ++index) {
+     layout.ordinal_order[fields[index].ordinal] = index;
+   }
++  for (const auto index : layout.ordinal_order) {
++    const auto& field = fields[index];
++    if (IsNullableValueField(field)) {
++      auto presence = field;
++      presence.name += "_$flag";
++      presence.type = {};
++      presence.type.name = "bool";
++      presence.spec = "b";
++      presence.cpp_type = "bool";
++      presence.size = 1;
++      presence.alignment = 1;
++      if (presence.default_value) {
++        presence.default_value = MojomLiteral{"b", "bool", "true", "true"};
++      }
++      layout.wire_fields.push_back({std::move(presence), index, WireField::Part::kPresence});
++      layout.value_indices[index] = layout.wire_fields.size();
++      auto value = field;
++      value.name += "_$value";
++      value.type.nullable = false;
++      value.spec.erase(0, 1);
++      layout.wire_fields.push_back({std::move(value), index, WireField::Part::kValue});
++    } else {
++      layout.value_indices[index] = layout.wire_fields.size();
++      layout.wire_fields.push_back({field, index, WireField::Part::kField});
++    }
++  }
+   auto& order = layout.packed_order;
+-  for (const auto field : layout.ordinal_order) {
++  const auto& wire = layout.wire_fields;
++  for (size_t index = 0; index < wire.size(); ++index) {
++    const auto& field = wire[index].field;
+     auto position = order.begin();
+-    auto& placement = layout.placements[field];
++    auto& placement = layout.placements[index];
+     if (!order.empty()) {
+       for (++position;; ++position) {
+         const size_t previous = *std::prev(position);
+         const auto [offset, bit] = layout.placements[previous];
+-        if (fields[field].spec == "b" && fields[previous].spec == "b" && bit < 7) {
++        const auto& prior = wire[previous].field;
++        if (field.spec == "b" && prior.spec == "b" && bit < 7) {
+           placement = {offset, bit + 1};
+         } else {
+-          placement = {Align(offset + fields[previous].size, fields[field].alignment), 0};
++          placement = {Align(offset + prior.size, field.alignment), 0};
+         }
+         if (position == order.end() ||
+-            placement.offset + fields[field].size <= layout.placements[*position].offset) {
++            placement.offset + field.size <= layout.placements[*position].offset) {
+           break;
+         }
+       }
+     }
+-    order.insert(position, field);
++    order.insert(position, index);
+   }
+   if (!order.empty()) {
+     const size_t last = order.back();
+-    layout.payload_size = Align(layout.placements[last].offset + fields[last].size, 8);
++    layout.payload_size = Align(layout.placements[last].offset + wire[last].field.size, 8);
+   }
+-  for (const auto index : layout.ordinal_order) {
+-    const auto& field = fields[index];
++  for (size_t index = 0; index < wire.size(); ++index) {
++    const auto& field = wire[index].field;
+     const auto minimum = field.minimum_version.value_or(0);
+     if (minimum < layout.versions.back().version) {
+       throw std::runtime_error("Mojom field versions must increase in ordinal order: " + field.name);
+@@ -1949,7 +1995,10 @@
+       layout.versions.push_back(version);
+     }
+     auto& version = layout.versions.back();
+-    ++version.fields;
++    if (wire[index].part != WireField::Part::kValue) {
++      ++version.fields;
++    }
++    ++version.packed_fields;
+     version.bytes = std::max(version.bytes,
+                              Align(layout.placements[index].offset + field.size, 8) + 8);
+   }
+@@ -1972,36 +2021,63 @@
+   return version;
+ }
+ 
++ModuleWriter::Reference WriteRecordField(ModuleWriter& writer, const StructField& field,
++                                         std::string_view type, const KindReferences& kinds,
++                                         const KindReferences& values);
++
+ void WritePackedFields(ModuleWriter& writer,
+                        ModuleWriter::Reference structure,
+                        const std::vector<StructField>& fields,
+-                       const std::vector<ModuleWriter::Reference>& field_references) {
++                       const std::vector<ModuleWriter::Reference>& field_references,
++                       const KindReferences& kinds, const KindReferences& values) {
+   const auto layout = PackFields(fields);
+-  std::vector<ModuleWriter::Reference> packed_references(fields.size());
++  const auto& wire = layout.wire_fields;
++  std::vector<ModuleWriter::Reference> packed_references(wire.size());
++  const auto write_field = [&](size_t index, std::optional<ModuleWriter::Reference> linked_value) {
++    const auto& [field, source_index, part] = wire[index];
++    packed_references[index] = writer.New("PackedField", "mojom.generate.pack");
++    writer.EmptyDict();
++    if (part == WireField::Part::kField) {
++      writer.ReferenceProperty("field", field_references[source_index]);
++      writer.NoneProperty("original_field");
++      writer.NoneProperty("sub_ordinal");
++    } else {
++      writer.Property("field", [&] { WriteRecordField(writer, field, "StructField", kinds, values); });
++      writer.ReferenceProperty("original_field", field_references[source_index]);
++      writer.NumberProperty("sub_ordinal", part == WireField::Part::kPresence ? 0 : 1);
++    }
++    writer.NumberProperty("index", static_cast<int32_t>(source_index));
++    writer.NumberProperty("ordinal", field.ordinal);
++    if (linked_value) {
++      writer.ReferenceProperty("linked_value_packed_field", *linked_value);
++    } else {
++      writer.NoneProperty("linked_value_packed_field");
++    }
++    writer.NumberProperty("size", field.size);
++    writer.NumberProperty("alignment", field.alignment);
++    writer.NumberProperty("offset", layout.placements[index].offset);
++    writer.NumberProperty("bit", layout.placements[index].bit);
++    writer.NumberProperty("min_version", field.minimum_version.value_or(0));
++    writer.Build();
++  };
+   writer.Property("packed", [&] {
+     writer.New("PackedStruct", "mojom.generate.pack");
+     writer.EmptyDict();
+     writer.ReferenceProperty("struct", structure);
+     writer.Property("packed_fields_in_ordinal_order", [&] {
+       writer.EmptyList();
+-      for (const auto index : layout.ordinal_order) {
+-        const auto position = static_cast<int32_t>(index);
+-        const auto size = fields[index].size;
+-        packed_references[index] = writer.New("PackedField", "mojom.generate.pack");
+-        writer.EmptyDict();
+-        writer.ReferenceProperty("field", field_references[index]);
+-        writer.NumberProperty("index", position);
+-        writer.NumberProperty("ordinal", fields[index].ordinal);
+-        writer.NoneProperty("original_field");
+-        writer.NoneProperty("sub_ordinal");
+-        writer.NoneProperty("linked_value_packed_field");
+-        writer.NumberProperty("size", size);
+-        writer.NumberProperty("alignment", fields[index].alignment);
+-        writer.NumberProperty("offset", layout.placements[index].offset);
+-        writer.NumberProperty("bit", layout.placements[index].bit);
+-        writer.NumberProperty("min_version", fields[index].minimum_version.value_or(0));
+-        writer.Build();
+-        writer.Append();
++      for (size_t index = 0; index < wire.size(); ++index) {
++        if (wire[index].part == WireField::Part::kPresence) {
++          write_field(index + 1, std::nullopt);
++          writer.Pop();
++          write_field(index, packed_references[index + 1]);
++          writer.Append();
++          writer.ObjectReference(packed_references[++index]);
++          writer.Append();
++        } else {
++          write_field(index, std::nullopt);
++          writer.Append();
++        }
+       }
+     });
+     writer.Property("packed_fields", [&] {
+@@ -2022,7 +2098,7 @@
+   for (const size_t index : layout.packed_order) {
+     const auto offset = layout.placements[index].offset;
+     bytes[offset].fields.push_back(packed_references[index]);
+-    for (int32_t byte = offset; byte < offset + fields[index].size; ++byte) {
++    for (int32_t byte = offset; byte < offset + wire[index].field.size; ++byte) {
+       bytes[byte].padding = false;
+     }
+   }
+@@ -2050,7 +2126,7 @@
+       writer.EmptyDict();
+       writer.NumberProperty("version", version.version);
+       writer.NumberProperty("num_fields", version.fields);
+-      writer.NumberProperty("num_packed_fields", version.fields);
++      writer.NumberProperty("num_packed_fields", version.packed_fields);
+       writer.NumberProperty("num_bytes", version.bytes);
+       writer.Build();
+       writer.Append();
+@@ -2171,7 +2247,7 @@
+                             definition.custom_serializer, definition.renamed_from);
+     }
+   });
+-  WritePackedFields(writer, structure, definition.fields, field_references);
++  WritePackedFields(writer, structure, definition.fields, field_references, kinds, values);
+   writer.Property("exported", [&] { writer.Bool(exported); });
+   writer.Build();
+ }
+@@ -2787,7 +2863,7 @@
+          "  mojo::internal::StructHeader header_;\n";
+   int32_t occupied = 0;
+   for (const auto index : layout.packed_order) {
+-    const auto& field = structure.fields[index];
++    const auto& field = layout.wire_fields[index].field;
+     const auto offset = layout.placements[index].offset;
+     if (offset > occupied) {
+       out << "  uint8_t pad" << index << "_[" << offset - occupied << "];\n";
+@@ -2881,6 +2957,14 @@
+       << " {}\n  bool is_null() const { return !data_; }\n";
+   for (const auto& field : structure.fields) {
+     const auto suffix = MojomAccessorSuffix(field.name);
++    if (IsNullableValueField(field)) {
++      out << "  std::optional<" << field.cpp_type << "> " << field.name << "() const {\n"
++          << "    if (!(" << StructFieldValue(field, "data_->" + field.name + "_$flag", "false")
++          << "))\n      return std::nullopt;\n"
++          << "    return static_cast<" << field.cpp_type << ">(data_->" << field.name
++          << "_$value);\n  }\n";
++      continue;
++    }
+     if (const auto handle = DescribeCppHandle(field)) {
+       const auto result_type = handle->is_endpoint ? "UserType" : handle->view;
+       if (handle->is_endpoint) {
+@@ -3012,6 +3096,12 @@
+   const bool for_method = !method_parameter.empty();
+   const auto owner_kind = for_method ? " method" : (in_union ? " union" : " struct");
+   const auto input = for_method ? std::string(method_parameter) : "Traits::" + name + "(input)";
++  if (IsNullableValueField(field)) {
++    out << "    const auto in_" << name << " = " << input << ";\n"
++        << "    " << slot << "_$flag = in_" << name << ".has_value();\n"
++        << "    " << slot << "_$value = in_" << name << ".value_or(" << field.cpp_type << "{});\n";
++    return;
++  }
+   if (IsCppEnumField(field)) {
+     out << "    mojo::internal::Serialize<" << CppNamedField(field, {})
+         << ">(" << input << ", &" << slot << ");\n";
+@@ -3371,6 +3461,13 @@
+   internal << "\n#pragma pack(push, 1)\n";
+ 
+   std::ostringstream view;
++  const auto has_nullable_value = [](const auto& definition) {
++    return std::ranges::any_of(definition.fields, IsNullableValueField);
++  };
++  if (std::ranges::any_of(module.structs, has_nullable_value) ||
++      std::ranges::any_of(parameters, has_nullable_value)) {
++    view << "#include <optional>\n";
++  }
+   view << (has_enums ? enums.data_view : include("-shared-internal.h"));
+   if (uses_interfaces) {
+     view << "#include \"mojo/public/cpp/bindings/lib/interface_serialization.h\"\n";
+@@ -3719,6 +3816,9 @@
+     }
+     return CppNamedType(spec, cpp_type, {});
+   }
++  if (type.nullable && !cpp_type.empty()) {
++    return "std::optional<" + std::string(cpp_type) + '>';
++  }
+   return std::string(cpp_type);
+ }
+ 
+@@ -5363,7 +5463,7 @@
+     const auto mojo_type = definition.name + "MojoType";
+     result << "\nexport interface " << mojo_type << " {\n";
+     for (const size_t index : layout.packed_order) {
+-      const auto& field = definition.fields[index];
++      const auto& field = layout.wire_fields[index].field;
+       result << "  " << field.name << ": " << WebUiFieldType(field).value_type << ";\n";
+     }
+     result << "}\n\nexport type " << definition.name << " = " << mojo_type << ";\n\n"
+@@ -5372,7 +5472,7 @@
+     for (size_t index = 0; index < definition.fields.size(); ++index) {
+       const auto& field = definition.fields[index];
+       const auto& type = WebUiFieldType(field);
+-      const auto& placement = layout.placements[index];
++      const auto& placement = layout.placements[layout.value_indices[index]];
+       result << "      mojo.internal.StructField<" << mojo_type << ", " << type.value_type
+              << ">(\n        '" << field.name << "', " << placement.offset << ", "
+              << placement.bit << ", mojo.internal." << type.bindings_type << ", "

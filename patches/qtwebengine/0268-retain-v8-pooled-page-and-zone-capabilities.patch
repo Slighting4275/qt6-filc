@@ -1,0 +1,153 @@
+--- a/src/3rdparty/chromium/v8/src/heap/memory-allocator.cc
++++ b/src/3rdparty/chromium/v8/src/heap/memory-allocator.cc
+@@ -204,6 +204,7 @@
+       &reservation, page_size, allocation_hint);
+   if (base == kNullAddress) return {};
+ 
++  void* chunk = reservation.PointerForRange(base, chunk_size);
+   size_ += reservation.size();
+ 
+   // Update executable memory size.
+@@ -216,23 +217,22 @@
+       CodePageMemoryModificationScopeForDebugging memory_write_scope(
+           isolate_->heap(), &reservation,
+           base::AddressRegion(base, chunk_size));
+-      heap::ZapBlock(base, chunk_size, kZapValue);
++      heap::ZapBlock(chunk, chunk_size, kZapValue);
+     } else {
+       DCHECK_EQ(executable, NOT_EXECUTABLE);
+       // Zap both page header and object area at once. No guard page in-between.
+-      heap::ZapBlock(base, chunk_size, kZapValue);
++      heap::ZapBlock(chunk, chunk_size, kZapValue);
+     }
+   }
+ 
+-  LOG(isolate_,
+-      NewEvent("MemoryChunk", reinterpret_cast<void*>(base), chunk_size));
++  LOG(isolate_, NewEvent("MemoryChunk", chunk, chunk_size));
+ 
+   Address area_start = base + MemoryChunkLayout::ObjectStartOffsetInMemoryChunk(
+                                   space->identity());
+   Address area_end = area_start + area_size;
+ 
+   return MemoryChunkAllocationResult{
+-      reinterpret_cast<void*>(base), nullptr, chunk_size, area_start, area_end,
++      chunk, nullptr, chunk_size, area_start, area_end,
+       std::move(reservation),
+   };
+ }
+@@ -610,13 +610,20 @@
+     return {};
+   }
+   const int size = MutablePageMetadata::kPageSize;
+-  const Address start = chunk_metadata->ChunkAddress();
+   // Pooled pages are always regular data pages.
+   DCHECK_NE(CODE_SPACE, space->identity());
+   DCHECK_NE(TRUSTED_SPACE, space->identity());
++#ifdef __FILC__
++  // The pooled metadata owns the original data page reservation.
++  VirtualMemory reservation = std::move(*chunk_metadata->reserved_memory());
++  const Address start = reservation.address();
++#else
++  const Address start = chunk_metadata->ChunkAddress();
+   VirtualMemory reservation(data_page_allocator(), start, size);
++#endif
++  void* chunk = reservation.PointerForRange(start, size);
+   if (heap::ShouldZapGarbage()) {
+-    heap::ZapBlock(start, size, kZapValue);
++    heap::ZapBlock(chunk, size, kZapValue);
+   }
+   size_ += size;
+   UpdateAllocatedSpaceLimits(start, start + size,
+@@ -626,7 +633,7 @@
+       MemoryChunkLayout::ObjectStartOffsetInMemoryChunk(space->identity());
+   const Address area_end = start + size;
+   return MemoryChunkAllocationResult{
+-      chunk_metadata->Chunk(), chunk_metadata, size, area_start, area_end,
++      chunk, chunk_metadata, size, area_start, area_end,
+       std::move(reservation),
+   };
+ }
+@@ -646,19 +653,25 @@
+   if (chunk_metadata == nullptr) {
+     return {};
+   }
+-  const Address start = chunk_metadata->ChunkAddress();
+   const size_t size = chunk_metadata->size();
++#ifdef __FILC__
++  VirtualMemory reservation = std::move(*chunk_metadata->reserved_memory());
++  const Address start = reservation.address();
++#else
++  const Address start = chunk_metadata->ChunkAddress();
++  VirtualMemory reservation(data_page_allocator(), start, size);
++#endif
++  void* chunk = reservation.PointerForRange(start, size);
+   const Address area_start = start + object_start_offset;
+   const Address area_end = start + size;
+-  VirtualMemory reservation(data_page_allocator(), start, size);
+   if (heap::ShouldZapGarbage()) {
+-    heap::ZapBlock(start, size, kZapValue);
++    heap::ZapBlock(chunk, size, kZapValue);
+   }
+   size_ += size;
+   UpdateAllocatedSpaceLimits(start, start + size,
+                              Executability::NOT_EXECUTABLE);
+   return MemoryChunkAllocationResult{
+-      chunk_metadata->Chunk(), chunk_metadata, size, area_start, area_end,
++      chunk, chunk_metadata, size, area_start, area_end,
+       std::move(reservation),
+   };
+ }
+--- a/src/3rdparty/chromium/v8/src/heap/zapping.cc
++++ b/src/3rdparty/chromium/v8/src/heap/zapping.cc
+@@ -24,10 +24,14 @@
+ }
+ 
+ void ZapBlock(Address start, size_t size, uintptr_t zap_value) {
++  ZapBlock(reinterpret_cast<void*>(start), size, zap_value);
++}
++
++void ZapBlock(void* start, size_t size, uintptr_t zap_value) {
+   DCHECK(ShouldZapGarbage());
+-  DCHECK(IsAligned(start, kTaggedSize));
++  DCHECK(IsAligned(reinterpret_cast<Address>(start), kTaggedSize));
+   DCHECK(IsAligned(size, kTaggedSize));
+-  MemsetTagged(ObjectSlot(start),
++  MemsetTagged(static_cast<Tagged_t*>(start),
+                Tagged<Object>(static_cast<Address>(zap_value)),
+                size >> kTaggedSizeLog2);
+ }
+--- a/src/3rdparty/chromium/v8/src/heap/zapping.h
++++ b/src/3rdparty/chromium/v8/src/heap/zapping.h
+@@ -34,6 +34,7 @@
+ // Zaps a contiguous block of regular memory [start..(start+size_in_bytes)[ with
+ // a given zap value.
+ void ZapBlock(Address start, size_t size_in_bytes, uintptr_t zap_value);
++void ZapBlock(void* start, size_t size_in_bytes, uintptr_t zap_value);
+ 
+ // Zaps a contiguous block of code memory [start..(start+size_in_bytes)[ with
+ // kCodeZapValue.
+--- a/src/3rdparty/chromium/v8/src/zone/accounting-allocator.cc
++++ b/src/3rdparty/chromium/v8/src/zone/accounting-allocator.cc
+@@ -61,7 +61,7 @@
+       VirtualMemory reservation = std::move(maybe_reservation.value());
+       DCHECK(reservation.IsReserved());
+       DCHECK_EQ(reservation.size(), bytes);
+-      memory = reinterpret_cast<void*>(reservation.address());
++      memory = reservation.PointerForRange(reservation.address(), bytes);
+       // Don't let the reservation be freed by destructor. From now on the
+       // reservation will be managed via a pair {memory, bytes}.
+       reservation.Reset();
+@@ -70,8 +70,12 @@
+   }
+ 
+   static void ReturnSegment(Isolate* isolate, void* memory, size_t bytes) {
++#ifdef __FILC__
++    VirtualMemory reservation(GetPlatformPageAllocator(), memory, bytes);
++#else
+     VirtualMemory reservation(GetPlatformPageAllocator(),
+                               reinterpret_cast<Address>(memory), bytes);
++#endif
+     if (reservation.size() == ManagedZones::kMinZonePageSize) {
+       IsolateGroup::current()->memory_pool()->AddZoneReservation(
+           isolate, std::move(reservation));

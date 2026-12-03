@@ -1,0 +1,109 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -82,6 +82,7 @@
+   std::optional<MojomLiteral> default_value = std::nullopt;
+   std::optional<int32_t> minimum_version = std::nullopt;
+   std::optional<std::string> enum_default = std::nullopt;
++  std::optional<std::string> constant_default = std::nullopt;
+ };
+ 
+ struct MojomStruct {
+@@ -367,7 +368,7 @@
+       };
+       for (auto& field : definition.fields) {
+         qualify(qualify, field.type);
+-        ResolveStructField(module, definition.stable, field, for_module);
++        ResolveStructField(module, definition.stable, field, for_module, definition.constants);
+       }
+     }
+     for (auto& definition : module.unions) {
+@@ -1040,7 +1041,19 @@
+           Error("Unsupported Mojom field default type " + field.type.name);
+         }
+         if (literal) {
+-          field.default_value = ReadLiteral(field.type.name);
++          SkipWhitespace();
++          const auto start = cursor_;
++          if (cursor_ < source_.size() && IsIdentifierStart(source_[cursor_])) {
++            auto name = TypeName();
++            if (field.type.name == "bool" && (name == "true" || name == "false")) {
++              cursor_ = start;
++            } else {
++              field.constant_default = std::move(name);
++            }
++          }
++          if (!field.constant_default) {
++            field.default_value = ReadLiteral(field.type.name);
++          }
+         } else {
+           field.enum_default = TypeName();
+         }
+@@ -1433,8 +1446,57 @@
+     return {std::move(spec), cpp_type, size, true, false, alignment};
+   }
+ 
++  static const MojomConstant* FindConstant(std::span<const MojomConstant> constants,
++                                           std::string_view name) {
++    const auto found = std::ranges::find(constants, name, &MojomConstant::name);
++    return found == constants.end() ? nullptr : &*found;
++  }
++
++  void ResolveConstantDefault(const StructModule& module,
++                              std::span<const MojomConstant> scope,
++                              StructField& field) const {
++    const auto name = std::string_view(*field.constant_default);
++    const auto find_in_module = [&](const StructModule& owner,
++                                    std::string_view reference) -> const MojomConstant* {
++      const auto prefix = owner.namespace_name + '.';
++      if (reference.starts_with(prefix)) {
++        reference.remove_prefix(prefix.size());
++      } else if (&owner != &module) {
++        return nullptr;
++      }
++      const auto separator = reference.find('.');
++      if (separator == reference.npos) {
++        return FindConstant(owner.constants, reference);
++      }
++      const auto parent = std::ranges::find(owner.structs, reference.substr(0, separator),
++                                            &MojomStruct::name);
++      if (parent == owner.structs.end()) {
++        return nullptr;
++      }
++      return FindConstant(parent->constants, reference.substr(separator + 1));
++    };
++    const auto* constant = FindConstant(scope, name);
++    if (!constant) {
++      constant = find_in_module(module, name);
++    }
++    for (const auto* dependency : module.imports) {
++      if (constant) {
++        break;
++      }
++      constant = find_in_module(*dependency, name);
++    }
++    auto spec = std::string_view(field.spec);
++    if (spec.starts_with('?')) {
++      spec.remove_prefix(1);
++    }
++    if (!constant || constant->literal.spec != spec) {
++      Error("Invalid Mojom constant default " + std::string(name) + " for " + field.type.name);
++    }
++    field.default_value = constant->literal;
++  }
++
+   void ResolveStructField(StructModule& module, bool stable, StructField& field,
+-                          bool for_module) const {
++                          bool for_module, std::span<const MojomConstant> scope = {}) const {
+     const auto kind = ResolveFieldType(module, stable, field.type);
+     if (!for_module && (field.type.nullable || !field.type.parameters.empty() || kind.cpp_type.empty())) {
+       Error("Unsupported Mojom C++ binding field type " + field.type.name);
+@@ -1445,6 +1507,9 @@
+     field.cpp_type = kind.cpp_type;
+     field.reference = kind.reference;
+     field.type.resolved = {field.spec, field.cpp_type, field.size};
++    if (field.constant_default) {
++      ResolveConstantDefault(module, scope, field);
++    }
+     if (field.enum_default) {
+       const auto find_enum = [&](const StructModule& owner) -> const MojomEnum* {
+         for (const auto* enums : {&owner.enums, &owner.nested_enums}) {

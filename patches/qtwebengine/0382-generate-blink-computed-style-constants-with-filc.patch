@@ -1,0 +1,456 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1621,6 +1621,8 @@
+                                           command == "blink-media-feature-names");
+     } else if (command == "blink-atrule-descriptors" && argc == 4) {
+       qt_filc::GenerateBlinkAtRuleDescriptors(argv[2], argv[3]);
++    } else if (command == "blink-computed-style-constants" && argc == 7) {
++      qt_filc::GenerateBlinkComputedStyleConstants(argv[2], argv[3], argv[4], argv[5], argv[6]);
+     } else if (command == "blink-css-property-names" && argc == 4) {
+       qt_filc::GenerateBlinkCssPropertyNames(argv[2], argv[3]);
+     } else if (command == "blink-css-value-keywords" && argc == 4) {
+@@ -1745,7 +1747,7 @@
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+-          "blink-atrule-descriptors, blink-css-property-names, blink-css-value-keywords, "
++          "blink-atrule-descriptors, blink-computed-style-constants, blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -4252,8 +4252,7 @@
+   bool IsInternal() const { return name.starts_with("-internal-"); }
+ };
+ 
+-std::vector<CssPropertyName> ReadCssPropertyNames(const fs::path& input) {
+-  const auto doc = ParseBlinkJson5(ReadNormalizedText(input));
++std::vector<CssPropertyName> ReadCssPropertyNames(const Value& doc) {
+   const auto* data = Member(doc, "data");
+   if (!data || !data->IsArray() || data->Empty() || data->Size() >= 0x7ffeU) {
+     throw std::invalid_argument("Expected the Blink CSS property table");
+@@ -4317,7 +4316,7 @@
+ }  // namespace
+ 
+ void GenerateBlinkCssPropertyNames(const fs::path& output_dir, const fs::path& input) {
+-  auto properties = ReadCssPropertyNames(input);
++  auto properties = ReadCssPropertyNames(ParseBlinkJson5(ReadNormalizedText(input)));
+   std::map<std::string_view, CssPropertyName*, std::less<>> by_name;
+   std::vector<CssPropertyName*> resolved;
+   std::vector<CssPropertyName*> aliases;
+@@ -4542,11 +4541,7 @@
+ #include <iterator>
+ #include <string_view>
+ 
+-#include "base/notreached.h"
+-#include "third_party/blink/public/mojom/use_counter/metrics/css_property_id.mojom-blink.h"
+-#include "third_party/blink/renderer/core/css/css_property_name.h"
+ #include "third_party/blink/renderer/core/css/hash_tools.h"
+-#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
+ 
+ namespace blink {
+ namespace {
+@@ -4583,6 +4578,24 @@
+   return found != std::end(kProperties) && found->name == name ? &found->value : nullptr;
+ }
+ 
++)CPP";
++  source << "int ResolveCSSPropertyAlias(int value) {\n  static constexpr uint16_t kAliases[] = {\n";
++  for (const auto* property : aliases) {
++    source << "    " << property_named(property->alias_for).id << ",\n";
++  }
++  source << "  };\n  return kAliases[value - " << alias_offset << "];\n}\n\n}  // namespace blink\n";
++
++  std::ostringstream conversion;
++  conversion << Preamble("core/css/templates/css_property_names.cc.tmpl", input) << R"CPP(
++#include "third_party/blink/renderer/core/css/css_property_names.h"
++
++#include "base/notreached.h"
++#include "third_party/blink/public/mojom/use_counter/metrics/css_property_id.mojom-blink.h"
++#include "third_party/blink/renderer/core/css/css_property_name.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_view.h"
++
++namespace blink {
++
+ CSSPropertyID CssPropertyID(const ExecutionContext* context, const String& name) {
+   return ResolveCSSPropertyID(UnresolvedCSSPropertyID(context, name));
+ }
+@@ -4593,17 +4606,223 @@
+     case CSSPropertyID::kVariable: return mojom::blink::CSSSampleId::kVariable;
+ )CPP";
+   for (const auto* property : ordered) {
+-    source << "    case CSSPropertyID::" << property->symbol
+-           << ": return mojom::blink::CSSSampleId::" << ultimate(*property).symbol << ";\n";
+-  }
+-  source << "  }\n  NOTREACHED();\n}\n\n"
+-         << "int ResolveCSSPropertyAlias(int value) {\n  static constexpr uint16_t kAliases[] = {\n";
+-  for (const auto* property : aliases) {
+-    source << "    " << property_named(property->alias_for).id << ",\n";
++    conversion << "    case CSSPropertyID::" << property->symbol
++               << ": return mojom::blink::CSSSampleId::" << ultimate(*property).symbol << ";\n";
+   }
+-  source << "  };\n  return kAliases[value - " << alias_offset << "];\n}\n\n}  // namespace blink\n";
++  conversion << "  }\n  NOTREACHED();\n}\n\n}  // namespace blink\n";
+   WriteGeneratedFile(output_dir / "css_property_names.h", header.str());
+   WriteGeneratedFile(output_dir / "css_property_names.cc", source.str());
++  WriteGeneratedFile(output_dir / "css_property_name_conversion.cc", conversion.str());
++}
++
++void GenerateBlinkComputedStyleConstants(const fs::path& output_dir, const fs::path& properties_path,
++                                         const fs::path& aliases_path, const fs::path& extra_fields_path,
++                                         const fs::path& keywords_path) {
++  const auto properties_document = ParseBlinkJson5(ReadNormalizedText(properties_path));
++  const auto aliases_document = ParseBlinkJson5(ReadNormalizedText(aliases_path));
++  const auto extra_fields = ParseBlinkJson5(ReadNormalizedText(extra_fields_path));
++  const auto keywords = ParseBlinkJson5(ReadNormalizedText(keywords_path));
++  const auto list = [](const Value& document) {
++    const auto* data = Member(document, "data");
++    if (!data || !data->IsArray()) {
++      throw std::invalid_argument("Expected a Blink computed style input table");
++    }
++    return data->GetArray();
++  };
++  std::map<std::string, const Value*, std::less<>> aliases;
++  for (const auto& row : list(aliases_document)) {
++    if (!aliases.emplace(StringMember(row, "name"), &row).second) {
++      throw std::invalid_argument("Duplicate Blink computed style field alias");
++    }
++  }
++  std::map<std::string, size_t, std::less<>> keyword_order;
++  size_t next_keyword_index = 0;
++  for (const auto& row : list(keywords)) {
++    const auto name = row.IsString() ? std::string(AsString(row, "name")) : StringMember(row, "name");
++    keyword_order[name] = next_keyword_index++;
++  }
++
++  enum class EnumKind { kOrdinary, kMulti, kBitset };
++  struct StyleEnum {
++    EnumKind kind;
++    std::vector<std::string> keywords;
++    std::set<std::string> symbols;
++  };
++  std::map<std::string, StyleEnum, std::less<>> enums;
++  const auto collect = [&](const Value& row, bool canonical_order) {
++    const auto field_template = Parameter(properties_document, row, "field_template");
++    const auto alias = aliases.find(field_template);
++    const auto field = [&](const char* name) {
++      if (alias != aliases.end()) {
++        if (const auto* value = Member(*alias->second, name)) {
++          return value;
++        }
++      }
++      return ParameterValue(properties_document, row, name);
++    };
++    const auto* expanded = field("field_template");
++    if (!expanded || expanded->IsNull()) {
++      return;
++    }
++    const auto kind_name = AsString(*expanded, "field_template");
++    if (kind_name != "keyword" && kind_name != "multi_keyword" && kind_name != "bitset_keyword") {
++      return;
++    }
++    if (const auto* includes = field("include_paths"); includes && !includes->IsNull()) {
++      if (!includes->IsArray()) {
++        throw std::invalid_argument("Expected a Blink computed style include list");
++      }
++      if (!includes->Empty()) {
++        return;
++      }
++    }
++    const auto property = StringMember(row, "name");
++    std::string type_name;
++    if (const auto* type = field("type_name"); type && !type->IsNull()) {
++      type_name = AsString(*type, "type_name");
++    }
++    if (type_name.empty()) {
++      auto method = Parameter(properties_document, row, "name_for_methods");
++      if (method.empty()) {
++        method = SymbolFor(property).substr(1);
++        for (size_t position = method.find("Webkit"); position != method.npos;
++             position = method.find("Webkit", position)) {
++          method.erase(position, std::string_view("Webkit").size());
++        }
++      }
++      type_name = "E" + method;
++    }
++    const auto* values = field("keywords");
++    if (!IsIdentifier(type_name) || !values || !values->IsArray() || values->Empty()) {
++      throw std::invalid_argument("Invalid Blink computed style enum " + type_name + " for " + property);
++    }
++    StyleEnum result{kind_name == "keyword" ? EnumKind::kOrdinary
++                    : kind_name == "multi_keyword" ? EnumKind::kMulti : EnumKind::kBitset, {}, {}};
++    for (const auto& value : values->GetArray()) {
++      const auto keyword = AsString(value, "keyword");
++      auto symbol = SymbolFor(std::string(keyword));
++      if (!IsIdentifier(symbol) || !result.symbols.insert(symbol).second) {
++        throw std::invalid_argument("Duplicate or invalid Blink enum keyword " + symbol);
++      }
++      result.keywords.emplace_back(keyword);
++    }
++    if (result.kind == EnumKind::kOrdinary && canonical_order) {
++      std::ranges::stable_sort(result.keywords, {}, [&](const std::string& keyword) {
++        const auto found = keyword_order.find(keyword);
++        if (found == keyword_order.end()) {
++          throw std::invalid_argument("Missing Blink CSS keyword " + keyword);
++        }
++        return found->second;
++      });
++    } else if ((result.kind == EnumKind::kMulti &&
++                (result.keywords.front() != "none" || result.keywords.size() > 33)) ||
++               (result.kind == EnumKind::kBitset && result.keywords.size() > 32)) {
++      throw std::invalid_argument("Invalid Blink computed style flags " + type_name);
++    }
++    const auto existing = enums.find(type_name);
++    if (existing == enums.end()) {
++      enums.emplace(std::move(type_name), std::move(result));
++    } else if (existing->second.kind != result.kind || existing->second.symbols != result.symbols) {
++      throw std::invalid_argument("Conflicting Blink computed style enum " + type_name);
++    }
++  };
++  std::map<std::string, const Value*, std::less<>> by_name;
++  for (const auto& row : list(properties_document)) {
++    by_name.emplace(StringMember(row, "name"), &row);
++  }
++  auto properties = ReadCssPropertyNames(properties_document);
++  std::ranges::sort(properties, {}, CssPropertySortKey);
++  for (const auto& property : properties) {
++    if (property.alias_for.empty() && property.longhand_count == 0) {
++      collect(*by_name.at(property.name), true);
++    }
++  }
++  for (const auto& row : list(extra_fields)) {
++    collect(row, false);
++  }
++
++  std::ostringstream header;
++  std::ostringstream source;
++  header << Preamble("core/style/templates/computed_style_base_constants.h.tmpl", properties_path) << R"CPP(
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_BASE_CONSTANTS_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_BASE_CONSTANTS_H_
++
++#include <stdint.h>
++#include <iosfwd>
++
++#include "base/dcheck_is_on.h"
++#include "third_party/blink/renderer/core/core_export.h"
++
++namespace blink {
++
++)CPP";
++  source << Preamble("core/style/templates/computed_style_base_constants.cc.tmpl", properties_path) << R"CPP(
++#include "third_party/blink/renderer/core/style/computed_style_base_constants.h"
++
++#include <ostream>
++
++namespace blink {
++#if DCHECK_IS_ON()
++
++)CPP";
++  std::ostringstream stream_declarations;
++  for (const auto& [name, style] : enums) {
++    const bool ordinary = style.kind == EnumKind::kOrdinary;
++    const bool multi = style.kind == EnumKind::kMulti;
++    header << "enum class " << name << " : "
++           << (ordinary && style.keywords.size() <= 256 ? "uint8_t" : "unsigned") << " {\n";
++    for (size_t index = 0; index < style.keywords.size(); ++index) {
++      header << "  " << SymbolFor(style.keywords[index]);
++      if (!ordinary) {
++        const auto flag = multi && index == 0 ? 0 : uint64_t{1} << (index - (multi ? 1 : 0));
++        header << " = " << flag;
++      }
++      header << ",\n";
++    }
++    if (ordinary) {
++      header << "  kMaxEnumValue = " << SymbolFor(style.keywords.back()) << ",\n";
++    }
++    header << "};\n\n";
++    if (!ordinary) {
++      header << "static const int k" << name << "Bits = " << style.keywords.size() - (multi ? 1 : 0)
++             << ";\n";
++      for (const char op : {'|', '^', '&'}) {
++        header << "inline " << name << " operator" << op << '(' << name << " a, " << name << " b) {\n"
++               << "  return static_cast<" << name << ">(static_cast<unsigned>(a) " << op
++               << " static_cast<unsigned>(b));\n}\n"
++               << "inline " << name << "& operator" << op << "=(" << name << "& a, " << name << " b) {\n"
++               << "  return a = a " << op << " b;\n}\n";
++      }
++      header << "inline " << name << " operator~(" << name << " value) {\n"
++             << "  return static_cast<" << name << ">(~static_cast<unsigned>(value));\n}\n\n";
++    }
++    if (ordinary || multi) {
++      stream_declarations << "CORE_EXPORT std::ostream& operator<<(std::ostream&, " << name << ");\n";
++      source << "std::ostream& operator<<(std::ostream& stream, " << name << " value) {\n";
++      if (ordinary) {
++        source << "  switch (value) {\n";
++        for (const auto& keyword : style.keywords) {
++          source << "    case " << name << "::" << SymbolFor(keyword)
++                 << ": return stream << " << QuoteCString(keyword) << ";\n";
++        }
++        source << "  }\n";
++      } else {
++        source << "  if (value == " << name << "::" << SymbolFor(style.keywords.front()) << ")\n"
++               << "    return stream << " << QuoteCString(style.keywords.front()) << ";\n";
++        for (const auto& keyword : std::span(style.keywords).subspan(1)) {
++          const auto qualified = name + "::" + SymbolFor(keyword);
++          source << "  if ((value & " << qualified << ") == " << qualified << ")\n"
++                 << "    stream << " << QuoteCString(keyword + ' ') << ";\n";
++        }
++      }
++      source << "  return stream;\n}\n\n";
++    }
++  }
++  header << "#if DCHECK_IS_ON()\n" << stream_declarations.str()
++         << "#endif\n\n}  // namespace blink\n\n#endif\n";
++  source << "#endif\n\n}  // namespace blink\n";
++  WriteGeneratedFile(output_dir / "computed_style_base_constants.h", header.str());
++  WriteGeneratedFile(output_dir / "computed_style_base_constants.cc", source.str());
+ }
+ 
+ void GenerateBlinkCssValueKeywords(const fs::path& output_dir, const fs::path& input) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -53,6 +53,11 @@
+                                     const std::filesystem::path& source);
+ void GenerateBlinkCssPropertyNames(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& input);
++void GenerateBlinkComputedStyleConstants(const std::filesystem::path& output_dir,
++                                         const std::filesystem::path& properties,
++                                         const std::filesystem::path& aliases,
++                                         const std::filesystem::path& extra_fields,
++                                         const std::filesystem::path& keywords);
+ void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& source);
+ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -805,38 +805,79 @@
+   outputs = [ "$blink_core_output_dir/style/computed_style_initial_values.h" ]
+ }
+ 
+-css_properties("make_core_generated_computed_style_base") {
+-  script = "../build/scripts/core/style/make_computed_style_base.py"
+-  in_files = [
+-    "style/computed_style_extra_fields.json5",
+-    "css/css_value_keywords.json5",
+-    "css/css_group_config.json5",
+-  ]
+-  other_inputs = [
+-    "../build/scripts/core/style/computed_style_fields.py",
+-    "../build/scripts/core/style/templates/computed_style_base_constants.cc.tmpl",
+-    "../build/scripts/core/style/templates/computed_style_base_constants.h.tmpl",
+-    "../build/scripts/core/style/templates/computed_style_base.cc.tmpl",
+-    "../build/scripts/core/style/templates/computed_style_base.h.tmpl",
+-    "../build/scripts/keyword_utils.py",
+-    "../build/scripts/templates/fields/base.tmpl",
+-    "../build/scripts/templates/fields/bitset_keyword.tmpl",
+-    "../build/scripts/templates/fields/derived_flag.tmpl",
+-    "../build/scripts/templates/fields/external.tmpl",
+-    "../build/scripts/templates/fields/field.tmpl",
+-    "../build/scripts/templates/fields/group.tmpl",
+-    "../build/scripts/templates/fields/keyword.tmpl",
+-    "../build/scripts/templates/fields/monotonic_flag.tmpl",
+-    "../build/scripts/templates/fields/multi_keyword.tmpl",
+-    "../build/scripts/templates/fields/pointer.tmpl",
+-    "../build/scripts/templates/fields/primitive.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/style/computed_style_base.cc",
+-    "$blink_core_output_dir/style/computed_style_base.h",
+-    "$blink_core_output_dir/style/computed_style_base_constants.cc",
+-    "$blink_core_output_dir/style/computed_style_base_constants.h",
+-  ]
++template("computed_style_base_generator") {
++  css_properties(target_name) {
++    script = "../build/scripts/core/style/make_computed_style_base.py"
++    in_files = [
++      "style/computed_style_extra_fields.json5",
++      "css/css_value_keywords.json5",
++      "css/css_group_config.json5",
++    ]
++    other_inputs = [
++      "../build/scripts/core/style/computed_style_fields.py",
++      "../build/scripts/core/style/templates/computed_style_base_constants.cc.tmpl",
++      "../build/scripts/core/style/templates/computed_style_base_constants.h.tmpl",
++      "../build/scripts/core/style/templates/computed_style_base.cc.tmpl",
++      "../build/scripts/core/style/templates/computed_style_base.h.tmpl",
++      "../build/scripts/keyword_utils.py",
++      "../build/scripts/templates/fields/base.tmpl",
++      "../build/scripts/templates/fields/bitset_keyword.tmpl",
++      "../build/scripts/templates/fields/derived_flag.tmpl",
++      "../build/scripts/templates/fields/external.tmpl",
++      "../build/scripts/templates/fields/field.tmpl",
++      "../build/scripts/templates/fields/group.tmpl",
++      "../build/scripts/templates/fields/keyword.tmpl",
++      "../build/scripts/templates/fields/monotonic_flag.tmpl",
++      "../build/scripts/templates/fields/multi_keyword.tmpl",
++      "../build/scripts/templates/fields/pointer.tmpl",
++      "../build/scripts/templates/fields/primitive.tmpl",
++    ]
++    _output_dir = invoker.output_dir
++    outputs = [
++      "$_output_dir/computed_style_base.cc",
++      "$_output_dir/computed_style_base.h",
++      "$_output_dir/computed_style_base_constants.cc",
++      "$_output_dir/computed_style_base_constants.h",
++    ]
++  }
++}
++
++if (qt_filc_header_generators != "") {
++  _legacy_style_output_dir = "$blink_core_output_dir/style/legacy"
++  computed_style_base_generator("make_core_generated_computed_style_base_legacy") {
++    output_dir = _legacy_style_output_dir
++  }
++  copy("make_core_generated_computed_style_base") {
++    sources = [
++      "$_legacy_style_output_dir/computed_style_base.cc",
++      "$_legacy_style_output_dir/computed_style_base.h",
++    ]
++    outputs = [ "$blink_core_output_dir/style/{{source_file_part}}" ]
++    deps = [ ":make_core_generated_computed_style_base_legacy" ]
++  }
++  action("make_core_generated_computed_style_constants") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "css/css_properties.json5",
++      "css/computed_style_field_aliases.json5",
++      "style/computed_style_extra_fields.json5",
++      "css/css_value_keywords.json5",
++    ]
++    _output_dir = "$blink_core_output_dir/style"
++    outputs = [
++      "$_output_dir/computed_style_base_constants.cc",
++      "$_output_dir/computed_style_base_constants.h",
++    ]
++    args = [
++             "blink-computed-style-constants",
++             rebase_path(_output_dir, root_build_dir),
++           ] + rebase_path(inputs, root_build_dir)
++  }
++} else {
++  computed_style_base_generator("make_core_generated_computed_style_base") {
++    output_dir = "$blink_core_output_dir/style"
++  }
+ }
+ 
+ css_properties("make_core_generated_css_value_id_mappings") {
+@@ -885,6 +926,7 @@
+     inputs = [ "css/css_properties.json5" ]
+     _output_dir = "$blink_core_output_dir/css"
+     outputs = [
++      "$_output_dir/css_property_name_conversion.cc",
+       "$_output_dir/css_property_names.cc",
+       "$_output_dir/css_property_names.h",
+     ]
+@@ -1507,6 +1549,9 @@
+   ":make_core_generated_xml_names",
+   ":make_core_generated_xml_ns_names",
+ ]
++if (qt_filc_header_generators != "") {
++  targets_generating_sources += [ ":make_core_generated_computed_style_constants" ]
++}
+ 
+ group("all_generators") {
+   public_deps = targets_generating_sources

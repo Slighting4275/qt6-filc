@@ -6,7 +6,7 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 ## Project status
 
-The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. Qt WebEngine and Qt WebView still need end-to-end browser verification. QDoc C++ rendering and the native QV4 JIT are also open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
+The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Qt WebEngine and Qt WebView still need end-to-end browser verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
 The changelog covers the initial import through the latest port checkpoint, with a dated summary and a complete commit index. [Changelog](CHANGELOG.md)
 
@@ -262,7 +262,7 @@ With the staged daemon running with the Flite output module and a working PulseA
 
 The experimental Qt PDF build verified JPEG pixel readback, document loading through Qt Widgets, and page counts through Qt Quick. `build/qt-filc prepare-webengine` verifies the pinned Qt WebEngine and Chromium archives, then extracts and patches them under `build/qtwebengine-source`. This source identifies itself as Qt 6.12.0 alpha. The PDF configuration uses `FEATURE_qtwebengine_build=OFF`, `QT_FILC_PDF=ON`, and `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR=ON`. After installing Qt PDF in the shared Qt stage, run `build/qt-filc test-addon qtpdf` for the PDF smoke check. [Module status](docs/qt-module-status.md)
 
-Run `build/qt-filc prepare-webengine --check` to verify that the full patch series applies to fresh sources. The driver runs one preparation at a time and removes the check's temporary source tree when it finishes. Redirect its output to a log outside the temporary tree to keep the patch transcript.
+Run `build/qt-filc prepare-webengine --check` to verify that the full patch series applies to fresh sources. The driver reuses `build/.qtwebengine-prepare`, runs one preparation at a time, and clears the extracted source when the check finishes. Redirect its output to a log outside the scratch directory to keep the patch transcript.
 
 On Linux, the patched `src/gn` build compiles GN directly with Fil-C. Run these commands after preparing the WebEngine source.
 
@@ -289,6 +289,8 @@ build/qt-filc test-nss
 Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 and Oilpan probes cover sandbox reservation, stack markers on the current thread and a worker, and tracing two objects inside one arena. The patched Fil-C compiler and runtime also recover roots from bounded locals moved to GC storage and preserve live roots across `longjmp`. The V8 smoke test checks that explicitly registered tagged roots stay scoped to their owning `Stack`. [Stack-root experiments and regression commands](docs/qt-module-status.md#webengine-stack-root-experiment)
 
 The opt-in stack-root integration has passed focused Oilpan collection tests. The V8 JavaScript heap still needs root integration. Qt WebView's C++ and Qt Quick libraries and QML plugin built, and a probe verified load-status metadata. Its Linux backend requires a working Qt WebEngine Core and Quick build. [Remaining module work](docs/qt-module-status.md#remaining-module-work)
+
+The full Qt WebEngine Core build through patch `0386` reached 173 failed actions, down from 181 through patch `0381`. Core and PDF compile the HTML, MathML, and SVG name tables, scalar Web IDL unions, and native Service Manager and renderer service bindings. Both profiles pass linked CSS property and computed-style checks, extension API checks, and Address Input lookups. Browser startup and the WebView backend still need end-to-end verification. [WebEngine checkpoint](docs/qt-port-resume.md#webengine)
 
 ## Vulkan loader
 

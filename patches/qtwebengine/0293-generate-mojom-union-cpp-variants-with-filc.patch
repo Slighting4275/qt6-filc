@@ -1,0 +1,380 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -3564,12 +3564,15 @@
+   return entry->value.GetBool();
+ }
+ 
+-const StructModule* FindStructOwner(const StructModule& module, std::string_view kind) {
++const StructModule* FindRecordOwner(const StructModule& module, std::string_view kind) {
+   const auto defines_kind = [&](const StructModule& source) {
+     const auto prefix = source.namespace_name + '.';
+-    return kind.starts_with(prefix) &&
+-           std::ranges::find(source.structs, kind.substr(prefix.size()), &MojomStruct::name) !=
+-               source.structs.end();
++    if (!kind.starts_with(prefix)) {
++      return false;
++    }
++    const auto name = kind.substr(prefix.size());
++    return std::ranges::find(source.structs, name, &MojomStruct::name) != source.structs.end() ||
++           std::ranges::find(source.unions, name, &MojomUnion::name) != source.unions.end();
+   };
+   if (defines_kind(module)) {
+     return &module;
+@@ -3909,7 +3912,7 @@
+       return TypemapFlag(*mapping, "move_only");
+     }
+   }
+-  return FindStructOwner(context.module, kind) != nullptr;
++  return FindRecordOwner(context.module, kind) != nullptr;
+ }
+ 
+ CppMethodParameter DescribeMethodParameter(const StructField& field, const CppMethodContext& context) {
+@@ -3944,12 +3947,181 @@
+     return {CppWrapperFieldType(field, blink, typemap), CppContainerMovesElements(field.type, context)};
+   } else if (!field.reference) {
+     return {CppWrapperFieldType(field, blink, typemap), true};
+-  } else if (FindStructOwner(module, kind)) {
++  } else if (FindRecordOwner(module, kind)) {
+     return {CppWrapperFieldType(field, blink, typemap), true};
+   }
+   throw std::runtime_error(module.path.string() + ": unsupported C++ parameter kind " + field.type.name);
+ }
+ 
++bool InlineStruct(const MojomStruct& definition) {
++  return definition.fields.size() <= 4 &&
++         std::ranges::none_of(definition.fields, &StructField::reference);
++}
++
++bool InlineUnion(const MojomUnion& definition) {
++  return std::ranges::none_of(definition.fields, &StructField::reference);
++}
++
++void WriteUnionWrapper(std::ostream& header, std::ostream& source,
++                       const MojomUnion& definition, const CppMethodContext& context,
++                       const MojomCppExport& exports) {
++  const auto& name = definition.name;
++  const auto pointer = name + "Ptr";
++  header << "\nclass " << exports.attribute << ' ' << name << " {\n public:\n"
++         << "  using DataView = " << name << "DataView;\n"
++         << "  using Data_ = internal::" << name << "_Data;\n"
++         << "  using Tag = Data_::" << name << "_Tag;\n"
++         << "  ~" << name << "();\n";
++  if (!InlineUnion(definition)) {
++    header << "  " << name << "(const " << name << "&) = delete;\n"
++           << "  " << name << "& operator=(const " << name << "&) = delete;\n";
++  }
++  source << '\n' << name << "::~" << name << "() = default;\n";
++
++  std::vector<CppMethodParameter> parameters;
++  for (const auto& field : definition.fields) {
++    auto parameter = DescribeMethodParameter(field, context);
++    if (field.type.name == "array") {
++      parameter.by_value = true;
++    }
++    parameters.push_back(std::move(parameter));
++  }
++  for (size_t index = 0; index < definition.fields.size(); ++index) {
++    const auto& field = definition.fields[index];
++    const auto& [type, by_value] = parameters[index];
++    const auto suffix = MojomAccessorSuffix(field.name);
++    const auto parameter = by_value ? type : "const " + type + '&';
++    const auto tag = "Tag::k" + suffix;
++    header << "  static " << pointer << " New" << suffix << '(' << parameter << " value);\n"
++           << "  bool is_" << field.name << "() const { return which() == " << tag << "; }\n"
++           << "  " << (field.reference ? "const " + type + '&' : type) << " get_"
++           << field.name << "() const {\n"
++           << "    CHECK(is_" << field.name << "());\n"
++           << "    return std::get<" << index << ">(data_);\n  }\n";
++    if (field.reference) {
++      header << "  " << type << "& get_" << field.name << "() {\n"
++             << "    CHECK(is_" << field.name << "());\n"
++             << "    return std::get<" << index << ">(data_);\n  }\n";
++    }
++    header << "  void set_" << field.name << '(' << parameter << " value);\n";
++    const auto value = by_value ? "std::move(value)" : "value";
++    source << pointer << ' ' << name << "::New" << suffix << '(' << parameter << " value) {\n"
++           << "  return " << pointer << "(std::in_place, std::in_place_index<" << index << ">, "
++           << value << ");\n}\n"
++           << "void " << name << "::set_" << field.name << '(' << parameter << " value) {\n"
++           // Materialize the value before replacing the possibly aliased active field.
++           << "  data_.emplace<" << index << ">(" << (by_value ? value : type + "(value)")
++           << ");\n}\n";
++  }
++  header << "\n  Tag which() const {\n"
++            "    constexpr Tag tags[] = {";
++  for (const auto& field : definition.fields) {
++    header << "Tag::k" << MojomAccessorSuffix(field.name) << ", ";
++  }
++  header << "};\n"
++            "    CHECK(!data_.valueless_by_exception());\n"
++            "    return tags[data_.index()];\n"
++            "  }\n"
++            "  template <typename U>\n"
++         << "  static " << pointer << " From(const U& value) {\n"
++         << "    return mojo::TypeConverter<" << pointer << ", U>::Convert(value);\n  }\n"
++            "  template <typename U>\n"
++         << "  U To() const { return mojo::TypeConverter<U, " << name
++         << ">::Convert(*this); }\n"
++         << "  template <typename UnionPtrType = " << pointer << ">\n"
++         << "  " << pointer << " Clone() const;\n"
++         << "  template <typename T> requires std::is_same_v<T, " << name << ">\n"
++            "  bool Equals(const T& other) const;\n"
++         << "  template <typename T> requires std::is_same_v<T, " << name << ">\n"
++            "  bool operator==(const T& other) const { return Equals(other); }\n"
++            "  template <typename UserType>\n"
++            "  static mojo::Message SerializeAsMessage(UserType* input) {\n"
++            "    return mojo::internal::SerializeAsMessageImpl<DataView>(input);\n  }\n"
++            "  template <typename UserType>\n"
++            "  static bool DeserializeFromMessage(mojo::Message input, UserType* output) {\n"
++            "    return mojo::internal::DeserializeImpl<DataView>(\n"
++            "        input, input.payload(), input.payload_num_bytes(), output, Validate);\n  }\n"
++            "\n private:\n"
++            "  template <typename> friend class ::mojo::InlinedStructPtr;\n"
++            "  template <typename> friend class ::mojo::StructPtr;\n"
++         << "  template <size_t index, typename T>\n  " << name << "(std::in_place_index_t<index> tag, T&& value)\n"
++         << "      : data_(tag, std::forward<T>(value)) {}\n"
++            "  static bool Validate(const void* data, mojo::internal::ValidationContext* context) {\n"
++            "    return Data_::Validate(data, context, false);\n  }\n"
++            "  std::variant<";
++  for (size_t index = 0; index < parameters.size(); ++index) {
++    if (index) {
++      header << ", ";
++    }
++    header << parameters[index].type;
++  }
++  header << "> data_;\n};\n";
++}
++
++void WriteUnionTemplateDefinitions(std::ostream& header, const MojomUnion& definition) {
++  const auto& name = definition.name;
++  header << "\ntemplate <typename UnionPtrType>\n"
++         << name << "Ptr " << name << "::Clone() const {\n  switch (which()) {\n";
++  for (const auto& field : definition.fields) {
++    const auto suffix = MojomAccessorSuffix(field.name);
++    header << "  case Tag::k" << suffix << ":\n"
++           << "    return New" << suffix << "(mojo::Clone(get_" << field.name << "()));\n";
++  }
++  header << "  }\n  NOTREACHED();\n}\n"
++         << "\ntemplate <typename T> requires std::is_same_v<T, " << name << ">\n"
++         << "bool " << name << "::Equals(const T& other) const {\n"
++            "  if (which() != other.which())\n    return false;\n"
++            "  switch (which()) {\n";
++  for (const auto& field : definition.fields) {
++    header << "  case Tag::k" << MojomAccessorSuffix(field.name) << ":\n"
++           << "    return mojo::Equals(get_" << field.name << "(), other.get_" << field.name
++           << "());\n";
++  }
++  header << "  }\n  NOTREACHED();\n}\n";
++}
++
++void WriteUnionTraits(std::ostream& header, std::ostream& source,
++                      const MojomUnion& definition, const CppMethodContext& context,
++                      std::string_view cpp_namespace, const MojomCppExport& exports) {
++  const auto type = "::" + std::string(cpp_namespace) + "::" + definition.name;
++  const auto traits = "UnionTraits<" + type + "::DataView, " + type + "Ptr>";
++  header << "\ntemplate <>\nstruct " << exports.attribute << ' ' << traits << " {\n"
++         << "  static bool IsNull(const " << type << "Ptr& input) { return !input; }\n"
++         << "  static void SetToNull(" << type << "Ptr* output) { output->reset(); }\n"
++         << "  static " << type << "::Tag GetTag(const " << type
++         << "Ptr& input) { return input->which(); }\n";
++  source << "\nbool " << traits << "::Read(" << type << "::DataView input, " << type
++         << "Ptr* output) {\n  switch (input.tag()) {\n";
++  for (const auto& field : definition.fields) {
++    const auto parameter = DescribeMethodParameter(field, context);
++    const auto suffix = MojomAccessorSuffix(field.name);
++    const auto handle = DescribeCppHandle(field);
++    header << "  static decltype(auto) " << field.name << '(' << (handle ? "" : "const ")
++           << type << "Ptr& input) {\n    return "
++           << (handle ? "input->" : "std::as_const(*input).") << "get_" << field.name
++           << "();\n  }\n";
++    source << "  case " << type << "::Tag::k" << suffix << ": {\n";
++    std::string value;
++    if (handle) {
++      value = "input.Take" + suffix;
++      if (handle->is_endpoint) {
++        value += '<' + parameter.type + '>';
++      }
++      value += "()";
++    } else if (field.reference || IsCppEnumField(field)) {
++      source << "    " << parameter.type << " value{};\n"
++             << "    if (!input.Read" << suffix << "(&value))\n      return false;\n";
++      value = "std::move(value)";
++    } else {
++      value = "input." + field.name + "()";
++    }
++    source << "    *output = " << type << "::New" << suffix << '(' << value
++           << ");\n    return true;\n  }\n";
++  }
++  header << "  static bool Read(" << type << "::DataView input, " << type << "Ptr* output);\n};\n";
++  source << "  }\n  return false;\n}\n";
++}
++
+ bool PassesAssociatedEndpoints(const MojomInterface& interface) {
+   const auto has_endpoint = [](std::span<const StructField> fields) {
+     return std::ranges::any_of(fields, [](const auto& field) {
+@@ -4539,6 +4711,9 @@
+       for (const auto& structure : module.structs) {
+         forward << "class " << structure.name << "DataView;\n";
+       }
++      for (const auto& definition : module.unions) {
++        forward << "class " << definition.name << "DataView;\n";
++      }
+     }
+     for (const auto& interface : module.interfaces) {
+       forward << "class " << interface.name << "InterfaceBase;\n";
+@@ -4567,10 +4742,14 @@
+             << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
+   }
+   for (const auto& structure : module.structs) {
+-    const bool inlined = structure.fields.size() <= 4 &&
+-                         std::ranges::none_of(structure.fields, &StructField::reference);
+     forward << "class " << structure.name << ";\nusing " << structure.name << "Ptr = mojo::"
+-            << (inlined ? "InlinedStructPtr" : "StructPtr") << '<' << structure.name << ">;\n";
++            << (InlineStruct(structure) ? "InlinedStructPtr" : "StructPtr") << '<'
++            << structure.name << ">;\n";
++  }
++  for (const auto& definition : module.unions) {
++    forward << "class " << definition.name << ";\nusing " << definition.name << "Ptr = mojo::"
++            << (InlineUnion(definition) ? "InlinedStructPtr" : "StructPtr") << '<'
++            << definition.name << ">;\n";
+   }
+   forward << "}  // namespace " << cpp_namespace << "\n";
+ 
+@@ -4580,10 +4759,18 @@
+             "#include \"mojo/public/cpp/bindings/equals_traits.h\"\n"
+             "#include \"mojo/public/cpp/bindings/lib/send_validation_serialization.h\"\n"
+             "#include \"mojo/public/cpp/bindings/struct_ptr.h\"\n";
++  if (!module.unions.empty()) {
++    header << "#include <variant>\n"
++              "#include \"base/check.h\"\n"
++              "#include \"base/notreached.h\"\n"
++              "#include \"mojo/public/cpp/bindings/union_traits.h\"\n";
++  }
+   const auto has_field = [&module](auto predicate) {
+-    return std::ranges::any_of(module.structs, [&](const auto& structure) {
+-      return std::ranges::any_of(structure.fields, predicate);
+-    });
++    const auto contains = [&](const auto& record) {
++      return std::ranges::any_of(record.fields, predicate);
++    };
++    return std::ranges::any_of(module.structs, contains) ||
++           std::ranges::any_of(module.unions, contains);
+   };
+   const auto has_parameter = [&module](auto predicate) {
+     return std::ranges::any_of(module.interfaces, [&](const auto& interface) {
+@@ -4673,9 +4860,9 @@
+   test_utils << include(variant + ".h");
+   source << "\nnamespace " << cpp_namespace << " {\n";
+   header << "\nnamespace " << cpp_namespace << " {\n";
++  const CppMethodContext context{module, typemap, blink};
+   if (!module.interfaces.empty()) {
+     test_utils << "\nnamespace " << cpp_namespace << " {\n";
+-    const CppMethodContext context{module, typemap, blink};
+     for (const auto& interface : module.interfaces) {
+       WriteInterfaceVariant(header, source, test_utils, interface,
+                             context, shared_namespace, exports);
+@@ -4683,14 +4870,38 @@
+     test_utils << "\n}  // namespace " << cpp_namespace << '\n';
+   }
+   for (const auto& structure : module.structs) {
+-    WriteStructWrapper(header, source, structure, exports, blink, typemap,
+-                       module.nested_enums, shared_namespace);
++    if (InlineStruct(structure)) {
++      WriteStructWrapper(header, source, structure, exports, blink, typemap,
++                         module.nested_enums, shared_namespace);
++    }
++  }
++  for (const auto& definition : module.unions) {
++    if (InlineUnion(definition)) {
++      WriteUnionWrapper(header, source, definition, context, exports);
++    }
++  }
++  for (const auto& definition : module.unions) {
++    if (!InlineUnion(definition)) {
++      WriteUnionWrapper(header, source, definition, context, exports);
++    }
++  }
++  for (const auto& structure : module.structs) {
++    if (!InlineStruct(structure)) {
++      WriteStructWrapper(header, source, structure, exports, blink, typemap,
++                         module.nested_enums, shared_namespace);
++    }
++  }
++  for (const auto& definition : module.unions) {
++    WriteUnionTemplateDefinitions(header, definition);
+   }
+   header << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   source << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   for (const auto& structure : module.structs) {
+     WriteStructTraits(header, source, structure, cpp_namespace, exports);
+   }
++  for (const auto& definition : module.unions) {
++    WriteUnionTraits(header, source, definition, context, cpp_namespace, exports);
++  }
+   header << "\n}  // namespace mojo\n";
+   source << "\n}  // namespace mojo\n";
+   return {
+@@ -4848,8 +5059,8 @@
+                                                bool blink) {
+   const auto enum_headers = TypemapPublicHeaders(module.namespace_name, module.enums, typemap);
+   std::set<std::string> headers(enum_headers.begin(), enum_headers.end());
+-  const auto add_struct_header = [&](std::string_view kind) {
+-    const auto* owner = FindStructOwner(module, kind);
++  const auto add_record_header = [&](std::string_view kind) {
++    const auto* owner = FindRecordOwner(module, kind);
+     if (owner && owner != &module) {
+       headers.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
+     }
+@@ -4884,17 +5095,17 @@
+       AppendTypemapHeaders(headers, *mapping, kind);
+       return;
+     }
+-    if (!mapping && add_struct_header(kind)) {
++    if (!mapping && add_record_header(kind)) {
+       return;
+     }
+     throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ variant type " + type.name);
+   };
+-  for (const auto& structure : module.structs) {
+-    const auto name = module.namespace_name + '.' + structure.name;
++  const auto append_record_headers = [&](const auto& record) {
++    const auto name = module.namespace_name + '.' + record.name;
+     if (const auto* mapping = FindCppTypemap(typemap, name)) {
+       AppendTypemapHeaders(headers, *mapping, name);
+     }
+-    for (const auto& field : structure.fields) {
++    for (const auto& field : record.fields) {
+       if (IsOwnedCppHandle(field)) {
+         continue;
+       }
+@@ -4906,13 +5117,19 @@
+       }
+       check_type(check_type, field.type, field.spec, field.reference);
+     }
++  };
++  for (const auto& structure : module.structs) {
++    append_record_headers(structure);
++  }
++  for (const auto& definition : module.unions) {
++    append_record_headers(definition);
+   }
+   const auto append_method_type = [&](auto&& append, const MojomType& type,
+                                      std::string_view spec) -> void {
+     const auto kind = MojomTypemapName(spec);
+     if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+       AppendTypemapHeaders(headers, *mapping, kind);
+-    } else if (add_struct_header(kind)) {
++    } else if (add_record_header(kind)) {
+       return;
+     } else if (blink && !kind.empty() && type.resolved.size == 4) {
+       for (const auto* import : module.imports) {
+@@ -5335,9 +5552,6 @@
+     };
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
+-      if (!module.unions.empty()) {
+-        throw std::runtime_error(relative + ": unsupported C++ union variant");
+-      }
+       const auto headers = StructVariantHeaders(module, typemap, options.blink);
+       for (auto& [suffix, contents] :
+            WriteStructVariantBindings(module, relative, exports, options.blink, headers, &typemap)) {

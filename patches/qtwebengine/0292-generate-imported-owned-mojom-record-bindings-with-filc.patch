@@ -1,0 +1,93 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -3564,10 +3564,20 @@
+   return entry->value.GetBool();
+ }
+ 
+-bool IsLocalStructKind(const StructModule& module, std::string_view kind) {
+-  return !kind.empty() && std::ranges::any_of(module.structs, [&](const auto& structure) {
+-    return kind == module.namespace_name + '.' + structure.name;
++const StructModule* FindStructOwner(const StructModule& module, std::string_view kind) {
++  const auto defines_kind = [&](const StructModule& source) {
++    const auto prefix = source.namespace_name + '.';
++    return kind.starts_with(prefix) &&
++           std::ranges::find(source.structs, kind.substr(prefix.size()), &MojomStruct::name) !=
++               source.structs.end();
++  };
++  if (defines_kind(module)) {
++    return &module;
++  }
++  const auto owner = std::ranges::find_if(module.imports, [&](const auto* source) {
++    return defines_kind(*source);
+   });
++  return owner == module.imports.end() ? nullptr : *owner;
+ }
+ 
+ std::string CppWrapperType(const MojomType& type, std::string_view spec,
+@@ -3610,7 +3620,12 @@
+   }
+   if (!MojomTypemapName(spec).empty()) {
+     if (reference) {
+-      return typemap ? std::string(cpp_type) + "Ptr" : "::gfx::" + std::string(cpp_type);
++      if (!typemap) {
++        return "::gfx::" + std::string(cpp_type);
++      }
++      const auto kind = MojomTypemapName(spec);
++      const auto name_space = CppNamespace(kind.substr(0, kind.rfind('.')));
++      return "::" + name_space + (blink ? "::blink::" : "::") + std::string(cpp_type) + "Ptr";
+     }
+     return CppNamedType(spec, cpp_type, {});
+   }
+@@ -3894,7 +3909,7 @@
+       return TypemapFlag(*mapping, "move_only");
+     }
+   }
+-  return IsLocalStructKind(context.module, kind);
++  return FindStructOwner(context.module, kind) != nullptr;
+ }
+ 
+ CppMethodParameter DescribeMethodParameter(const StructField& field, const CppMethodContext& context) {
+@@ -3929,8 +3944,8 @@
+     return {CppWrapperFieldType(field, blink, typemap), CppContainerMovesElements(field.type, context)};
+   } else if (!field.reference) {
+     return {CppWrapperFieldType(field, blink, typemap), true};
+-  } else if (IsLocalStructKind(module, kind)) {
+-    return {field.cpp_type + "Ptr", true};
++  } else if (FindStructOwner(module, kind)) {
++    return {CppWrapperFieldType(field, blink, typemap), true};
+   }
+   throw std::runtime_error(module.path.string() + ": unsupported C++ parameter kind " + field.type.name);
+ }
+@@ -4833,6 +4848,13 @@
+                                                bool blink) {
+   const auto enum_headers = TypemapPublicHeaders(module.namespace_name, module.enums, typemap);
+   std::set<std::string> headers(enum_headers.begin(), enum_headers.end());
++  const auto add_struct_header = [&](std::string_view kind) {
++    const auto* owner = FindStructOwner(module, kind);
++    if (owner && owner != &module) {
++      headers.insert(owner->path.generic_string() + (blink ? "-blink.h" : ".h"));
++    }
++    return owner != nullptr;
++  };
+   const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
+                                bool reference) -> void {
+     if (!reference || type.name == "string") {
+@@ -4862,7 +4884,7 @@
+       AppendTypemapHeaders(headers, *mapping, kind);
+       return;
+     }
+-    if (!mapping && IsLocalStructKind(module, kind)) {
++    if (!mapping && add_struct_header(kind)) {
+       return;
+     }
+     throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ variant type " + type.name);
+@@ -4890,6 +4912,8 @@
+     const auto kind = MojomTypemapName(spec);
+     if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+       AppendTypemapHeaders(headers, *mapping, kind);
++    } else if (add_struct_header(kind)) {
++      return;
+     } else if (blink && !kind.empty() && type.resolved.size == 4) {
+       for (const auto* import : module.imports) {
+         if (std::ranges::any_of(import->enums, [&](const auto& definition) {

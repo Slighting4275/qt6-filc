@@ -1,0 +1,591 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -596,6 +596,7 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_typedefs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_extension_features.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_json_to_struct.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_breadcrumb_actions.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ct_logs.cc"
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc"
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -48,6 +48,7 @@
+ #include "toolchain/qt_filc_domain_reliability_origins.h"
+ #include "toolchain/qt_filc_extension_features.h"
+ #include "toolchain/qt_filc_extension_schema.h"
++#include "toolchain/qt_filc_json_to_struct.h"
+ #include "toolchain/qt_filc_dafsa.h"
+ #include "toolchain/qt_filc_geolanguage.h"
+ #include "toolchain/qt_filc_grit_preprocess.h"
+@@ -1579,6 +1580,8 @@
+                                   std::span(argv + 4, argc - 4));
+     } else if (command == "blink-qualified-attribute-names" && argc == 5) {
+       qt_filc::GenerateBlinkQualifiedAttributeNames(argv[2], argv[3], argv[4]);
++    } else if (command == "json-struct-table" && argc == 7) {
++      qt_filc::GenerateJsonStructs(argv[2], argv[3], argv[4], argv[5], argv[6]);
+     } else if (command == "blink-event-factory" && argc >= 4) {
+       qt_filc::GenerateBlinkEventFactory(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-policy-helper" && argc == 7) {
+@@ -1720,7 +1723,7 @@
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
+-          "blink-qualified-attribute-names, blink-event-factory, "
++          "blink-qualified-attribute-names, blink-event-factory, json-struct-table, "
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_json_to_struct.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_JSON_TO_STRUCT_H_
++#define BUILD_TOOLCHAIN_QT_FILC_JSON_TO_STRUCT_H_
++
++#include <filesystem>
++#include <string_view>
++
++namespace qt_filc {
++
++void GenerateJsonStructs(const std::filesystem::path& input,
++                         const std::filesystem::path& schema,
++                         const std::filesystem::path& output_dir,
++                         const std::filesystem::path& generated_root,
++                         std::string_view cpp_namespace);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_JSON_TO_STRUCT_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_json_to_struct.cc
+@@ -0,0 +1,439 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_json_to_struct.h"
++
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/error/en.h>
++
++#include <algorithm>
++#include <map>
++#include <ostream>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_c_string.h"
++#include "qt_filc_read_text.h"
++#include "qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using rapidjson::Value;
++
++bool Letter(char value) {
++  return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
++}
++
++bool Identifier(std::string_view name) {
++  return !name.empty() && (Letter(name.front()) || name.front() == '_') &&
++         std::ranges::all_of(name, [](char character) {
++           return Letter(character) || (character >= '0' && character <= '9') || character == '_';
++         });
++}
++
++bool QualifiedIdentifier(std::string_view name) {
++  for (;;) {
++    const auto cut = name.find("::");
++    if (!Identifier(name.substr(0, cut))) {
++      return false;
++    }
++    if (cut == name.npos) {
++      return true;
++    }
++    name.remove_prefix(cut + 2);
++  }
++}
++
++const Value& Object(const Value& value) {
++  if (!value.IsObject()) {
++    throw std::invalid_argument("Expected a JSON object in the structure table");
++  }
++  return value;
++}
++
++const Value* Member(const Value& object, const char* name) {
++  const auto item = Object(object).FindMember(name);
++  return item == object.MemberEnd() ? nullptr : &item->value;
++}
++
++const Value& Required(const Value& object, const char* name) {
++  if (const auto* value = Member(object, name)) {
++    return *value;
++  }
++  throw std::invalid_argument("Missing structure table property " + std::string(name));
++}
++
++std::string_view Text(const Value& value) {
++  if (!value.IsString()) {
++    throw std::invalid_argument("Expected a JSON string in the structure table");
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++bool Boolean(const Value& object, const char* member, bool default_value) {
++  const auto* value = Member(object, member);
++  if (value && !value->IsBool()) {
++    throw std::invalid_argument("Expected a Boolean for " + std::string(member));
++  }
++  return value ? value->GetBool() : default_value;
++}
++
++rapidjson::Document ReadJson(const fs::path& input) {
++  const auto contents = ReadBinaryFile(input);
++  rapidjson::Document doc;
++  doc.Parse<rapidjson::kParseCommentsFlag | rapidjson::kParseValidateEncodingFlag>(
++      contents.data(), contents.size());
++  if (doc.HasParseError() || contents.contains('\0')) {
++    throw std::invalid_argument(input.string() + ": " +
++                                rapidjson::GetParseError_En(doc.GetParseError()));
++  }
++  Object(doc);
++  return doc;
++}
++
++enum class Type { kInt, kString, kString16, kEnum, kPointer, kArray, kStruct };
++
++struct Field {
++  std::string name;
++  Type type;
++  std::string cpp_name;
++  std::vector<Field> children;
++  const Value* fallback = nullptr;
++  bool optional = false;
++};
++
++Field ReadField(const Value& node, bool named, bool nested = false);
++
++std::vector<Field> ReadFields(const Value& fields, bool nested = false) {
++  if (!fields.IsArray()) {
++    throw std::invalid_argument("Expected an array of structure table fields");
++  }
++  std::vector<Field> result;
++  std::set<std::string> names;
++  for (const auto& field : fields.GetArray()) {
++    auto item = ReadField(field, true, nested);
++    if (!names.insert(item.name).second) {
++      throw std::invalid_argument("Duplicate structure table field " + item.name);
++    }
++    result.push_back(std::move(item));
++  }
++  return result;
++}
++
++Field ReadField(const Value& node, bool named, bool nested) {
++  Field field{};
++  if (named) {
++    field.name = Text(Required(node, "field"));
++    if (!Identifier(field.name)) {
++      throw std::invalid_argument("Invalid structure table field " + field.name);
++    }
++  }
++  field.optional = Boolean(node, "optional", nested);
++  field.fallback = Member(node, "default");
++  const auto kind = Text(Required(node, "type"));
++  if (kind == "int") {
++    field.type = Type::kInt;
++  } else if (kind == "string") {
++    field.type = Type::kString;
++  } else if (kind == "string16") {
++    field.type = Type::kString16;
++  } else if (kind == "enum" || kind == "class") {
++    auto cpp_name = Text(Required(node, "ctype"));
++    if (kind == "class") {
++      const auto pointer = cpp_name.find_last_not_of(' ');
++      if (pointer == cpp_name.npos || cpp_name[pointer] != '*') {
++        throw std::invalid_argument("Expected a pointer-valued structure table field");
++      }
++      cpp_name = cpp_name.substr(0, pointer);
++      cpp_name = cpp_name.substr(0, cpp_name.find_last_not_of(' ') + 1);
++      field.type = Type::kPointer;
++    } else {
++      field.type = Type::kEnum;
++    }
++    if (!QualifiedIdentifier(cpp_name)) {
++      throw std::invalid_argument("Invalid structure table C++ type");
++    }
++    field.cpp_name = cpp_name;
++  } else if (kind == "array") {
++    field.type = Type::kArray;
++    field.children.push_back(ReadField(Required(node, "contents"), false));
++  } else if (kind == "struct") {
++    field.type = Type::kStruct;
++    field.cpp_name = Text(Required(node, "type_name"));
++    if (!Identifier(field.cpp_name)) {
++      throw std::invalid_argument("Invalid nested structure table type");
++    }
++    field.children = ReadFields(Required(node, "fields"), true);
++  } else {
++    throw std::invalid_argument("Unsupported structure table field type " + std::string(kind));
++  }
++  return field;
++}
++
++std::string CppType(const Field& field) {
++  switch (field.type) {
++    case Type::kInt:
++      return "const int";
++    case Type::kString:
++      return "const char* const";
++    case Type::kString16:
++      return "const char16_t* const";
++    case Type::kStruct:
++    case Type::kEnum:
++      return "const " + field.cpp_name;
++    case Type::kPointer:
++      return "const " + field.cpp_name + " *";
++    case Type::kArray:
++      return "const base::span<" + CppType(field.children.front()) + '>';
++  }
++  throw std::invalid_argument("Invalid structure table type");
++}
++
++void WriteStructure(std::ostream& header, const Field& structure,
++                    std::set<std::string>& defined) {
++  if (structure.type == Type::kArray) {
++    WriteStructure(header, structure.children.front(), defined);
++    return;
++  }
++  if (structure.type != Type::kStruct) {
++    return;
++  }
++  if (!defined.insert(structure.cpp_name).second) {
++    throw std::invalid_argument("Repeated structure table type " + structure.cpp_name);
++  }
++  for (const auto& field : structure.children) {
++    WriteStructure(header, field, defined);
++  }
++  header << "struct " << structure.cpp_name << " {\n";
++  for (const auto& field : structure.children) {
++    header << "  " << CppType(field) << ' ' << field.name << ";\n";
++  }
++  header << "};\n\n";
++}
++
++std::string Render(const Field& field, const Value* value, const std::string& symbol,
++                   std::ostream& arrays) {
++  if (!value || value->IsNull()) {
++    if (!field.optional) {
++      throw std::invalid_argument("Missing structure table field " + symbol);
++    }
++    value = field.fallback;
++  }
++  switch (field.type) {
++    case Type::kInt:
++      if (value && value->IsInt()) {
++        return std::to_string(value->GetInt());
++      }
++      throw std::invalid_argument("Expected an integer for " + symbol);
++    case Type::kString:
++    case Type::kString16:
++      if (!value) {
++        return "nullptr";
++      }
++      return (field.type == Type::kString16 ? "u" : "") + QuoteCString(Text(*value));
++    case Type::kEnum:
++      if (value && QualifiedIdentifier(Text(*value))) {
++        return std::string(Text(*value));
++      }
++      throw std::invalid_argument("Invalid enumerator for " + symbol);
++    case Type::kPointer:
++      if (value && Text(*value).starts_with('&') && Identifier(Text(*value).substr(1))) {
++        return std::string(Text(*value));
++      }
++      throw std::invalid_argument("Invalid referenced structure for " + symbol);
++    case Type::kArray: {
++      if (!value) {
++        return "{}";
++      }
++      if (!value->IsArray()) {
++        throw std::invalid_argument("Expected an array for " + symbol);
++      }
++      if (value->Empty()) {
++        return "{}";
++      }
++      const auto& element = field.children.front();
++      std::ostringstream body;
++      size_t index = 0;
++      for (const auto& item : value->GetArray()) {
++        body << "  " << Render(element, &item, symbol + '_' + std::to_string(index++), arrays)
++             << ",\n";
++      }
++      arrays << CppType(element) << ' ' << symbol << "[] = {\n" << body.str() << "};\n\n";
++      return symbol;
++    }
++    case Type::kStruct: {
++      if (!value) {
++        return "{}";
++      }
++      std::set<std::string_view> seen;
++      for (const auto& entry : Object(*value).GetObject()) {
++        const auto name = Text(entry.name);
++        if (!seen.insert(name).second ||
++            std::ranges::find(field.children, name, &Field::name) == field.children.end()) {
++          throw std::invalid_argument("Unknown or repeated structure table field " + std::string(name));
++        }
++      }
++      std::string result = "{\n";
++      for (const auto& child : field.children) {
++        result += "  " + Render(child, Member(*value, child.name.c_str()), symbol + '_' + child.name, arrays) + ",\n";
++      }
++      return result + '}';
++    }
++  }
++  throw std::invalid_argument("Invalid structure table value");
++}
++
++void WriteIncludes(std::ostream& header, const Value& schema) {
++  std::set<std::string> includes;
++  const auto* values = Member(schema, "headers");
++  if (values && !values->IsArray()) {
++    throw std::invalid_argument("Expected structure table header paths");
++  }
++  if (values) {
++    for (const auto& value : values->GetArray()) {
++      const auto name = Text(value);
++      const auto path = fs::path(name).lexically_normal();
++      if (path.is_absolute() || path.extension() != ".h" || *path.begin() == ".." ||
++          name.find_first_of("\"\\\r\n") != name.npos || name.contains('\0')) {
++        throw std::invalid_argument("Invalid structure table header path");
++      }
++      includes.insert(path.generic_string());
++    }
++  }
++  for (const auto& path : includes) {
++    header << "#include " << QuoteCString(path) << '\n';
++  }
++}
++
++}  // namespace
++
++void GenerateJsonStructs(const fs::path& input, const fs::path& schema_path,
++                         const fs::path& output_dir, const fs::path& generated_root,
++                         std::string_view cpp_namespace) {
++  const auto schema = ReadJson(schema_path);
++  const auto data = ReadJson(input);
++  const auto type_name = Text(Required(schema, "type_name"));
++  const auto relative = output_dir.lexically_normal().lexically_relative(generated_root.lexically_normal());
++  const auto stem = input.stem().string();
++  if (!Identifier(stem) || !Identifier(type_name) || !QualifiedIdentifier(cpp_namespace) ||
++      relative.empty() || *relative.begin() == "..") {
++    throw std::invalid_argument("Invalid structure table output");
++  }
++  const auto include = (relative / (stem + ".h")).lexically_normal().generic_string();
++  std::string guard;
++  for (char character : include) {
++    if (character >= 'a' && character <= 'z') {
++      guard += static_cast<char>(character - 'a' + 'A');
++    } else {
++      guard += Letter(character) || (character >= '0' && character <= '9') ? character : '_';
++    }
++  }
++  guard += '_';
++
++  const auto& aggregation = Required(data, "aggregation");
++  const auto aggregate_kind = Text(Required(aggregation, "type"));
++  const auto aggregate_name = Text(Required(aggregation, "name"));
++  const bool exported = Boolean(aggregation, "export_items", true);
++  if ((aggregate_kind != "array" && aggregate_kind != "map") || !Identifier(aggregate_name)) {
++    throw std::invalid_argument("Expected a structure table array or map");
++  }
++  std::ostringstream header;
++  std::ostringstream source;
++  header << "// Generated from the Chromium JSON structure table. Do not edit.\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n";
++  if (aggregate_kind == "array") {
++    header << "#include <array>\n";
++  }
++  WriteIncludes(header, schema);
++  header << "\nnamespace " << cpp_namespace << " {\n\n";
++  source << "#include " << QuoteCString(include) << "\n\nnamespace " << cpp_namespace << " {\n\n";
++
++  const Field structure{"", Type::kStruct, std::string(type_name),
++                        ReadFields(Required(schema, "schema"))};
++  std::set<std::string> defined;
++  WriteStructure(header, structure, defined);
++  std::set<std::string> symbols{std::string(aggregate_name)};
++  if (const auto* integers = Member(data, "int_variables")) {
++    for (const auto& entry : Object(*integers).GetObject()) {
++      const auto name = Text(entry.name);
++      if (!Identifier(name) || !entry.value.IsInt() || !symbols.emplace(name).second) {
++        throw std::invalid_argument("Invalid or duplicate table integer");
++      }
++      header << "extern const int " << name << ";\n";
++      source << "const int " << name << " = " << entry.value.GetInt() << ";\n";
++    }
++  }
++  if (!exported) {
++    source << "namespace {\n\n";
++  }
++  std::vector<std::string> ordered;
++  std::map<std::string, std::string, std::less<>> entries;
++  for (const auto& entry : Object(Required(data, "elements")).GetObject()) {
++    const auto name = std::string(Text(entry.name));
++    if (!Identifier(name) || !symbols.insert(name).second) {
++      throw std::invalid_argument("Invalid or duplicate structure table element " + name);
++    }
++    ordered.push_back(name);
++    entries.emplace(name, name);
++    if (exported) {
++      header << "extern const " << type_name << ' ' << name << ";\n";
++    }
++    const auto fields = Render(structure, &entry.value, "array_" + name, source);
++    source << "const " << type_name << ' ' << name << " = " << fields << ";\n\n";
++  }
++  if (!exported) {
++    source << "}  // namespace\n\n";
++  }
++  if (aggregate_kind == "array") {
++    const auto declaration = "const std::array<const " + std::string(type_name) + "*, " +
++                             std::to_string(entries.size()) + "> " + std::string(aggregate_name);
++    header << "\nextern " << declaration << ";\n";
++    source << declaration << " = {{\n";
++    for (const auto& item : ordered) {
++      source << "  &" << item << ",\n";
++    }
++    source << "}};\n";
++  } else {
++    const auto key = Text(Required(aggregation, "map_key_type"));
++    if (!QualifiedIdentifier(key)) {
++      throw std::invalid_argument("Invalid structure table map key type");
++    }
++    if (const auto* aliases = Member(aggregation, "map_aliases")) {
++      for (const auto& alias : Object(*aliases).GetObject()) {
++        const auto value = Text(alias.value);
++        if (!std::ranges::contains(ordered, value) ||
++            !entries.emplace(Text(alias.name), value).second) {
++          throw std::invalid_argument("Invalid or duplicate structure table alias");
++        }
++      }
++    }
++    const auto declaration = "const base::fixed_flat_map<" + std::string(key) + ", const " +
++                             std::string(type_name) + "*, " + std::to_string(entries.size()) +
++                             "> " + std::string(aggregate_name);
++    header << "\nextern " << declaration << ";\n";
++    source << declaration << " = base::MakeFixedFlatMap<" << key << ", const "
++           << type_name << "*>({\n";
++    for (const auto& [name, value] : entries) {
++      source << "  {" << key << '(' << QuoteCString(name) << "), &" << value << "},\n";
++    }
++    source << "});\n";
++  }
++  header << "\n}  // namespace " << cpp_namespace << "\n\n#endif  // " << guard << '\n';
++  source << "\n}  // namespace " << cpp_namespace << '\n';
++  WriteGeneratedFile(output_dir / (stem + ".h"), header.str());
++  WriteGeneratedFile(output_dir / (stem + ".cc"), source.str());
++}
++
++}  // namespace qt_filc
+--- a/src/3rdparty/chromium/tools/json_to_struct/json_to_struct.gni
++++ b/src/3rdparty/chromium/tools/json_to_struct/json_to_struct.gni
+@@ -17,6 +17,8 @@
+ #
+ #   visibility (optional)
+ #       Normal meaning.
++import("//build/config/filc.gni")
++
+ JSON_TO_STRUCT_FILES = [
+   "//tools/json_to_struct/aggregation.py",
+   "//tools/json_to_struct/element_generator.py",
+@@ -38,16 +40,16 @@
+ 
+   action_name = target_name + "_action"
+   source_set_name = target_name
++  _filc_static_table = defined(invoker.filc_static_table) &&
++                       invoker.filc_static_table &&
++                       qt_filc_header_generators != ""
+ 
+   action(action_name) {
+     visibility = [ ":$source_set_name" ]
+-    script = "//tools/json_to_struct/json_to_struct.py"
+-
+-    inputs = JSON_TO_STRUCT_FILES + [
+-               invoker.source,
+-               invoker.schema_file,
+-             ]
+-
++    inputs = [
++      invoker.source,
++      invoker.schema_file,
++    ]
+     out_dir = get_path_info(invoker.source, "gen_dir")
+     out_name = get_path_info(invoker.source, "name")
+     outputs = [
+@@ -55,12 +57,27 @@
+       "$out_dir/$out_name.h",
+     ]
+ 
+-    args = [
+-      rebase_path(invoker.source, root_build_dir),
+-      "--destbase=" + rebase_path(out_dir, root_build_dir),
+-      "--namespace=" + invoker.namespace,
+-      "--schema=" + rebase_path(invoker.schema_file, root_build_dir),
+-    ]
++    if (_filc_static_table) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [
++        "json-struct-table",
++        rebase_path(invoker.source, root_build_dir),
++        rebase_path(invoker.schema_file, root_build_dir),
++        rebase_path(out_dir, root_build_dir),
++        rebase_path(root_gen_dir, root_build_dir),
++        invoker.namespace,
++      ]
++    } else {
++      script = "//tools/json_to_struct/json_to_struct.py"
++      inputs += JSON_TO_STRUCT_FILES
++      args = [
++        rebase_path(invoker.source, root_build_dir),
++        "--destbase=" + rebase_path(out_dir, root_build_dir),
++        "--namespace=" + invoker.namespace,
++        "--schema=" + rebase_path(invoker.schema_file, root_build_dir),
++      ]
++    }
+   }
+ 
+   source_set(source_set_name) {
+--- a/src/3rdparty/chromium/third_party/search_engines_data/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/search_engines_data/BUILD.gn
+@@ -7,6 +7,7 @@
+ import("//tools/json_to_struct/json_to_struct.gni")
+ 
+ json_to_struct("prepopulated_engines") {
++  filc_static_table = true
+   visibility = [
+     ":*",
+     "//components/regional_capabilities:*",
+@@ -20,6 +21,7 @@
+ }
+ 
+ json_to_struct("regional_settings") {
++  filc_static_table = true
+   visibility = [
+     "//components/regional_capabilities:*",
+     "//components/search_engines:test_support",

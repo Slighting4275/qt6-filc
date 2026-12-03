@@ -2,6 +2,142 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-03
+
+- Generated the annotation and context-menu Mojo bindings in Core and PDF. Both profiles compile Chromium's original link-to-text and context-menu traits and check the typed form-control fields.
+- Generated the Idle extension API and incognito manifest bindings in C++. The linked Core and PDF fixtures exercise enum conversions, argument checks, event results, and valid and invalid manifest values.
+- Used Fil-C's managed stack boundary in Chromium's base and PartitionAlloc. The linked extension fixtures now resolve the stack-boundary dependency through Fil-C.
+- Generated the drag and data-transfer bindings in Core and PDF. Both profiles compile Chromium's original drag traits and check the typed file-system access endpoint.
+- Generated the fenced-frame configuration and owner interface bindings in Core and PDF. Both profiles compile Chromium's original redaction traits.
+- Generated Blink CSS keyword and XLink, XML, and XMLNS attribute tables in C++. Both profiles compile the attribute tables and pass the linked CSS lookup and parser-mode regression.
+- Ran the full Core build through patch `0363`. Ninja reported 207 failed actions, including 82 remaining Mojom parser actions and 75 extension schema actions.
+- Generated Chromium's general strings, branding strings, and plus-address strings in Core and PDF. Each target emits 336 locale and grammatical gender packs. The plus-address header uses the shared include path declared by GN.
+- Generated the Power extension's C++ bindings from its IDL. The linked Core and PDF tests check wake-lock levels and the empty asynchronous result alongside the Idle and incognito APIs.
+- Generated native Blink script, quota, storage-key, GPU, memory monitor, and page metadata bindings in both profiles. The Core profile also compiles Qt's original user-script traits.
+- Generated eight infrastructure Mojo schemas in Core and PDF. The tests check accessibility constants, the XML parser's scoped enum, the named Geoposition defaults, and Chromium's original cursor, latency, and Web Bundle traits.
+- Generated the content resource path map in Core and PDF. The four DevTools cursor PNGs match the original assets, and the generated map compiles with Chromium's resource path type.
+- Generated the component and extension image packs and maps. Both profiles verify native-scale images, Chromium's marker on fallback PNGs, and dependencies on the nested component manifests.
+- Generated the search-engine and regional settings tables in C++. Both profiles pass linked checks for UTF-16 names, optional regulatory parameters, arrays, and country aliases.
+- Ran the full Core build through patch `0370`. Ninja reported 196 failed actions, including 77 remaining Mojom parser actions, 74 extension schema actions, and four V8, Crashpad, and seccomp objects.
+- Generated the component extension resource map in C++. Core and PDF checks verify the active branding and Hangouts flags and compare the unpacked speech synthesis resource with the pinned source.
+- Generated C++ bindings for the DNS and System Memory extension APIs. Both linked profile tests check the optional DNS address, JSON field names, and fractional memory sizes.
+- Generated Address Input's C++ message lookup and locale packs. The linked Core and PDF checks verify the English label and the original French translation.
+- Generated Blink's default, baseline, and test-inventory sanitizer configurations. Both profiles verify the original policy data and rejection of an unknown name.
+- Generated Blink's Page Broadcast, Inspector Issue, and widget input bindings. Core and PDF compile the ordinary and Blink variants with the original color palette traits and typed endpoints.
+- Generated the Blink HTML, MathML, and SVG element factories and qualified names. Core and PDF compile the name tables, including ARIA attributes, and check the generated constructor choices and runtime feature gates.
+- Generated HTML, MathML, and SVG downcast helpers. Both profiles check the HTML interface aliases, custom downcasts, and document-specific feature gates.
+- Generated the i18n extension bindings with typed scalar arrays. The linked Core and PDF checks verify that the accept-language result preserves the language codes and their order.
+- Generated the HTML hidden attribute's Boolean, string, and unrestricted-double union and the double-or-string union from Chromium's Web IDL. Both profiles compile the conversion code and preserve Boolean and number checks before string conversion.
+- Generated the Service Manager and CORS origin-pattern Mojo bindings. Core and PDF compile the original Service Manager identity and filter traits and check the associated receiver and typed rule lists.
+- Ran the full WebEngine Core build through patch `0381`. Ninja reported 181 failed actions, including 75 Mojo parser actions, 71 extension schema compiler actions, and four V8, Crashpad, and seccomp objects.
+- Generated Blink's 757 CSS property IDs and 97 computed-style enums in C++. Core and PDF pass linked checks for property aliases, alternative and internal names, flag operations, and debug formatting.
+- Generated the Offscreen extension bindings from Chromium's IDL. Both linked tests preserve typed reason arrays and required document options, and reject an unknown enum value.
+- Generated native renderer service bindings for language detection, network hints, visited links, WebCache, and spellcheck. Both profiles compile the original spellcheck serialization traits and the typed service calls.
+- Supplied the JavaScript heap's pointer-compression, trusted, and code reservation capabilities to the experimental Fil-C stack walker. The production heap source compiles with the patched toolchain, and the linked cage regression passed 30 runs. Tagged JavaScript root registration and V8 startup remain open.
+- Generated the System CPU and System Network extension bindings. Both linked tests round-trip nested processor usage and arrays of network adapter records.
+- Ran the full WebEngine Core build through patch `0386`. Ninja reported 173 failed actions, including 70 Mojo parser actions, 68 extension schema compiler actions, and four V8, Crashpad, and seccomp objects.
+- Generated Blink's CSS property instance tables, visited-property mappings, and three property bitsets. Both profiles pass the linked bitset checks for logical properties, ordinary color, aliases, and restricted properties.
+- Generated 465 computed-style initial-value declarations, including the original field aliases and runtime-dependent defaults. Both profiles verified the generated declarations. Header compilation still requires the CSS value ID mappings.
+- Saved the native longhand and shorthand declaration generator as patch `0389`. The generator still needs its first build and regression run.
+- Completed the installed QDoc C++ fixture against rebuilt Fil-C libclang. The fixture checks the hidden-friend annotation in WebXML and the link to its declaration in HTML. The supporting LLVM and Clang changes preserve declaration, type, AST, and link capabilities and verify temporary-file cleanup on SIGTERM.
+- Generated matching metadata and message-ID headers for all 35 Linux Mojo base schemas in Core and PDF. The native message-ID action preserves fixed IDs and uses Chromium's configured scrambling salt for implicit IDs.
+- Generated all 245 shared C++ files for the Linux Mojo base schemas through the normal Core and PDF targets. The generator preserves struct imports, typed handles, enum values, unions, nested arrays and maps, interface receivers, and binder parameters. Focused C++ checks compile the results with Chromium's traits and both serializer modes.
+- Ported Mojo URL, SchemeHostPort, and Origin to native schema, shared, ordinary, and Blink C++ generation. Core and PDF outputs match, including the URL length constant, wire layout, and optional Origin nonce.
+- Ported the Mojo control, graphics-handle, and Skia schema and shared binding actions. Core and PDF generated 104 matching files. The checks cover nullable records, explicit serializers, dependency-specific platform features, and historical Skia bitmap names.
+- Generated six platform and content enum schemas, and preserved signed and unsigned integer constants, strings, and scalar defaults in the next group of Mojo bindings. Focused Core and PDF builds produced 40 matching outputs across these schemas and Origin.
+- Generated 1,680 matching UI, accessibility, Bluetooth, and FIDO locale packs in Core and PDF. The native GRIT tool preserves fingerprinted catalog keys, placeholders, plural patterns, and pseudolocale strings.
+- Generated 140 matching files across ten GPU, media, networking, and Viz Mojo schemas. The C++ checks cover native speech phrase arrays, Blink struct pointers, and nullable surface identifiers.
+- Generated matching UKM and DWA builders and decoders in Core and PDF. The checks preserve the pinned metric and study hashes, skip obsolete UKM entries, and retain DWA content sanitization.
+- Generated 54 matching module metadata, message-ID, and shared C++ files across six metrics and GPU interfaces. The wire checks cover metrics maps, nullable endpoints, and histogram response layouts.
+- Generated 14 matching native and Blink GPU memory statistics binding files. The C++ checks exercise map serialization with the mapped process statistics type and the Blink record pointer.
+- Ported the GPU shared image pool client and three metrics interfaces to native ordinary and Blink C++ generation. Core and PDF emitted 68 matching files and compiled the proxy, endpoint, and validator checks alongside the generated UKM and DWA builders and decoders.
+- Generated 17 matching vibration interface files in Core and PDF. The async checks retain request IDs and trace nonces and compile both empty replies and ordinary and Blink string replies.
+- Generated 70 matching OpenGL and UI binding files across five mixed enum and struct schemas. The C++ check compiles Chromium's OpenGL enum typemaps and both ordinary and Blink serializers.
+- Generated 22 matching accessibility and WebNN Mojo binding files. The linked Fil-C test verifies the Linux feature names and defaults, and generator replays verify the macOS and iOS Core ML defaults.
+- Preserved the original V8 pointers when fresh and pooled data pages are initialized and when zone memory is returned. The three affected WebEngine Core V8 objects compile with Fil-C.
+- Generated 19 matching GPU fence handle binding files in Core and PDF. The ordinary and Blink serializers move the handle and enforce its required wire field. A separate socket fixture checks nullable handle validation.
+- Generated matching 100% and 200% Blink image packs, inventories, and the resource header in Core and PDF. The packs retain the native 2x images and Chromium's scale marker on 1x fallbacks.
+- Built the UI resource map and three scale packs in Core and PDF. Linux folder resources retain their assigned IDs, and the configured Views toolkit controls the four drag cursor entries.
+- Generated the Linux cursor resource header and UTF-16 script in Core and PDF. The original Windows-only cursor entries stay conditional.
+- Generated nine matching Gamepad metadata and shared C++ files in Core and PDF. The checks confirm the two synchronous methods, the shared-memory reply, the empty reply, and an asynchronous observer registration.
+- Generated matching ordinary and Blink Gamepad proxies in Core and PDF. The checks cover synchronous polling, the move-only shared-memory reply, message validation, and the `NoInterrupt` request flag.
+- Generated matching versioned HID bindings, including stable UUIDs and associated client endpoints. The Fil-C regression verifies older message layouts and permission defaults. Chromium's Gamepad monitor compiles against the new headers.
+- Generated 672 matching Blink form and permission locale packs in Core and PDF, with matching resource inventories and headers. The checks cover French translations, form placeholders, and each catalog's pseudolocale policy.
+- Generated matching Blink resource packs, inventories, and headers in Core and PDF. The native tool writes Chromium's Brotli wrapper, embeds six original SVGs in the HTML stylesheet, and preserves the spatial-audio FLAC.
+- Generated matching media controls resources and combined Blink scale packs in both profiles. The media-remoting stylesheet embeds the original 1x and 2x PNGs.
+- Generated a matching combined permission pack with 810 translations. The linked Blink locale lookup returns the assigned French and German resource IDs.
+- Generated matching public Blink runtime feature headers and Common feature definitions in Core and PDF. The tests cover renamed features, inherited origin trials, and explicit and platform-specific defaults.
+- Generated matching Blink browser runtime state contexts and Common origin-trial tables. The tests cover browser read and write access, third-party permissions, shared trial names, implied features, and Linux availability.
+- Generated matching ordinary and Blink origin-trial state Mojo bindings across Core and PDF. The bindings carry move-only feature maps and retain inherited URL origin typemaps, enum validation, and salted message IDs.
+- Generated matching renderer feature overrides, browser interface broker bindings, and Blink metrics enums in both profiles. The renderer context and both broker variants compile with Fil-C.
+- Generated the Blink runtime feature definitions, public wrappers, test helpers, and Web IDL metadata. A linked Fil-C test exercised protected storage, inherited origin trials, flag dependencies, and backup restoration.
+- Generated matching web origin-trial accessors and referrer and priority Mojo bindings in Core and PDF. The linked regression exercises Chromium's request policy conversions. The web bridge still needs the cookie manager bindings for compilation.
+- Added native Mojo support for struct-scoped enums, aliases, and named defaults. Core and PDF compiled the generated Integrity Policy bindings with Chromium's traits.
+- Preserved Mojo process-context checks and record map keys in the native generator. Core and PDF generated matching shared bindings for cookies, First-Party Sets, and Content Settings.
+- Generated matching ordinary and Blink wrappers for First-Party Sets and Content Settings. The tests cover move-only typemaps and by-value `base::Time` fields.
+- Generated ordinary and Blink wrappers for owned Mojo records imported from other namespaces. The regressions cover fields, arrays, and interface parameters in Core and PDF.
+- Generated ordinary and Blink Mojo union wrappers. The checks compile recursive members and sparse wire tags, and the linked control exercises ownership and active-field changes.
+- Generated 60 matching ordinary and Blink cookie bindings. The tests compile Chromium's original traits, including the imported cookie listener and ownership of the shared-memory response.
+- Generated 108 matching files for six Blink document enum schemas. The linked regression checks permission aliases and the gaps left by retired Document Policy wire values.
+- Generated matching Blink token records and unions. Both profiles compile Chromium's original token traits with named data views.
+- Generated matching ordinary and Blink wrappers for 35 Mojo Base schemas and nine Skia schemas. The regressions cover generic associated receivers and Chromium's original bitmap and image traits.
+- Preserved Mojom feature conditions on imports. Both profiles reject a missing active import before replacing a compiled module.
+- Preserved presence bits and versioned layouts for nullable Mojo scalars. Core and PDF generated matching wrappers for 25 graphics, native-handle, and HDR schemas.
+- Generated matching Viz and Blink view-transition bindings. The serializer sources include Chromium's private trait definitions.
+- Ported Blink's Web IDL lexer, parser, and AST collector to C++. Core and PDF generated six matching AST groups, including generated testing inputs. The regression checks the component flags and parent references in the serialized trees.
+- Added the native reader and definition graph for Blink's Web IDL compiler. Both profiles verified 2,633 definitions, 192 partial declarations, and 173 mixin inclusions, including Blink's direct WebGL mixin behavior.
+- Generated the Blink event inventories and event-interface name tables from the native Web IDL graph. Core and PDF emitted six matching files covering 50 Core and 67 Modules interfaces, including the WebXR runtime flag.
+- Generated matching Core and Modules event factories in both profiles. The C++ generator preserves legacy aliases, ASCII case-insensitive matching, use counters, runtime gates, and the script state passed to ErrorEvent.
+- Resolved 17,791 Blink Web IDL type expressions in each profile. The native compiler stage preserves typedefs, nested unions and collections, and optional and variadic arguments. The checks distinguish exposure metadata from actual legacy factory function arguments.
+- Generated 95 matching ordinary, Blink, and shared Mojo files for Content Security Policy, Permissions Policy, and integrity metadata. The checks compile Chromium's original traits and verify nullable enum values, array storage, versioned presence bits, and imported forward declarations.
+- Generated the Blink policy helper for 105 permissions and six document policies. The matching Core and PDF source preserves isolated-context visibility, privacy-sensitive flags, runtime overrides, and origin-trial gates.
+- Generated and compiled 708 matching C++ Web IDL files for 354 Blink enum wrappers in both profiles. Linked Fil-C probes exercised Core, Modules, and testing wrappers, including the empty ReferrerPolicy literal.
+- Classified 825 Web IDL dictionaries for Blink conversion. The regression checks inherited dictionary members, callback direction, Promise results, and explicit object conversion.
+- Generated matching Blink EventInit and UIEventInit dictionaries from the native Web IDL graph. Both profiles compile EventInit against Chromium's V8 conversion APIs and verify UIEventInit's inherited defaults, typed pointers, and tracing declarations.
+- Generated 76 matching cross-origin policy and Fetch Mojo files. The Core and PDF regressions compile Chromium's policy traits and check imported enums, nullable endpoints, and ownership of reporter pipes.
+- Generated 270 matching files for 15 additional Blink frame, navigation, and renderer enum schemas. Both profiles compile the generated sources and pass linked wire-value and flag validation checks.
+- Generated 57 matching files for Blink's policy value union, frame policy, and frame replication state. Both profiles compile Chromium's original traits and the frame policy map serialization templates.
+- Generated 150 matching files for the frame layout, lifecycle, policy-container, and IP address space schemas. Both profiles compile ordinary and Blink records and preserve the associated policy-update endpoints.
+- Generated 133 matching files for seven Blink preferences and user-agent schemas. Both profiles accept fractional and exponent Mojo defaults, preserve the mapped Web Preferences serializers, and reject malformed exponents without replacing the prior module.
+- Generated 266 matching files for 14 display and browser-controls schemas. Both profiles compile the generated bindings and Chromium's original display traits.
+- Generated 95 matching files for Blink frame visuals, widget visuals, device emulation, and device posture. The generator includes the full bindings for mapped records so their nested types can serialize with Chromium's traits.
+- Generated 171 matching files for nine Blink frame and navigation support schemas. Both profiles compile the original download policy traits, referrer URL variants, scrolling records, reporting observer, and keep-alive receiver.
+- Ran the full Qt WebEngine Core build through patch `0320`. Its 249 failed actions include unported Chromium generators, V8 stack and snapshot assembly, Crashpad assembly, and seccomp compilation.
+- Generated 57 matching files for the legacy browser-controls, touch-action, and scroll-granularity enums. Linked Core and PDF checks round-trip the original integer payloads and reject out-of-range values through Chromium's IPC traits.
+- Generated 57 matching files for the network timing records and native network enums. Both profiles compile the original network traits and instantiate serialization of the mapped time and connection measurements.
+- Generated 39 matching files for Mojo's native struct and interface and pipe control schemas. Both profiles compile Chromium's original proxy, handler, and native struct serialization implementations.
+- Generated 19 matching overscroll behavior files. Ordinary and Blink bindings use Chromium's legacy IPC record serializer. A separate regression compiles both single and array fields that import the native record.
+- Generated 19 matching network parameter files. Both profiles compile the original network parameter traits and preserve the ordinary and Blink types used for native records, certificates, and proxy settings.
+- Generated 95 matching loader status files for five schemas. Both profiles compile the original CORS and loader completion traits and preserve the optional service worker rule ID's explicit zero default.
+- Generated 323 matching files for 17 request support and shared dictionary schemas. Both profiles compile Chromium's original header, isolation, source type, and shared dictionary traits and check the typed data-pipe callbacks.
+- Generated 304 matching files for 16 address and response-header schemas. Both profiles compile Chromium's original endpoint, address, and cookie traits and instantiate serialization for parsed response headers.
+- Generated 38 matching proxy resolver and network anonymization key files. Both profiles compile Chromium's original traits and preserve the service sandbox selection.
+- Generated 57 matching URL loader, response head, and device-bound session files. Both profiles expose the interface-scoped disconnect reason and compile the original session and network IPC traits.
+- Generated 95 matching files for five network observer, shared storage, and ad auction schemas. Both profiles compile the original traits and check pending receiver ownership in the observer methods. The parser handles the repeated time import in Chromium's DevTools observer schema.
+- Generated 76 matching files for four proxy configuration and traffic annotation schemas. Both profiles compile the original C++ proxy configuration traits and instantiate serialization of the traffic annotation ID.
+- Generated 133 matching files for seven URL request, loader factory, network state, and WebTransport schemas. Both profiles preserve the const and mutable request overloads and compile serialization through Chromium's original request and isolation key traits.
+- Generated 114 matching files for six Blink Blob schemas. Both profiles compile Chromium's original serialized Blob traits and preserve the embedded-data size constant and typed pipe endpoints.
+- Generated 76 matching files for four Blink fetch schemas. Both profiles compile Chromium's original request-body traits and check the distinct ordinary and Blink body types.
+- Generated 114 matching files for six Blink window support schemas, including popup menus, close listeners, favicons, navigation history records, Open Graph metadata, and window features.
+- Generated 95 matching files for five text input, virtual keyboard, and image schemas. Both profiles compile Chromium's IME and Skia traits and instantiate image serialization.
+- Generated and compiled native GPU interface, preferences, and shared image format bindings in Core and PDF. Sixteen schemas produced 304 matching files. The PDF configuration also compiles GPU information with the configured Vulkan imports.
+- Generated 38 matching files for two Blink file system transfer token interfaces. Both profiles check the typed clone receivers and opaque token callbacks.
+- Ran the full Qt WebEngine Core build through patch `0351`. Ninja reported 223 failed actions, down from 243 at patch `0337`. The remaining work includes 88 legacy Mojo parser actions, 77 extension schema compiler actions, and four V8, Crashpad, and seccomp objects.
+- Generated Crashpad's Linux x86-64 ELF note with Fil-C C++. A linked test used the normal GN-built CrashpadInfo object and verified that the note resolves to its hidden payload.
+- Generated 133 matching files for seven Blink messaging schemas. Both profiles compile Chromium's original messaging traits, including arrays of typed endpoints and the native ImageBitmapOptions dictionary.
+- Generated resource timing, Viz selection, and frame metadata bindings, including Qt WebEngine's compositor controls fields.
+- Generated 76 matching files for four attribution schemas. Both profiles compile Chromium's original registration, error, and impression traits.
+- Generated matching Core and Modules Web IDL typedef headers. The native action preserves union names and both headers compile with Chromium's `MojoHandle` declaration.
+- Preserved Vulkan accessor spelling. The PDF profile compiles Chromium's original Vulkan traits through the native bindings.
+- Generated remote-frame bindings in Core and PDF. C++ checks cover associated browser and renderer endpoints, child frames, and the original URL-opening method.
+- Ported native GRIT generation for service, extension, and component locale packs, including nested string parts and GN feature defines. Both profiles passed the translated extension string and compressed feature resource checks.
+- Ported the extension feature compiler. The Core and PDF profiles compile the original provider interfaces with generated feature rules, and the regression checks inheritance, aliases, and build flags. Core also generates the Qt WebEngine-specific providers.
+- Generated the Blink storage area and DevTools interfaces. Both profiles compile the original storage quota constants, synchronous reads, and the two DevTools methods with their existing message-size setting.
+- Baked all 20 domain reliability configurations with Fil-C C++. Both profiles linked the generated configuration array and verified rejection of an out-of-scope origin.
+- Encoded the SSL error assistant resource with native Protobuf. Both profiles wrote matching binary and versioned copies and rejected an invalid captive portal fingerprint.
+- Generated 42 matching DevTools assistance and code completion files in Core and PDF. Both profiles passed the resource inventory check.
+- Verified fresh WebEngine source preparation through patch `0351` using the shared scratch directory. The check preserved logs and removed its extracted source tree.
+
 ## 2026-12-02
 
 ### Paused checkpoint (`bd5f245`)

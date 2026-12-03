@@ -1,0 +1,306 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -163,6 +163,8 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantGeometryCpp);
+     } else if (mode == "generate-variant-scalar-struct-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantScalarStructCpp);
++    } else if (mode == "generate-variant-struct-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kVariantStructCpp);
+     } else if (mode == "generate-webui-enum-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kEnumWebUi);
+     } else if (mode == "generate-webui-scalar-struct-mojom") {
+@@ -177,7 +179,7 @@
+           "list-validation-data, parse-enum-mojom, parse-struct-mojom, "
+           "generate-shared-enum-mojom, generate-shared-struct-mojom, "
+           "generate-variant-enum-mojom, generate-variant-geometry-mojom, "
+-          "generate-variant-scalar-struct-mojom, "
++          "generate-variant-scalar-struct-mojom, generate-variant-struct-mojom, "
+           "generate-webui-enum-mojom, "
+           "generate-webui-scalar-struct-mojom, "
+           "generate-enum-message-ids, or generate-struct-message-ids");
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -2681,6 +2681,20 @@
+   };
+ }
+ 
++std::string CppWrapperFieldType(const StructField& field, bool blink) {
++  if (field.type.name == "string") {
++    if (blink) {
++      return "::blink::String";
++    }
++    return field.type.nullable ? "std::optional<std::string>" : "std::string";
++  }
++  if (field.type.name == "array") {
++    const auto type = (blink ? "::blink::Vector<" : "std::vector<") + field.cpp_type + '>';
++    return field.type.nullable ? "std::optional<" + type + '>' : type;
++  }
++  return field.reference ? "::gfx::" + field.cpp_type : field.cpp_type;
++}
++
+ void WriteStructWrapper(std::ostream& header, std::ostream& source,
+                           const MojomStruct& structure,
+                           const MojomCppExport& exports, bool blink) {
+@@ -2696,13 +2710,21 @@
+       initializers << ", ";
+       clones << ", ";
+     }
+-    if (field.reference) {
+-      parameters << "const ::gfx::" << field.cpp_type << "& ";
++    const auto type = CppWrapperFieldType(field, blink);
++    const bool pass_array_by_value = field.type.name == "array";
++    if (field.reference && !pass_array_by_value) {
++      parameters << "const " << type << "& ";
+     } else {
+-      parameters << field.cpp_type << ' ';
++      parameters << type << ' ';
+     }
+     parameters << field.name << "_in";
+-    initializers << field.name << '(' << field.name << "_in)";
++    initializers << field.name << '(';
++    if (pass_array_by_value) {
++      initializers << "std::move(" << field.name << "_in)";
++    } else {
++      initializers << field.name << "_in";
++    }
++    initializers << ')';
+     clones << "mojo::Clone(" << field.name << ')';
+   }
+   header << "\nclass " << exports.attribute << ' ' << name << " {\n"
+@@ -2713,10 +2735,12 @@
+             "  using EnableIfSame = std::enable_if_t<std::is_same_v<Self, T>>;\n"
+          << "  using DataView = " << name << "DataView;\n"
+          << "  using Data_ = internal::" << name << "_Data;\n\n"
+-         << "  " << name << "();\n"
+-         << "  " << (structure.fields.size() == 1 ? "explicit " : "") << name
+-         << '(' << parameters.str() << ");\n"
+-         << "  ~" << name << "();\n\n"
++         << "  " << name << "();\n";
++  if (!structure.fields.empty()) {
++    header << "  " << (structure.fields.size() == 1 ? "explicit " : "") << name
++           << '(' << parameters.str() << ");\n";
++  }
++  header << "  ~" << name << "();\n\n"
+          << "  template <typename... Args>\n"
+          << "  static " << pointer << " New(Args&&... args) {\n"
+          << "    return " << pointer << "(std::in_place, std::forward<Args>(args)...);\n"
+@@ -2783,7 +2807,7 @@
+ 
+ )";
+   for (const auto& field : structure.fields) {
+-    header << "  " << (field.reference ? "::gfx::" : "") << field.cpp_type
++    header << "  " << CppWrapperFieldType(field, blink)
+            << ' ' << field.name << "{};\n";
+   }
+   header << "\n  void WriteIntoTrace(perfetto::TracedValue traced_context) const;\n"
+@@ -2808,18 +2832,21 @@
+            << "bool operator" << operation << "(const T& lhs, const T& rhs) { return "
+            << expression << "; }\n";
+   }
+-  source << '\n' << name << "::" << name << "() = default;\n"
+-         << name << "::" << name << '(' << parameters.str() << ")\n"
+-         << "    : " << initializers.str() << " {}\n"
+-         << name << "::~" << name << "() = default;\n"
++  source << '\n' << name << "::" << name << "() = default;\n";
++  if (!structure.fields.empty()) {
++    source << name << "::" << name << '(' << parameters.str() << ")\n"
++           << "    : " << initializers.str() << " {}\n";
++  }
++  source << name << "::~" << name << "() = default;\n"
+          << "void " << name << "::WriteIntoTrace(perfetto::TracedValue context) const {\n"
+-            "  auto dict = std::move(context).WriteDictionary();\n";
++         << (structure.fields.empty() ? "  [[maybe_unused]]" : " ")
++         << " auto dict = std::move(context).WriteDictionary();\n";
+   for (const auto& field : structure.fields) {
+     source << "  perfetto::WriteIntoTracedValueWithFallback(dict.AddItem(\"" << field.name
+            << "\"), " << field.name << ",\n"
+               "#if BUILDFLAG(MOJO_TRACE_ENABLED)\n"
+-              "      \"<value of type " << (field.reference ? "const ::gfx::" : "")
+-           << field.cpp_type << (field.reference ? "&" : "") << ">\"\n"
++              "      \"<value of type " << (field.reference ? "const " : "")
++           << CppWrapperFieldType(field, blink) << (field.reference ? "&" : "") << ">\"\n"
+               "#else\n"
+               "      \"<value>\"\n"
+               "#endif\n"
+@@ -2877,6 +2904,9 @@
+     return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
+   };
+   std::ostringstream forward;
++  if (!module.constants.empty()) {
++    forward << "#include <stdint.h>\n";
++  }
+   forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
+   if (!blink) {
+     forward << "namespace " << shared_namespace << " {\n";
+@@ -2886,6 +2916,9 @@
+     forward << "}  // namespace " << shared_namespace << "\n\n";
+   }
+   forward << "namespace " << cpp_namespace << " {\n";
++  for (const auto& constant : module.constants) {
++    forward << "inline constexpr uint32_t " << constant.name << " = " << constant.literal << ";\n";
++  }
+   for (const auto& structure : module.structs) {
+     const bool inlined = structure.fields.size() <= 4 &&
+                          std::ranges::none_of(structure.fields, &StructField::reference);
+@@ -2900,6 +2933,25 @@
+             "#include \"mojo/public/cpp/bindings/equals_traits.h\"\n"
+             "#include \"mojo/public/cpp/bindings/lib/send_validation_serialization.h\"\n"
+             "#include \"mojo/public/cpp/bindings/struct_ptr.h\"\n";
++  const auto has_field = [&module](auto predicate) {
++    return std::ranges::any_of(module.structs, [&](const auto& structure) {
++      return std::ranges::any_of(structure.fields, predicate);
++    });
++  };
++  if (has_field([](const auto& field) { return field.type.nullable; })) {
++    header << "#include <optional>\n";
++  }
++  if (has_field([](const auto& field) { return field.type.name == "string"; })) {
++    if (blink) {
++      header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n"
++                "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n";
++    } else {
++      header << "#include <string>\n";
++    }
++  }
++  if (blink && has_field([](const auto& field) { return field.type.name == "array"; })) {
++    header << "#include \"mojo/public/cpp/bindings/lib/wtf_serialization.h\"\n";
++  }
+   for (const auto& public_header : public_headers) {
+     CheckBindingPath(public_header);
+     header << "#include \"" << public_header << "\"\n";
+@@ -3321,11 +3373,12 @@
+     }
+   }
+   const bool scalar_struct_variant = output_kind == MojomOutput::kVariantScalarStructCpp;
++  const bool struct_variant = output_kind == MojomOutput::kVariantStructCpp;
+   const bool geometry_variant = output_kind == MojomOutput::kVariantGeometryCpp;
+   const bool variant_bindings = output_kind == MojomOutput::kVariantCpp ||
+-                                scalar_struct_variant || geometry_variant;
++                                scalar_struct_variant || struct_variant || geometry_variant;
+   if (!options.typemap.empty() && (!variant_bindings || geometry_variant)) {
+-    throw std::runtime_error("Only enum and scalar struct variants accept a C++ typemap");
++    throw std::runtime_error("Only enum and struct variants accept a C++ typemap");
+   }
+   if ((output_kind == MojomOutput::kEnumWebUi || output_kind == MojomOutput::kScalarStructWebUi) &&
+       !options.metadata.contains("webui_module_path")) {
+@@ -3368,8 +3421,8 @@
+       }
+     };
+     Parser parser(input, source, options.features);
+-    if (geometry_variant || scalar_struct_variant) {
+-      const auto module = parser.ParseStructs();
++    if (geometry_variant || scalar_struct_variant || struct_variant) {
++      auto module = parser.ParseStructs(struct_variant);
+       std::vector<std::string> headers;
+       if (geometry_variant) {
+         constexpr std::string_view geometry = "ui/gfx/geometry/mojom/geometry.mojom";
+@@ -3377,6 +3430,21 @@
+           throw std::runtime_error("The geometry C++ emitter requires " + std::string(geometry));
+         }
+         headers = {"ui/gfx/geometry/mojom/geometry_mojom_traits.h"};
++      } else if (struct_variant) {
++        if (!module.import_paths.empty() || !module.unions.empty() ||
++            !module.enums.empty() || !module.interfaces.empty()) {
++          throw std::runtime_error(relative + ": expected stand-alone Mojom structs for C++ variants");
++        }
++        parser.ResolveStructFields(module);
++        for (const auto& structure : module.structs) {
++          for (const auto& field : structure.fields) {
++            if (field.reference && field.type.name != "string" &&
++                (field.type.name != "array" || field.cpp_type.empty())) {
++              throw std::runtime_error(relative + ": unsupported Mojom C++ variant type " + field.type.name);
++            }
++          }
++        }
++        headers = TypemapPublicHeaders(module.namespace_name, module.structs, typemap);
+       } else {
+         for (const auto& structure : module.structs) {
+           if (structure.fields.empty() ||
+@@ -3409,6 +3477,7 @@
+       case MojomOutput::kSharedStructCpp:
+       case MojomOutput::kVariantGeometryCpp:
+       case MojomOutput::kVariantScalarStructCpp:
++      case MojomOutput::kVariantStructCpp:
+       case MojomOutput::kScalarStructWebUi:
+       case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -51,6 +51,7 @@
+   kVariantCpp,
+   kVariantGeometryCpp,
+   kVariantScalarStructCpp,
++  kVariantStructCpp,
+   kEnumWebUi,
+   kScalarStructWebUi,
+   kMessageIds,
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -1530,11 +1530,13 @@
+                                  invoker.filc_geometry_variants
+         _filc_scalar_struct_variant = defined(invoker.filc_scalar_struct_variants) &&
+                                        invoker.filc_scalar_struct_variants
++        _filc_struct_variant = defined(invoker.filc_struct_variants) &&
++                               invoker.filc_struct_variants
+         _filc_enum_variant =
+             defined(invoker.filc_enum_parser) && invoker.filc_enum_parser
+         _filc_variant =
+             (_filc_enum_variant || _filc_geometry_variant ||
+-             _filc_scalar_struct_variant) &&
++             _filc_scalar_struct_variant || _filc_struct_variant) &&
+             qt_filc_mojo_files != "" &&
+             !enable_kythe_annotations && !defined(invoker.input_root_override) &&
+             !defined(invoker.extra_cpp_template_paths) &&
+@@ -1542,7 +1544,8 @@
+              bindings_configuration.variant == "blink") &&
+             (!generate_mojolpm_fuzzing || defined(bindings_configuration.variant))
+         sources = sources_list
+-        _filc_cpp_typemap = (_filc_enum_variant || _filc_scalar_struct_variant) &&
++        _filc_cpp_typemap = (_filc_enum_variant || _filc_scalar_struct_variant ||
++                             _filc_struct_variant) &&
+                             cpp_typemap_configs != []
+         not_needed([ "_filc_cpp_typemap" ])
+         if (_filc_variant) {
+@@ -1670,6 +1673,8 @@
+             _filc_command = "generate-variant-geometry-mojom"
+           } else if (_filc_scalar_struct_variant) {
+             _filc_command = "generate-variant-scalar-struct-mojom"
++          } else if (_filc_struct_variant) {
++            _filc_command = "generate-variant-struct-mojom"
+           }
+           args = []
+           args = [
+@@ -1686,6 +1691,14 @@
+           if (_filc_cpp_typemap) {
+             args += [ "--typemap", rebase_path(type_mappings_path, root_build_dir) ]
+           }
++          if (_filc_struct_variant) {
++            foreach(enabled_feature, enabled_features) {
++              args += [
++                "--enable-feature",
++                enabled_feature,
++              ]
++            }
++          }
+           if (defined(bindings_configuration.variant)) {
+             args += [
+               "--variant",
+--- a/src/3rdparty/chromium/url/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/url/mojom/BUILD.gn
+@@ -6,6 +6,7 @@
+ 
+ mojom("url_mojom_gurl") {
+   filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "url.mojom" ]
+ 
+@@ -94,6 +95,8 @@
+ }
+ 
+ mojom("url_mojom_scheme_host_port") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "scheme_host_port.mojom" ]
+ 

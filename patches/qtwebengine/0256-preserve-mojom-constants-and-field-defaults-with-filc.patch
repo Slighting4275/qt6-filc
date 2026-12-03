@@ -1,0 +1,252 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -41,6 +41,13 @@
+ using Metadata = std::map<std::string, std::string>;
+ using Features = std::set<std::string, std::less<>>;
+ 
++struct MojomLiteral {
++  std::string_view spec;
++  std::string_view cpp_type;
++  std::string text;
++  std::string cpp;
++};
++
+ struct MojomType {
+   struct Kind {
+     std::string spec;
+@@ -66,6 +73,7 @@
+   std::string cpp_type = {};
+   bool reference = false;
+   std::optional<MojomCondition> condition;
++  std::optional<MojomLiteral> default_value = std::nullopt;
+ };
+ 
+ struct MojomStruct {
+@@ -128,7 +136,7 @@
+ 
+ struct MojomConstant {
+   std::string name;
+-  std::string literal;
++  MojomLiteral literal;
+ };
+ 
+ struct StructModule {
+@@ -237,14 +245,11 @@
+             attributes.condition || attributes.custom_serializer || attributes.renamed_from) {
+           Error("Unsupported Mojom constant attributes");
+         }
+-        Expect("uint32");
++        const auto type = Identifier();
+         auto name = Identifier();
+         Expect("=");
+-        auto [literal, value] = Integer();
++        auto literal = ReadLiteral(type);
+         Expect(";");
+-        if (value < 0 || value > std::numeric_limits<uint32_t>::max()) {
+-          Error("Mojom uint32 constant is out of range");
+-        }
+         if (!names.insert(name).second) {
+           Error("Duplicate Mojom definition " + name);
+         }
+@@ -438,7 +443,13 @@
+     return path;
+   }
+ 
+-  std::pair<std::string, int64_t> Integer() {
++  struct IntegerToken {
++    std::string text;
++    uint64_t magnitude;
++    bool negative;
++  };
++
++  IntegerToken ReadIntegerToken() {
+     const bool negative = Consume("-");
+     SkipWhitespace();
+     const auto start = cursor_;
+@@ -457,15 +468,82 @@
+     if (digits.empty()) {
+       Error("Expected a Mojom integer");
+     }
+-    int64_t magnitude = 0;
++    uint64_t magnitude = 0;
+     const auto result = std::from_chars(digits.data(),
+                                         digits.data() + digits.size(), magnitude,
+                                         base);
+     if (result.ec != std::errc{} || result.ptr != digits.data() + digits.size()) {
+       Error("Invalid Mojom integer");
+     }
+-    return {negative ? "-" + std::string(token) : std::string(token),
+-            negative ? -magnitude : magnitude};
++    return {negative ? "-" + std::string(token) : std::string(token), magnitude, negative};
++  }
++
++  std::pair<std::string, int64_t> Integer() {
++    auto token = ReadIntegerToken();
++    constexpr uint64_t negative_limit = uint64_t{1} << 63;
++    if (token.magnitude == negative_limit && token.negative) {
++      return {std::move(token.text), std::numeric_limits<int64_t>::min()};
++    }
++    if (token.magnitude >= negative_limit) {
++      Error("Mojom signed integer is out of range");
++    }
++    const auto magnitude = static_cast<int64_t>(token.magnitude);
++    return {std::move(token.text), token.negative ? -magnitude : magnitude};
++  }
++
++  std::string ReadStringLiteral() {
++    Expect("\"");
++    const auto start = cursor_ - 1;
++    bool escaped = false;
++    while (cursor_ < source_.size()) {
++      const auto c = source_[cursor_++];
++      if (c == '\r' || c == '\n' || c == '\0') {
++        break;
++      }
++      if (c == '"' && !escaped) {
++        return std::string(source_.substr(start, cursor_ - start));
++      }
++      escaped = c == '\\' && !escaped;
++    }
++    Error("Unterminated Mojom string literal");
++  }
++
++  MojomLiteral ReadLiteral(std::string_view type) {
++    if (type == "string") {
++      const auto literal = ReadStringLiteral();
++      return {"s", "char", literal, literal};
++    }
++    struct IntegralKind {
++      std::string_view name;
++      std::string_view spec;
++      std::string_view cpp_type;
++      int value_bits;
++      bool is_signed;
++    };
++    constexpr IntegralKind integers[]{
++        {"int8", "i8", "int8_t", 7, true}, {"uint8", "u8", "uint8_t", 8, false},
++        {"int16", "i16", "int16_t", 15, true}, {"uint16", "u16", "uint16_t", 16, false},
++        {"int32", "i32", "int32_t", 31, true}, {"uint32", "u32", "uint32_t", 32, false},
++        {"int64", "i64", "int64_t", 63, true}, {"uint64", "u64", "uint64_t", 64, false},
++    };
++    const auto kind = std::ranges::find(integers, type, &IntegralKind::name);
++    if (kind == std::end(integers)) {
++      Error("Unsupported Mojom literal type " + std::string(type));
++    }
++    auto token = ReadIntegerToken();
++    const auto max = std::numeric_limits<uint64_t>::max() >> (64 - kind->value_bits);
++    if (token.negative ? (!kind->is_signed || token.magnitude > max + 1)
++                       : token.magnitude > max) {
++      Error("Mojom " + std::string(type) + " constant is out of range");
++    }
++    auto cpp = token.text;
++    if (kind->value_bits == 64) {
++      cpp += "ULL";
++    } else if (kind->value_bits == 63) {
++      cpp = token.negative && token.magnitude == max + 1
++          ? "(-9223372036854775807LL - 1)" : cpp + "LL";
++    }
++    return {kind->spec, kind->cpp_type, std::move(token.text), std::move(cpp)};
+   }
+ 
+   std::string Uuid() {
+@@ -730,6 +808,12 @@
+     std::set<std::string> names;
+     while (!Consume("}")) {
+       auto field = ReadField();
++      if (is_struct && Consume("=")) {
++        if (!field.type.parameters.empty() || field.type.nullable) {
++          Error("Unsupported Mojom field default type " + field.type.name);
++        }
++        field.default_value = ReadLiteral(field.type.name);
++      }
+       Expect(";");
+       if (Enabled(condition) && Enabled(field.condition)) {
+         if (!names.insert(field.name).second) {
+@@ -1570,7 +1654,11 @@
+   } else {
+     writer.NumberProperty("ordinal", field.ordinal);
+   }
+-  writer.NoneProperty("default");
++  if (field.default_value) {
++    writer.TextProperty("default", field.default_value->text);
++  } else {
++    writer.NoneProperty("default");
++  }
+   if (field.condition) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+@@ -1890,8 +1978,8 @@
+         writer.EmptyDict();
+         writer.TextProperty("mojom_name", constant.name);
+         writer.NoneProperty("name");
+-        writer.ReferenceProperty("kind", kinds.at("u32"));
+-        writer.TextProperty("value", constant.literal);
++        writer.ReferenceProperty("kind", kinds.at(std::string(constant.literal.spec)));
++        writer.TextProperty("value", constant.literal.text);
+         writer.NoneProperty("parent_kind");
+         writer.Build();
+         writer.Append();
+@@ -2949,7 +3037,8 @@
+ )";
+   for (const auto& field : structure.fields) {
+     header << "  " << CppWrapperFieldType(field, blink)
+-           << ' ' << field.name << "{};\n";
++           << ' ' << field.name << '{' << (field.default_value ? field.default_value->cpp : "")
++           << "};\n";
+   }
+   header << "\n  void WriteIntoTrace(perfetto::TracedValue traced_context) const;\n"
+             "\n private:\n"
+@@ -3058,7 +3147,8 @@
+   }
+   forward << "namespace " << cpp_namespace << " {\n";
+   for (const auto& constant : module.constants) {
+-    forward << "inline constexpr uint32_t " << constant.name << " = " << constant.literal << ";\n";
++    forward << "inline constexpr " << constant.literal.cpp_type << ' ' << constant.name
++            << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
+   }
+   for (const auto& structure : module.structs) {
+     const bool inlined = structure.fields.size() <= 4 &&
+--- a/src/3rdparty/chromium/ipc/BUILD.gn
++++ b/src/3rdparty/chromium/ipc/BUILD.gn
+@@ -198,6 +198,8 @@
+ }
+ 
+ mojom("mojom_constants") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   sources = [ "constants.mojom" ]
+ }
+ 
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -569,6 +569,8 @@
+ }
+ 
+ mojom("mojom_source_location") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "source_location.mojom" ]
+   if (!is_ios) {
+--- a/src/3rdparty/chromium/services/service_manager/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/service_manager/public/mojom/BUILD.gn
+@@ -92,6 +92,8 @@
+ }
+ 
+ mojom_component("constants") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   output_prefix = "service_manager_mojom_constants"
+   macro_prefix = "SERVICE_MANAGER_MOJOM_CONSTANTS"
+--- a/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
+@@ -700,6 +700,8 @@
+ }
+ 
+ mojom_component("protobuf_support") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   sources = [ "proto_wrapper.mojom" ]
+   generate_java = true
+   webui_module_path = "chrome://resources/mojo/mojo/public/mojom/base"

@@ -1,0 +1,299 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -92,6 +92,7 @@
+   bool custom_serializer = false;
+   std::optional<std::string> renamed_from = std::nullopt;
+   bool native_only = false;
++  std::vector<MojomConstant> constants = {};
+ };
+ 
+ struct MojomUnion {
+@@ -913,7 +914,7 @@
+       Expect(";");
+     } else {
+       definition.fields = ReadRecordFields(definition.condition, true, namespace_name,
+-                                           definition.name, nested_enums);
++                                           &definition, nested_enums);
+     }
+     definition.custom_serializer = attributes.custom_serializer;
+     definition.renamed_from = std::move(attributes.renamed_from);
+@@ -975,7 +976,7 @@
+ 
+   std::vector<StructField> ReadRecordFields(const std::optional<MojomCondition>& condition,
+                                            bool is_struct, std::string_view namespace_name = {},
+-                                           std::string_view owner = {},
++                                           MojomStruct* structure = nullptr,
+                                            std::vector<MojomEnum>* nested_enums = nullptr) {
+     Expect("{");
+     std::vector<StructField> fields;
+@@ -991,7 +992,7 @@
+         }
+       });
+       if (Consume("enum")) {
+-        if (!nested_enums || field.minimum_version || attributes.native) {
++        if (!structure || !nested_enums || field.minimum_version || attributes.native) {
+           Error("Unsupported nested Mojom enum");
+         }
+         auto enumeration = ParseEnum(std::move(attributes), namespace_name, false);
+@@ -999,7 +1000,7 @@
+           if (!names.insert(enumeration.name).second) {
+             Error("Duplicate Mojom struct member " + enumeration.name);
+           }
+-          enumeration.owner = owner;
++          enumeration.owner = structure->name;
+           enumeration.flattened_name = enumeration.owner + '_' + enumeration.name;
+           nested_enums->push_back(std::move(enumeration));
+         }
+@@ -1010,6 +1011,19 @@
+           attributes.service_sandbox) {
+         Error("Unsupported Mojom field attributes");
+       }
++      if (Consume("const")) {
++        if (!structure || field.minimum_version) {
++          Error("Unsupported nested Mojom constant");
++        }
++        auto constant = ReadConstant();
++        if (Enabled(condition) && Enabled(attributes.condition)) {
++          if (!names.insert(constant.name).second) {
++            Error("Duplicate Mojom struct member " + constant.name);
++          }
++          structure->constants.push_back(std::move(constant));
++        }
++        continue;
++      }
+       field.condition = std::move(attributes.condition);
+       ReadFieldDeclaration(field);
+       if (!is_struct && field.minimum_version) {
+@@ -2317,6 +2331,17 @@
+   }
+ }
+ 
++void WriteMemberConstants(ModuleWriter& writer,
++                          std::span<const ModuleWriter::Reference> constants) {
++  writer.Property("constants", [&] {
++    writer.EmptyList();
++    for (const auto constant : constants) {
++      writer.ObjectReference(constant);
++      writer.Append();
++    }
++  });
++}
++
+ void WriteStruct(ModuleWriter& writer,
+                  ModuleWriter::Reference module,
+                  const MojomStruct& definition,
+@@ -2325,7 +2350,8 @@
+                  bool exported = true,
+                  KindReferences* shared_records = nullptr,
+                  std::span<const ModuleWriter::Reference> nested_enums = {},
+-                 const KindReferences& values = {}) {
++                 const KindReferences& values = {},
++                 std::span<const ModuleWriter::Reference> constants = {}) {
+   const auto structure = exported ? kinds.at(spec) : writer.New("Struct");
+   if (exported) {
+     writer.ObjectReference(structure);
+@@ -2356,7 +2382,7 @@
+         writer.Append();
+       }
+     });
+-    writer.Property("constants", [&] { writer.EmptyList(); });
++    WriteMemberConstants(writer, constants);
+     if (!exported && !definition.stable) {
+       writer.Property("attributes", [&] { writer.EmptyDict(); });
+     } else {
+@@ -2481,13 +2507,7 @@
+       }
+     });
+     writer.Property("enums", [&] { writer.EmptyList(); });
+-    writer.Property("constants", [&] {
+-      writer.EmptyList();
+-      for (const auto constant : constants) {
+-        writer.ObjectReference(constant);
+-        writer.Append();
+-      }
+-    });
++    WriteMemberConstants(writer, constants);
+     const auto required = definition.require_context
+         ? std::optional{values.at(definition.require_context->value)} : std::nullopt;
+     const auto sandbox = definition.service_sandbox
+@@ -2730,16 +2750,24 @@
+     const auto& values = written.at(import).values;
+     imported_values.insert(values.begin(), values.end());
+   }
+-  std::vector<std::vector<ModuleWriter::Reference>> interface_constants;
+-  for (const auto& definition : module.interfaces) {
+-    auto& members = interface_constants.emplace_back();
+-    const auto parent = kinds.at(StructSpec(module, definition.name));
+-    const auto scope = module.namespace_name + '.' + definition.name;
+-    for (const auto& constant : definition.constants) {
+-      members.push_back(write_constant(constant, scope, parent));
+-      writer.Pop();
++  std::map<std::string, std::vector<ModuleWriter::Reference>> member_constants;
++  const auto write_nested_constants = [&](const auto& records) {
++    for (const auto& definition : records) {
++      if (definition.constants.empty()) {
++        continue;
++      }
++      const auto spec = StructSpec(module, definition.name);
++      const auto parent = kinds.at(spec);
++      const auto scope = module.namespace_name + '.' + definition.name;
++      auto& members = member_constants[spec];
++      for (const auto& constant : definition.constants) {
++        members.push_back(write_constant(constant, scope, parent));
++        writer.Pop();
++      }
+     }
+-  }
++  };
++  write_nested_constants(module.structs);
++  write_nested_constants(module.interfaces);
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
+                 &references.values, imported_values);
+@@ -2767,11 +2795,10 @@
+   if (!module.interfaces.empty()) {
+     writer.Property("interfaces", [&] {
+       writer.EmptyList();
+-      for (size_t index = 0; index < module.interfaces.size(); ++index) {
+-        const auto& definition = module.interfaces[index];
+-        WriteInterface(writer, module_reference, definition,
+-                       StructSpec(module, definition.name), kinds, imported_values,
+-                       interface_constants[index]);
++      for (const auto& definition : module.interfaces) {
++        const auto spec = StructSpec(module, definition.name);
++        WriteInterface(writer, module_reference, definition, spec, kinds, imported_values,
++                       member_constants[spec]);
+         writer.Append();
+       }
+     });
+@@ -2788,7 +2815,7 @@
+       }
+       WriteStruct(writer, module_reference, definition, spec, kinds, true,
+                   aliases.contains(spec) ? &references.shared_definitions : nullptr,
+-                  member_enums, imported_values);
++                  member_enums, imported_values, member_constants[spec]);
+       writer.Append();
+     }
+   });
+@@ -4051,6 +4078,13 @@
+   return CppWrapperType(field.type, field.spec, field.cpp_type, blink, typemap, field.reference);
+ }
+ 
++void WriteCppMemberConstants(std::ostream& header, std::span<const MojomConstant> constants) {
++  for (const auto& constant : constants) {
++    header << "  static constexpr " << constant.literal.cpp_type << ' ' << constant.name
++           << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
++  }
++}
++
+ void WriteStructWrapper(std::ostream& header, std::ostream& source, std::ostream& templates,
+                           const MojomStruct& structure,
+                           const MojomCppExport& exports, bool blink,
+@@ -4108,6 +4142,7 @@
+              << enumeration.flattened_name << ";\n";
+     }
+   }
++  WriteCppMemberConstants(header, structure.constants);
+   header << "\n  " << name << "();\n";
+   if (!structure.fields.empty()) {
+     header << "  " << (structure.fields.size() == 1 ? "explicit " : "") << name
+@@ -4956,10 +4991,7 @@
+            << ",\n";
+   }
+   header << "  };\n\n";
+-  for (const auto& constant : definition.constants) {
+-    header << "  static constexpr " << constant.literal.cpp_type << ' ' << constant.name
+-           << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
+-  }
++  WriteCppMemberConstants(header, definition.constants);
+   header << "  virtual ~" << name << "() = default;\n";
+   if (!definition.methods.empty()) {
+     header << "#if !BUILDFLAG(IS_FUCHSIA)\n";
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
+@@ -144,7 +144,51 @@
+   traits_headers = [ "//third_party/blink/public/common/navigation/navigation_policy_mojom_traits.h" ]
+ }
+ 
++serialized_blob_typemap = {
++  types = [
++    {
++      mojom = "blink.mojom.SerializedBlob"
++      cpp = "::scoped_refptr<::blink::BlobDataHandle>"
++      nullable_is_same_type = true
++    },
++  ]
++  traits_headers = [ "//third_party/blink/renderer/platform/blob/serialized_blob_mojom_traits.h" ]
++}
++
+ if (qt_filc_mojo_files != "") {
++  blink_blob_sources = [
++    "blob/blob.mojom",
++    "blob/blob_registry.mojom",
++    "blob/blob_url_store.mojom",
++    "blob/data_element.mojom",
++    "blob/file_backed_blob_factory.mojom",
++    "blob/serialized_blob.mojom",
++  ]
++  mojom("blob_interfaces") {
++    filc_struct_parser = true
++    filc_imports_from_metadata = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = blink_blob_sources
++    public_deps = [
++      "//mojo/public/mojom/base",
++      "//services/network/public/mojom:loader_interface",
++      "//services/network/public/mojom:request_support",
++      "//services/network/public/mojom:url_loader_factory",
++      "//url/mojom:url_mojom_gurl",
++      "//url/mojom:url_mojom_origin",
++    ]
++    blink_cpp_typemaps = [ serialized_blob_typemap ]
++
++    export_class_attribute = "BLINK_COMMON_EXPORT"
++    export_define = "BLINK_COMMON_IMPLEMENTATION=1"
++    export_header = "third_party/blink/public/common/common_export.h"
++    export_class_attribute_blink = "PLATFORM_EXPORT"
++    export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++    export_header_blink = "third_party/blink/renderer/platform/platform_export.h"
++    scramble_message_ids = false
++  }
++
+   mojom("view_transition_state") {
+     filc_struct_parser = true
+     filc_imports_from_metadata = true
+@@ -1634,6 +1678,11 @@
+     "//url/mojom:url_mojom_scheme_host_port",
+   ]
+ 
++  if (qt_filc_mojo_files != "") {
++    sources -= blink_blob_sources
++    public_deps += [ ":blob_interfaces" ]
++  }
++
+   # This uses target_os rather than current_os (which is what is_android is set
+   # from) for the case of generating the v8 context snapshot for android. When
+   # generating the snapshot for android, blink is compiled with
+@@ -1747,18 +1796,9 @@
+     },
+   ]
+ 
+-  blink_cpp_typemaps = [
+-    {
+-      types = [
+-        {
+-          mojom = "blink.mojom.SerializedBlob"
+-          cpp = "::scoped_refptr<::blink::BlobDataHandle>"
+-          nullable_is_same_type = true
+-        },
+-      ]
+-      traits_headers = [ "//third_party/blink/renderer/platform/blob/serialized_blob_mojom_traits.h" ]
+-    },
+-  ]
++  if (qt_filc_mojo_files == "") {
++    blink_cpp_typemaps = [ serialized_blob_typemap ]
++  }
+ 
+   export_class_attribute = "BLINK_COMMON_EXPORT"
+   export_define = "BLINK_COMMON_IMPLEMENTATION=1"

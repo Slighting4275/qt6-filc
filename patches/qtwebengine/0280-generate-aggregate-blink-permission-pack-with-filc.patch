@@ -1,0 +1,89 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -972,7 +972,12 @@
+     FileError("Invalid GRIT binary pack XML", path);
+   }
+   CheckAttributes(root,
+-                  {"current_release", "latest_public_release", "base_dir"});
++                  {"current_release", "latest_public_release", "base_dir",
++                   "source_lang_id", "enc_check"});
++  const auto source_language = Attribute(root, "source_lang_id");
++  if (!source_language.empty() && source_language != "en") {
++    FileError("Expected an English source for a GRIT binary pack", path);
++  }
+   BinaryPack pack;
+   pack.source_dir = path.parent_path();
+   const auto base = Attribute(root, "base_dir");
+@@ -990,7 +995,7 @@
+     } else if (tag == "release" && !release &&
+                Attribute(node, "seq") == Attribute(root, "current_release")) {
+       release = node;
+-      CheckAttributes(node, {"seq"});
++      CheckAttributes(node, {"seq", "allow_pseudo"});
+     } else if (tag != "translations" || xmlFirstElementChild(node)) {
+       FileError("Unsupported element in GRIT binary pack", path);
+     } else {
+@@ -1017,21 +1022,38 @@
+ 
+ int64_t FirstPackResourceId(const fs::path& grd,
+                             const fs::path& ids,
+-                            std::string_view resource_group) {
++                            std::string_view resource_group,
++                            const fs::path& generated_root = {},
++                            size_t generated_count = 0) {
+   const auto text = NormalizeNewlines(ReadFile(ids));
+   const auto spec = SpecParser(ids, text).Parse();
+   const auto source =
+       fs::absolute(ids.parent_path() / spec.source.value).lexically_normal();
+-  const auto key = fs::absolute(grd)
+-                       .lexically_normal()
+-                       .lexically_relative(source)
+-                       .generic_string();
++  const auto absolute = fs::absolute(grd).lexically_normal();
++  auto key = absolute.lexically_relative(source).generic_string();
++  bool generated = false;
++  if (!generated_root.empty()) {
++    const auto relative = absolute.lexically_relative(
++        fs::absolute(generated_root).lexically_normal());
++    if (!relative.empty() && relative != "." && !relative.is_absolute() &&
++        *relative.begin() != "..") {
++      key = "<(SHARED_INTERMEDIATE_DIR)/" + relative.generic_string();
++      generated = true;
++    }
++  }
+   const auto group = std::ranges::find(spec.groups, key, &Group::grd);
+   if (group != spec.groups.end()) {
+     const auto entry =
+         std::ranges::find(group->resources, resource_group, &Resource::type);
+     if (entry != group->resources.end() &&
+         std::ranges::count(group->resources, resource_group, &Resource::type) == 1) {
++      if (generated && group->sizes) {
++        const auto limit = group->sizes->find(std::string(resource_group));
++        if (limit != group->sizes->end() &&
++            generated_count > static_cast<uint64_t>(limit->second)) {
++          FileError("Generated GRIT resources exceed their reserved IDs", grd);
++        }
++      }
+       return entry->id;
+     }
+   }
+@@ -1431,7 +1453,8 @@
+   std::vector<std::pair<uint16_t, const BinaryPackResource*>> resources;
+   std::set<uint16_t> assigned;
+   for (const auto& group : pack.groups) {
+-    const auto first_id = FirstPackResourceId(grd, ids, group.type);
++    const auto first_id = FirstPackResourceId(grd, ids, group.type, options.generated_root,
++                                            group.id_count);
+     CheckPackIdRange(grd, first_id, group.id_count);
+     for (const auto& resource : group.resources) {
+       if (!resource.active) {
+--- a/src/3rdparty/chromium/third_party/blink/public/strings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/strings/BUILD.gn
+@@ -57,6 +57,7 @@
+ # The aggregated strings from all locales for the permission element.
+ grit("permission_element_generated_strings") {
+   source = "$root_gen_dir/third_party/blink/public/strings/permission_element_generated_strings.grd"
++  filc_binary_data_pack = true
+ 
+   # Required because the .grd is generated
+   enable_input_discovery_for_gn_analyze = false

@@ -1,0 +1,173 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -2329,6 +2329,11 @@
+   return std::nullopt;
+ }
+ 
++bool IsOwnedCppHandle(const StructField& field) {
++  const auto handle = DescribeCppHandle(field);
++  return handle.has_value() && !handle->is_endpoint;
++}
++
+ bool IsCppEnumField(const StructField& field) {
+   return !field.reference && field.spec.starts_with("x:");
+ }
+@@ -3131,6 +3136,9 @@
+ 
+ std::string CppWrapperFieldType(const StructField& field, bool blink,
+                                 const rapidjson::Document* typemap) {
++  if (const auto handle = DescribeCppHandle(field); handle && !handle->is_endpoint) {
++    return handle->view;
++  }
+   return CppWrapperType(field.type, field.spec, field.cpp_type, blink, typemap, field.reference);
+ }
+ 
+@@ -3151,15 +3159,16 @@
+       clones << ", ";
+     }
+     const auto type = CppWrapperFieldType(field, blink, typemap);
+-    const bool pass_container_by_value = field.type.name == "array" || field.type.name == "map";
+-    if (field.reference && !pass_container_by_value) {
++    const bool move_field = field.type.name == "array" || field.type.name == "map" ||
++                            IsOwnedCppHandle(field);
++    if (field.reference && !move_field) {
+       parameters << "const " << type << "& ";
+     } else {
+       parameters << type << ' ';
+     }
+     parameters << field.name << "_in";
+     initializers << field.name << '(';
+-    if (pass_container_by_value) {
++    if (move_field) {
+       initializers << "std::move(" << field.name << "_in)";
+     } else {
+       initializers << field.name << "_in";
+@@ -3305,10 +3314,15 @@
+          << "  static bool IsNull(const " << type << "Ptr& input) { return !input; }\n"
+          << "  static void SetToNull(" << type << "Ptr* output) { output->reset(); }\n";
+   for (const auto& field : structure.fields) {
+-    header << "  static " << (field.reference ? "const " : "") << "decltype("
+-           << type << "::" << field.name << ')' << (field.reference ? "&" : "")
+-           << ' ' << field.name << "(const " << type << "Ptr& input) {\n"
+-           << "    return input->" << field.name << ";\n  }\n";
++    if (IsOwnedCppHandle(field)) {
++      header << "  static decltype(" << type << "::" << field.name << ") " << field.name << '('
++             << type << "Ptr& input) {\n    return std::move(input->" << field.name << ");\n  }\n";
++    } else {
++      header << "  static " << (field.reference ? "const " : "") << "decltype("
++             << type << "::" << field.name << ')' << (field.reference ? "&" : "")
++             << ' ' << field.name << "(const " << type << "Ptr& input) {\n"
++             << "    return input->" << field.name << ";\n  }\n";
++    }
+   }
+   header << "  static bool Read(" << type << "::DataView input, " << type << "Ptr* output);\n};\n";
+   definitions << "\nbool " << traits << "::Read(" << type << "::DataView input, "
+@@ -3320,7 +3334,10 @@
+     definitions << "  bool success = true;\n";
+   }
+   for (const auto& field : structure.fields) {
+-    if (field.reference || IsCppEnumField(field)) {
++    if (IsOwnedCppHandle(field)) {
++      definitions << "  if (success)\n    result->" << field.name << " = input.Take"
++                  << MojomAccessorSuffix(field.name) << "();\n";
++    } else if (field.reference || IsCppEnumField(field)) {
+       definitions << "  if (success && !input.Read" << MojomAccessorSuffix(field.name)
+                   << "(&result->" << field.name << "))\n    success = false;\n";
+     } else {
+@@ -4129,6 +4146,9 @@
+       AppendTypemapHeaders(headers, *mapping, name);
+     }
+     for (const auto& field : structure.fields) {
++      if (IsOwnedCppHandle(field)) {
++        continue;
++      }
+       if (IsCppEnumField(field)) {
+         const auto kind = MojomTypemapName(field.spec);
+         if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+--- a/src/3rdparty/chromium/ui/gfx/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/ui/gfx/mojom/BUILD.gn
+@@ -3,9 +3,35 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//build/config/ozone.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
++gpu_fence_handle_typemap = {
++  types = [
++    {
++      mojom = "gfx.mojom.GpuFenceHandle"
++      cpp = "::gfx::GpuFenceHandle"
++      move_only = true
++      nullable_is_same_type = true
++    },
++  ]
++  traits_headers = [ "gpu_fence_handle_mojom_traits.h" ]
++  traits_public_deps = [ ":shared_mojom_traits" ]
++}
++
++use_filc_gpu_fence = qt_filc_mojo_files != "" && !is_component_build
++if (use_filc_gpu_fence) {
++  mojom("gpu_fence_handle") {
++    filc_struct_parser = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = [ "gpu_fence_handle.mojom" ]
++    cpp_typemaps = [ gpu_fence_handle_typemap ]
++    blink_cpp_typemaps = cpp_typemaps
++  }
++}
++
+ mojom("mojom") {
+   generate_java = true
+   sources = [
+@@ -20,7 +46,6 @@
+     "font_render_params.mojom",
+     "frame_data.mojom",
+     "gpu_extra_info.mojom",
+-    "gpu_fence_handle.mojom",
+     "hdr_static_metadata.mojom",
+     "linear_gradient.mojom",
+     "mask_filter_info.mojom",
+@@ -46,6 +71,11 @@
+     "//skia/public/mojom",
+     "//ui/gfx/geometry/mojom",
+   ]
++  if (use_filc_gpu_fence) {
++    public_deps += [ ":gpu_fence_handle" ]
++  } else {
++    sources += [ "gpu_fence_handle.mojom" ]
++  }
+ 
+   enabled_features = []
+   if (use_blink) {
+@@ -120,18 +150,6 @@
+     {
+       types = [
+         {
+-          mojom = "gfx.mojom.GpuFenceHandle"
+-          cpp = "::gfx::GpuFenceHandle"
+-          move_only = true
+-          nullable_is_same_type = true
+-        },
+-      ]
+-      traits_headers = [ "gpu_fence_handle_mojom_traits.h" ]
+-      traits_public_deps = [ ":shared_mojom_traits" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "gfx.mojom.HDRStaticMetadata"
+           cpp = "::gfx::HDRStaticMetadata"
+         },
+@@ -372,6 +390,9 @@
+     ]
+   }
+ 
++  if (!use_filc_gpu_fence) {
++    shared_cpp_typemaps += [ gpu_fence_handle_typemap ]
++  }
+   cpp_typemaps += shared_cpp_typemaps
+   blink_cpp_typemaps = shared_cpp_typemaps
+   blink_cpp_typemaps += [

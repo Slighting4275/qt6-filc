@@ -1,0 +1,65 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -496,12 +496,40 @@
+       Error("Only one Mojom feature condition is allowed per definition");
+     }
+     Expect("=");
+-    condition = MojomCondition{Identifier(), attribute == "EnableIfNot"};
++    auto expression = Identifier();
++    char operation = '\0';
++    while (Consume("|") || Consume("&")) {
++      const char separator = source_[cursor_ - 1];
++      if (operation && operation != separator) {
++        Error("Cannot mix AND and OR in a Mojom feature condition");
++      }
++      operation = separator;
++      expression += separator;
++      expression += Identifier();
++    }
++    condition = MojomCondition{std::move(expression), attribute == "EnableIfNot"};
+     return true;
+   }
+ 
+   bool Enabled(const std::optional<MojomCondition>& condition) const {
+-    return !condition || (features_.contains(condition->feature) != condition->negated);
++    if (!condition) {
++      return true;
++    }
++    auto expression = std::string_view(condition->expression);
++    const auto first = expression.find_first_of("|&");
++    if (first == expression.npos) {
++      return features_.contains(expression) != condition->negated;
++    }
++    const char operation = expression[first];
++    const bool all_required = operation == '&';
++    for (;;) {
++      const auto separator = expression.find(operation);
++      const bool enabled = features_.contains(expression.substr(0, separator));
++      if (enabled != all_required || separator == expression.npos) {
++        return enabled != condition->negated;
++      }
++      expression.remove_prefix(separator + 1);
++    }
+   }
+ 
+   DefinitionAttributes ReadDefinitionAttributes() {
+@@ -1118,7 +1146,7 @@
+ void WriteCondition(ModuleWriter& writer, const std::optional<MojomCondition>& condition) {
+   if (condition) {
+     writer.TextProperty(condition->negated ? "EnableIfNot" : "EnableIf",
+-                        condition->feature);
++                        condition->expression);
+   }
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -14,7 +14,7 @@
+ namespace qt_filc {
+ 
+ struct MojomCondition {
+-  std::string feature;
++  std::string expression;
+   bool negated;
+ };
+ 

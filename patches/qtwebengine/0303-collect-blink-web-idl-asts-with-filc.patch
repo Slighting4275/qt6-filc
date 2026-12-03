@@ -1,0 +1,1416 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -756,6 +756,20 @@
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_mojo_files=\"${filc_generator_dir}/${filc_mojo_files_target}\"")
++        set(filc_collect_web_idl_target qt_filc_collect_web_idl)
++        if(NOT TARGET ${filc_collect_web_idl_target})
++            add_executable(${filc_collect_web_idl_target} EXCLUDE_FROM_ALL
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_collect_web_idl.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_lexer.cc"
++                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc")
++            target_compile_features(${filc_collect_web_idl_target} PRIVATE cxx_std_23)
++            set_target_properties(${filc_collect_web_idl_target} PROPERTIES
++                AUTOMOC OFF
++                RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++            )
++        endif()
++        list(APPEND arg_GN_ARGS
++            "qt_filc_collect_web_idl=\"${filc_generator_dir}/${filc_collect_web_idl_target}\"")
+         set(filc_pak_repack_target qt_filc_pak_repack)
+         if(NOT TARGET ${filc_pak_repack_target})
+             add_executable(${filc_pak_repack_target} EXCLUDE_FROM_ALL
+@@ -1041,6 +1055,7 @@
+             ${filc_ts_proto_plugin_target}
+             ${filc_mojo_typemaps_target}
+             ${filc_mojo_files_target}
++            ${filc_collect_web_idl_target}
+             ${filc_pak_repack_target}
+             ${filc_webui_path_mappings_target}
+             ${filc_webui_grd_target}
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -14,6 +14,7 @@
+   qt_filc_ts_proto_plugin = ""
+   qt_filc_mojo_typemaps = ""
+   qt_filc_mojo_files = ""
++  qt_filc_collect_web_idl = ""
+   qt_filc_pak_repack = ""
+   qt_filc_webui_path_mappings = ""
+   qt_filc_webui_grd = ""
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/buildflag_header.gni")
++import("//build/config/filc.gni")
+ import("//build/config/python.gni")
+ import("//third_party/blink/renderer/bindings/bindings.gni")
+ import("//third_party/blink/renderer/bindings/generated_in_core.gni")
+@@ -21,28 +22,37 @@
+ bindings_gen_dir = get_path_info(".", "gen_dir")
+ 
+ template("collect_idl_files") {
+-  action_with_pydeps(target_name) {
+-    script = "scripts/collect_idl_files.py"
+-
+-    inputs = invoker.inputs
+-    outputs = [ invoker.output ]
++  idl_files = rebase_path(invoker.inputs, root_build_dir)
++  collector_args = [
++    "--idl_list_file",
++    "{{response_file_name}}",
++    "--component",
++    invoker.component,
++    "--output",
++    rebase_path(invoker.output, root_build_dir),
++  ]
++  if (defined(invoker.for_testing) && invoker.for_testing) {
++    collector_args += [ "--for_testing" ]
++  }
+ 
+-    # List input file names in a temporary file.
+-    response_file_contents = rebase_path(inputs, root_build_dir)
+-    args = [
+-      "--idl_list_file",
+-      "{{response_file_name}}",
+-      "--component",
+-      invoker.component,
+-      "--output",
+-      rebase_path(invoker.output, root_build_dir),
+-    ]
+-    if (defined(invoker.for_testing) && invoker.for_testing) {
+-      args += [ "--for_testing" ]
++  if (qt_filc_collect_web_idl != "") {
++    action(target_name) {
++      script = qt_filc_collect_web_idl
++      run_script_directly = true
++      inputs = invoker.inputs
++      outputs = [ invoker.output ]
++      response_file_contents = idl_files
++      args = collector_args
++      forward_variables_from(invoker, [ "deps" ])
+     }
+-
+-    if (defined(invoker.deps)) {
+-      deps = invoker.deps
++  } else {
++    action_with_pydeps(target_name) {
++      script = "scripts/collect_idl_files.py"
++      inputs = invoker.inputs
++      outputs = [ invoker.output ]
++      response_file_contents = idl_files
++      args = collector_args
++      forward_variables_from(invoker, [ "deps" ])
+     }
+   }
+ }
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_collect_web_idl.cc
+@@ -0,0 +1,331 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_parser.h"
++
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <iterator>
++#include <limits>
++#include <optional>
++#include <stdexcept>
++#include <unordered_map>
++
++namespace {
++
++namespace fs = std::filesystem;
++using qt_filc::web_idl::AstNode;
++
++std::string ReadBytes(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read " + path.string());
++  }
++  return {std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
++}
++
++std::string NormalizeNewlines(std::string_view bytes) {
++  std::string source;
++  source.reserve(bytes.size());
++  for (size_t offset = 0; offset < bytes.size(); ++offset) {
++    if (bytes[offset] == '\r') {
++      if (offset + 1 < bytes.size() && bytes[offset + 1] == '\n') {
++        ++offset;
++      }
++      source += '\n';
++    } else {
++      source += bytes[offset];
++    }
++  }
++  return source;
++}
++
++std::vector<std::string> ReadFileList(const fs::path& path) {
++  const auto contents = ReadBytes(path);
++  std::vector<std::string> paths;
++  std::string word;
++  char quote = '\0';
++  bool started = false;
++  for (size_t index = 0; index < contents.size(); ++index) {
++    const char next = contents[index];
++    if (!quote && std::string_view(" \t\r\n").contains(next)) {
++      if (started) {
++        paths.push_back(std::move(word));
++        word.clear();
++        started = false;
++      }
++      continue;
++    }
++    started = true;
++    if (quote && next == quote) {
++      quote = '\0';
++    } else if (!quote && (next == '\'' || next == '"')) {
++      quote = next;
++    } else if (next == '\\' && quote != '\'') {
++      if (index + 1 == contents.size()) {
++        throw std::runtime_error("Incomplete escape in " + path.string());
++      }
++      const char escaped = contents[index + 1];
++      if (quote != '"' || escaped == '"' || escaped == '\\') {
++        word += escaped;
++        ++index;
++      } else {
++        word += next;
++      }
++    } else {
++      word += next;
++    }
++  }
++  if (quote) {
++    throw std::runtime_error("Unterminated quote in " + path.string());
++  }
++  if (started) {
++    paths.push_back(std::move(word));
++  }
++  return paths;
++}
++
++class AstPickle {
++ public:
++  void Begin(std::string_view component, bool for_testing) {
++    Object("web_idl.ast_group", "AstGroup");
++    bytes_ += '}';
++    Set("_component", [&] {
++      Global("web_idl.composition_parts", "Component");
++      Text(component);
++      bytes_ += "\x85\x81";
++    });
++    Set("_for_testing", [&] { Bool(for_testing); });
++    Text("_nodes");
++    bytes_ += ']';
++  }
++
++  void AddFile(const AstNode& file, std::string_view filename) {
++    Node(file, filename, std::nullopt);
++    bytes_ += 'a';
++  }
++
++  std::string Finish() && {
++    bytes_ += "sb.";
++    return std::move(bytes_);
++  }
++
++ private:
++  void Node(const AstNode& node, std::string_view filename, std::optional<uint32_t> parent) {
++    Object("idl_parser.idl_node", "IDLNode");
++    const auto reference = Remember();
++    bytes_ += '}';
++    Set("_cls", [&] { Text(node.node_class); });
++    Set("_properties", [&] {
++      bytes_ += '}';
++      Set("ERRORS", [&] {
++        if (node.node_class == "File") {
++          Number(0);
++        } else {
++          bytes_ += ']';
++        }
++      });
++      Set("WARNINGS", [&] { bytes_ += ']'; });
++      Set("FILENAME", [&] { Text(filename); });
++      Set("LINENO", [&] { Number(node.line); });
++      Set("POSITION", [&] { Number(node.position); });
++      for (const auto& [name, value] : node.properties) {
++        Set(name, [&] {
++          if (const auto* text = std::get_if<std::string>(&value)) {
++            Text(*text);
++          } else if (const auto* flag = std::get_if<bool>(&value)) {
++            Bool(*flag);
++          } else {
++            bytes_ += ']';
++            for (const auto& item : std::get<std::vector<std::string>>(value)) {
++              Text(item);
++              bytes_ += 'a';
++            }
++          }
++        });
++      }
++    });
++    Set("_parent", [&] {
++      if (parent) {
++        Reference(*parent);
++      } else {
++        bytes_ += 'N';
++      }
++    });
++    Set("_children", [&] {
++      bytes_ += ']';
++      for (const auto& child : node.children) {
++        Node(child, filename, reference);
++        bytes_ += 'a';
++      }
++    });
++    bytes_ += 'b';
++  }
++
++  template <typename WriteValue>
++  void Set(std::string_view key, WriteValue write_value) {
++    Text(key);
++    write_value();
++    bytes_ += 's';
++  }
++
++  void Object(std::string_view module, std::string_view name) {
++    Global(module, name);
++    bytes_ += ")\x81";
++  }
++
++  void Global(std::string_view module, std::string_view name) {
++    bytes_ += 'c';
++    bytes_.append(module);
++    bytes_ += '\n';
++    bytes_.append(name);
++    bytes_ += '\n';
++  }
++
++  void Bool(bool value) { bytes_ += value ? '\x88' : '\x89'; }
++
++  void Number(size_t value) {
++    if (value > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
++      throw std::runtime_error("The Web IDL location is too large");
++    }
++    bytes_ += 'J';
++    Word(static_cast<uint32_t>(value));
++  }
++
++  void Word(uint32_t value) {
++    for (unsigned shift = 0; shift < 32; shift += 8) {
++      bytes_ += static_cast<char>((value >> shift) & 0xff);
++    }
++  }
++
++  uint32_t Remember() {
++    if (next_memo_ == std::numeric_limits<uint32_t>::max()) {
++      throw std::runtime_error("The Web IDL AST is too large");
++    }
++    const auto reference = next_memo_++;
++    bytes_ += 'r';
++    Word(reference);
++    return reference;
++  }
++
++  void Reference(uint32_t reference) {
++    bytes_ += 'j';
++    Word(reference);
++  }
++
++  void Text(std::string_view value) {
++    if (value.size() > std::numeric_limits<uint32_t>::max()) {
++      throw std::runtime_error("A Web IDL string is too large");
++    }
++    auto [entry, added] = strings_.try_emplace(std::string(value), 0);
++    if (!added) {
++      Reference(entry->second);
++      return;
++    }
++    bytes_ += 'X';
++    Word(static_cast<uint32_t>(value.size()));
++    bytes_.append(value);
++    entry->second = Remember();
++  }
++
++  std::string bytes_{"\x80\x02"};
++  std::unordered_map<std::string, uint32_t> strings_;
++  uint32_t next_memo_ = 0;
++};
++
++void WriteOutput(const fs::path& path, std::string_view bytes) {
++  if (fs::is_regular_file(path) && ReadBytes(path) == bytes) {
++    return;
++  }
++  if (!path.parent_path().empty()) {
++    fs::create_directories(path.parent_path());
++  }
++  std::string temporary = path.string() + ".XXXXXX";
++  const int descriptor = mkstemp(temporary.data());
++  if (descriptor < 0) {
++    throw std::runtime_error("Cannot create a temporary output for " + path.string());
++  }
++  auto* output = fdopen(descriptor, "wb");
++  if (!output) {
++    close(descriptor);
++    fs::remove(temporary);
++    throw std::runtime_error("Cannot open a temporary output for " + path.string());
++  }
++  const auto written = std::fwrite(bytes.data(), 1, bytes.size(), output);
++  const auto closed = std::fclose(output);
++  if (written != bytes.size() || closed != 0) {
++    fs::remove(temporary);
++    throw std::runtime_error("Cannot write " + path.string());
++  }
++  std::error_code error;
++  fs::rename(temporary, path, error);
++  if (error) {
++    fs::remove(temporary);
++    throw fs::filesystem_error("Cannot publish Web IDL AST", path, error);
++  }
++}
++
++struct Options {
++  fs::path file_list;
++  fs::path output;
++  std::string component;
++  bool for_testing = false;
++};
++
++Options ParseOptions(int argc, char** argv) {
++  Options options;
++  for (int index = 1; index < argc; ++index) {
++    const std::string_view flag = argv[index];
++    if (flag == "--for_testing") {
++      options.for_testing = true;
++      continue;
++    }
++    if (index + 1 == argc) {
++      throw std::runtime_error("Missing value after " + std::string(flag));
++    }
++    const std::string_view value = argv[++index];
++    if (flag == "--idl_list_file") {
++      options.file_list = value;
++    } else if (flag == "--output") {
++      options.output = value;
++    } else if (flag == "--component") {
++      options.component = value;
++    } else {
++      throw std::runtime_error("Unknown argument " + std::string(flag));
++    }
++  }
++  if (options.file_list.empty() || options.output.empty()) {
++    throw std::runtime_error("Expected --idl_list_file and --output");
++  }
++  constexpr std::string_view components[]{"core", "modules", "extensions_chromeos", "extensions_webview"};
++  if (!std::ranges::contains(components, options.component)) {
++    throw std::runtime_error("Expected a Blink component name");
++  }
++  return options;
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  try {
++    const auto options = ParseOptions(argc, argv);
++    AstPickle pickle;
++    pickle.Begin(options.component, options.for_testing);
++    for (const auto& filename : ReadFileList(options.file_list)) {
++      const auto source = NormalizeNewlines(ReadBytes(filename));
++      pickle.AddFile(qt_filc::web_idl::Parse(source, filename), filename);
++    }
++    WriteOutput(options.output, std::move(pickle).Finish());
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_collect_web_idl: " << error.what() << '\n';
++    return 1;
++  }
++}
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_lexer.cc
+@@ -0,0 +1,186 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_lexer.h"
++
++#include <algorithm>
++#include <stdexcept>
++#include <utility>
++
++namespace qt_filc::web_idl {
++namespace {
++
++bool IsDigit(char value) {
++  return value >= '0' && value <= '9';
++}
++
++bool IsLetter(char value) {
++  return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z');
++}
++
++bool IsHexDigit(char value) {
++  return IsDigit(value) || (value >= 'a' && value <= 'f') || (value >= 'A' && value <= 'F');
++}
++
++bool IsWordCharacter(char value) {
++  return IsLetter(value) || IsDigit(value) || value == '_' || value == '-';
++}
++
++bool IsKeyword(std::string_view word) {
++  // Keep this list in sync with tools/idl_parser/idl_lexer.py.
++  constexpr std::string_view keywords[] = {
++      "any", "async", "attribute", "bigint", "boolean", "byte", "ByteString",
++      "callback", "const", "constructor", "deleter", "dictionary", "DOMString",
++      "double", "enum", "false", "float", "FrozenArray", "getter", "includes",
++      "Infinity", "inherit", "interface", "iterable", "long", "maplike", "mixin",
++      "namespace", "NaN", "null", "object", "ObservableArray", "octet", "optional",
++      "or", "partial", "Promise", "readonly", "record", "required", "sequence",
++      "setlike", "setter", "short", "static", "stringifier", "true", "typedef",
++      "undefined", "unrestricted", "unsigned", "USVString", "void",
++  };
++  return std::ranges::contains(keywords, word);
++}
++
++}  // namespace
++
++Lexer::Lexer(std::string_view source, std::string filename)
++    : source_(source), filename_(std::move(filename)) {}
++
++char Lexer::At(size_t offset) const {
++  return offset < source_.size() ? source_[offset] : '\0';
++}
++
++void Lexer::AdvanceTo(size_t end) {
++  while (offset_ < end) {
++    const auto byte = static_cast<unsigned char>(source_[offset_++]);
++    if ((byte & 0xc0) != 0x80) {
++      ++position_;
++    }
++    if (byte == '\n') {
++      ++line_;
++    }
++  }
++}
++
++Token Lexer::Read(TokenKind kind, size_t end, std::string_view text) {
++  const Token token{kind, text, line_, position_};
++  AdvanceTo(end);
++  return token;
++}
++
++size_t Lexer::DigitEnd(size_t offset) const {
++  while (IsDigit(At(offset))) {
++    ++offset;
++  }
++  return offset;
++}
++
++size_t Lexer::FloatEnd(size_t offset) const {
++  const auto integral = DigitEnd(offset);
++  auto end = integral;
++  bool fractional = false;
++  if (At(end) == '.') {
++    const auto fraction = DigitEnd(end + 1);
++    fractional = integral > offset || fraction > end + 1;
++    if (fractional) {
++      end = fraction;
++    }
++  }
++  if ((fractional || integral > offset) && (At(end) == 'e' || At(end) == 'E')) {
++    auto digits = end + 1;
++    if (At(digits) == '+' || At(digits) == '-') {
++      ++digits;
++    }
++    const auto exponent = DigitEnd(digits);
++    if (exponent > digits) {
++      return exponent;
++    }
++  }
++  return fractional ? end : offset;
++}
++
++size_t Lexer::IntegerEnd(size_t offset) const {
++  if (At(offset) != '0') {
++    return DigitEnd(offset);
++  }
++  auto end = offset + 1;
++  if ((At(end) == 'x' || At(end) == 'X') && IsHexDigit(At(end + 1))) {
++    ++end;
++    while (IsHexDigit(At(end))) {
++      ++end;
++    }
++    return end;
++  }
++  while (At(end) >= '0' && At(end) <= '7') {
++    ++end;
++  }
++  return end;
++}
++
++Token Lexer::Next() {
++  constexpr std::string_view punctuation = R"IDL("*.(){}[],;:=+-/~|&^?<>)IDL";
++  while (offset_ < source_.size()) {
++    const auto remaining = source_.substr(offset_);
++    const auto first = remaining.front();
++    if (first == ' ' || first == '\t' || first == '\n') {
++      AdvanceTo(offset_ + 1);
++      continue;
++    }
++    if (remaining.starts_with("//")) {
++      AdvanceTo(std::min(source_.find('\n', offset_ + 2), source_.size()));
++      continue;
++    }
++    if (remaining.starts_with("/*")) {
++      if (remaining.starts_with("/**")) {
++        const auto doc = source_.find("*/", offset_ + 4);
++        if (doc != source_.npos) {
++          return Read(TokenKind::kDocComment, doc + 2, remaining.substr(0, doc + 2 - offset_));
++        }
++      }
++      const auto comment = source_.find("*/", offset_ + 2);
++      if (comment != source_.npos) {
++        AdvanceTo(comment + 2);
++        continue;
++      }
++    }
++    if (remaining.starts_with("...")) {
++      return Read(TokenKind::kEllipsis, offset_ + 3, remaining.substr(0, 3));
++    }
++    if (first == '"') {
++      const auto end = source_.find('"', offset_ + 1);
++      if (end != source_.npos) {
++        return Read(TokenKind::kString, end + 1, remaining.substr(1, end - offset_ - 1));
++      }
++    }
++    const auto number_start = offset_ + (first == '-' ? 1 : 0);
++    const auto number_first = At(number_start);
++    if (IsDigit(number_first) || number_first == '.') {
++      const auto floating = FloatEnd(number_start);
++      if (floating > number_start) {
++        return Read(TokenKind::kFloat, floating, remaining.substr(0, floating - offset_));
++      }
++      const auto integer = IntegerEnd(number_start);
++      if (integer > number_start) {
++        return Read(TokenKind::kInteger, integer, remaining.substr(0, integer - offset_));
++      }
++    }
++    const auto word_start = offset_ + (first == '_' || first == '-' ? 1 : 0);
++    if (IsLetter(At(word_start))) {
++      auto end = word_start + 1;
++      while (IsWordCharacter(At(end))) {
++        ++end;
++      }
++      const auto raw = remaining.substr(0, end - offset_);
++      const auto kind = IsKeyword(raw) ? TokenKind::kKeyword : TokenKind::kIdentifier;
++      return Read(kind, end, first == '_' ? raw.substr(1) : raw);
++    }
++    if (punctuation.contains(first)) {
++      return Read(TokenKind::kPunctuation, offset_ + 1, remaining.substr(0, 1));
++    }
++    throw std::runtime_error(filename_ + ':' + std::to_string(line_) + ": invalid Web IDL character");
++  }
++  return {TokenKind::kEnd, {}, line_, position_};
++}
++
++}  // namespace qt_filc::web_idl
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_lexer.h
+@@ -0,0 +1,56 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_LEXER_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_LEXER_H_
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++
++namespace qt_filc::web_idl {
++
++enum class TokenKind {
++  kEnd,
++  kIdentifier,
++  kKeyword,
++  kInteger,
++  kFloat,
++  kString,
++  kDocComment,
++  kEllipsis,
++  kPunctuation,
++};
++
++struct Token {
++  TokenKind kind;
++  std::string_view text;
++  size_t line;
++  size_t position;
++};
++
++// Token text refers to the input buffer. Supply text with normalized newlines.
++class Lexer {
++ public:
++  Lexer(std::string_view source, std::string filename);
++  Token Next();
++
++ private:
++  char At(size_t offset) const;
++  void AdvanceTo(size_t end);
++  Token Read(TokenKind kind, size_t end, std::string_view text);
++  size_t DigitEnd(size_t offset) const;
++  size_t FloatEnd(size_t offset) const;
++  size_t IntegerEnd(size_t offset) const;
++
++  std::string_view source_;
++  std::string filename_;
++  size_t offset_ = 0;
++  size_t position_ = 0;
++  size_t line_ = 1;
++};
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_LEXER_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.cc
+@@ -0,0 +1,681 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_parser.h"
++
++#include "qt_filc_web_idl_lexer.h"
++
++#include <algorithm>
++#include <iterator>
++#include <optional>
++#include <ranges>
++#include <span>
++#include <stdexcept>
++
++namespace qt_filc::web_idl {
++
++AstNode::AstNode(std::string_view node_class, size_t line, size_t position)
++    : node_class(node_class), line(line), position(position) {}
++
++std::string_view AstNode::Name() const {
++  const auto name = std::ranges::find(properties, "NAME", &decltype(properties)::value_type::first);
++  return name == properties.end() ? std::string_view{} : std::get<std::string>(name->second);
++}
++
++void AstNode::Set(std::string_view key, std::string_view value) {
++  properties.emplace_back(key, std::string(value));
++}
++
++void AstNode::SetList(std::string_view key, std::vector<std::string> values) {
++  properties.emplace_back(key, std::move(values));
++}
++
++void AstNode::SetFlag(std::string_view key, bool value) {
++  properties.emplace_back(key, value);
++}
++
++namespace {
++
++AstNode Located(std::string_view node_class, Token anchor) {
++  return AstNode(node_class, anchor.line, anchor.position);
++}
++
++AstNode Named(std::string_view node_class, Token anchor) {
++  auto node = Located(node_class, anchor);
++  node.Set("NAME", anchor.text);
++  return node;
++}
++
++void Append(AstNode& node, std::optional<AstNode> extra) {
++  if (extra) {
++    node.children.push_back(std::move(*extra));
++  }
++}
++
++void ApplyTypeAttributes(AstNode& type, std::optional<AstNode>& attributes) {
++  if (!attributes) {
++    return;
++  }
++  AstNode applicable("ExtAttributes");
++  AstNode remaining("ExtAttributes");
++  constexpr std::string_view names[]{"Clamp", "EnforceRange", "TreatNullAs"};
++  for (auto& attribute : attributes->children) {
++    auto& group = std::ranges::contains(names, attribute.Name()) ? applicable : remaining;
++    group.children.push_back(std::move(attribute));
++  }
++  if (!applicable.children.empty()) {
++    type.children.push_back(std::move(applicable));
++  }
++  if (remaining.children.empty()) {
++    attributes.reset();
++  } else {
++    attributes = std::move(remaining);
++  }
++}
++
++std::string DocComment(std::string_view comment) {
++  const auto body = comment.substr(2, comment.size() - 4);
++  std::string text;
++  bool first = true;
++  for (auto range : body | std::views::split('\n')) {
++    const std::string_view line(range.begin(), range.end());
++    if (!first) {
++      text += '\n';
++    }
++    first = false;
++    const auto star = line.find('*');
++    const auto end = line.find_last_not_of(" \t");
++    if (star != line.npos && end != line.npos && end > star) {
++      text.append(line.substr(star + 1, end - star));
++    }
++  }
++  return text;
++}
++
++class Parser {
++ public:
++  Parser(std::string_view source, std::string filename)
++      : filename_(std::move(filename)), lexer_(source, filename_), current_(lexer_.Next()) {}
++
++  AstNode ReadFile();
++
++ private:
++  enum class Body { kInterface, kMixin, kNamespace, kDictionary };
++
++  bool Is(std::string_view token) const;
++  Token Take();
++  bool Consume(std::string_view token);
++  Token Expect(std::string_view token);
++  Token ExpectKind(TokenKind kind, std::string_view description);
++  Token Identifier(std::span<const std::string_view> allowed_keywords = {});
++  [[noreturn]] void Error(std::string_view message) const;
++
++  AstNode Definition();
++  AstNode NamedBody(std::string_view node_class, Body body, bool allow_parent, bool partial);
++  AstNode Member(Body body, bool partial);
++  AstNode Operation(AstNode type);
++  AstNode Attribute();
++  AstNode Collection(std::string_view node_class, bool two_types, bool optional_arguments = false);
++  AstNode Constant();
++  AstNode DictionaryMember();
++  AstNode Argument();
++  AstNode Arguments(Token position);
++  AstNode Type(bool annotated = false, bool is_return = false);
++  AstNode NonUnionType(bool is_return);
++  AstNode Literal(std::string_view node_class, bool allow_collections);
++  std::optional<AstNode> Attributes();
++  AstNode ExtendedAttribute();
++
++  std::string filename_;
++  Lexer lexer_;
++  Token current_;
++};
++
++bool Parser::Is(std::string_view token) const {
++  return current_.text == token &&
++         (current_.kind == TokenKind::kKeyword || current_.kind == TokenKind::kPunctuation ||
++          current_.kind == TokenKind::kEllipsis);
++}
++
++Token Parser::Take() {
++  const auto token = current_;
++  current_ = lexer_.Next();
++  return token;
++}
++
++bool Parser::Consume(std::string_view token) {
++  if (Is(token)) {
++    Take();
++    return true;
++  }
++  return false;
++}
++
++Token Parser::Expect(std::string_view token) {
++  if (!Is(token)) {
++    Error("Expected " + std::string(token));
++  }
++  return Take();
++}
++
++Token Parser::ExpectKind(TokenKind kind, std::string_view description) {
++  if (current_.kind != kind) {
++    Error("Expected " + std::string(description));
++  }
++  return Take();
++}
++
++Token Parser::Identifier(std::span<const std::string_view> allowed_keywords) {
++  if (current_.kind == TokenKind::kKeyword && std::ranges::contains(allowed_keywords, current_.text)) {
++    return Take();
++  }
++  return ExpectKind(TokenKind::kIdentifier, "an identifier");
++}
++
++void Parser::Error(std::string_view message) const {
++  const auto location = filename_ + ':' + std::to_string(current_.line);
++  const auto actual = current_.kind == TokenKind::kEnd ? "<end of file>" : current_.text;
++  throw std::runtime_error(location + ": " + std::string(message) + ", found " + std::string(actual));
++}
++
++AstNode Parser::ReadFile() {
++  AstNode file("File");
++  file.Set("NAME", filename_);
++  while (current_.kind != TokenKind::kEnd) {
++    std::vector<AstNode> comments;
++    while (current_.kind == TokenKind::kDocComment) {
++      const auto token = Take();
++      auto comment = Located("SpecialComment", token);
++      comment.Set("NAME", DocComment(token.text));
++      comments.push_back(std::move(comment));
++    }
++    auto attributes = Attributes();
++    auto definition = Definition();
++    std::ranges::move(comments, std::back_inserter(definition.children));
++    Append(definition, std::move(attributes));
++    file.children.push_back(std::move(definition));
++  }
++  return file;
++}
++
++AstNode Parser::Definition() {
++  const bool partial = Consume("partial");
++  if (Consume("interface")) {
++    const bool mixin = Consume("mixin");
++    auto definition = NamedBody("Interface", mixin ? Body::kMixin : Body::kInterface, !mixin, partial);
++    if (mixin) {
++      definition.SetFlag("MIXIN");
++    }
++    return definition;
++  }
++  if (Consume("dictionary")) {
++    return NamedBody("Dictionary", Body::kDictionary, true, partial);
++  }
++  if (Consume("namespace")) {
++    return NamedBody("Namespace", Body::kNamespace, false, partial);
++  }
++  if (partial) {
++    Error("Expected a partial interface, dictionary, or namespace");
++  }
++  if (Consume("callback")) {
++    if (Consume("interface")) {
++      auto definition = NamedBody("Interface", Body::kInterface, true, false);
++      definition.SetFlag("CALLBACK");
++      return definition;
++    }
++    auto definition = Named("Callback", Identifier());
++    Expect("=");
++    definition.children.push_back(Type(false, true));
++    definition.children.push_back(Arguments(Expect("(")));
++    Expect(";");
++    return definition;
++  }
++  if (Consume("typedef")) {
++    auto type = Type(true);
++    auto definition = Named("Typedef", Identifier());
++    definition.children.push_back(std::move(type));
++    Expect(";");
++    return definition;
++  }
++  if (Consume("enum")) {
++    auto definition = Named("Enum", Identifier());
++    Expect("{");
++    do {
++      definition.children.push_back(Named("EnumItem", ExpectKind(TokenKind::kString, "an enum literal")));
++      if (!Consume(",")) {
++        break;
++      }
++    } while (!Is("}"));
++    Expect("}");
++    Expect(";");
++    return definition;
++  }
++  auto definition = Named("Includes", Identifier());
++  Expect("includes");
++  definition.Set("REFERENCE", Identifier().text);
++  Expect(";");
++  return definition;
++}
++
++AstNode Parser::NamedBody(std::string_view node_class, Body body, bool allow_parent, bool partial) {
++  auto node = Named(node_class, Identifier());
++  if (allow_parent && !partial && Consume(":")) {
++    node.children.push_back(Named("Inherit", Identifier()));
++  }
++  Expect("{");
++  while (!Consume("}")) {
++    node.children.push_back(body == Body::kDictionary ? DictionaryMember() : Member(body, partial));
++  }
++  Expect(";");
++  if (partial) {
++    node.SetFlag("PARTIAL");
++  }
++  return node;
++}
++
++AstNode Parser::DictionaryMember() {
++  auto attributes = Attributes();
++  const bool required = Consume("required");
++  auto type = Type(required);
++  if (!required) {
++    ApplyTypeAttributes(type, attributes);
++  }
++  auto member = Named("Key", Identifier());
++  if (required) {
++    member.SetFlag("REQUIRED");
++  }
++  member.children.push_back(std::move(type));
++  if (Consume("=")) {
++    member.children.push_back(Literal("Default", true));
++  }
++  Expect(";");
++  Append(member, std::move(attributes));
++  return member;
++}
++
++AstNode Parser::Operation(AstNode type) {
++  constexpr std::string_view names[]{"includes"};
++  AstNode operation("Operation");
++  operation.Set("NAME", Is("(") ? std::string_view{} : Identifier(names).text);
++  operation.children.push_back(Arguments(Expect("(")));
++  Expect(";");
++  operation.children.push_back(std::move(type));
++  return operation;
++}
++
++AstNode Parser::Attribute() {
++  Expect("attribute");
++  auto type = Type(true);
++  constexpr std::string_view names[]{"async", "required"};
++  auto attribute = Named("Attribute", Identifier(names));
++  attribute.children.push_back(std::move(type));
++  Expect(";");
++  return attribute;
++}
++
++AstNode Parser::Collection(std::string_view node_class, bool two_types, bool optional_arguments) {
++  auto result = Located(node_class, Expect("<"));
++  result.children.push_back(Type(true));
++  if (two_types) {
++    Expect(",");
++    result.children.push_back(Type(true));
++  } else if (node_class != "Setlike" && Consume(",")) {
++    result.children.push_back(Type(true));
++  }
++  Expect(">");
++  if (optional_arguments && Is("(")) {
++    result.children.push_back(Arguments(Take()));
++  }
++  Expect(";");
++  return result;
++}
++
++AstNode Parser::Member(Body body, bool partial) {
++  auto attributes = Attributes();
++  if (Consume("const")) {
++    auto constant = Constant();
++    Append(constant, std::move(attributes));
++    return constant;
++  }
++  if (Is("constructor")) {
++    if (body != Body::kInterface || partial) {
++      Error("A constructor requires a non-partial interface");
++    }
++    const auto name = Take();
++    auto constructor = Located("Constructor", name);
++    Expect("(");
++    constructor.children.push_back(Arguments(name));
++    Expect(";");
++    Append(constructor, std::move(attributes));
++    return constructor;
++  }
++  if (Is("stringifier")) {
++    if (body == Body::kNamespace) {
++      Error("A namespace cannot define a stringifier");
++    }
++    auto stringifier = Located("Stringifier", Take());
++    if (!Consume(";")) {
++      const bool readonly = Consume("readonly");
++      auto member = Is("attribute") ? Attribute() : Operation(Type(false, true));
++      if (readonly) {
++        member.SetFlag("READONLY");
++      }
++      stringifier.children.push_back(std::move(member));
++    }
++    Append(stringifier, std::move(attributes));
++    return stringifier;
++  }
++  if (Consume("iterable")) {
++    auto iterable = Collection("Iterable", false);
++    Append(iterable, std::move(attributes));
++    return iterable;
++  }
++  if (Consume("async")) {
++    const auto iterable_keyword = Expect("iterable");
++    auto iterable = Collection("AsyncIterable", false, true);
++    iterable.line = iterable_keyword.line;
++    iterable.position = iterable_keyword.position;
++    Append(iterable, std::move(attributes));
++    return iterable;
++  }
++
++  const bool is_static = Consume("static");
++  const bool inherit = Consume("inherit");
++  const bool readonly = Consume("readonly");
++  if (Is("maplike") || Is("setlike")) {
++    const bool maplike = Take().text == "maplike";
++    auto collection = Collection(maplike ? "Maplike" : "Setlike", maplike);
++    if (readonly) {
++      collection.SetFlag("READONLY");
++    }
++    Append(collection, std::move(attributes));
++    return collection;
++  }
++  if (Is("attribute")) {
++    if (body == Body::kNamespace && !readonly) {
++      Error("Expected a readonly attribute");
++    }
++    auto attribute = Attribute();
++    if (is_static) {
++      attribute.SetFlag("STATIC");
++    }
++    if (inherit) {
++      attribute.SetFlag("INHERIT");
++    }
++    if (readonly) {
++      attribute.SetFlag("READONLY");
++    }
++    Append(attribute, std::move(attributes));
++    return attribute;
++  }
++  if (readonly || inherit) {
++    Error("Expected an attribute or collection");
++  }
++  std::string_view special;
++  if (Is("getter") || Is("setter") || Is("deleter")) {
++    special = Take().text;
++  }
++  auto return_type = Type(false, true);
++  if (body == Body::kNamespace) {
++    ApplyTypeAttributes(return_type, attributes);
++  }
++  auto operation = Operation(std::move(return_type));
++  if (is_static) {
++    operation.SetFlag("STATIC");
++  }
++  if (special == "getter") {
++    operation.SetFlag("GETTER");
++  } else if (special == "setter") {
++    operation.SetFlag("SETTER");
++  } else if (special == "deleter") {
++    operation.SetFlag("DELETER");
++  }
++  Append(operation, std::move(attributes));
++  return operation;
++}
++
++AstNode Parser::Constant() {
++  auto type = NonUnionType(false);
++  if (Consume("?")) {
++    type.SetFlag("NULLABLE");
++  }
++  auto constant = Named("Const", Identifier());
++  constant.children.push_back(std::move(type));
++  Expect("=");
++  constant.children.push_back(Literal("Value", false));
++  Expect(";");
++  return constant;
++}
++
++AstNode Parser::Argument() {
++  constexpr std::string_view names[]{
++      "async", "attribute", "callback", "const", "constructor", "deleter",
++      "dictionary", "enum", "getter", "includes", "inherit", "interface",
++      "iterable", "maplike", "namespace", "partial", "required", "setlike",
++      "setter", "static", "stringifier", "typedef", "unrestricted",
++  };
++  auto attributes = Attributes();
++  const bool optional = Consume("optional");
++  auto type = Type(optional);
++  if (!optional) {
++    ApplyTypeAttributes(type, attributes);
++  }
++  std::optional<AstNode> ellipsis;
++  if (!optional && Is("...")) {
++    ellipsis.emplace(Named("Argument", Take()));
++    ellipsis->SetFlag("ELLIPSIS");
++  }
++  auto argument = Named("Argument", Identifier(names));
++  argument.children.push_back(std::move(type));
++  Append(argument, std::move(ellipsis));
++  if (optional) {
++    argument.SetFlag("OPTIONAL");
++    if (Consume("=")) {
++      argument.children.push_back(Literal("Default", true));
++    }
++  }
++  Append(argument, std::move(attributes));
++  return argument;
++}
++
++AstNode Parser::Arguments(Token position) {
++  auto arguments = Located("Arguments", position);
++  if (!Consume(")")) {
++    do {
++      arguments.children.push_back(Argument());
++    } while (Consume(","));
++    Expect(")");
++  }
++  return arguments;
++}
++
++AstNode Parser::Type(bool annotated, bool is_return) {
++  auto attributes = annotated ? Attributes() : std::optional<AstNode>{};
++  AstNode type("Type");
++  if (Is("(")) {
++    auto alternatives = Located("UnionType", Take());
++    alternatives.children.push_back(Type(true));
++    Expect("or");
++    do {
++      alternatives.children.push_back(Type(true));
++    } while (Consume("or"));
++    Expect(")");
++    type.children.push_back(std::move(alternatives));
++  } else {
++    auto value = NonUnionType(is_return);
++    if (value.node_class == "PrimitiveType" && value.Name() == "void") {
++      type.line = value.line;
++      type.position = value.position;
++    }
++    type.children.push_back(std::move(value));
++  }
++  if (Is("?")) {
++    const auto& inner = type.children.front();
++    if (inner.node_class == "Any" || inner.node_class == "Promise" ||
++        (inner.node_class == "PrimitiveType" && inner.Name() == "void")) {
++      Error("This Web IDL type cannot be nullable");
++    }
++    Take();
++    type.SetFlag("NULLABLE");
++  }
++  Append(type, std::move(attributes));
++  return type;
++}
++
++AstNode Parser::NonUnionType(bool is_return) {
++  constexpr std::string_view strings[]{"ByteString", "DOMString", "USVString"};
++  constexpr std::string_view primitives[]{"bigint", "boolean", "byte", "octet", "object"};
++  if (Is("any") || Is("undefined")) {
++    const auto token = Take();
++    return Located(token.text == "any" ? "Any" : "Undefined", token);
++  }
++  if (is_return && Is("void")) {
++    return Named("PrimitiveType", Take());
++  }
++  if (Is("Promise")) {
++    auto promise = Named("Promise", Take());
++    Expect("<");
++    promise.children.push_back(Type(false, true));
++    Expect(">");
++    return promise;
++  }
++  if (Is("record")) {
++    Take();
++    auto record = Located("Record", Expect("<"));
++    if (current_.kind != TokenKind::kKeyword || !std::ranges::contains(strings, current_.text)) {
++      Error("Expected a string key type");
++    }
++    record.children.push_back(Named("StringType", Take()));
++    Expect(",");
++    record.children.push_back(Type(true));
++    Expect(">");
++    return record;
++  }
++  if (Is("sequence") || Is("FrozenArray") || Is("ObservableArray")) {
++    const auto token = Take();
++    auto list = Located(token.text == "sequence" ? "Sequence" : token.text, token);
++    Expect("<");
++    list.children.push_back(Type(true));
++    Expect(">");
++    return list;
++  }
++  if (current_.kind == TokenKind::kKeyword && std::ranges::contains(strings, current_.text)) {
++    return Named("StringType", Take());
++  }
++  if (current_.kind == TokenKind::kKeyword && std::ranges::contains(primitives, current_.text)) {
++    return Named("PrimitiveType", Take());
++  }
++  const bool unrestricted = Consume("unrestricted");
++  if (Is("float") || Is("double")) {
++    auto number = Named("PrimitiveType", Take());
++    if (unrestricted) {
++      number.SetFlag("UNRESTRICTED");
++    }
++    return number;
++  }
++  if (unrestricted) {
++    Error("Expected an unrestricted float or double");
++  }
++  const bool is_unsigned = Consume("unsigned");
++  if (Is("short") || Is("long")) {
++    const auto keyword = Take();
++    std::string name = is_unsigned ? "unsigned " : "";
++    name += keyword.text;
++    if (keyword.text == "long" && Consume("long")) {
++      name += " long";
++    }
++    AstNode number("PrimitiveType");
++    number.Set("NAME", name);
++    return number;
++  }
++  if (is_unsigned) {
++    Error("Expected an unsigned short or long");
++  }
++  return Named("Typeref", Identifier());
++}
++
++AstNode Parser::Literal(std::string_view node_class, bool allow_collections) {
++  AstNode literal(node_class);
++  if (Is("true") || Is("false")) {
++    literal.Set("TYPE", "boolean");
++    literal.SetFlag("VALUE", Take().text == "true");
++  } else if (current_.kind == TokenKind::kInteger) {
++    literal.Set("TYPE", "integer");
++    literal.Set("VALUE", Take().text);
++  } else if (current_.kind == TokenKind::kFloat || Is("Infinity") || Is("NaN") ||
++             (current_.kind == TokenKind::kIdentifier && current_.text == "-Infinity")) {
++    literal.Set("TYPE", "float");
++    literal.Set("VALUE", Take().text);
++  } else if (Consume("-")) {
++    Expect("Infinity");
++    literal.Set("TYPE", "float");
++    literal.Set("VALUE", "-Infinity");
++  } else if (allow_collections && current_.kind == TokenKind::kString) {
++    literal.Set("TYPE", "DOMString");
++    literal.Set("VALUE", Take().text);
++  } else if (allow_collections && Consume("null")) {
++    literal.Set("TYPE", "NULL");
++    literal.Set("VALUE", "NULL");
++  } else if (allow_collections && Consume("[")) {
++    Expect("]");
++    literal.Set("TYPE", "sequence");
++    literal.Set("VALUE", "[]");
++  } else if (allow_collections && Consume("{")) {
++    Expect("}");
++    literal.Set("TYPE", "dictionary");
++    literal.Set("VALUE", "{}");
++  } else {
++    Error("Expected a literal value");
++  }
++  return literal;
++}
++
++std::optional<AstNode> Parser::Attributes() {
++  if (!Is("[")) {
++    return std::nullopt;
++  }
++  auto attributes = Located("ExtAttributes", Take());
++  do {
++    attributes.children.push_back(ExtendedAttribute());
++  } while (Consume(","));
++  Expect("]");
++  return attributes;
++}
++
++AstNode Parser::ExtendedAttribute() {
++  auto attribute = Named("ExtAttribute", Identifier());
++  if (Is("(")) {
++    attribute.children.push_back(Arguments(Take()));
++  } else if (Consume("=")) {
++    if (Is("*") || current_.kind == TokenKind::kString) {
++      attribute.Set("VALUE", Take().text);
++    } else if (Consume("(")) {
++      std::vector<std::string> values;
++      const auto kind = current_.kind == TokenKind::kString ? TokenKind::kString : TokenKind::kIdentifier;
++      do {
++        values.emplace_back(ExpectKind(kind, "an attribute value").text);
++      } while (Consume(","));
++      Expect(")");
++      attribute.SetList("VALUE", std::move(values));
++    } else {
++      const auto value = Identifier();
++      if (Is("(")) {
++        auto call = Named("Call", value);
++        call.children.push_back(Arguments(Take()));
++        attribute.children.push_back(std::move(call));
++      } else {
++        attribute.Set("VALUE", value.text);
++      }
++    }
++  }
++  return attribute;
++}
++
++}  // namespace
++
++AstNode Parse(std::string_view source, std::string filename) {
++  return Parser(source, std::move(filename)).ReadFile();
++}
++
++}  // namespace qt_filc::web_idl
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_PARSER_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_PARSER_H_
++
++#include <cstddef>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <variant>
++#include <vector>
++
++namespace qt_filc::web_idl {
++
++using Property = std::variant<std::string, bool, std::vector<std::string>>;
++
++struct AstNode {
++  explicit AstNode(std::string_view node_class, size_t line = 0, size_t position = 0);
++
++  std::string_view Name() const;
++  void Set(std::string_view key, std::string_view value);
++  void SetList(std::string_view key, std::vector<std::string> values);
++  void SetFlag(std::string_view key, bool value = true);
++
++  std::string_view node_class;
++  size_t line;
++  size_t position;
++  std::vector<std::pair<std::string_view, Property>> properties;
++  std::vector<AstNode> children;
++};
++
++AstNode Parse(std::string_view source, std::string filename);
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_PARSER_H_

@@ -1,0 +1,407 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -918,6 +918,7 @@
+                         SYSTEM PRIVATE "${filc_toolchain_dir}/include")
+                     target_link_libraries(${filc_grit_resource_ids_target}
+                         PRIVATE "${filc_toolchain_dir}/lib/libz.so"
++                                "${filc_toolchain_dir}/lib/libbrotlienc.so"
+                                 "${filc_toolchain_dir}/lib/libcrypto.so")
+                 endif()
+                 set_target_properties(${filc_grit_resource_ids_target} PROPERTIES
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -12,6 +12,7 @@
+ #include <zlib.h>
+ 
+ #include "qt_filc_data_pack.h"
++#include "qt_filc_grit_brotli.h"
+ #include "qt_filc_grit_preprocess.h"
+ #include "qt_filc_grit_pseudolocales.h"
+ #endif
+@@ -587,13 +588,14 @@
+   return output;
+ }
+ 
+-enum class PackPayload { kRaw, kLottie, kPng, kPreprocessedHtml, kStandaloneJson };
++enum class PackPayload { kRaw, kLottie, kPng, kPreprocessedHtml, kStandaloneJson, kFlattenedCss };
++enum class PackCompression { kNone, kGzip, kBrotli };
+ 
+ struct BinaryPackResource {
+   std::string name;
+   fs::path file;
+   std::string plaintext;
+-  bool gzip = false;
++  PackCompression compression = PackCompression::kNone;
+   PackPayload payload = PackPayload::kRaw;
+   bool active = true;
+   bool fallback_to_low_resolution = false;
+@@ -739,8 +741,8 @@
+       xmlFirstElementChild(node)) {
+     throw std::runtime_error("Expected a GRIT BINDATA include");
+   }
+-  CheckAttributes(node,
+-                  {"name", "file", "type", "compress", "use_base_dir", "preprocess"});
++  CheckAttributes(node, {"name", "file", "type", "compress", "use_base_dir", "preprocess",
++                         "flattenhtml"});
+   const auto file = PackAssetPath(node, source_dir, options);
+   const auto extension = file.extension().string();
+   const auto compression = Attribute(node, "compress");
+@@ -750,8 +752,9 @@
+       (compression.empty() || compression == "default") &&
+       std::ranges::find(compressible, extension) != std::end(compressible);
+   if ((!compression.empty() && compression != "default" &&
+-       compression != "false" && compression != "gzip") ||
+-      (compression == "gzip" && (extension == ".jpg" || extension == ".png"))) {
++       compression != "false" && compression != "gzip" && compression != "brotli") ||
++      ((compression == "gzip" || compression == "brotli") &&
++       (extension == ".jpg" || extension == ".png"))) {
+     throw std::runtime_error("Unsupported GRIT compression for " +
+                              file.string());
+   }
+@@ -760,9 +763,23 @@
+   if (!preprocess.empty() && preprocess != "false" && !preprocess_html) {
+     FileError("Unsupported GRIT include preprocessing", file);
+   }
+-  return {Attribute(node, "name"), file, {},
+-          default_gzip || compression == "gzip",
+-          preprocess_html ? PackPayload::kPreprocessedHtml : PackPayload::kRaw};
++  const bool flatten = PackBoolean(Attribute(node, "flattenhtml"), false);
++  if (flatten && (extension != ".css" || preprocess_html || options.source_root.empty())) {
++    FileError("Expected a GRIT stylesheet under the configured source root", file);
++  }
++  auto coding = PackCompression::kNone;
++  if (compression == "brotli") {
++    coding = PackCompression::kBrotli;
++  } else if (default_gzip || compression == "gzip") {
++    coding = PackCompression::kGzip;
++  }
++  auto payload = PackPayload::kRaw;
++  if (flatten) {
++    payload = PackPayload::kFlattenedCss;
++  } else if (preprocess_html) {
++    payload = PackPayload::kPreprocessedHtml;
++  }
++  return {Attribute(node, "name"), file, {}, coding, payload};
+ }
+ 
+ constexpr std::string_view kMessageWhitespace = " \t\r\n\v\f";
+@@ -810,7 +827,7 @@
+   CheckAttributes(
+       node, {"name", "translateable", "desc", "meaning", "use_name_for_id"});
+   return {Attribute(node, "name"), {},
+-          FormatMessage(ReadMessageText(XmlText(node)), "en"), false};
++          FormatMessage(ReadMessageText(XmlText(node)), "en")};
+ }
+ 
+ BinaryPackResource ReadLottieResource(xmlNode* node,
+@@ -822,7 +839,7 @@
+   CheckAttributes(node, {"name", "file", "type", "compress"});
+   const auto file = (source_dir / LocalPackPath(Attribute(node, "file")))
+                         .lexically_normal();
+-  return {Attribute(node, "name"), file, {}, true, PackPayload::kLottie};
++  return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kLottie};
+ }
+ 
+ BinaryPackResource ReadPackStandaloneJson(xmlNode* node,
+@@ -836,7 +853,7 @@
+       file.extension() != ".json") {
+     FileError("Expected a standalone gzip-compressed GRIT JSON file", file);
+   }
+-  return {Attribute(node, "name"), file, {}, true, PackPayload::kStandaloneJson};
++  return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kStandaloneJson};
+ }
+ 
+ BinaryPackResource ReadPackPng(xmlNode* node,
+@@ -850,7 +867,8 @@
+   if (file.extension() != ".png") {
+     FileError("Expected a GRIT PNG input", file);
+   }
+-  BinaryPackResource resource{Attribute(node, "name"), file, {}, false, PackPayload::kPng};
++  BinaryPackResource resource{Attribute(node, "name"), file, {}, PackCompression::kNone,
++                              PackPayload::kPng};
+   resource.fallback_to_low_resolution = PackBoolean(
+       Attribute(node, "fallback_to_low_resolution"), fallback_to_low_resolution);
+   return resource;
+@@ -1057,13 +1075,103 @@
+   return output;
+ }
+ 
++std::string CssImageDataUrl(const fs::path& path) {
++  const auto extension = path.extension();
++  std::string_view mime;
++  if (extension == ".svg") {
++    mime = "image/svg+xml";
++  } else if (extension == ".png") {
++    mime = "image/png";
++  } else {
++    FileError("Unsupported GRIT stylesheet image type", path);
++  }
++  const auto bytes = ReadFile(path);
++  if (bytes.size() > size_t{3} * (std::numeric_limits<int>::max() / 4) - 2) {
++    FileError("GRIT stylesheet image is too large", path);
++  }
++  const auto encoded_size = 4 * ((bytes.size() + 2) / 3);
++  std::string encoded(encoded_size + 1, '\0');
++  const auto length = EVP_EncodeBlock(
++      reinterpret_cast<unsigned char*>(encoded.data()),
++      reinterpret_cast<const unsigned char*>(bytes.data()), static_cast<int>(bytes.size()));
++  if (length < 0 || static_cast<size_t>(length) != encoded_size) {
++    FileError("Cannot encode GRIT stylesheet image", path);
++  }
++  encoded.resize(encoded_size);
++  return "data:" + std::string(mime) + ";base64," + encoded;
++}
++
++std::string FlattenPackCss(std::string_view css, const fs::path& file, const fs::path& source_root,
++                           std::set<fs::path>& dependencies) {
++  if (css.contains("<include") || css.contains("@import")) {
++    FileError("GRIT stylesheet imports require explicit inlining support", file);
++  }
++  std::string output;
++  size_t copied = 0;
++  for (size_t cursor = 0; cursor < css.size();) {
++    if (css.substr(cursor).starts_with("/*")) {
++      const auto end = css.find("*/", cursor + 2);
++      if (end == css.npos) {
++        FileError("Unterminated GRIT stylesheet comment", file);
++      }
++      cursor = end + 2;
++      continue;
++    }
++    if (css[cursor] == '\'' || css[cursor] == '"') {
++      const char quote = css[cursor++];
++      while (cursor < css.size() && css[cursor] != quote) {
++        cursor += css[cursor] == '\\' && cursor + 1 < css.size() ? 2 : 1;
++      }
++      if (cursor == css.size()) {
++        FileError("Unterminated GRIT stylesheet string", file);
++      }
++      ++cursor;
++      continue;
++    }
++    if (!css.substr(cursor).starts_with("url(")) {
++      ++cursor;
++      continue;
++    }
++    const auto close = css.find(')', cursor + 4);
++    if (close == css.npos) {
++      FileError("Unterminated GRIT stylesheet URL", file);
++    }
++    const auto url = css.substr(cursor + 4, close - cursor - 4);
++    const auto first = url.find_first_not_of(kMessageWhitespace);
++    cursor = close + 1;
++    if (first == url.npos) {
++      continue;
++    }
++    size_t begin = close - url.size() + first;
++    size_t end = close - url.size() + url.find_last_not_of(kMessageWhitespace) + 1;
++    if ((css[begin] == '\'' || css[begin] == '"') && end - begin >= 2 &&
++        css[end - 1] == css[begin]) {
++      ++begin;
++      --end;
++    }
++    const auto name = css.substr(begin, end - begin);
++    if (name.empty() || name.contains(':') || name.starts_with('#')) {
++      continue;
++    }
++    const auto path = PackSourcePath(name, file.parent_path(), source_root);
++    output += css.substr(copied, begin - copied);
++    output += CssImageDataUrl(path);
++    dependencies.insert(path);
++    copied = end;
++  }
++  output += css.substr(copied);
++  return output;
++}
++
+ std::string ReadPackPayload(const BinaryPackResource& resource,
+-                            const qt_filc::GritDefines& defines = {}) {
++                            const BinaryPackOptions& options = {},
++                            std::set<fs::path>* dependencies = nullptr) {
+   auto bytes =
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+   if (resource.payload == PackPayload::kLottie ||
+       resource.payload == PackPayload::kPreprocessedHtml ||
+-      resource.payload == PackPayload::kStandaloneJson) {
++      resource.payload == PackPayload::kStandaloneJson ||
++      resource.payload == PackPayload::kFlattenedCss) {
+     if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+         bytes.contains('\0')) {
+       FileError("Expected UTF-8 GRIT text", resource.file);
+@@ -1082,12 +1190,22 @@
+     FileError("GRIT JSON must not contain URLs requiring image rewriting", resource.file);
+   }
+   if (resource.payload == PackPayload::kPreprocessedHtml) {
+-    bytes = qt_filc::PreprocessGrit(bytes, defines, "linux", {});
++    bytes = qt_filc::PreprocessGrit(bytes, options.defines, "linux", {});
+     if (bytes.contains("<include")) {
+       FileError("Unsupported nested include in GRIT HTML", resource.file);
+     }
+   }
+-  return resource.gzip ? GzipPackEntry(bytes) : std::move(bytes);
++  if (resource.payload == PackPayload::kFlattenedCss) {
++    if (!dependencies) {
++      FileError("Missing GRIT stylesheet dependency output", resource.file);
++    }
++    bytes = qt_filc::PreprocessGrit(bytes, options.defines, "linux", {});
++    bytes = FlattenPackCss(bytes, resource.file, options.source_root, *dependencies);
++  }
++  if (resource.compression == PackCompression::kBrotli) {
++    return qt_filc::EncodeGritBrotli(bytes);
++  }
++  return resource.compression == PackCompression::kGzip ? GzipPackEntry(bytes) : std::move(bytes);
+ }
+ 
+ std::optional<std::string> ReadScaledPackPng(
+@@ -1323,7 +1441,7 @@
+       auto payload = resource->payload == PackPayload::kPng
+           ? ReadScaledPackPng(*resource, package, pack.source_dir, options.source_root,
+                               dependencies)
+-          : std::optional{ReadPackPayload(*resource, options.defines)};
++          : std::optional{ReadPackPayload(*resource, options, &dependencies)};
+       if (payload) {
+         contents.push_back(std::move(*payload));
+         payloads.emplace(id, contents.back());
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_compress.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_compress.cc
+@@ -2,7 +2,6 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include <brotli/encode.h>
+ #include <openssl/sha.h>
+ 
+ #include <algorithm>
+@@ -20,6 +19,7 @@
+ #include <unordered_set>
+ #include <vector>
+ 
++#include "qt_filc_grit_brotli.h"
+ #include "qt_filc_shell_words.h"
+ #include "qt_filc_write_generated_file.h"
+ 
+@@ -56,34 +56,6 @@
+   return text;
+ }
+ 
+-std::string Encode(std::string_view data) {
+-  constexpr size_t kHeaderSize = 8;
+-  uint64_t length = data.size();
+-  if (length >= (uint64_t{1} << 48)) {
+-    throw std::runtime_error("Input exceeds GRIT's Brotli size field");
+-  }
+-  size_t encoded_size = BrotliEncoderMaxCompressedSize(data.size());
+-  if (encoded_size == 0) {
+-    throw std::runtime_error("Cannot size Brotli output");
+-  }
+-  std::string result(kHeaderSize + encoded_size, '\0');
+-  // GRIT uses two magic bytes followed by a six-byte little-endian length.
+-  result[0] = 0x1e;
+-  result[1] = static_cast<char>(0x9b);
+-  for (size_t index = 2; index < kHeaderSize; ++index, length >>= 8) {
+-    result[index] = static_cast<char>(length & 0xff);
+-  }
+-  if (!BrotliEncoderCompress(
+-          BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_DEFAULT_MODE,
+-          data.size(), reinterpret_cast<const uint8_t*>(data.data()),
+-          &encoded_size,
+-          reinterpret_cast<uint8_t*>(result.data() + kHeaderSize))) {
+-    throw std::runtime_error("Cannot encode Brotli payload");
+-  }
+-  result.resize(kHeaderSize + encoded_size);
+-  return result;
+-}
+-
+ void CompressFile(const std::string& file) {
+   try {
+     const auto data = ReadFile(file);
+@@ -96,7 +68,7 @@
+       return;
+     }
+ 
+-    const auto encoded = Encode(data);
++    const auto encoded = qt_filc::EncodeGritBrotli(data);
+     // An interrupted replacement must never leave an old hash paired with
+     // new compressed bytes. Publish the new hash only after the payload.
+     if (has_cache && !same_hash) {
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -177,7 +177,8 @@
+   _native_data_pack =
+       _pack_mode != "" && _filc_grit_data_pack != "" &&
+       !_create_android_resources && !_strip_resource_files &&
+-      (!defined(invoker.use_brotli) || !invoker.use_brotli) &&
++      (!defined(invoker.use_brotli) || !invoker.use_brotli ||
++       _pack_mode == "--build-data-pack") &&
+       grit_predetermined_resource_ids_file == ""
+   action(_grit_custom_target) {
+     if (_native_data_pack) {
+@@ -263,7 +264,7 @@
+     }
+ 
+     # Add brotli executable if using brotli.
+-    if (defined(invoker.use_brotli) && invoker.use_brotli) {
++    if (defined(invoker.use_brotli) && invoker.use_brotli && !_native_data_pack) {
+       _brotli_target = "//third_party/brotli:brotli($host_toolchain)"
+       _brotli_executable = get_label_info(_brotli_target, "root_out_dir") +
+                            "/" + get_label_info(_brotli_target, "name")
+--- a/src/3rdparty/chromium/third_party/blink/public/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/BUILD.gn
+@@ -519,6 +519,8 @@
+ grit("resources") {
+   output_dir = resources_out_dir
+   source = "blink_resources.grd"
++  filc_binary_data_pack = true
++  filc_pack_source_root = "//"
+   outputs = [
+     "grit/blink_resources.h",
+     "blink_resources.pak",
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_brotli.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_GRIT_BROTLI_H_
++#define BUILD_TOOLCHAIN_QT_FILC_GRIT_BROTLI_H_
++
++#include <brotli/encode.h>
++
++#include <cstdint>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++
++namespace qt_filc {
++
++inline std::string EncodeGritBrotli(std::string_view data) {
++  constexpr size_t header_size = 8;
++  uint64_t length = data.size();
++  if (length >= (uint64_t{1} << 48)) {
++    throw std::runtime_error("Input exceeds GRIT's Brotli size field");
++  }
++  size_t encoded_size = BrotliEncoderMaxCompressedSize(data.size());
++  if (encoded_size == 0) {
++    throw std::runtime_error("Cannot size Brotli output");
++  }
++  std::string result(header_size + encoded_size, '\0');
++  result[0] = 0x1e;
++  result[1] = static_cast<char>(0x9b);
++  for (size_t index = 2; index < header_size; ++index, length >>= 8) {
++    result[index] = static_cast<char>(length & 0xff);
++  }
++  if (!BrotliEncoderCompress(
++          BROTLI_DEFAULT_QUALITY, BROTLI_DEFAULT_WINDOW, BROTLI_DEFAULT_MODE,
++          data.size(), reinterpret_cast<const uint8_t*>(data.data()),
++          &encoded_size,
++          reinterpret_cast<uint8_t*>(result.data() + header_size))) {
++    throw std::runtime_error("Cannot encode Brotli payload");
++  }
++  result.resize(header_size + encoded_size);
++  return result;
++}
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_GRIT_BROTLI_H_

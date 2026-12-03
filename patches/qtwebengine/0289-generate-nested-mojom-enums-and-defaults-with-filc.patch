@@ -1,0 +1,767 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -76,6 +76,7 @@
+   std::optional<MojomCondition> condition;
+   std::optional<MojomLiteral> default_value = std::nullopt;
+   std::optional<int32_t> minimum_version = std::nullopt;
++  std::optional<std::string> enum_default = std::nullopt;
+ };
+ 
+ struct MojomStruct {
+@@ -164,6 +165,7 @@
+   std::optional<std::string> java_package;
+   std::vector<MojomStruct> structs;
+   std::vector<MojomEnum> enums;
++  std::vector<MojomEnum> nested_enums;
+   std::vector<MojomUnion> unions;
+   std::vector<MojomInterface> interfaces;
+   std::vector<MojomConstant> constants;
+@@ -190,6 +192,14 @@
+   return "x:" + module.namespace_name + '.' + std::string(name);
+ }
+ 
++std::string EnumSpec(std::string_view namespace_name, const MojomEnum& definition) {
++  auto spec = "x:" + std::string(namespace_name) + '.';
++  if (!definition.owner.empty()) {
++    spec += definition.owner + '.';
++  }
++  return spec + definition.name;
++}
++
+ bool IsDigit(char c) {
+   return c >= '0' && c <= '9';
+ }
+@@ -301,12 +311,15 @@
+         }
+       } else {
+         Expect("struct");
+-        auto definition = ParseStruct(std::move(attributes));
++        std::vector<MojomEnum> nested_enums;
++        auto definition = ParseStruct(std::move(attributes), module.namespace_name,
++                                      for_module ? &nested_enums : nullptr);
+         if (Enabled(definition.condition)) {
+           if (!names.insert(definition.name).second) {
+             Error("Duplicate Mojom definition " + definition.name);
+           }
+           module.structs.push_back(std::move(definition));
++          std::ranges::move(nested_enums, std::back_inserter(module.nested_enums));
+         }
+       }
+       SkipWhitespace();
+@@ -322,7 +335,18 @@
+ 
+   void ResolveStructFields(StructModule& module, bool for_module = true) const {
+     for (auto& definition : module.structs) {
++      const auto qualify = [&](auto&& self, MojomType& type) -> void {
++        for (auto& element : type.parameters) {
++          self(self, element);
++        }
++        if (std::ranges::any_of(module.nested_enums, [&](const auto& enumeration) {
++              return enumeration.owner == definition.name && enumeration.name == type.name;
++            })) {
++          type.name = module.namespace_name + '.' + definition.name + '.' + type.name;
++        }
++      };
+       for (auto& field : definition.fields) {
++        qualify(qualify, field.type);
+         ResolveStructField(module, definition.stable, field, for_module);
+       }
+     }
+@@ -665,27 +689,30 @@
+     }
+   }
+ 
++  void ReadDefinitionAttribute(const std::string& attribute, DefinitionAttributes& attributes) {
++    if (attribute == "Stable") {
++      attributes.stable = true;
++    } else if (attribute == "Extensible") {
++      attributes.extensible = true;
++    } else if (attribute == "Uuid") {
++      attributes.uuid = Uuid();
++    } else if (attribute == "CustomSerializer") {
++      attributes.custom_serializer = true;
++    } else if (attribute == "RenamedFrom" && !attributes.renamed_from) {
++      attributes.renamed_from = ReadNameAttributeValue(attribute);
++    } else if (!ReadCondition(attribute, attributes.condition)) {
++      Error("Unsupported Mojom definition attribute " + attribute);
++    }
++  }
++
+   DefinitionAttributes ReadDefinitionAttributes() {
+     DefinitionAttributes attributes;
+-    ReadAttributes([&](const std::string& attribute) {
+-      if (attribute == "Stable") {
+-        attributes.stable = true;
+-      } else if (attribute == "Extensible") {
+-        attributes.extensible = true;
+-      } else if (attribute == "Uuid") {
+-        attributes.uuid = Uuid();
+-      } else if (attribute == "CustomSerializer") {
+-        attributes.custom_serializer = true;
+-      } else if (attribute == "RenamedFrom" && !attributes.renamed_from) {
+-        attributes.renamed_from = ReadNameAttributeValue(attribute);
+-      } else if (!ReadCondition(attribute, attributes.condition)) {
+-        Error("Unsupported Mojom definition attribute " + attribute);
+-      }
+-    });
++    ReadAttributes([&](const auto& attribute) { ReadDefinitionAttribute(attribute, attributes); });
+     return attributes;
+   }
+ 
+-  MojomEnum ParseEnum(DefinitionAttributes attributes, std::string_view namespace_name) {
++  MojomEnum ParseEnum(DefinitionAttributes attributes, std::string_view namespace_name,
++                     bool allow_legacy_default = true) {
+     if (attributes.custom_serializer || attributes.renamed_from) {
+       Error("Unsupported Mojom enum attributes");
+     }
+@@ -756,9 +783,9 @@
+     }
+     Expect(";");
+     // These published enums predate the upstream requirement for a default.
+-    const bool default_exempt =
+-        (namespace_name == "network.mojom" && definition.name == "WebSandboxFlags") ||
+-        (namespace_name == "device.mojom" && definition.name == "HidBusType");
++    const bool default_exempt = allow_legacy_default &&
++        ((namespace_name == "network.mojom" && definition.name == "WebSandboxFlags") ||
++         (namespace_name == "device.mojom" && definition.name == "HidBusType"));
+     if (Enabled(definition.condition) && definition.extensible &&
+         !definition.default_field && !default_exempt) {
+       Error("An extensible Mojom enum must have a Default field");
+@@ -766,7 +793,8 @@
+     return definition;
+   }
+ 
+-  MojomStruct ParseStruct(DefinitionAttributes attributes) {
++  MojomStruct ParseStruct(DefinitionAttributes attributes, std::string_view namespace_name,
++                         std::vector<MojomEnum>* nested_enums) {
+     if (attributes.extensible || attributes.uuid) {
+       Error("A Mojom struct cannot be Extensible or have an enum UUID");
+     }
+@@ -774,7 +802,8 @@
+     definition.name = Identifier();
+     definition.stable = attributes.stable;
+     definition.condition = std::move(attributes.condition);
+-    definition.fields = ReadRecordFields(definition.condition, true);
++    definition.fields = ReadRecordFields(definition.condition, true, namespace_name,
++                                         definition.name, nested_enums);
+     definition.custom_serializer = attributes.custom_serializer;
+     definition.renamed_from = std::move(attributes.renamed_from);
+     return definition;
+@@ -834,12 +863,43 @@
+   }
+ 
+   std::vector<StructField> ReadRecordFields(const std::optional<MojomCondition>& condition,
+-                                             bool is_struct) {
++                                           bool is_struct, std::string_view namespace_name = {},
++                                           std::string_view owner = {},
++                                           std::vector<MojomEnum>* nested_enums = nullptr) {
+     Expect("{");
+     std::vector<StructField> fields;
+     std::set<std::string> names;
+     while (!Consume("}")) {
+-      auto field = ReadField();
++      StructField field;
++      DefinitionAttributes attributes;
++      ReadAttributes([&](const auto& attribute) {
++        if (attribute == "MinVersion") {
++          field.minimum_version = ReadMinimumVersion();
++        } else {
++          ReadDefinitionAttribute(attribute, attributes);
++        }
++      });
++      if (Consume("enum")) {
++        if (!nested_enums || field.minimum_version) {
++          Error("Unsupported nested Mojom enum");
++        }
++        auto enumeration = ParseEnum(std::move(attributes), namespace_name, false);
++        if (Enabled(condition) && Enabled(enumeration.condition)) {
++          if (!names.insert(enumeration.name).second) {
++            Error("Duplicate Mojom struct member " + enumeration.name);
++          }
++          enumeration.owner = owner;
++          enumeration.flattened_name = enumeration.owner + '_' + enumeration.name;
++          nested_enums->push_back(std::move(enumeration));
++        }
++        continue;
++      }
++      if (attributes.stable || attributes.extensible || attributes.uuid ||
++          attributes.custom_serializer || attributes.renamed_from) {
++        Error("Unsupported Mojom field attributes");
++      }
++      field.condition = std::move(attributes.condition);
++      ReadFieldDeclaration(field);
+       if (!is_struct && field.minimum_version) {
+         Error("Versioned Mojom union fields are unsupported");
+       }
+@@ -847,7 +907,14 @@
+         if (!field.type.parameters.empty() || field.type.nullable) {
+           Error("Unsupported Mojom field default type " + field.type.name);
+         }
+-        field.default_value = ReadLiteral(field.type.name);
++        constexpr std::string_view literal_types[]{
++            "string", "bool", "int8", "uint8", "int16", "uint16",
++            "int32", "uint32", "int64", "uint64"};
++        if (std::ranges::contains(literal_types, field.type.name)) {
++          field.default_value = ReadLiteral(field.type.name);
++        } else {
++          field.enum_default = TypeName();
++        }
+       }
+       Expect(";");
+       if (Enabled(condition) && Enabled(field.condition)) {
+@@ -871,12 +938,16 @@
+         Error("Unsupported Mojom field attribute " + attribute);
+       }
+     });
++    ReadFieldDeclaration(field);
++    return field;
++  }
++
++  void ReadFieldDeclaration(StructField& field) {
+     field.type = ReadFieldType();
+     field.name = Identifier();
+     if (Consume("@")) {
+       field.explicit_ordinal = ReadUnsignedDecimal("Mojom field ordinal").second;
+     }
+-    return field;
+   }
+ 
+   std::vector<StructField> ReadParameters() {
+@@ -1084,7 +1155,7 @@
+       const auto spec = std::string(type.nullable ? "?" : "") + std::string(reference->spec);
+       return {spec, {}, reference->size, true, type.name == "string" && !type.nullable};
+     }
+-    const auto spec = type.name.contains('.') ? "x:" + type.name : StructSpec(module, type.name);
++    auto spec = type.name.contains('.') ? "x:" + type.name : StructSpec(module, type.name);
+     struct NamedKind {
+       std::string_view name;
+       bool stable;
+@@ -1106,6 +1177,12 @@
+           enumeration != owner.enums.end()) {
+         return NamedKind{enumeration->name, enumeration->stable, 4, false, {}};
+       }
++      const auto nested = std::ranges::find_if(owner.nested_enums, [&](const auto& enumeration) {
++        return EnumSpec(owner.namespace_name, enumeration) == spec;
++      });
++      if (nested != owner.nested_enums.end()) {
++        return NamedKind{nested->flattened_name, nested->stable, 4, false, {}};
++      }
+       if (const auto union_type = std::ranges::find(owner.unions, name, &MojomUnion::name);
+           union_type != owner.unions.end()) {
+         return NamedKind{union_type->name, union_type->stable, 16, false, "Union"};
+@@ -1117,15 +1194,22 @@
+       }
+       return std::nullopt;
+     };
+-    auto kind = find_kind(module);
+-    if (!kind) {
++    const auto lookup = [&]() -> std::optional<NamedKind> {
++      if (const auto kind = find_kind(module)) {
++        return kind;
++      }
+       for (const auto* import : module.imports) {
+-        kind = find_kind(*import);
+-        if (kind) {
++        if (const auto kind = find_kind(*import)) {
+           module.referenced_imports.insert(spec);
+-          break;
++          return kind;
+         }
+       }
++      return std::nullopt;
++    };
++    auto kind = lookup();
++    if (!kind && type.name.contains('.') && !type.name.starts_with(module.namespace_name + '.')) {
++      spec = StructSpec(module, type.name);
++      kind = lookup();
+     }
+     if (!kind || (type.nullable && kind->record_type.empty())) {
+       Error("Unsupported Mojom struct field type " + type.name);
+@@ -1212,6 +1296,39 @@
+     field.alignment = kind.alignment ? kind.alignment : std::min(kind.size, 8);
+     field.cpp_type = kind.cpp_type;
+     field.reference = kind.reference;
++    if (field.enum_default) {
++      const auto find_enum = [&](const StructModule& owner) -> const MojomEnum* {
++        for (const auto* enums : {&owner.enums, &owner.nested_enums}) {
++          const auto match = std::ranges::find_if(*enums, [&](const auto& definition) {
++            return EnumSpec(owner.namespace_name, definition) == field.spec;
++          });
++          if (match != enums->end()) {
++            return &*match;
++          }
++        }
++        return nullptr;
++      };
++      const auto* definition = find_enum(module);
++      for (const auto* import : module.imports) {
++        if (definition) {
++          break;
++        }
++        definition = find_enum(*import);
++      }
++      const auto& value = *field.enum_default;
++      if (!definition) {
++        Error("Invalid Mojom enum default " + value + " for " + field.type.name);
++      }
++      const auto separator = value.rfind('.');
++      const auto member = value.substr(separator == std::string::npos ? 0 : separator + 1);
++      const auto enum_name = field.spec.substr(2);
++      if ((separator != std::string::npos && enum_name != value.substr(0, separator) &&
++           !enum_name.ends_with('.' + value.substr(0, separator))) ||
++          std::ranges::find(definition->fields, member, &EnumField::name) == definition->fields.end()) {
++        Error("Invalid Mojom enum default " + value + " for " + field.type.name);
++      }
++      field.enum_default = enum_name + '.' + member;
++    }
+   }
+ 
+   const fs::path& input_;
+@@ -1334,18 +1451,24 @@
+   ModuleWriter::Reference definition;
+   std::vector<ModuleWriter::Reference> fields;
+   std::vector<std::optional<ModuleWriter::Reference>> values;
++  std::optional<ModuleWriter::Reference> parent;
+ };
+ 
+ void WriteKindState(ModuleWriter& writer,
+                     std::string_view spec,
+-                    std::optional<ModuleWriter::Reference> module) {
++                    std::optional<ModuleWriter::Reference> module,
++                    std::optional<ModuleWriter::Reference> parent = std::nullopt) {
+   writer.TextProperty("spec", spec);
+   if (module.has_value()) {
+     writer.ReferenceProperty("module", *module);
+   } else {
+     writer.NoneProperty("module");
+   }
+-  writer.NoneProperty("parent_kind");
++  if (parent) {
++    writer.ReferenceProperty("parent_kind", *parent);
++  } else {
++    writer.NoneProperty("parent_kind");
++  }
+   writer.Property("is_nullable", [&] { writer.Bool(spec.starts_with('?')); });
+ }
+ 
+@@ -1356,10 +1479,6 @@
+   }
+ }
+ 
+-std::string EnumSpec(std::string_view namespace_name, const MojomEnum& definition) {
+-  return "x:" + std::string(namespace_name) + '.' + definition.name;
+-}
+-
+ void WriteNamedValue(ModuleWriter& writer,
+                      ModuleWriter::Reference module,
+                      const MojomEnum& definition,
+@@ -1373,7 +1492,11 @@
+   value = writer.New("EnumValue");
+   writer.EmptyDict();
+   writer.ReferenceProperty("module", module);
+-  writer.NoneProperty("parent_kind");
++  if (references.parent) {
++    writer.ReferenceProperty("parent_kind", *references.parent);
++  } else {
++    writer.NoneProperty("parent_kind");
++  }
+   writer.TextProperty("mojom_name", definition.fields[field_index].name);
+   writer.ReferenceProperty("field", references.fields[field_index]);
+   writer.ReferenceProperty("enum", references.definition);
+@@ -1420,11 +1543,12 @@
+ EnumReferences WriteEnum(ModuleWriter& writer,
+                          std::string_view namespace_name,
+                          ModuleWriter::Reference module_reference,
+-                         const MojomEnum& definition) {
+-  EnumReferences references{writer.New("Enum"), {}, {}};
++                         const MojomEnum& definition,
++                         std::optional<ModuleWriter::Reference> parent = std::nullopt) {
++  EnumReferences references{writer.New("Enum"), {}, {}, parent};
+   references.values.resize(definition.fields.size());
+   writer.EmptyDict();
+-  WriteKindState(writer, EnumSpec(namespace_name, definition), module_reference);
++  WriteKindState(writer, EnumSpec(namespace_name, definition), module_reference, parent);
+   writer.Property("shared_definition", [&] {
+     writer.EmptyDict();
+     writer.TextProperty("mojom_name", definition.name);
+@@ -1516,6 +1640,21 @@
+   }
+ }
+ 
++void WriteEnumValues(ModuleWriter& writer, std::string_view namespace_name,
++                     const MojomEnum& definition, EnumReferences& references,
++                     ModuleWriter::Reference module_reference, KindReferences* local_values) {
++  const auto prefix = EnumSpec(namespace_name, definition).substr(2) + '.';
++  for (size_t field_index = 0; field_index < definition.fields.size(); ++field_index) {
++    const auto key = prefix + definition.fields[field_index].name;
++    writer.Property(key, [&] {
++      WriteNamedValue(writer, module_reference, definition, references, field_index);
++    });
++    if (local_values) {
++      local_values->emplace(key, *references.values[field_index]);
++    }
++  }
++}
++
+ void WriteValues(ModuleWriter& writer,
+                   std::string_view namespace_name,
+                   std::span<const MojomEnum> definitions,
+@@ -1528,19 +1667,8 @@
+     writer.ReferenceProperty(name, reference);
+   }
+   for (size_t index = 0; index < definitions.size(); ++index) {
+-    const auto& definition = definitions[index];
+-    auto& references = enums[index];
+-    for (size_t field_index = 0; field_index < definition.fields.size(); ++field_index) {
+-      const auto& field = definition.fields[field_index];
+-      const auto key = std::string(namespace_name) + '.' + definition.name + '.' + field.name;
+-      writer.Property(key, [&] {
+-        WriteNamedValue(writer, module_reference, definition, references,
+-                        field_index);
+-      });
+-      if (local_values) {
+-        local_values->emplace(key, *references.values[field_index]);
+-      }
+-    }
++    WriteEnumValues(writer, namespace_name, definitions[index], enums[index],
++                    module_reference, local_values);
+   }
+ }
+ 
+@@ -1782,7 +1910,8 @@
+ }
+ 
+ ModuleWriter::Reference WriteRecordField(ModuleWriter& writer, const StructField& field,
+-                                         std::string_view type, const KindReferences& kinds) {
++                                         std::string_view type, const KindReferences& kinds,
++                                         const KindReferences& values = {}) {
+   const auto reference = writer.New(type);
+   writer.EmptyDict();
+   writer.TextProperty("mojom_name", field.name);
+@@ -1795,6 +1924,8 @@
+   }
+   if (field.default_value) {
+     writer.TextProperty("default", field.default_value->text);
++  } else if (field.enum_default) {
++    writer.ReferenceProperty("default", values.at(*field.enum_default));
+   } else {
+     writer.NoneProperty("default");
+   }
+@@ -1846,7 +1977,9 @@
+                  const std::string& spec,
+                  const KindReferences& kinds,
+                  bool exported = true,
+-                 KindReferences* shared_records = nullptr) {
++                 KindReferences* shared_records = nullptr,
++                 std::span<const ModuleWriter::Reference> nested_enums = {},
++                 const KindReferences& values = {}) {
+   const auto structure = exported ? kinds.at(spec) : writer.New("Struct");
+   if (exported) {
+     writer.ObjectReference(structure);
+@@ -1866,11 +1999,17 @@
+     writer.Property("fields", [&] {
+       writer.EmptyList();
+       for (const auto& field : definition.fields) {
+-        field_references.push_back(WriteRecordField(writer, field, "StructField", kinds));
++        field_references.push_back(WriteRecordField(writer, field, "StructField", kinds, values));
++        writer.Append();
++      }
++    });
++    writer.Property("enums", [&] {
++      writer.EmptyList();
++      for (const auto enumeration : nested_enums) {
++        writer.ObjectReference(enumeration);
+         writer.Append();
+       }
+     });
+-    writer.Property("enums", [&] { writer.EmptyList(); });
+     writer.Property("constants", [&] { writer.EmptyList(); });
+     if (!exported && !definition.stable) {
+       writer.Property("attributes", [&] { writer.EmptyDict(); });
+@@ -2050,6 +2189,7 @@
+   });
+   KindReferences kinds;
+   KindReferences referenced_imports;
++  std::vector<EnumReferences> nested_enums;
+   writer.Property("kinds", [&] {
+     WritePrimitiveKinds(writer, &kinds);
+     for (const auto* import : module.imports) {
+@@ -2082,6 +2222,18 @@
+     for (const auto& definition : module.structs) {
+       add_record_kind(definition.name, "Struct");
+     }
++    for (const auto& definition : module.nested_enums) {
++      const auto spec = EnumSpec(module.namespace_name, definition);
++      writer.Property(spec, [&] {
++        const auto parent = kinds.at(StructSpec(module, definition.owner));
++        auto enumeration = WriteEnum(writer, module.namespace_name, module_reference, definition, parent);
++        if (!kinds.emplace(spec, enumeration.definition).second) {
++          throw std::runtime_error("Conflicting Mojom local kind " + spec);
++        }
++        references.definitions.emplace(spec, enumeration.definition);
++        nested_enums.push_back(std::move(enumeration));
++      });
++    }
+     for (const auto& definition : module.unions) {
+       add_record_kind(definition.name, "Union");
+     }
+@@ -2128,15 +2280,6 @@
+       });
+     }
+   });
+-  writer.Property("structs", [&] {
+-    writer.EmptyList();
+-    for (const auto& definition : module.structs) {
+-      const auto spec = StructSpec(module, definition.name);
+-      WriteStruct(writer, module_reference, definition, spec, kinds, true,
+-                  aliases.contains(spec) ? &references.shared_records : nullptr);
+-      writer.Append();
+-    }
+-  });
+   struct ConstantReference {
+     std::string key;
+     std::string_view name;
+@@ -2217,26 +2360,6 @@
+       }
+     });
+   }
+-  for (const auto& [alias, type] : module.nullable_records) {
+-    const auto spec = alias.substr(1);
+-    const StructModuleReferences* owner = &references;
+-    if (!references.shared_records.contains(spec)) {
+-      const auto match = std::ranges::find_if(module.imports, [&](const auto* imported) {
+-        return written.at(imported).shared_records.contains(spec);
+-      });
+-      if (match == module.imports.end()) {
+-        throw std::runtime_error("Missing Mojom definition for nullable kind " + alias);
+-      }
+-      owner = &written.at(*match);
+-    }
+-    writer.ObjectReference(kinds.at(alias));
+-    writer.EmptyDict();
+-    WriteKindState(writer, alias, owner->module);
+-    writer.ReferenceProperty("shared_definition", owner->shared_records.at(spec));
+-    writer.Build();
+-    writer.Pop();
+-  }
+-  WriteMetadata(writer, module.metadata, referenced_imports, module.java_package);
+   KindReferences imported_values;
+   for (const auto* import : module.imports) {
+     const auto& values = written.at(import).values;
+@@ -2245,6 +2368,10 @@
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
+                 &references.values, imported_values);
++    for (size_t index = 0; index < module.nested_enums.size(); ++index) {
++      WriteEnumValues(writer, module.namespace_name, module.nested_enums[index], nested_enums[index],
++                      module_reference, &references.values);
++    }
+     for (const auto& constant : constants) {
+       writer.Property(constant.key, [&] {
+         references.values.emplace(constant.key, writer.New("ConstantValue"));
+@@ -2261,6 +2388,43 @@
+       });
+     }
+   });
++  imported_values.insert(references.values.begin(), references.values.end());
++  writer.Property("structs", [&] {
++    writer.EmptyList();
++    for (const auto& definition : module.structs) {
++      const auto spec = StructSpec(module, definition.name);
++      std::vector<ModuleWriter::Reference> member_enums;
++      for (size_t index = 0; index < module.nested_enums.size(); ++index) {
++        if (module.nested_enums[index].owner == definition.name) {
++          member_enums.push_back(nested_enums[index].definition);
++        }
++      }
++      WriteStruct(writer, module_reference, definition, spec, kinds, true,
++                  aliases.contains(spec) ? &references.shared_records : nullptr,
++                  member_enums, imported_values);
++      writer.Append();
++    }
++  });
++  for (const auto& [alias, type] : module.nullable_records) {
++    const auto spec = alias.substr(1);
++    const StructModuleReferences* owner = &references;
++    if (!references.shared_records.contains(spec)) {
++      const auto match = std::ranges::find_if(module.imports, [&](const auto* imported) {
++        return written.at(imported).shared_records.contains(spec);
++      });
++      if (match == module.imports.end()) {
++        throw std::runtime_error("Missing Mojom definition for nullable kind " + alias);
++      }
++      owner = &written.at(*match);
++    }
++    writer.ObjectReference(kinds.at(alias));
++    writer.EmptyDict();
++    WriteKindState(writer, alias, owner->module);
++    writer.ReferenceProperty("shared_definition", owner->shared_records.at(spec));
++    writer.Build();
++    writer.Pop();
++  }
++  WriteMetadata(writer, module.metadata, referenced_imports, module.java_package);
+   writer.Build();
+ }
+ 
+@@ -2294,7 +2458,18 @@
+   if (spec.starts_with('?')) {
+     spec.remove_prefix(1);
+   }
+-  const auto name_space = CppNamespace(spec.substr(2, spec.rfind('.') - 2));
++  auto namespace_end = spec.rfind('.');
++  const auto member = spec.substr(namespace_end + 1);
++  if (name != member) {
++    const auto owner_end = spec.rfind('.', namespace_end - 1);
++    if (owner_end != std::string_view::npos) {
++      const auto owner = spec.substr(owner_end + 1, namespace_end - owner_end - 1);
++      if (name == std::string(owner) + '_' + std::string(member)) {
++        namespace_end = owner_end;
++      }
++    }
++  }
++  const auto name_space = CppNamespace(spec.substr(2, namespace_end - 2));
+   std::string result;
+   if (name_space != cpp_namespace) {
+     result = "::" + name_space + "::";
+@@ -2980,9 +3155,18 @@
+       out << "#include \"" << path << suffix << "\"\n";
+     }
+   };
+-  const bool has_enums = !module.enums.empty();
++  auto exported_enums = module.enums;
++  for (const auto& nested : module.nested_enums) {
++    auto exported = nested;
++    exported.name = nested.flattened_name;
++    if (std::ranges::find(exported_enums, exported.name, &MojomEnum::name) != exported_enums.end()) {
++      throw std::runtime_error("Conflicting C++ Mojom enum name " + exported.name);
++    }
++    exported_enums.push_back(std::move(exported));
++  }
++  const bool has_enums = !exported_enums.empty();
+   const auto enums = has_enums
+-      ? WriteSharedEnumBindingBodies({module.namespace_name, module.enums}, path, exports)
++      ? WriteSharedEnumBindingBodies({module.namespace_name, std::move(exported_enums)}, path, exports)
+       : SharedEnumBindingBodies{};
+   const auto parameters = MethodParameterStructs(module);
+   const auto has_endpoint = [](const auto& definition) {
+@@ -3295,7 +3479,9 @@
+ void WriteStructWrapper(std::ostream& header, std::ostream& source,
+                           const MojomStruct& structure,
+                           const MojomCppExport& exports, bool blink,
+-                          const rapidjson::Document* typemap) {
++                          const rapidjson::Document* typemap,
++                          std::span<const MojomEnum> nested_enums,
++                          std::string_view shared_namespace) {
+   const auto& name = structure.name;
+   const std::string pointer = name + "Ptr";
+   const auto bytes = blink ? "::blink::Vector<uint8_t>" : "std::vector<uint8_t>";
+@@ -3336,8 +3522,14 @@
+             "  template <typename T>\n"
+             "  using EnableIfSame = std::enable_if_t<std::is_same_v<Self, T>>;\n"
+          << "  using DataView = " << name << "DataView;\n"
+-         << "  using Data_ = internal::" << name << "_Data;\n\n"
+-         << "  " << name << "();\n";
++         << "  using Data_ = internal::" << name << "_Data;\n";
++  for (const auto& enumeration : nested_enums) {
++    if (enumeration.owner == name) {
++      header << "  using " << enumeration.name << " = ::" << shared_namespace << "::"
++             << enumeration.flattened_name << ";\n";
++    }
++  }
++  header << "\n  " << name << "();\n";
+   if (!structure.fields.empty()) {
+     header << "  " << (structure.fields.size() == 1 ? "explicit " : "") << name
+            << '(' << parameters.str() << ");\n";
+@@ -3409,9 +3601,16 @@
+ 
+ )";
+   for (const auto& field : structure.fields) {
+-    header << "  " << CppWrapperFieldType(field, blink, typemap)
+-           << ' ' << field.name << '{' << (field.default_value ? field.default_value->cpp : "")
+-           << "};\n";
++    const auto type = CppWrapperFieldType(field, blink, typemap);
++    auto value = field.default_value ? field.default_value->cpp : std::string{};
++    if (field.enum_default) {
++      const auto wire_type = CppNamedField(field, {});
++      value = wire_type + "::" + field.enum_default->substr(field.enum_default->rfind('.') + 1);
++      if (typemap && FindCppTypemap(*typemap, MojomTypemapName(field.spec))) {
++        value = "mojo::internal::ConvertEnumValue<" + wire_type + ", " + type + ">(" + value + ')';
++      }
++    }
++    header << "  " << type << ' ' << field.name << '{' << value << "};\n";
+   }
+   header << "\n  void WriteIntoTrace(perfetto::TracedValue traced_context) const;\n"
+             "\n private:\n"
+@@ -3577,7 +3776,7 @@
+   } else if (field.type.name == "array" || field.type.name == "map") {
+     return {CppWrapperFieldType(field, blink, typemap), CppContainerMovesElements(field.type, context)};
+   } else if (!field.reference) {
+-    return {field.cpp_type, true};
++    return {CppWrapperFieldType(field, blink, typemap), true};
+   } else if (IsLocalStructKind(module, kind)) {
+     return {field.cpp_type + "Ptr", true};
+   }
+@@ -4317,7 +4516,8 @@
+     test_utils << "\n}  // namespace " << cpp_namespace << '\n';
+   }
+   for (const auto& structure : module.structs) {
+-    WriteStructWrapper(header, source, structure, exports, blink, typemap);
++    WriteStructWrapper(header, source, structure, exports, blink, typemap,
++                       module.nested_enums, shared_namespace);
+   }
+   header << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   source << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+@@ -4489,10 +4689,13 @@
+     if (type.name == "array" || type.name == "map") {
+       for (const auto& element : type.parameters) {
+         const auto& resolved = element.resolved;
+-        const bool named = !MojomTypemapName(resolved.spec).empty();
++        const auto name = MojomTypemapName(resolved.spec);
++        const bool named = !name.empty();
+         if (resolved.size == 4 && named) {
+-          throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ container enum " +
+-                                   element.name);
++          if (const auto* mapping = FindCppTypemap(typemap, name)) {
++            AppendTypemapHeaders(headers, *mapping, name);
++          }
++          continue;
+         }
+         const bool element_reference = resolved.cpp_type.empty() || named;
+         check(check, element, resolved.spec, element_reference);
+@@ -4526,11 +4729,6 @@
+         const auto kind = MojomTypemapName(field.spec);
+         if (const auto* mapping = FindCppTypemap(typemap, kind)) {
+           AppendTypemapHeaders(headers, *mapping, kind);
+-        } else if (std::ranges::none_of(module.enums, [&](const auto& definition) {
+-                     return kind == module.namespace_name + '.' + definition.name;
+-                   })) {
+-          throw std::runtime_error(module.path.string() + ": unsupported C++ field enum " +
+-                                   field.type.name);
+         }
+       }
+       check_type(check_type, field.type, field.spec, field.reference);
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -36,6 +36,8 @@
+   std::optional<size_t> default_field;
+   std::optional<std::string> uuid;
+   std::optional<MojomCondition> condition;
++  std::string owner;
++  std::string flattened_name;
+ };
+ 
+ struct EnumModule {
+diff --git a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -1643,6 +1643,8 @@
+ }
+ 
+ mojom("mojom_integrity_policy") {
++  filc_struct_parser = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "integrity_policy.mojom" ]
+ 

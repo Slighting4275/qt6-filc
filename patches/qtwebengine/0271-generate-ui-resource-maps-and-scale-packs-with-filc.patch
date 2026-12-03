@@ -1,0 +1,245 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -587,7 +587,7 @@
+   return output;
+ }
+ 
+-enum class PackPayload { kRaw, kLottie, kPng, kPreprocessedHtml };
++enum class PackPayload { kRaw, kLottie, kPng, kPreprocessedHtml, kStandaloneJson };
+ 
+ struct BinaryPackResource {
+   std::string name;
+@@ -597,11 +597,13 @@
+   PackPayload payload = PackPayload::kRaw;
+   bool active = true;
+   bool fallback_to_low_resolution = false;
++  size_t id_offset = 0;
+ };
+ 
+ struct BinaryPackGroup {
+   std::string type;
+   std::vector<BinaryPackResource> resources;
++  size_t id_count = 0;
+ };
+ 
+ struct BinaryPackOutput {
+@@ -613,6 +615,8 @@
+ struct BinaryPack {
+   fs::path header;
+   fs::path source_dir;
++  fs::path map_header;
++  fs::path map_source;
+   std::vector<BinaryPackOutput> packages;
+   std::vector<std::string> header_preludes;
+   std::vector<BinaryPackGroup> groups;
+@@ -667,6 +671,12 @@
+     if (type == "rc_header" && pack.header.empty()) {
+       pack.header = path;
+       pack.header_preludes = ReadHeaderPreludes(node);
++    } else if (type == "resource_map_header" && pack.map_header.empty() &&
++               !xmlFirstElementChild(node)) {
++      pack.map_header = path;
++    } else if (type == "resource_map_source" && pack.map_source.empty() &&
++               !xmlFirstElementChild(node)) {
++      pack.map_source = path;
+     } else if (type == "data_package" && path.extension() == ".pak" &&
+                !xmlFirstElementChild(node)) {
+       pack.packages.push_back({path, context, PackBoolean(
+@@ -811,6 +821,20 @@
+   return {Attribute(node, "name"), file, {}, true, PackPayload::kLottie};
+ }
+ 
++BinaryPackResource ReadPackStandaloneJson(xmlNode* node,
++                                         const fs::path& source_dir,
++                                         const BinaryPackOptions& options) {
++  CheckAttributes(node, {"name", "file", "type", "compress"});
++  const auto file = PackSourcePath(Attribute(node, "file"), source_dir,
++                                  options.source_root);
++  if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_html" ||
++      Attribute(node, "compress") != "gzip" || xmlFirstElementChild(node) ||
++      file.extension() != ".json") {
++    FileError("Expected a standalone gzip-compressed GRIT JSON file", file);
++  }
++  return {Attribute(node, "name"), file, {}, true, PackPayload::kStandaloneJson};
++}
++
+ BinaryPackResource ReadPackPng(xmlNode* node,
+                                bool fallback_to_low_resolution) {
+   if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_scaled_image" ||
+@@ -857,6 +881,8 @@
+     const bool fallback_to_low_resolution = type == "structures" &&
+         PackBoolean(Attribute(group, "fallback_to_low_resolution"), false);
+     BinaryPackGroup resources{std::string(type), {}};
++    std::map<std::string, size_t> offsets;
++    std::set<std::string> active_names;
+     VisitGritChildren(group, true, options.defines, [&](xmlNode* node, bool active) {
+       BinaryPackResource resource;
+       if (type == "includes") {
+@@ -865,18 +891,26 @@
+         resource = ReadPackMessage(node);
+       } else if (Attribute(node, "type") == "chrome_scaled_image") {
+         resource = ReadPackPng(node, fallback_to_low_resolution);
++      } else if (Attribute(node, "type") == "chrome_html") {
++        resource = ReadPackStandaloneJson(node, pack.source_dir, options);
+       } else {
+         resource = ReadLottieResource(node, pack.source_dir);
+       }
+-      if (!ResourceIdentifier(resource.name) ||
+-          !names.insert(resource.name).second) {
++      if (!ResourceIdentifier(resource.name)) {
++        throw std::runtime_error("Invalid GRIT resource: " + resource.name);
++      }
++      const auto [offset, inserted] = offsets.try_emplace(resource.name, offsets.size());
++      if ((inserted && !names.insert(resource.name).second) ||
++          (active && !active_names.insert(resource.name).second)) {
+         throw std::runtime_error("Invalid or duplicate GRIT resource: " +
+                                  resource.name);
+       }
+-      // Inactive resources still reserve their IDs in source order.
++      // A name keeps the ID of its first declaration across platform variants.
++      resource.id_offset = offset->second;
+       resource.active = active;
+       resources.resources.push_back(std::move(resource));
+     });
++    resources.id_count = offsets.size();
+     if (resources.resources.empty()) {
+       throw std::runtime_error("GRIT pack resource group is empty");
+     }
+@@ -925,6 +959,9 @@
+     FileError("Expected a resource header and data package with resources",
+               path);
+   }
++  if (pack.map_header.empty() != pack.map_source.empty()) {
++    FileError("A GRIT resource map requires both its source and header", path);
++  }
+   return pack;
+ }
+ 
+@@ -1009,7 +1046,8 @@
+   auto bytes =
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+   if (resource.payload == PackPayload::kLottie ||
+-      resource.payload == PackPayload::kPreprocessedHtml) {
++      resource.payload == PackPayload::kPreprocessedHtml ||
++      resource.payload == PackPayload::kStandaloneJson) {
+     if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+         bytes.contains('\0')) {
+       FileError("Expected UTF-8 GRIT text", resource.file);
+@@ -1024,6 +1062,9 @@
+     }
+     return "LOTTIE" + GzipPackEntry(bytes);
+   }
++  if (resource.payload == PackPayload::kStandaloneJson && bytes.contains("url(")) {
++    FileError("GRIT JSON must not contain URLs requiring image rewriting", resource.file);
++  }
+   if (resource.payload == PackPayload::kPreprocessedHtml) {
+     bytes = qt_filc::PreprocessGrit(bytes, defines, "linux", {});
+     if (bytes.contains("<include")) {
+@@ -1140,6 +1181,24 @@
+   }
+ }
+ 
++std::string PackMapName(const fs::path& header) {
++  const auto stem = header.stem().string();
++  if (!ResourceIdentifier(stem) || stem.front() == '_' || stem.back() == '_') {
++    FileError("Invalid GRIT resource map name", header);
++  }
++  std::string name = "k";
++  bool capitalize = true;
++  for (const char c : stem) {
++    if (c == '_') {
++      capitalize = true;
++    } else {
++      name += capitalize && c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
++      capitalize = false;
++    }
++  }
++  return name;
++}
++
+ void BuildBinaryPack(const fs::path& grd,
+                      const fs::path& directory,
+                      const fs::path& ids,
+@@ -1152,6 +1211,10 @@
+   for (const auto& package : pack.packages) {
+     required.insert((directory / package.file).lexically_normal());
+   }
++  if (!pack.map_header.empty()) {
++    required.insert((directory / pack.map_header).lexically_normal());
++    required.insert((directory / pack.map_source).lexically_normal());
++  }
+   CheckPackOutputs(expected, required);
+   auto header = PackHeader(pack.header_preludes, options.allowlist);
+   std::set<fs::path> dependencies{grd, ids, expected};
+@@ -1159,13 +1222,12 @@
+   std::set<uint16_t> assigned;
+   for (const auto& group : pack.groups) {
+     const auto first_id = FirstPackResourceId(grd, ids, group.type);
+-    CheckPackIdRange(grd, first_id, group.resources.size());
+-    for (size_t index = 0; index < group.resources.size(); ++index) {
+-      const auto& resource = group.resources[index];
++    CheckPackIdRange(grd, first_id, group.id_count);
++    for (const auto& resource : group.resources) {
+       if (!resource.active) {
+         continue;
+       }
+-      const auto id = static_cast<uint16_t>(first_id + index);
++      const auto id = static_cast<uint16_t>(first_id + resource.id_offset);
+       if (!assigned.insert(id).second) {
+         FileError("GRIT resource groups share the same ID", grd);
+       }
+@@ -1176,6 +1238,27 @@
+       }
+     }
+   }
++  std::string map_header;
++  std::string map_source;
++  if (!pack.map_header.empty()) {
++    const auto name = PackMapName(pack.header);
++    const auto declaration = "const webui::ResourcePath " + name + '[' +
++                             std::to_string(resources.size()) + ']';
++    const auto source_dir = pack.map_source.parent_path();
++    constexpr std::string_view notice =
++        "// This file is automatically generated by GRIT.  Do not edit.\n\n";
++    map_header = std::string(notice) + "#include \"ui/base/webui/resource_path.h\"\n\n"
++        "extern " + declaration + ";\n";
++    map_source = std::string(notice) + "#include \"" +
++        pack.map_header.lexically_relative(source_dir).generic_string() +
++        "\"\n\n#include \"" + pack.header.lexically_relative(source_dir).generic_string() +
++        "\"\n\n" + declaration + " = {\n";
++    for (const auto& entry : resources) {
++      const auto& symbol = entry.second->name;
++      map_source += "  {\"" + symbol + "\", " + symbol + "},\n";
++    }
++    map_source += "};\n";
++  }
+   constexpr uint8_t utf8 = 1;
+   struct GeneratedPack {
+     fs::path path;
+@@ -1204,6 +1287,10 @@
+                          qt_filc::BuildDataPack(payloads, utf8), std::move(info)});
+   }
+   qt_filc::WriteGeneratedFile(header_path, header);
++  if (!pack.map_header.empty()) {
++    qt_filc::WriteGeneratedFile(directory / pack.map_header, map_header);
++    qt_filc::WriteGeneratedFile(directory / pack.map_source, map_source);
++  }
+   for (const auto& package : generated) {
+     qt_filc::WriteGeneratedFile(package.path, package.data);
+     qt_filc::WriteGeneratedFile(package.path.string() + ".info", package.info);
+--- a/src/3rdparty/chromium/ui/resources/BUILD.gn
++++ b/src/3rdparty/chromium/ui/resources/BUILD.gn
+@@ -17,6 +17,13 @@
+ 
+ grit("ui_resources_grd") {
+   source = "ui_resources.grd"
++  filc_binary_data_pack = is_linux && !is_chromeos
++  filc_pack_source_root = "//"
++  filc_pack_use_aura = use_aura
++  defines = [
++    "is_desktop_android=${is_desktop_android}",
++    "toolkit_views=${toolkit_views}",
++  ]
+   outputs = [
+     "grit/ui_resources.h",
+     "grit/ui_resources_map.cc",

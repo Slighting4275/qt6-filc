@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <optional>
 #include <span>
 
 #ifndef __FILC__
@@ -118,15 +119,53 @@ void verifyPackingFixture(const char *path)
     verifyStruct(reader, module, "WideAndFlags", fields, order, 16, false);
 }
 
+void verifyReferenceFields(const char *path)
+{
+    const auto bytes = readFile(path);
+    ModuleReader reader(bytes);
+    const auto module = reader.read();
+    constexpr Field fields[]{{"enabled", "b", 0, 1}, {"description", "?s", 8, 8},
+                             {"memory", "?h:s", 4, 4}, {"bytes", "a:u8", 16, 8},
+                             {"groups", "a:?a3:?s", 24, 8},
+                             {"capacity", "?a4294967295:h:p", 32, 8},
+                             {"copy", "a:u8", 40, 8}};
+    constexpr std::array<size_t, 7> order{0, 2, 1, 3, 4, 5, 6};
+    verifyStruct(reader, module, "ReferenceFields", fields, order, 48, true);
+
+    const auto kinds = reader.property(module, "kinds");
+    const auto verifyArray = [&](std::string_view spec, std::string_view element,
+                                 std::optional<uint32_t> length) {
+        const auto array = reader.property(kinds, spec);
+        const auto shared = reader.property(array, "shared_definition");
+        const auto &encodedLength = reader.value(shared, "length");
+        require(reader.at(array).text == "mojom.generate.module.Array" &&
+                reader.value(array, "spec").text == spec &&
+                reader.value(array, "is_nullable").number == spec.starts_with('?') &&
+                reader.property(shared, "kind") == reader.property(kinds, element) &&
+                (length ? encodedLength.type == Type::Number && encodedLength.number == *length
+                        : encodedLength.type == Type::None), "Mojom array definition");
+        if (spec.starts_with('?'))
+            require(shared == reader.property(reader.property(kinds, spec.substr(1)),
+                                               "shared_definition"),
+                    "Nullable arrays must share the non-nullable definition");
+    };
+    verifyArray("a:u8", "u8", {});
+    verifyArray("a:?a3:?s", "?a3:?s", {});
+    verifyArray("?a3:?s", "?s", 3);
+    verifyArray("?a4294967295:h:p", "h:p", UINT32_MAX);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
-    if (argc != 3)
+    if (argc != 3 && argc != 4)
         return 2;
     try {
         verifyGeometry(argv[1]);
         verifyPackingFixture(argv[2]);
+        if (argc == 4)
+            verifyReferenceFields(argv[3]);
         std::cout << "Verified geometry structs and Mojom wire layout\n";
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

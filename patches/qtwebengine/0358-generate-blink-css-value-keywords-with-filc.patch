@@ -1,0 +1,229 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1602,6 +1602,8 @@
+                                           command == "blink-media-feature-names");
+     } else if (command == "blink-atrule-descriptors" && argc == 4) {
+       qt_filc::GenerateBlinkAtRuleDescriptors(argv[2], argv[3]);
++    } else if (command == "blink-css-value-keywords" && argc == 4) {
++      qt_filc::GenerateBlinkCssValueKeywords(argv[2], argv[3]);
+     } else if (command == "blink-css-unit-trie" && argc == 4) {
+       qt_filc::GenerateBlinkLookupTrie(argv[2], argv[3],
+                                      qt_filc::BlinkTrieKind::kCssUnit);
+@@ -1719,7 +1721,7 @@
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+-          "blink-atrule-descriptors, blink-css-unit-trie, blink-html-tag-trie, "
++          "blink-atrule-descriptors, blink-css-value-keywords, blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+           "blink-internal-runtime-flags, blink-public-runtime-features, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -33,6 +33,8 @@
+                                 bool generate_names);
+ void GenerateBlinkAtRuleDescriptors(const std::filesystem::path& output_dir,
+                                     const std::filesystem::path& source);
++void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
++                                   const std::filesystem::path& source);
+ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+                                   const std::filesystem::path& output);
+ void GenerateBlinkFeatureMojom(const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -3374,6 +3374,137 @@
+   WriteBindingFiles(output_dir, outputs, request.expected);
+ }
+ 
++void GenerateBlinkCssValueKeywords(const fs::path& output_dir, const fs::path& input) {
++  const auto doc = ParseBlinkJson5(ReadNormalizedText(input));
++  const auto* data = Member(doc, "data");
++  if (!data || !data->IsArray() || data->Empty()) {
++    throw std::invalid_argument("Expected a Blink CSS value keyword list");
++  }
++  struct Keyword {
++    std::string name;
++    std::string lower;
++    std::string symbol;
++    std::string_view mode;
++  };
++  std::vector<Keyword> keywords;
++  std::set<std::string> names;
++  std::set<std::string> symbols{"kInvalid"};
++  size_t maximum_length = 0;
++  for (const auto& item : data->GetArray()) {
++    const auto* raw_name = item.IsString() ? &item : Member(item, "name");
++    if (!raw_name) {
++      throw std::invalid_argument("Expected a Blink CSS value keyword name");
++    }
++    auto name = std::string(AsString(*raw_name, "name"));
++    auto lower = Lower(name);
++    auto symbol = name == "-infinity" ? "kNegativeInfinity" : SymbolFor(name);
++    const auto mode = item.IsObject() ? Parameter(doc, item, "mode") : std::string();
++    if (name.empty() || !IsIdentifier(symbol) || !names.insert(lower).second ||
++        !symbols.insert(symbol).second || (!mode.empty() && mode != "QuirksOrUASheet") ||
++        (name.starts_with("-internal-") && !mode.empty())) {
++      throw std::invalid_argument("Invalid Blink CSS value keyword " + name);
++    }
++    maximum_length = std::max(maximum_length, name.size());
++    const char* restriction = name.starts_with("-internal-") ? "kUserAgent"
++        : mode.empty() ? "kAny" : "kQuirksOrUserAgent";
++    keywords.push_back({std::move(name), std::move(lower), std::move(symbol), restriction});
++  }
++  std::vector<size_t> by_name;
++  by_name.reserve(keywords.size());
++  for (size_t index = 0; index < keywords.size(); ++index) {
++    by_name.push_back(index);
++  }
++  std::ranges::sort(by_name, {}, [&](size_t index) -> const std::string& {
++    return keywords[index].lower;
++  });
++  constexpr char include[] = "third_party/blink/renderer/core/css_value_keywords.h";
++  const auto guard = HeaderGuard(include);
++  std::ostringstream header;
++  header << "// Generated from css_value_keywords.json5. Do not edit.\n"
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include <stdint.h>\n#include <string.h>\n#include <string_view>\n\n"
++         << "#include \"base/containers/span.h\"\n"
++         << "#include \"third_party/blink/renderer/core/core_export.h\"\n"
++         << "#include \"third_party/blink/renderer/core/css/parser/css_parser_mode.h\"\n\n"
++         << "namespace blink {\n\nenum class CSSValueID {\n  kInvalid = 0,\n";
++  for (size_t index = 0; index < keywords.size(); ++index) {
++    header << "  " << keywords[index].symbol << " = " << index + 1 << ",\n";
++  }
++  header << "};\n\nconstexpr int kNumCSSValueKeywords = " << keywords.size() + 1
++         << ";\nconstexpr size_t kMaxCSSValueKeywordLength = " << maximum_length << ";\n\n"
++         << "inline bool IsValidCSSValueID(CSSValueID id) { return id != CSSValueID::kInvalid; }\n"
++         << "CORE_EXPORT std::string_view GetCSSValueName(CSSValueID);\n"
++         << "template <typename StringType>\n"
++         << "inline StringType GetCSSValueNameAs(CSSValueID id) {\n"
++         << "  return StringType(base::as_byte_span(GetCSSValueName(id)));\n}\n"
++         << "bool IsValueAllowedInMode(CSSValueID id, CSSParserMode mode);\n\n"
++         << "}  // namespace blink\n\n#endif  // " << guard << '\n';
++
++  std::ostringstream source;
++  source << "// Generated from css_value_keywords.json5. Do not edit.\n"
++         << "#include " << QuoteCString(include) << "\n\n#include <algorithm>\n#include <iterator>\n\n"
++         << "#include \"base/check_op.h\"\n"
++         << "#include \"third_party/blink/renderer/core/css/hash_tools.h\"\n\n"
++         << "namespace blink {\nnamespace {\n"
++         << "enum class Mode { kAny, kUserAgent, kQuirksOrUserAgent };\n"
++         << "struct Keyword {\n  std::string_view name;\n  std::string_view lower;\n"
++         << "  Value value;\n  Mode mode;\n};\n\n"
++         << "constexpr Keyword kKeywords[] = {\n";
++  size_t offset = 0;
++  for (size_t index = 0; index < keywords.size(); ++index) {
++    const auto& keyword = keywords[index];
++    source << "  {" << QuoteCString(keyword.name) << ", " << QuoteCString(keyword.lower)
++           << ", {" << offset << ", " << index + 1 << "}, Mode::" << keyword.mode << "},\n";
++    offset += keyword.name.size() + 1;
++  }
++  source << "};\n\nconstexpr size_t kByName[] = {\n";
++  for (const auto index : by_name) {
++    source << "  " << index << ",\n";
++  }
++  source << R"CPP(};
++
++}  // namespace
++
++const Value* FindValue(const char* text, unsigned length) {
++  if (!length || length > kMaxCSSValueKeywordLength)
++    return nullptr;
++  const std::string_view name(text, length);
++  const auto found = std::ranges::lower_bound(kByName, name, {}, [](size_t index) {
++    return kKeywords[index].lower;
++  });
++  if (found == std::end(kByName) || kKeywords[*found].lower != name)
++    return nullptr;
++  return &kKeywords[*found].value;
++}
++
++std::string_view GetCSSValueName(CSSValueID id) {
++  DCHECK_GT(id, CSSValueID::kInvalid);
++  const auto index = static_cast<size_t>(id) - 1;
++  DCHECK_LT(index, std::size(kKeywords));
++  return kKeywords[index].name;
++}
++
++bool IsValueAllowedInMode(CSSValueID id, CSSParserMode mode) {
++  const auto index = static_cast<size_t>(id) - 1;
++  if (index >= std::size(kKeywords))
++    return true;
++  switch (kKeywords[index].mode) {
++    case Mode::kUserAgent:
++      return IsUASheetBehavior(mode);
++    case Mode::kQuirksOrUserAgent:
++      return IsUASheetBehavior(mode) || IsQuirksModeBehavior(mode);
++    case Mode::kAny:
++      return true;
++  }
++  return true;
++}
++
++}  // namespace blink
++)CPP";
++  WriteGeneratedFile(output_dir / "css_value_keywords.h", header.str());
++  WriteGeneratedFile(output_dir / "css_value_keywords.cc", source.str());
++}
++
+ void GenerateBlinkMediaFeatures(const fs::path& output_dir,
+                                 const fs::path& include_dir,
+                                 const fs::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1000,22 +1000,39 @@
+   outputs = [ "$blink_core_output_dir/property_bitsets.cc" ]
+ }
+ 
+-code_generator("make_core_generated_css_value_keywords") {
+-  script = "../build/scripts/core/css/make_css_value_keywords.py"
+-  json_inputs = [ "css/css_value_keywords.json5" ]
+-  other_inputs = [ "../build/scripts/gperf.py" ]
+-  templates = [
+-    "../build/scripts/core/css/templates/css_value_keywords.cc.tmpl",
+-    "../build/scripts/core/css/templates/css_value_keywords.h.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/css_value_keywords.cc",
+-    "$blink_core_output_dir/css_value_keywords.h",
+-  ]
+-  other_args = [
+-    "--gperf",
+-    gperf_exe,
+-  ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_css_value_keywords") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [ "css/css_value_keywords.json5" ]
++    outputs = [
++      "$blink_core_output_dir/css_value_keywords.cc",
++      "$blink_core_output_dir/css_value_keywords.h",
++    ]
++    args = [
++      "blink-css-value-keywords",
++      rebase_path(blink_core_output_dir, root_build_dir),
++      rebase_path(inputs[0], root_build_dir),
++    ]
++  }
++} else {
++  code_generator("make_core_generated_css_value_keywords") {
++    script = "../build/scripts/core/css/make_css_value_keywords.py"
++    json_inputs = [ "css/css_value_keywords.json5" ]
++    other_inputs = [ "../build/scripts/gperf.py" ]
++    templates = [
++      "../build/scripts/core/css/templates/css_value_keywords.cc.tmpl",
++      "../build/scripts/core/css/templates/css_value_keywords.h.tmpl",
++    ]
++    outputs = [
++      "$blink_core_output_dir/css_value_keywords.cc",
++      "$blink_core_output_dir/css_value_keywords.h",
++    ]
++    other_args = [
++      "--gperf",
++      gperf_exe,
++    ]
++  }
+ }
+ 
+ process_json5_files("make_core_generated_html_element_factory") {

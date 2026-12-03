@@ -1,0 +1,202 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -1588,6 +1588,7 @@
+ struct LocalizedPack {
+   fs::path header;
+   std::vector<std::string> header_preludes;
++  std::set<fs::path> parts;
+   std::map<fs::path, std::string> locales;
+   std::map<std::string, fs::path> translations;
+   std::vector<LocalizedMessage> messages;
+@@ -1741,7 +1742,7 @@
+   return message;
+ }
+ 
+-void ReadLocalizedMessages(xmlNode* group, LocalizedPack& pack, bool allow_pseudo,
++void ReadLocalizedMessages(xmlNode* group, const fs::path& path, LocalizedPack& pack, bool allow_pseudo,
+                            const qt_filc::GritDefines& defines) {
+   CheckAttributes(group, {"fallback_to_english"});
+   if (Attribute(group, "fallback_to_english") != "true") {
+@@ -1751,8 +1752,8 @@
+   // declarations of the same GRIT name on other platforms.
+   std::map<std::string, size_t> offsets;
+   std::set<std::string> active_names;
+-  VisitGritChildren(group, true, defines, [&](xmlNode* node, bool active) {
+-    CheckAttributes(node, {"name", "desc", "meaning", "use_name_for_id",
++  const auto read_message = [&](xmlNode* node, bool active) {
++    CheckAttributes(node, {"name", "desc", "meaning", "use_name_for_id", "formatter_data",
+                            "translateable", "is_accessibility_with_no_ui"});
+     auto name = Attribute(node, "name");
+     const auto translation_policy = Attribute(node, "translateable");
+@@ -1770,7 +1771,34 @@
+       pack.messages.push_back(
+           ReadLocalizedMessage(node, std::move(name), offset, translateable, allow_pseudo));
+     }
+-  });
++  };
++  std::set<fs::path> reading;
++  const auto read_children = [&](auto&& visit, xmlNode* parent, const fs::path& input,
++                                 bool active) -> void {
++    VisitGritChildren(parent, active, defines, [&](xmlNode* node, bool child_active) {
++      if (Tag(node) != "part") {
++        read_message(node, child_active);
++        return;
++      }
++      CheckAttributes(node, {"file"});
++      const auto part = (input.parent_path() / LocalPackPath(Attribute(node, "file"))).lexically_normal();
++      const auto canonical = fs::weakly_canonical(part);
++      if (xmlFirstElementChild(node) || !reading.insert(canonical).second) {
++        FileError("Invalid or recursive GRIT part", part);
++      }
++      const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
++          xmlReadFile(part.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++      auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
++      if (!root || Tag(root) != "grit-part" || doc->intSubset || doc->extSubset) {
++        FileError("Invalid localized GRIT part XML", part);
++      }
++      CheckAttributes(root, {});
++      pack.parts.insert(part);
++      visit(visit, root, part, child_active);
++      reading.erase(canonical);
++    });
++  };
++  read_children(read_children, group, path, true);
+   pack.id_count = offsets.size();
+ }
+ 
+@@ -1852,7 +1880,7 @@
+           Tag(messages) != "messages" || xmlNextElementSibling(messages)) {
+         FileError("Expected the current GRIT message release", path);
+       }
+-      ReadLocalizedMessages(messages, pack, allow_pseudo != "false", defines);
++      ReadLocalizedMessages(messages, path, pack, allow_pseudo != "false", defines);
+     } else {
+       FileError("Unsupported element in localized GRIT XML", path);
+     }
+@@ -1870,8 +1898,16 @@
+                                       const std::string& lang,
+                                       const std::set<std::string_view>& active_ids,
+                                       const qt_filc::GritDefines& defines) {
++  const auto contents = ReadFile(path);
++  const auto start = contents.find_first_not_of(" \t\r\n");
++  if (start == contents.npos || contents.size() - start > std::numeric_limits<int>::max()) {
++    FileError("Invalid GRIT translation bundle length", path);
++  }
++  const auto text = std::string_view(contents).substr(start);
+   const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
+-      xmlReadFile(path.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++      xmlReadMemory(text.data(), static_cast<int>(text.size()), path.c_str(), nullptr,
++                    XML_PARSE_NONET),
++      xmlFreeDoc);
+   auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
+   if (!root || Tag(root) != "translationbundle" || doc->extSubset) {
+     FileError("Invalid GRIT translation bundle", path);
+@@ -1968,6 +2004,7 @@
+   auto header = PackHeader(pack.header_preludes, allowlist);
+   std::string info;
+   std::set<fs::path> dependencies{grd, ids, expected};
++  dependencies.insert(pack.parts.begin(), pack.parts.end());
+   std::vector<std::string> include_contents;
+   include_contents.reserve(pack.includes.size());
+   qt_filc::DataPackResources includes;
+@@ -2071,7 +2108,7 @@
+     }
+     if (analyze_localized) {
+       const auto pack = ParseLocalizedPack(argv[2], options.defines);
+-      std::set<fs::path> inputs;
++      auto inputs = pack.parts;
+       for (const auto& [_, file] : pack.translations) {
+         inputs.insert(file);
+       }
+--- a/src/3rdparty/chromium/tools/grit/grit_args.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_args.gni
+@@ -18,7 +18,7 @@
+ 
+ # Variables that are passed to grit with the -D flag.
+ 
+-_grit_defines = [
++grit_defines = [
+   "DEVTOOLS_GRD_PATH=" + devtools_grd_path_no_ext,
+   "SHARED_INTERMEDIATE_DIR=" + shared_intermediate_dir,
+   "_google_chrome=${is_chrome_branded}",
+@@ -39,7 +39,7 @@
+ 
+ # Must match `enable_hidpi` in ui/base/ui_features.gni.
+ if (!is_android) {
+-  _grit_defines += [ "scale_factors=2x" ]
++  grit_defines += [ "scale_factors=2x" ]
+ }
+ 
+ # Environment variables to be used by grit and its subproceses.
+@@ -60,9 +60,9 @@
+   _grit_environment_vars += [ "ANDROID_JAVA_TAGGED_ONLY=true" ]
+ }
+ 
+-# Convert |_grit_defines| and |_grit_environment_vars| to command line flags.
++# Convert |grit_defines| and |_grit_environment_vars| to command line flags.
+ grit_args = []
+-foreach(i, _grit_defines) {
++foreach(i, grit_defines) {
+   grit_args += [
+     "-D",
+     i,
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -215,14 +215,16 @@
+     _grit_flags += _extra_grit_flags
+ 
+     if (_native_data_pack && _pack_mode == "--build-localized-data-pack") {
+-      _localized_defines = []
++      _pack_defines = grit_defines
+       if (defined(invoker.defines)) {
+-        foreach(define, invoker.defines) {
+-          _localized_defines += [
+-            "--define",
+-            define,
+-          ]
+-        }
++        _pack_defines += invoker.defines
++      }
++      _localized_defines = []
++      foreach(define, _pack_defines) {
++        _localized_defines += [
++          "--define",
++          define,
++        ]
+       }
+     }
+ 
+--- a/src/3rdparty/chromium/components/strings/BUILD.gn
++++ b/src/3rdparty/chromium/components/strings/BUILD.gn
+@@ -28,6 +28,7 @@
+ 
+ grit_strings("components_strings") {
+   source = "../components_strings.grd"
++  filc_localized_data_pack = !is_chrome_branded && !is_chrome_for_testing_branded
+   defines = [
+     "enable_arcore=$enable_arcore",
+     "enable_cardboard=$enable_cardboard",
+@@ -55,6 +56,7 @@
+ 
+ grit_strings("components_branded_strings") {
+   source = "../components_${branding_path_product}_strings.grd"
++  filc_localized_data_pack = !is_chrome_branded && !is_chrome_for_testing_branded
+   outputs = [ "grit/components_branded_strings.h" ]
+ }
+ 
+@@ -70,6 +72,7 @@
+ 
+ grit_strings("search_engine_descriptions_strings") {
+   source = "../search_engine_descriptions_strings.grd"
++  filc_localized_data_pack = true
+   outputs = [ "grit/search_engine_descriptions_strings.h" ]
+ }
+ 
+@@ -81,6 +84,7 @@
+ 
+ grit_strings("privacy_sandbox_strings") {
+   source = "../privacy_sandbox_strings.grd"
++  filc_localized_data_pack = !is_chrome_branded && !is_chrome_for_testing_branded
+   outputs = [ "grit/privacy_sandbox_strings.h" ]
+ 
+   if (is_android) {

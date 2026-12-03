@@ -1,0 +1,45 @@
+--- a/src/3rdparty/chromium/v8/src/heap/heap.cc
++++ b/src/3rdparty/chromium/v8/src/heap/heap.cc
+@@ -5,6 +5,7 @@
+ #include "src/heap/heap.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <atomic>
+ #include <cinttypes>
+ #include <iomanip>
+@@ -5877,6 +5878,34 @@
+     code_page_allocator = isolate_->page_allocator();
+   }
+ 
++#if defined(V8_FILC_STACK_ROOT_PROBE) && defined(V8_COMPRESS_POINTERS)
++  {
++    // Heap, trusted, and code objects can occupy different reservations.
++    // Keep each reservation's capability for stack root recovery.
++    const auto* group = isolate_->isolate_group();
++    const VirtualMemoryCage* cages[] = {group->GetPtrComprCage(),
++                                        group->GetTrustedPtrComprCage(),
++                                        code_range_};
++    std::array<::heap::base::Stack::FilCRootRange, std::size(cages)> ranges;
++    size_t range_count = 0;
++    for (const auto* cage : cages) {
++      if (!cage) continue;
++      const auto existing = std::span(ranges).first(range_count);
++      if (std::ranges::any_of(existing, [cage](const auto& range) {
++            return base::AddressRegion(reinterpret_cast<Address>(range.base),
++                                       range.size)
++                .contains(cage->region());
++          })) {
++        continue;
++      }
++      ranges[range_count++] = {
++          cage->reservation()->PointerForRange(cage->base(), cage->size()),
++          cage->size()};
++    }
++    stack().SetFilCRootRanges(std::span(ranges).first(range_count));
++  }
++#endif
++
+   v8::PageAllocator* trusted_page_allocator;
+ #ifdef V8_ENABLE_SANDBOX
+   trusted_page_allocator =

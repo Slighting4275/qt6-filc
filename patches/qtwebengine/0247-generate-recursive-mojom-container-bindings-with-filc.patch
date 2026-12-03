@@ -1,0 +1,179 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -39,10 +39,17 @@
+ namespace fs = std::filesystem;
+ 
+ struct MojomType {
++  struct Kind {
++    std::string spec;
++    std::string cpp_type;
++    int32_t size = 0;
++  };
++
+   std::string name;
+   std::vector<MojomType> parameters;
+   std::optional<uint32_t> length;
+   bool nullable = false;
++  Kind resolved;
+ };
+ 
+ struct StructField {
+@@ -837,12 +844,17 @@
+             kind->interface_type};
+   }
+ 
+-  FieldKind ResolveFieldType(StructModule& module, bool stable, const MojomType& type,
++  FieldKind ResolveFieldType(StructModule& module, bool stable, MojomType& type,
+                             bool container_element = false) const {
+     if (type.parameters.empty()) {
+       return ResolveScalarKind(module, stable, type, container_element);
+     }
+-    auto value = ResolveFieldType(module, stable, type.parameters.back(), true);
++    const auto resolve_element = [&](MojomType& element) {
++      auto kind = ResolveFieldType(module, stable, element, true);
++      element.resolved = {kind.spec, std::string(kind.cpp_type), kind.size};
++      return kind;
++    };
++    auto value = resolve_element(type.parameters.back());
+     std::string spec;
+     std::string key_spec;
+     std::string_view object_type;
+@@ -870,7 +882,7 @@
+       alignment = 4;
+     } else {
+       object_type = "Map";
+-      auto key = ResolveFieldType(module, stable, type.parameters.front(), true);
++      auto key = resolve_element(type.parameters.front());
+       if (!key.map_key) {
+         Error("Invalid Mojom map key type " + type.parameters.front().name);
+       }
+@@ -1775,14 +1787,15 @@
+   std::string data;
+   std::string view;
+   std::string validator;
+-  bool serialize_array = false;
++  bool serialize_container = false;
+ };
+ 
+-std::string CppNamedField(const StructField& field,
+-                          std::string_view cpp_namespace,
+-                          std::string_view suffix = {},
+-                          bool internal = false) {
+-  const auto spec = std::string_view(field.spec);
++std::string CppNamedType(std::string_view spec, std::string_view name,
++                         std::string_view cpp_namespace, std::string_view suffix = {},
++                         bool internal = false) {
++  if (spec.starts_with('?')) {
++    spec.remove_prefix(1);
++  }
+   const auto name_space = CppNamespace(spec.substr(2, spec.rfind('.') - 2));
+   std::string result;
+   if (name_space != cpp_namespace) {
+@@ -1791,27 +1804,90 @@
+       result += "internal::";
+     }
+   }
+-  result += field.cpp_type;
++  result += name;
+   result += suffix;
+   return result;
+ }
+ 
++std::string CppNamedField(const StructField& field, std::string_view cpp_namespace,
++                          std::string_view suffix = {}, bool internal = false) {
++  return CppNamedType(field.spec, field.cpp_type, cpp_namespace, suffix, internal);
++}
++
+ bool IsCppUnionField(const StructField& field) {
+   return field.reference && field.size == 16 && field.spec.starts_with("x:");
+ }
+ 
+-CppPointerField DescribePointerField(const StructField& field, std::string_view cpp_namespace) {
+-  if (field.type.name == "string") {
++struct CppContainerElement {
++  std::string data;
++  std::string view;
++  std::string nested_validator;
++  std::string enum_validator;
++};
++
++CppPointerField DescribeContainer(const MojomType& type);
++
++CppContainerElement DescribeContainerElement(const MojomType& type) {
++  auto spec = std::string_view(type.resolved.spec);
++  if (spec.starts_with('?')) {
++    spec.remove_prefix(1);
++  }
++  const auto& name = type.resolved.cpp_type;
++  if (type.name == "string" || type.name == "array" || type.name == "map") {
++    const auto container = DescribeContainer(type);
++    return {"mojo::internal::Pointer<" + container.data + '>', container.view,
++            '&' + container.validator, {}};
++  }
++  if (spec.starts_with("x:") && !name.empty()) {
++    const auto data = CppNamedType(spec, name, {}, "_Data", true);
++    if (type.resolved.size == 4) {
++      return {"int32_t", CppNamedType(spec, name, {}), {}, data + "::Validate"};
++    }
++    const auto view = CppNamedType(spec, name, {}, "DataView");
++    return {type.resolved.size == 16 ? data : "mojo::internal::Pointer<" + data + '>',
++            view, {}, {}};
++  }
++  if (name.empty() || type.nullable) {
++    throw std::runtime_error("Unsupported Mojom C++ container element " + type.name);
++  }
++  return {name, name, {}, {}};
++}
++
++std::string ArrayValidator(const CppContainerElement& element, bool nullable, uint32_t length) {
++  const auto parameters = std::to_string(length) + (nullable ? ", true, " : ", false, ");
++  if (!element.enum_validator.empty()) {
++    return "mojo::internal::GetArrayOfEnumsValidator<" + parameters + element.enum_validator + ">()";
++  }
++  return "mojo::internal::GetArrayValidator<" + parameters +
++         (element.nested_validator.empty() ? "nullptr" : element.nested_validator) + ">()";
++}
++
++CppPointerField DescribeContainer(const MojomType& type) {
++  if (type.name == "string") {
+     return {"mojo::internal::String_Data", "::mojo::StringDataView",
+             "mojo::internal::GetArrayValidator<0, false, nullptr>()"};
+   }
+-  if (field.type.name == "array" && !field.cpp_type.empty()) {
+-    return {"mojo::internal::Array_Data<" + field.cpp_type + '>',
+-            "::mojo::ArrayDataView<" + field.cpp_type + '>',
+-            "mojo::internal::GetArrayValidator<" +
+-                std::to_string(field.type.length.value_or(0)) + ", false, nullptr>()",
++  const auto& value_type = type.parameters.back();
++  const auto value = DescribeContainerElement(value_type);
++  if (type.name == "array") {
++    return {"mojo::internal::Array_Data<" + value.data + '>',
++            "::mojo::ArrayDataView<" + value.view + '>',
++            ArrayValidator(value, value_type.nullable, type.length.value_or(0)),
+             true};
+   }
++  const auto& key_type = type.parameters.front();
++  const auto key = DescribeContainerElement(key_type);
++  return {"mojo::internal::Map_Data<" + key.data + ", " + value.data + '>',
++          "::mojo::MapDataView<" + key.view + ", " + value.view + '>',
++          "mojo::internal::GetMapValidator<" + ArrayValidator(key, key_type.nullable, 0) +
++              ", " + ArrayValidator(value, value_type.nullable, 0) + ">()",
++          true};
++}
++
++CppPointerField DescribePointerField(const StructField& field, std::string_view cpp_namespace) {
++  if (field.type.name == "string" || field.type.name == "array" || field.type.name == "map") {
++    return DescribeContainer(field.type);
++  }
+   if (field.cpp_type.empty() || !field.type.parameters.empty() ||
+       (field.size != 8 && !IsCppUnionField(field))) {
+     throw std::runtime_error("Unsupported shared Mojom C++ field type " + field.type.name);
+@@ -2093,7 +2169,7 @@
+       << name << ", " << name << "_fragment";
+   if (IsCppUnionField(field)) {
+     out << (inlined_union ? ", true" : ", false");
+-  } else if (pointer.serialize_array) {
++  } else if (pointer.serialize_container) {
+     out << ", &" << pointer.validator;
+   }
+   out << ");\n";

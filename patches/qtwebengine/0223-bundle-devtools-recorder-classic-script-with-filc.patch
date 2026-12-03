@@ -1,0 +1,326 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -65,12 +65,15 @@
+   std::vector<DevToolsBundleSection> sections;
+ };
+ 
++enum class DevToolsScriptFormat { kModule, kClassic };
++
+ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     const std::filesystem::path& entrypoint,
+     const std::filesystem::path& output_directory,
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+-    bool generate_maps = false);
++    bool generate_maps = false,
++    DevToolsScriptFormat format = DevToolsScriptFormat::kModule);
+ 
+ DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
+     const std::filesystem::path& entrypoint,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -3231,7 +3231,8 @@
+ };
+ 
+ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+-                                    const fs::path& output_directory) {
++                                    const fs::path& output_directory,
++                                    DevToolsScriptFormat format) {
+   const auto& path = input.path;
+   const std::string_view source = input.source;
+   const auto tree = ParseSource(path, source);
+@@ -3239,7 +3240,8 @@
+   NamespaceModule result;
+   result.script = source;
+   CheckNamespaceModule(path, source, root, result.assigned);
+-  const bool allow_computed_import = path.parent_path() == output_directory;
++  const bool allow_computed_import = format == DevToolsScriptFormat::kModule &&
++                                     path.parent_path() == output_directory;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     const auto statement = ts_node_named_child(root, i);
+     const auto kind = Kind(statement);
+@@ -3571,18 +3573,25 @@
+     const fs::path& output_directory,
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+-    bool generate_maps) {
++    bool generate_maps,
++    DevToolsScriptFormat format) {
++  const bool classic = format == DevToolsScriptFormat::kClassic;
+   NamespaceLinks links;
+   const auto implementation =
+       std::ranges::find(sources, entrypoint, &DevToolsBundleModule::path);
+   if (implementation == sources.end()) {
++    if (classic) {
++      throw std::invalid_argument("Classic DevTools bundle entrypoint must be an input module");
++    }
+     const auto tree = ParseSource(entrypoint, entrypoint_source);
+     links = ReadNamespaceLinks(entrypoint, entrypoint_source,
+                                ts_tree_root_node(tree.get()), sources);
+   } else {
+     const auto index = static_cast<size_t>(implementation - sources.begin());
+     links.import_order.push_back(index);
+-    links.exports.push_back({index, {}, {}, true});
++    if (!classic) {
++      links.exports.push_back({index, {}, {}, true});
++    }
+   }
+   std::string prefix = "__qtFilcBundle";
+   while (std::ranges::any_of(sources, [&](const auto& source) {
+@@ -3618,7 +3627,7 @@
+       module.exports.emplace("default", binding);
+       modules.push_back(std::move(module));
+     } else {
+-      modules.push_back(ReadNamespaceModule(source, output_directory));
++      modules.push_back(ReadNamespaceModule(source, output_directory, format));
+     }
+   }
+   const auto root = entrypoint.parent_path();
+@@ -3672,6 +3681,13 @@
+     throw std::invalid_argument("Unreachable DevTools bundle module: " +
+                                 sources[index].path.string());
+   }
++  if (classic) {
++    const auto& entry = modules[static_cast<size_t>(implementation - sources.begin())];
++    if (!external_paths.empty() || !entry.exports.empty() ||
++        std::ranges::any_of(entry.dependencies, &NamespaceModule::Dependency::reexport)) {
++      throw std::invalid_argument("Classic DevTools bundles require a closed graph and a side-effect entrypoint");
++    }
++  }
+   struct Binding {
+     std::pair<size_t, std::string_view> origin;
+     bool modified = false;
+@@ -3687,6 +3703,9 @@
+   };
+   DevToolsNamespaceBundle result;
+   auto& script = result.script;
++  if (classic) {
++    script = "(function() {\n'use strict';\n";
++  }
+   for (size_t i = 0; i < external_paths.size(); ++i) {
+     script += "import * as " + external_var(i) + " from ";
+     AppendBundleSpecifier(script, external_paths[i]);
+@@ -3831,6 +3850,10 @@
+     script += "];\n})());\n";
+     line += CountBundleLines(std::string_view(script).substr(start));
+   }
++  if (classic) {
++    script += "})();\n";
++    return result;
++  }
+   std::set<std::string_view> explicit_names;
+   for (const auto& link : links.external_exports) {
+     explicit_names.insert(link.alias);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -31,7 +31,7 @@
+ void GenerateDevToolsLeafBundle(const std::filesystem::path& entrypoint,
+                                 const std::filesystem::path& module,
+                                 const std::filesystem::path& output);
+-enum class DevToolsBundleMode { kExistingMaps, kGenerateMaps, kStylesheets };
++enum class DevToolsBundleMode { kExistingMaps, kGenerateMaps, kStylesheets, kClassic };
+ void GenerateDevToolsNamespaceBundle(const std::filesystem::path& entrypoint,
+                                      const std::filesystem::path& output,
+                                      std::span<char* const> modules,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -656,6 +656,8 @@
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+   const bool stylesheets = mode == DevToolsBundleMode::kStylesheets;
+   const bool generate_maps = mode != DevToolsBundleMode::kExistingMaps;
++  const auto format = mode == DevToolsBundleMode::kClassic ? DevToolsScriptFormat::kClassic
++                                                          : DevToolsScriptFormat::kModule;
+   const auto entry_path = fs::absolute(entrypoint).lexically_normal();
+   const auto output_path = fs::absolute(output).lexically_normal();
+   const auto output_dir = output_path.parent_path();
+@@ -669,8 +671,9 @@
+   for (const auto* input : modules) {
+     auto path = fs::absolute(input).lexically_normal();
+     const auto relative = path.lexically_relative(output_dir);
+-    if (relative.empty() || *relative.begin() == ".." || path == output_path) {
+-      throw std::invalid_argument("DevTools bundle module must be under the output directory: " +
++    if (relative.empty() || path == output_path ||
++        (format == DevToolsScriptFormat::kModule && *relative.begin() == "..")) {
++      throw std::invalid_argument("Invalid DevTools bundle module path: " +
+                                   path.string());
+     }
+     if (stylesheets && (path.parent_path() != output_dir ||
+@@ -686,7 +689,7 @@
+                     ? EmitDevToolsStylesheetBundle(entry_path, entrypoint_source, sources)
+                     : EmitDevToolsNamespaceBundle(entry_path, output_dir,
+                                                  entrypoint_source, sources,
+-                                                 generate_maps);
++                                                 generate_maps, format);
+   auto map = output_path;
+   map += ".map";
+   rapidjson::StringBuffer buffer;
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1372,6 +1372,10 @@
+                                           mode);
+     } else if (command == "devtools-leaf-bundle" && argc == 5) {
+       qt_filc::GenerateDevToolsLeafBundle(argv[2], argv[3], argv[4]);
++    } else if (command == "devtools-classic-bundle" && argc >= 5) {
++      qt_filc::GenerateDevToolsNamespaceBundle(
++          argv[2], argv[3], std::span(argv + 4, argc - 4),
++          qt_filc::DevToolsBundleMode::kClassic);
+     } else if ((command == "devtools-namespace-bundle" ||
+                 command == "devtools-stylesheet-bundle") && argc >= 5) {
+       const bool stylesheets = command == "devtools-stylesheet-bundle";
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/recorder/injected/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/recorder/injected/BUILD.gn
+@@ -2,12 +2,15 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("../../../../scripts/build/ninja/copy.gni")
+ import("../../../../scripts/build/ninja/devtools_entrypoint.gni")
+ import("../../../../scripts/build/ninja/devtools_module.gni")
+ import("../../../../scripts/build/ninja/node.gni")
++import("../../../../scripts/build/typescript/typescript.gni")
+ 
+ devtools_module("injected") {
++  native_annotated_functions = true
+   sources = [
+     "Logger.ts",
+     "MonotonicArray.ts",
+@@ -34,13 +37,15 @@
+   ]
+ 
+   deps = [
+-    "../../../third_party/puppeteer:puppeteer",
++    "../../../third_party/puppeteer",
+     "../../../third_party/puppeteer-replay:bundle",
+   ]
+ }
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "injected.ts"
++  native_annotated_functions = true
++  native_unbundled_targets = [ ":injected" ]
+ 
+   visibility = [
+     ":*",
+@@ -54,38 +59,78 @@
+   deps = [ ":injected" ]
+ }
+ 
+-node_action("bundled_library") {
+-  script = "node_modules/@rollup/wasm-node/dist/bin/rollup"
+-
+-  _bundled_entrypoint = target_gen_dir + "/injected.js"
+-  _output_file_location = target_gen_dir + "/injected.generated.js"
+-
+-  inputs = [
+-    _bundled_entrypoint,
+-    "rollup.config.mjs",
+-  ]
+-
+-  deps = [ ":bundle" ]
+-
+-  args = [
+-    # TODO(crbug.com/1098074): We need to hide warnings that are written stderr,
+-    # as Chromium does not process the returncode of the subprocess correctly
+-    # and instead looks if `stderr` is empty.
+-    "--silent",
+-    "--config",
+-    rebase_path("rollup.config.mjs", root_build_dir),
+-    "--input",
+-    rebase_path(_bundled_entrypoint, root_build_dir),
+-    "--file",
+-    rebase_path(_output_file_location, root_build_dir),
+-  ]
+-
+-  if (is_debug) {
+-    args += [ "--environment=DEBUG_INJECTED" ]
++if (qt_filc_header_generators != "" && qt_filc_devtools_type_declarations &&
++    !devtools_skip_typecheck) {
++  action("bundled_library") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++
++    _puppeteer = get_label_info("../../../third_party/puppeteer:puppeteer",
++                                "target_gen_dir")
++    _puppeteer_injected = "$_puppeteer/package/lib/esm/puppeteer/injected"
++    _entrypoint = "$target_gen_dir/injected.js"
++    _bundle = "$target_gen_dir/injected.generated.js"
++    _modules = filter_include(get_target_outputs(":injected"), [ "*.js" ])
++
++    # Step.ts only contributes types. Keep the classic bundle's runtime graph closed.
++    sources = [ _entrypoint ] + filter_exclude(_modules, [ "*/Step.js" ])
++    sources += [
++      "$_puppeteer_injected/PierceQuerySelector.js",
++      "$_puppeteer_injected/TextContent.js",
++      "$_puppeteer_injected/TextQuerySelector.js",
++    ]
++
++    deps = [
++      ":bundle",
++      "../../../third_party/puppeteer",
++    ]
++    outputs = [
++      _bundle,
++      "$_bundle.map",
++    ]
++    args = [ "devtools-classic-bundle" ] + rebase_path([
++                                                             _entrypoint,
++                                                             _bundle,
++                                                           ] + sources,
++                                                       root_build_dir)
++    metadata = {
++      grd_files = [ _bundle ]
++    }
+   }
+-
+-  outputs = [ _output_file_location ]
+-  metadata = {
+-    grd_files = [ _output_file_location ]
++} else {
++  node_action("bundled_library") {
++    script = "node_modules/@rollup/wasm-node/dist/bin/rollup"
++
++    _bundled_entrypoint = target_gen_dir + "/injected.js"
++    _output_file_location = target_gen_dir + "/injected.generated.js"
++
++    inputs = [
++      _bundled_entrypoint,
++      "rollup.config.mjs",
++    ]
++
++    deps = [ ":bundle" ]
++
++    args = [
++      # TODO(crbug.com/1098074): We need to hide warnings that are written stderr,
++      # as Chromium does not process the returncode of the subprocess correctly
++      # and instead looks if `stderr` is empty.
++      "--silent",
++      "--config",
++      rebase_path("rollup.config.mjs", root_build_dir),
++      "--input",
++      rebase_path(_bundled_entrypoint, root_build_dir),
++      "--file",
++      rebase_path(_output_file_location, root_build_dir),
++    ]
++
++    if (is_debug) {
++      args += [ "--environment=DEBUG_INJECTED" ]
++    }
++
++    outputs = [ _output_file_location ]
++    metadata = {
++      grd_files = [ _output_file_location ]
++    }
+   }
+ }
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -206,6 +206,8 @@
+       "front_end/panels/recorder/controllers",
+       "front_end/panels/recorder/converters",
+       "front_end/panels/recorder/extensions",
++      "front_end/panels/recorder/injected",
++      "front_end/panels/recorder/injected/selectors",
+       "front_end/panels/recorder/util",
+       "front_end/panels/screencast",
+       "front_end/panels/search",

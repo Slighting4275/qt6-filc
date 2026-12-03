@@ -1,0 +1,343 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -70,6 +70,10 @@
+   std::string namespace_name;
+   std::vector<MojomStruct> structs;
+   std::vector<ArrayKind> arrays;
++  fs::path path;
++  std::vector<fs::path> import_paths;
++  std::vector<const StructModule*> imports;
++  std::set<std::string, std::less<>> referenced_imports;
+ };
+ 
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+@@ -116,7 +120,18 @@
+   }
+ 
+   StructModule ParseStructs(bool for_module = false) {
+-    StructModule module{ParseNamespace(), {}, {}};
++    StructModule module;
++    module.namespace_name = ParseNamespace();
++    if (for_module) {
++      std::set<fs::path> imports;
++      while (Consume("import")) {
++        const auto path = ImportPath();
++        if (!imports.insert(path).second) {
++          Error("Duplicate Mojom import " + path.string());
++        }
++        module.import_paths.push_back(path);
++      }
++    }
+     std::set<std::string> names;
+     SkipWhitespace();
+     const bool has_definition = cursor_ < source_.size();
+@@ -133,12 +148,18 @@
+     if (!has_definition) {
+       Error("Expected at least one struct definition");
+     }
++    if (!for_module) {
++      ResolveStructFields(module, false);
++    }
++    return module;
++  }
++
++  void ResolveStructFields(StructModule& module, bool for_module = true) const {
+     for (auto& definition : module.structs) {
+       for (auto& field : definition.fields) {
+         ResolveStructField(module, definition, field, for_module);
+       }
+     }
+-    return module;
+   }
+ 
+  private:
+@@ -213,6 +234,23 @@
+     return name;
+   }
+ 
++  fs::path ImportPath() {
++    Expect("\"");
++    const auto end = source_.find_first_of("\"\r\n", cursor_);
++    if (end == source_.npos || source_[end] != '"') {
++      Error("Expected a quoted Mojom import path");
++    }
++    fs::path path(source_.substr(cursor_, end - cursor_));
++    cursor_ = end + 1;
++    Expect(";");
++    path = path.lexically_normal();
++    if (path.is_absolute() || path.extension() != ".mojom" ||
++        *path.begin() == ".." || path.string().contains('\\')) {
++      Error("Invalid Mojom import path " + path.string());
++    }
++    return path;
++  }
++
+   std::pair<std::string, int64_t> Integer() {
+     const bool negative = Consume("-");
+     SkipWhitespace();
+@@ -413,6 +451,10 @@
+       if (field.spec == "handle" && Consume("<")) {
+         field.spec += '<' + Identifier() + '>';
+         Expect(">");
++      } else {
++        while (Consume(".")) {
++          field.spec += '.' + Identifier();
++        }
+       }
+       field.nullable = Consume("?");
+       for (size_t index = 0; index < dimensions; ++index) {
+@@ -490,14 +532,32 @@
+       field.spec = reference->spec;
+       field.size = reference->size;
+     } else {
+-      const auto kind = std::ranges::find(module.structs, field.spec, &MojomStruct::name);
+-      if (kind == module.structs.end() || field.nullable) {
++      const auto spec = field.spec.contains('.') ? "x:" + field.spec : StructSpec(module, field.spec);
++      const auto find_struct = [&](const StructModule& owner) -> const MojomStruct* {
++        const auto prefix = "x:" + owner.namespace_name + '.';
++        if (!spec.starts_with(prefix)) {
++          return nullptr;
++        }
++        const auto name = std::string_view(spec).substr(prefix.size());
++        const auto match = std::ranges::find(owner.structs, name, &MojomStruct::name);
++        return match == owner.structs.end() ? nullptr : &*match;
++      };
++      const auto* kind = find_struct(module);
++      if (!kind) {
++        for (const auto* import : module.imports) {
++          if ((kind = find_struct(*import))) {
++            module.referenced_imports.insert(spec);
++            break;
++          }
++        }
++      }
++      if (!kind || field.nullable) {
+         Error("Unsupported Mojom struct field type " + field.spec);
+       }
+       if (definition.stable && !kind->stable) {
+         Error("A stable Mojom struct cannot depend on an unstable struct");
+       }
+-      field.spec = StructSpec(module, kind->name);
++      field.spec = spec;
+       field.size = 8;
+       field.cpp_type = kind->name;
+       field.reference = true;
+@@ -849,9 +909,15 @@
+ 
+ using Metadata = std::map<std::string, std::string>;
+ 
+-void WriteMetadata(ModuleWriter& writer, const Metadata& metadata) {
++void WriteMetadata(ModuleWriter& writer, const Metadata& metadata,
++                   const KindReferences& imported_kinds = {}) {
+   writer.NoneProperty("attributes");
+-  writer.Property("imported_kinds", [&] { writer.OrderedDict(); });
++  writer.Property("imported_kinds", [&] {
++    writer.OrderedDict();
++    for (const auto& [name, reference] : imported_kinds) {
++      writer.ReferenceProperty(name, reference);
++    }
++  });
+   writer.Property("metadata", [&] {
+     writer.EmptyDict();
+     for (const auto& [name, value] : metadata) {
+@@ -1080,25 +1146,59 @@
+   writer.Build();
+ }
+ 
+-std::string WriteStructModule(const StructModule& module,
+-                              std::string_view module_path,
+-                              const Metadata& metadata) {
+-  ModuleWriter writer;
++struct StructModuleReferences {
++  ModuleWriter::Reference module;
++  KindReferences definitions;
++};
++
++void WriteStructModule(ModuleWriter& writer, const StructModule& module,
++                       const Metadata& metadata,
++                       std::map<const StructModule*, StructModuleReferences>& written) {
++  if (const auto previous = written.find(&module); previous != written.end()) {
++    writer.ObjectReference(previous->second.module);
++    return;
++  }
+   const auto module_reference = writer.New("Module");
++  auto& definitions = written.emplace(&module,
++      StructModuleReferences{module_reference, {}}).first->second.definitions;
+   writer.EmptyDict();
+-  writer.TextProperty("path", module_path);
++  writer.TextProperty("path", module.path.generic_string());
+   writer.TextProperty("mojom_namespace", module.namespace_name);
+   writer.NoneProperty("namespace");
+-  for (const auto* property : {"enums", "unions", "interfaces", "features",
+-                               "constants", "imports"}) {
++  for (const auto* property : {"enums", "unions", "interfaces", "features", "constants"}) {
+     writer.Property(property, [&] { writer.EmptyList(); });
+   }
++  writer.Property("imports", [&] {
++    writer.EmptyList();
++    for (const auto* import : module.imports) {
++      WriteStructModule(writer, *import, metadata, written);
++      writer.Append();
++    }
++  });
+   KindReferences kinds;
++  KindReferences referenced_imports;
+   writer.Property("kinds", [&] {
+     WritePrimitiveKinds(writer, &kinds);
++    for (const auto* import : module.imports) {
++      for (const auto& [name, reference] : written.at(import).definitions) {
++        if (!kinds.emplace(name, reference).second) {
++          throw std::runtime_error("Conflicting Mojom imported kind " + name);
++        }
++        writer.ReferenceProperty(name, reference);
++        if (module.referenced_imports.contains(name)) {
++          referenced_imports.emplace(name, reference);
++        }
++      }
++    }
+     for (const auto& definition : module.structs) {
+       const auto spec = StructSpec(module, definition.name);
+-      writer.Property(spec, [&] { kinds.emplace(spec, writer.New("Struct")); });
++      writer.Property(spec, [&] {
++        const auto reference = writer.New("Struct");
++        if (!kinds.emplace(spec, reference).second) {
++          throw std::runtime_error("Conflicting Mojom local kind " + spec);
++        }
++        definitions.emplace(spec, reference);
++      });
+     }
+     KindReferences array_definitions;
+     for (const auto& array : module.arrays) {
+@@ -1134,10 +1234,9 @@
+       writer.Append();
+     }
+   });
+-  WriteMetadata(writer, metadata);
++  WriteMetadata(writer, metadata, referenced_imports);
+   writer.Property("values", [&] { writer.EmptyDict(); });
+   writer.Build();
+-  return writer.Finish();
+ }
+ 
+ std::string MojomAccessorSuffix(std::string_view name) {
+@@ -1885,6 +1984,78 @@
+   return result.str();
+ }
+ 
++std::vector<fs::path> ReadMojomInputs(const fs::path& file_list) {
++  std::ifstream list(file_list);
++  if (!list) {
++    throw std::runtime_error("Cannot read Mojom file list " + file_list.string());
++  }
++  list.exceptions(std::ios::badbit);
++  std::vector<fs::path> inputs;
++  for (std::string filename; std::getline(list, filename);) {
++    if (filename.ends_with('\r')) {
++      filename.pop_back();
++    }
++    if (!filename.empty()) {
++      fs::path input(filename);
++      if (input.extension() != ".mojom") {
++        throw std::runtime_error("Expected a .mojom source: " + filename);
++      }
++      inputs.push_back(std::move(input));
++    }
++  }
++  if (inputs.empty()) {
++    throw std::runtime_error("The Mojom file list is empty");
++  }
++  return inputs;
++}
++
++void WriteStructModuleFiles(const Options& options, std::span<const fs::path> inputs) {
++  std::map<fs::path, fs::path> sources;
++  for (const auto& input : inputs) {
++    const auto path = ModulePath(input, options.input_roots);
++    if (!sources.emplace(path, input).second) {
++      throw std::runtime_error("Repeated Mojom input path " + path.string());
++    }
++  }
++  std::map<fs::path, std::optional<StructModule>> loaded;
++  const auto load = [&](auto&& recurse, const fs::path& path) -> const StructModule& {
++    auto [entry, inserted] = loaded.try_emplace(path);
++    if (!inserted) {
++      if (!entry->second) {
++        throw std::runtime_error("Cyclic Mojom import " + path.string());
++      }
++      return *entry->second;
++    }
++    const auto& input = sources.at(path);
++    const auto source = ReadSource(input);
++    Parser parser(input, source, options.features);
++    auto module = parser.ParseStructs(true);
++    module.path = path;
++    for (const auto& import_path : module.import_paths) {
++      if (!sources.contains(import_path)) {
++        throw std::runtime_error(path.string() + ": Mojom import is outside the input group: " +
++                                 import_path.string());
++      }
++      module.imports.push_back(&recurse(recurse, import_path));
++    }
++    parser.ResolveStructFields(module);
++    return entry->second.emplace(std::move(module));
++  };
++  std::map<fs::path, std::string> outputs;
++  for (const auto& [path, input] : sources) {
++    const auto& module = load(load, path);
++    ModuleWriter writer;
++    std::map<const StructModule*, StructModuleReferences> written;
++    WriteStructModule(writer, module, options.metadata, written);
++    auto output = options.output_root / path;
++    output += "-module";
++    outputs.emplace(std::move(output), writer.Finish());
++  }
++  for (const auto& [file, data] : outputs) {
++    WriteGeneratedFile(file, data);
++  }
++}
++
+ }  // namespace
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+@@ -1915,24 +2086,13 @@
+       throw std::runtime_error("Only C++ bindings accept Mojom exports");
+     }
+   }
+-  std::ifstream inputs(options.file_list);
+-  if (!inputs) {
+-    throw std::runtime_error("Cannot read Mojom file list " +
+-                             options.file_list.string());
++  const auto inputs = ReadMojomInputs(options.file_list);
++  if (output_kind == MojomOutput::kStructModule) {
++    WriteStructModuleFiles(options, inputs);
++    return;
+   }
+-  inputs.exceptions(std::ios::badbit);
+   std::map<fs::path, std::string> modules;
+-  for (std::string filename; std::getline(inputs, filename);) {
+-    if (filename.ends_with('\r')) {
+-      filename.pop_back();
+-    }
+-    if (filename.empty()) {
+-      continue;
+-    }
+-    const fs::path input(filename);
+-    if (input.extension() != ".mojom") {
+-      throw std::runtime_error("Expected a .mojom source: " + filename);
+-    }
++  for (const auto& input : inputs) {
+     const auto module_path = ModulePath(input, options.input_roots);
+     const auto source = ReadSource(input);
+     const auto relative = module_path.generic_string();
+@@ -1944,11 +2104,6 @@
+       }
+     };
+     Parser parser(input, source, options.features);
+-    if (output_kind == MojomOutput::kStructModule) {
+-      append("-module", WriteStructModule(parser.ParseStructs(true), relative,
+-                                           options.metadata));
+-      continue;
+-    }
+     if (output_kind == MojomOutput::kSharedStructCpp) {
+       for (auto& [suffix, contents] : WriteSharedStructBindings(parser.ParseStructs(), relative, exports)) {
+         append(suffix, std::move(contents));

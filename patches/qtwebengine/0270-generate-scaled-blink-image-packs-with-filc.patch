@@ -1,0 +1,343 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -596,6 +596,7 @@
+   bool gzip = false;
+   PackPayload payload = PackPayload::kRaw;
+   bool active = true;
++  bool fallback_to_low_resolution = false;
+ };
+ 
+ struct BinaryPackGroup {
+@@ -603,14 +604,30 @@
+   std::vector<BinaryPackResource> resources;
+ };
+ 
++struct BinaryPackOutput {
++  fs::path file;
++  std::string context;
++  bool fallback_to_default_layout;
++};
++
+ struct BinaryPack {
+   fs::path header;
+-  fs::path pack;
+-  std::string context;
++  fs::path source_dir;
++  std::vector<BinaryPackOutput> packages;
+   std::vector<std::string> header_preludes;
+   std::vector<BinaryPackGroup> groups;
+ };
+ 
++bool PackBoolean(std::string_view value, bool default_value) {
++  if (value.empty()) {
++    return default_value;
++  }
++  if (value == "true" || value == "false") {
++    return value == "true";
++  }
++  throw std::runtime_error("Invalid GRIT Boolean attribute: " + std::string(value));
++}
++
+ struct BinaryPackOptions {
+   fs::path generated_root;
+   fs::path source_root;
+@@ -634,28 +651,26 @@
+ 
+ void ReadPackOutputs(xmlNode* outputs, BinaryPack& pack) {
+   CheckAttributes(outputs, {});
++  std::set<fs::path> paths;
+   for (auto* node = xmlFirstElementChild(outputs); node;
+        node = xmlNextElementSibling(node)) {
+     if (Tag(node) != "output") {
+       throw std::runtime_error("Expected a GRIT pack output");
+     }
+-    CheckAttributes(node, {"filename", "type", "context"});
++    CheckAttributes(node, {"filename", "type", "context", "fallback_to_default_layout"});
+     const auto type = Attribute(node, "type");
+     const auto path = LocalPackPath(Attribute(node, "filename"));
+     const auto context = Attribute(node, "context");
+-    if (!pack.header.empty() || !pack.pack.empty()) {
+-      if (context != pack.context) {
+-        throw std::runtime_error("GRIT header and pack contexts must match");
+-      }
+-    } else {
+-      pack.context = context;
++    if (!paths.insert(path).second) {
++      FileError("Repeated GRIT pack output", path);
+     }
+     if (type == "rc_header" && pack.header.empty()) {
+       pack.header = path;
+       pack.header_preludes = ReadHeaderPreludes(node);
+-    } else if (type == "data_package" && pack.pack.empty() &&
++    } else if (type == "data_package" && path.extension() == ".pak" &&
+                !xmlFirstElementChild(node)) {
+-      pack.pack = path;
++      pack.packages.push_back({path, context, PackBoolean(
++          Attribute(node, "fallback_to_default_layout"), true)});
+     } else {
+       throw std::runtime_error("Unsupported or repeated GRIT pack output");
+     }
+@@ -797,20 +812,20 @@
+ }
+ 
+ BinaryPackResource ReadPackPng(xmlNode* node,
+-                               const fs::path& source_dir,
+-                               std::string_view context,
+-                               const fs::path& source_root) {
++                               bool fallback_to_low_resolution) {
+   if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_scaled_image" ||
+-      context != "default_100_percent" || xmlFirstElementChild(node)) {
+-    throw std::runtime_error("Expected a GRIT PNG at the default 100 percent scale");
++      xmlFirstElementChild(node)) {
++    throw std::runtime_error("Expected a GRIT scaled PNG");
+   }
+-  CheckAttributes(node, {"name", "file", "type"});
+-  const auto file =
+-      PackSourcePath(Attribute(node, "file"), source_dir / context, source_root);
++  CheckAttributes(node, {"name", "file", "type", "fallback_to_low_resolution"});
++  const auto file = LocalPackPath(Attribute(node, "file"));
+   if (file.extension() != ".png") {
+     FileError("Expected a GRIT PNG input", file);
+   }
+-  return {Attribute(node, "name"), file, {}, false, PackPayload::kPng};
++  BinaryPackResource resource{Attribute(node, "name"), file, {}, false, PackPayload::kPng};
++  resource.fallback_to_low_resolution = PackBoolean(
++      Attribute(node, "fallback_to_low_resolution"), fallback_to_low_resolution);
++  return resource;
+ }
+ 
+ template <typename Visitor>
+@@ -820,7 +835,6 @@
+                        const Visitor& visit);
+ 
+ void ReadPackResources(xmlNode* release,
+-                       const fs::path& source_dir,
+                        const BinaryPackOptions& options,
+                        BinaryPack& pack) {
+   std::set<std::string> names;
+@@ -840,17 +854,19 @@
+     } else {
+       throw std::runtime_error("Unsupported GRIT pack resource group");
+     }
++    const bool fallback_to_low_resolution = type == "structures" &&
++        PackBoolean(Attribute(group, "fallback_to_low_resolution"), false);
+     BinaryPackGroup resources{std::string(type), {}};
+     VisitGritChildren(group, true, options.defines, [&](xmlNode* node, bool active) {
+       BinaryPackResource resource;
+       if (type == "includes") {
+-        resource = ReadPackInclude(node, source_dir, options);
++        resource = ReadPackInclude(node, pack.source_dir, options);
+       } else if (type == "messages") {
+         resource = ReadPackMessage(node);
+       } else if (Attribute(node, "type") == "chrome_scaled_image") {
+-        resource = ReadPackPng(node, source_dir, pack.context, options.source_root);
++        resource = ReadPackPng(node, fallback_to_low_resolution);
+       } else {
+-        resource = ReadLottieResource(node, source_dir);
++        resource = ReadLottieResource(node, pack.source_dir);
+       }
+       if (!ResourceIdentifier(resource.name) ||
+           !names.insert(resource.name).second) {
+@@ -878,12 +894,12 @@
+   }
+   CheckAttributes(root,
+                   {"current_release", "latest_public_release", "base_dir"});
+-  auto source_dir = path.parent_path();
++  BinaryPack pack;
++  pack.source_dir = path.parent_path();
+   const auto base = Attribute(root, "base_dir");
+   if (!base.empty() && base != ".") {
+-    source_dir /= LocalPackPath(base);
++    pack.source_dir /= LocalPackPath(base);
+   }
+-  BinaryPack pack;
+   bool outputs = false;
+   xmlNode* release = nullptr;
+   for (auto* node = xmlFirstElementChild(root); node;
+@@ -903,10 +919,9 @@
+     }
+   }
+   if (release) {
+-    ReadPackResources(release, source_dir, options, pack);
++    ReadPackResources(release, options, pack);
+   }
+-  if (pack.header.empty() || pack.pack.empty() || pack.groups.empty() ||
+-      pack.header == pack.pack || pack.pack.extension() != ".pak") {
++  if (pack.header.empty() || pack.packages.empty() || pack.groups.empty()) {
+     FileError("Expected a resource header and data package with resources",
+               path);
+   }
+@@ -937,7 +952,7 @@
+                 " ID for GRIT pack", grd);
+ }
+ 
+-std::string PackPng(std::string_view data, const fs::path& path) {
++std::string PackPng(std::string_view data, const fs::path& path, bool upscale) {
+   constexpr std::string_view signature = "\x89PNG\r\n\x1a\n";
+   constexpr std::string_view retained[]{"bKGD", "cHRM", "gAMA", "iCCP", "pHYs",
+                                          "sBIT", "sRGB", "tRNS", "acTL", "fcTL", "fdAT"};
+@@ -980,6 +995,10 @@
+   if (!ended) {
+     FileError("GRIT PNG is missing its end chunk", path);
+   }
++  if (upscale) {
++    // Chromium's zero-length csCl chunk asks the loader to scale a 1x asset.
++    special.append("\0\0\0\0csCl\xc1\x30\x60\x4d", 12);
++  }
+   output += special;
+   output += rest;
+   return output;
+@@ -989,9 +1008,6 @@
+                             const qt_filc::GritDefines& defines = {}) {
+   auto bytes =
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+-  if (resource.payload == PackPayload::kPng) {
+-    return PackPng(bytes, resource.file);
+-  }
+   if (resource.payload == PackPayload::kLottie ||
+       resource.payload == PackPayload::kPreprocessedHtml) {
+     if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+@@ -1017,6 +1033,49 @@
+   return resource.gzip ? GzipPackEntry(bytes) : std::move(bytes);
+ }
+ 
++std::optional<std::string> ReadScaledPackPng(
++    const BinaryPackResource& resource, const BinaryPackOutput& package,
++    const fs::path& source_dir, const fs::path& source_root,
++    std::set<fs::path>& dependencies) {
++  std::string_view context = package.context;
++  constexpr std::string_view suffix = "_percent";
++  if (!context.ends_with(suffix)) {
++    FileError("Expected a GRIT image scale context", package.file);
++  }
++  context.remove_suffix(suffix.size());
++  const auto split = context.rfind('_');
++  if (split == context.npos || split == 0 || split + 1 == context.size() ||
++      context.substr(split + 1).find_first_not_of("0123456789") != context.npos) {
++    FileError("Invalid GRIT image scale context", package.file);
++  }
++  const auto layout = context.substr(0, split);
++  const auto scale = context.substr(split + 1);
++  std::vector<std::string_view> layouts{layout};
++  if (package.fallback_to_default_layout && layout != "default") {
++    layouts.push_back("default");
++  }
++  std::vector<std::string_view> scales{scale};
++  if (resource.fallback_to_low_resolution && scale != "100") {
++    scales.push_back("100");
++  }
++  for (const auto candidate_layout : layouts) {
++    for (const auto candidate_scale : scales) {
++      const auto directory = LocalPackPath(std::string(candidate_layout) + '_' +
++                                           std::string(candidate_scale) + "_percent");
++      const auto path = PackSourcePath(resource.file.generic_string(), source_dir / directory,
++                                      source_root);
++      if (fs::is_regular_file(path)) {
++        dependencies.insert(path);
++        return PackPng(ReadFile(path), path, candidate_scale != scale);
++      }
++    }
++  }
++  if (!package.fallback_to_default_layout) {
++    return std::nullopt;
++  }
++  FileError("Missing GRIT PNG at scale " + std::string(scale), source_dir / resource.file);
++}
++
+ void CheckPackOutputs(const fs::path& expected,
+                       const std::set<fs::path>& required) {
+   std::set<fs::path> declared;
+@@ -1089,18 +1148,15 @@
+                      const BinaryPackOptions& options) {
+   const auto pack = ParseBinaryPack(grd, options);
+   const auto header_path = (directory / pack.header).lexically_normal();
+-  const auto pack_path = (directory / pack.pack).lexically_normal();
+-  CheckPackOutputs(expected, {header_path, pack_path});
++  std::set<fs::path> required{header_path};
++  for (const auto& package : pack.packages) {
++    required.insert((directory / package.file).lexically_normal());
++  }
++  CheckPackOutputs(expected, required);
+   auto header = PackHeader(pack.header_preludes, options.allowlist);
+   std::set<fs::path> dependencies{grd, ids, expected};
+-  std::vector<std::string> contents;
+-  size_t resource_count = 0;
+-  for (const auto& group : pack.groups) {
+-    resource_count += group.resources.size();
+-  }
+-  contents.reserve(resource_count);
+-  qt_filc::DataPackResources payloads;
+-  std::string info;
++  std::vector<std::pair<uint16_t, const BinaryPackResource*>> resources;
++  std::set<uint16_t> assigned;
+   for (const auto& group : pack.groups) {
+     const auto first_id = FirstPackResourceId(grd, ids, group.type);
+     CheckPackIdRange(grd, first_id, group.resources.size());
+@@ -1110,23 +1166,48 @@
+         continue;
+       }
+       const auto id = static_cast<uint16_t>(first_id + index);
+-      AppendPackDefine(header, resource.name, id, options.allowlist);
+-      info += resource.name + ',' + std::to_string(id) + ',' +
+-              grd.generic_string() + '\n';
+-      contents.push_back(ReadPackPayload(resource, options.defines));
+-      if (!payloads.emplace(id, contents.back()).second) {
++      if (!assigned.insert(id).second) {
+         FileError("GRIT resource groups share the same ID", grd);
+       }
+-      if (!resource.file.empty()) {
++      AppendPackDefine(header, resource.name, id, options.allowlist);
++      resources.emplace_back(id, &resource);
++      if (!resource.file.empty() && resource.payload != PackPayload::kPng) {
+         dependencies.insert(resource.file);
+       }
+     }
+   }
+   constexpr uint8_t utf8 = 1;
+-  const auto data = qt_filc::BuildDataPack(payloads, utf8);
++  struct GeneratedPack {
++    fs::path path;
++    std::string data;
++    std::string info;
++  };
++  std::vector<GeneratedPack> generated;
++  for (const auto& package : pack.packages) {
++    std::vector<std::string> contents;
++    contents.reserve(resources.size());
++    qt_filc::DataPackResources payloads;
++    std::string info;
++    for (const auto& [id, resource] : resources) {
++      auto payload = resource->payload == PackPayload::kPng
++          ? ReadScaledPackPng(*resource, package, pack.source_dir, options.source_root,
++                              dependencies)
++          : std::optional{ReadPackPayload(*resource, options.defines)};
++      if (payload) {
++        contents.push_back(std::move(*payload));
++        payloads.emplace(id, contents.back());
++        info += resource->name + ',' + std::to_string(id) + ',' +
++                grd.generic_string() + '\n';
++      }
++    }
++    generated.push_back({(directory / package.file).lexically_normal(),
++                         qt_filc::BuildDataPack(payloads, utf8), std::move(info)});
++  }
+   qt_filc::WriteGeneratedFile(header_path, header);
+-  qt_filc::WriteGeneratedFile(pack_path, data);
+-  qt_filc::WriteGeneratedFile(pack_path.string() + ".info", info);
++  for (const auto& package : generated) {
++    qt_filc::WriteGeneratedFile(package.path, package.data);
++    qt_filc::WriteGeneratedFile(package.path.string() + ".info", package.info);
++  }
+   WritePackDependencies(depfile, dependencies);
+ }
+ 
+--- a/src/3rdparty/chromium/third_party/blink/public/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/BUILD.gn
+@@ -555,6 +555,7 @@
+ grit("image_resources") {
+   output_dir = resources_out_dir
+   source = "blink_image_resources.grd"
++  filc_binary_data_pack = true
+   outputs = [
+     "grit/blink_image_resources.h",
+     "blink_image_resources_100_percent.pak",

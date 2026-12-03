@@ -1,0 +1,292 @@
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -871,6 +871,22 @@
+         endif()
+         list(APPEND arg_GN_ARGS
+             "qt_filc_dawn_extract=\"${filc_generator_dir}/${filc_dawn_extract_target}\"")
++        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
++            set(filc_crashpad_note_target qt_filc_crashpad_note)
++            if(NOT TARGET ${filc_crashpad_note_target})
++                add_executable(${filc_crashpad_note_target} EXCLUDE_FROM_ALL
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_crashpad_note.cc")
++                target_compile_features(${filc_crashpad_note_target} PRIVATE cxx_std_23)
++                target_include_directories(${filc_crashpad_note_target} PRIVATE
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/crashpad/crashpad")
++                set_target_properties(${filc_crashpad_note_target} PROPERTIES
++                    AUTOMOC OFF
++                    RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++                )
++            endif()
++            list(APPEND arg_GN_ARGS
++                "qt_filc_crashpad_note=\"${filc_generator_dir}/${filc_crashpad_note_target}\"")
++        endif()
+         set(filc_devtools_compress_target qt_filc_devtools_compress)
+         if(NOT TARGET ${filc_devtools_compress_target})
+             find_package(Threads REQUIRED)
+@@ -1074,6 +1090,7 @@
+             ${filc_perfetto_sql_target}
+             ${filc_vector_icons_target}
+             ${filc_dawn_extract_target}
++            ${filc_crashpad_note_target}
+             ${filc_devtools_compress_target}
+             ${filc_metrics_allowlist_target}
+             ${filc_metrics_builders_target}
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -22,6 +22,7 @@
+   qt_filc_perfetto_sql = ""
+   qt_filc_vector_icons = ""
+   qt_filc_dawn_extract = ""
++  qt_filc_crashpad_note = ""
+   qt_filc_devtools_compress = ""
+   qt_filc_metrics_allowlist = ""
+   qt_filc_metrics_builders = ""
+--- a/src/3rdparty/chromium/third_party/crashpad/crashpad/client/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/crashpad/crashpad/client/BUILD.gn
+@@ -14,6 +14,10 @@
+ 
+ import("../build/crashpad_buildconfig.gni")
+ 
++if (crashpad_is_in_chromium) {
++  import("//build/config/filc.gni")
++}
++
+ crashpad_static_library("client") {
+   sources = [
+     "crashpad_client.h",
+@@ -124,6 +128,23 @@
+   }
+ }
+ 
++use_filc_crashpad_note =
++    crashpad_is_linux && current_cpu == "x64" &&
++    defined(qt_filc_crashpad_note) && qt_filc_crashpad_note != ""
++
++if (use_filc_crashpad_note) {
++  action("generate_crashpad_note") {
++    script = qt_filc_crashpad_note
++    run_script_directly = true
++    outputs = [ "$target_gen_dir/crashpad_info_note_filc.o" ]
++    args = rebase_path(outputs, root_build_dir)
++  }
++
++  config("retain_crashpad_note") {
++    ldflags = [ "-Wl,--undefined=CRASHPAD_NOTE_REFERENCE" ]
++  }
++}
++
+ static_library("common") {
+   sources = [
+     "annotation.cc",
+@@ -149,10 +170,10 @@
+     sources += [ "crash_report_database_win.cc" ]
+   }
+   if (crashpad_is_linux || crashpad_is_android || crashpad_is_fuchsia) {
+-    sources += [
+-      "crash_report_database_generic.cc",
+-      "crashpad_info_note.S",
+-    ]
++    sources += [ "crash_report_database_generic.cc" ]
++    if (!use_filc_crashpad_note) {
++      sources += [ "crashpad_info_note.S" ]
++    }
+   }
+ 
+   public_configs = [ "..:crashpad_config" ]
+@@ -163,6 +184,13 @@
+   deps = [ "../util" ]
+   configs += [ "../build:flock_always_supported_defines" ]
+ 
++  if (use_filc_crashpad_note) {
++    sources += get_target_outputs(":generate_crashpad_note")
++    deps += [ ":generate_crashpad_note" ]
++    all_dependent_configs = [ ":retain_crashpad_note" ]
++    defines = [ "CRASHPAD_FILC_NOTE" ]
++  }
++
+   if (crashpad_is_apple) {
+     deps += [ "../build:apple_enable_arc" ]
+   }
+--- a/src/3rdparty/chromium/third_party/crashpad/crashpad/client/crashpad_info.cc
++++ b/src/3rdparty/chromium/third_party/crashpad/crashpad/client/crashpad_info.cc
+@@ -107,12 +107,18 @@
+ 
+ CrashpadInfo g_crashpad_info;
+ 
++#if defined(CRASHPAD_FILC_NOTE)
++// Gives the ELF note an address for the data behind the Fil-C global accessor.
++asm(".filc_unsafe_export _ZN8crashpad15g_crashpad_infoE");
++#else
+ extern "C" int* CRASHPAD_NOTE_REFERENCE;
++#endif
+ 
+ // static
+ CrashpadInfo* CrashpadInfo::GetCrashpadInfo() {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++#if !defined(CRASHPAD_FILC_NOTE) && \
++    (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++     BUILDFLAG(IS_FUCHSIA))
+   // This otherwise-unused reference is used so that any module that
+   // references GetCrashpadInfo() will also include the note in the
+   // .note.crashpad.info section. That note in turn contains the address of
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_crashpad_note.cc
+@@ -0,0 +1,157 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_write_generated_file.h"
++#include "util/misc/elf_note_types.h"
++
++#include <elf.h>
++
++#include <array>
++#include <bit>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <exception>
++#include <filesystem>
++#include <iostream>
++#include <string>
++#include <string_view>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace {
++
++constexpr char kStrings[] =
++    "\0.note.crashpad.info\0.rodata\0.rela.note.crashpad.info\0.symtab\0"
++    ".strtab\0.note.GNU-stack\0CRASHPAD_NOTE_REFERENCE\0_ZN8crashpad15g_crashpad_infoE";
++
++constexpr uint32_t Name(std::string_view value) {
++  const std::string_view table(kStrings, sizeof(kStrings));
++  return static_cast<uint32_t>(table.find(value));
++}
++
++enum Section : uint16_t {
++  kUndefined,
++  kCrashpadNote,
++  kReference,
++  kNoteRelocations,
++  kSymbols,
++  kStringsSection,
++  kStack,
++  kSectionCount,
++};
++
++struct CrashpadNote {
++  Elf64_Nhdr metadata{sizeof(CRASHPAD_ELF_NOTE_NAME), sizeof(int64_t),
++                      CRASHPAD_ELF_NOTE_TYPE_CRASHPAD_INFO};
++  char name[12] = CRASHPAD_ELF_NOTE_NAME;
++  int64_t crashpad_info_offset = 0;
++};
++
++struct CrashpadNoteObject {
++  Elf64_Ehdr header = {};
++  CrashpadNote note;
++  uint64_t reference = offsetof(CrashpadNote, name);
++  Elf64_Rela relocation{offsetof(CrashpadNote, crashpad_info_offset),
++                        ELF64_R_INFO(2, R_X86_64_PC64), 0};
++  std::array<Elf64_Sym, 3> symbols = {{
++      {},
++      {Name("CRASHPAD_NOTE_REFERENCE"), ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT),
++       STV_HIDDEN, kReference, 0, sizeof(uint64_t)},
++      {Name("_ZN8crashpad15g_crashpad_infoE"), ELF64_ST_INFO(STB_GLOBAL, STT_NOTYPE),
++       STV_HIDDEN, kUndefined, 0, 0},
++  }};
++  std::array<char, sizeof(kStrings)> strings = std::to_array(kStrings);
++  std::array<Elf64_Shdr, kSectionCount> sections = {};
++};
++
++static_assert(std::endian::native == std::endian::little);
++static_assert(offsetof(CrashpadNote, crashpad_info_offset) == 24);
++static_assert(sizeof(CrashpadNote) == 32);
++
++Elf64_Shdr SectionHeader(std::string_view name, uint32_t type, size_t offset,
++                         size_t size, size_t alignment, uint64_t flags = 0) {
++  Elf64_Shdr section{};
++  section.sh_name = Name(name);
++  section.sh_type = type;
++  section.sh_flags = flags;
++  section.sh_offset = offset;
++  section.sh_size = size;
++  section.sh_addralign = alignment;
++  return section;
++}
++
++void GenerateCrashpadNote(const std::filesystem::path& output) {
++  CrashpadNoteObject object{};
++  auto& header = object.header;
++  header.e_ident[EI_MAG0] = ELFMAG0;
++  header.e_ident[EI_MAG1] = ELFMAG1;
++  header.e_ident[EI_MAG2] = ELFMAG2;
++  header.e_ident[EI_MAG3] = ELFMAG3;
++  header.e_ident[EI_CLASS] = ELFCLASS64;
++  header.e_ident[EI_DATA] = ELFDATA2LSB;
++  header.e_ident[EI_VERSION] = EV_CURRENT;
++  header.e_type = ET_REL;
++  header.e_machine = EM_X86_64;
++  header.e_version = EV_CURRENT;
++  header.e_shoff = offsetof(CrashpadNoteObject, sections);
++  header.e_ehsize = sizeof(header);
++  header.e_shentsize = sizeof(Elf64_Shdr);
++  header.e_shnum = kSectionCount;
++  header.e_shstrndx = kStringsSection;
++
++  object.sections[kCrashpadNote] =
++      SectionHeader(".note.crashpad.info", SHT_NOTE, offsetof(CrashpadNoteObject, note),
++                    sizeof(object.note), 4, SHF_ALLOC);
++  object.sections[kReference] =
++      SectionHeader(".rodata", SHT_PROGBITS, offsetof(CrashpadNoteObject, reference),
++                    sizeof(object.reference), alignof(uint64_t), SHF_ALLOC);
++  auto& relocations = object.sections[kNoteRelocations];
++  relocations = SectionHeader(".rela.note.crashpad.info", SHT_RELA,
++                              offsetof(CrashpadNoteObject, relocation),
++                              sizeof(object.relocation), alignof(Elf64_Rela), SHF_INFO_LINK);
++  relocations.sh_link = kSymbols;
++  relocations.sh_info = kCrashpadNote;
++  relocations.sh_entsize = sizeof(Elf64_Rela);
++  auto& symbols = object.sections[kSymbols];
++  symbols = SectionHeader(".symtab", SHT_SYMTAB, offsetof(CrashpadNoteObject, symbols),
++                          sizeof(object.symbols), alignof(Elf64_Sym));
++  symbols.sh_link = kStringsSection;
++  symbols.sh_info = 1;
++  symbols.sh_entsize = sizeof(Elf64_Sym);
++  object.sections[kStringsSection] =
++      SectionHeader(".strtab", SHT_STRTAB, offsetof(CrashpadNoteObject, strings),
++                    sizeof(object.strings), 1);
++  object.sections[kStack] = SectionHeader(".note.GNU-stack", SHT_PROGBITS, 0, 0, 1);
++  std::string bytes(sizeof(object), '\0');
++  const auto write = [&bytes](size_t offset, const auto& value) {
++    std::memcpy(bytes.data() + offset, &value, sizeof(value));
++  };
++  write(offsetof(CrashpadNoteObject, header), object.header);
++  write(offsetof(CrashpadNoteObject, note), object.note);
++  write(offsetof(CrashpadNoteObject, reference), object.reference);
++  write(offsetof(CrashpadNoteObject, relocation), object.relocation);
++  write(offsetof(CrashpadNoteObject, symbols), object.symbols);
++  write(offsetof(CrashpadNoteObject, strings), object.strings);
++  write(offsetof(CrashpadNoteObject, sections), object.sections);
++  qt_filc::WriteGeneratedFile(output, bytes);
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++  if (argc != 2) {
++    std::cerr << "Usage: qt_filc_crashpad_note OUTPUT\n";
++    return 2;
++  }
++  try {
++    GenerateCrashpadNote(argv[1]);
++    return 0;
++  } catch (const std::exception& error) {
++    std::cerr << "qt_filc_crashpad_note: " << error.what() << '\n';
++    return 1;
++  }
++}

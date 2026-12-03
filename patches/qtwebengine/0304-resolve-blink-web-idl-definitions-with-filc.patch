@@ -1,0 +1,585 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_parser.h
+@@ -24,10 +24,10 @@
+   void SetList(std::string_view key, std::vector<std::string> values);
+   void SetFlag(std::string_view key, bool value = true);
+ 
+-  std::string_view node_class;
++  std::string node_class;
+   size_t line;
+   size_t position;
+-  std::vector<std::pair<std::string_view, Property>> properties;
++  std::vector<std::pair<std::string, Property>> properties;
+   std::vector<AstNode> children;
+ };
+ 
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_ast_reader.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_AST_READER_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_AST_READER_H_
++
++#include "qt_filc_web_idl_parser.h"
++
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace qt_filc::web_idl {
++
++struct AstGroup {
++  std::string component;
++  bool for_testing;
++  std::vector<AstNode> files;
++};
++
++// Reads the object layout emitted by qt_filc_collect_web_idl.
++AstGroup ReadAstGroup(std::string_view bytes, std::string_view input_path);
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_AST_READER_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_ast_reader.cc
+@@ -0,0 +1,254 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_ast_reader.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <stdexcept>
++#include <utility>
++
++namespace qt_filc::web_idl {
++namespace {
++
++class AstReader {
++ public:
++  AstReader(std::string_view bytes, std::string_view input_path)
++      : bytes_(bytes), input_path_(input_path) {}
++
++  AstGroup Read() {
++    Expect("\x80\x02");
++    Expect("cweb_idl.ast_group\nAstGroup\n)\x81}");
++    Key("_component");
++    Expect("cweb_idl.composition_parts\nComponent\n");
++    auto component = Text();
++    constexpr std::string_view components[]{
++        "core", "modules", "extensions_chromeos", "extensions_webview"};
++    if (!std::ranges::contains(components, component)) {
++      Fail("Unknown Blink component");
++    }
++    Expect("\x85\x81s");
++    Key("_for_testing");
++    const auto for_testing = Bool();
++    Expect("s");
++    Key("_nodes");
++    Expect("]");
++
++    AstGroup group{std::string(component), for_testing, {}};
++    while (Peek() != 's') {
++      auto file = Node(std::nullopt, {}, 0);
++      if (file.node_class != "File" || file.Name().empty()) {
++        Fail("Expected a File node");
++      }
++      group.files.push_back(std::move(file));
++      Expect("a");
++    }
++    Expect("sb.");
++    if (cursor_ != bytes_.size()) {
++      Fail("Trailing data after the AST group");
++    }
++    return group;
++  }
++
++ private:
++  AstNode Node(std::optional<uint32_t> parent, std::string_view filename, size_t depth) {
++    // Nested Web IDL types and attributes do not approach this depth.
++    if (depth == 512) {
++      Fail("AST nesting exceeds 512 nodes");
++    }
++    Expect("cidl_parser.idl_node\nIDLNode\n)\x81");
++    const auto reference = Remember(std::nullopt);
++    Expect("}");
++    Key("_cls");
++    const auto node_class = Text();
++    Expect("s");
++    Key("_properties");
++    Expect("}");
++    Key("ERRORS");
++    if (parent) {
++      Expect("]");
++    } else if (Number() != 0) {
++      Fail("AST group contains a file with parser errors");
++    }
++    Expect("s");
++    Key("WARNINGS");
++    Expect("]s");
++    Key("FILENAME");
++    const auto source_file = Text();
++    if (source_file.empty() || (parent && source_file != filename)) {
++      Fail("Invalid source filename");
++    }
++    Expect("s");
++    Key("LINENO");
++    const auto line = Number();
++    Expect("s");
++    Key("POSITION");
++    const auto position = Number();
++    Expect("s");
++
++    AstNode node(node_class, line, position);
++    while (Peek() != 's') {
++      const auto key = Text();
++      const auto exists = std::ranges::find(
++          node.properties, key, &decltype(node.properties)::value_type::first);
++      if (exists != node.properties.end()) {
++        Fail("Duplicate AST node property");
++      }
++      auto value = ReadProperty();
++      if (key == "NAME" && !std::holds_alternative<std::string>(value)) {
++        Fail("AST node name must be text");
++      }
++      node.properties.emplace_back(std::string(key), std::move(value));
++      Expect("s");
++    }
++    if (!parent && node.Name() != source_file) {
++      Fail("File node name differs from its source filename");
++    }
++    Expect("s");
++    Key("_parent");
++    if (parent) {
++      if (ReadReference() != *parent) {
++        Fail("Invalid AST parent reference");
++      }
++    } else {
++      Expect("N");
++    }
++    Expect("s");
++    Key("_children");
++    Expect("]");
++    while (Peek() != 's') {
++      node.children.push_back(Node(reference, source_file, depth + 1));
++      Expect("a");
++    }
++    Expect("sb");
++    return node;
++  }
++
++  Property ReadProperty() {
++    if (Peek() == ']') {
++      Expect("]");
++      std::vector<std::string> values;
++      while (Peek() != 's') {
++        values.emplace_back(Text());
++        Expect("a");
++      }
++      return values;
++    }
++    const auto next = static_cast<unsigned char>(Peek());
++    if (next == 0x88 || next == 0x89) {
++      return Bool();
++    }
++    return std::string(Text());
++  }
++
++  bool Bool() {
++    switch (static_cast<unsigned char>(Peek())) {
++      case 0x88:
++        ++cursor_;
++        return true;
++      case 0x89:
++        ++cursor_;
++        return false;
++      default:
++        Fail("Expected a pickle Boolean");
++    }
++  }
++
++  uint32_t Number() {
++    Expect("J");
++    const auto number = Word();
++    if (number > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
++      Fail("Expected a nonnegative AST location");
++    }
++    return number;
++  }
++
++  void Key(std::string_view key) {
++    if (Text() != key) {
++      Fail("Expected AST key " + std::string(key));
++    }
++  }
++
++  std::string_view Text() {
++    if (Peek() == 'j') {
++      const auto text = memo_[ReadReference()];
++      if (!text) {
++        Fail("Expected a string reference");
++      }
++      return *text;
++    }
++    Expect("X");
++    const auto length = Word();
++    if (length > bytes_.size() - cursor_) {
++      Fail("Truncated AST text");
++    }
++    const auto text = bytes_.substr(cursor_, length);
++    cursor_ += length;
++    Remember(text);
++    return text;
++  }
++
++  uint32_t Remember(std::optional<std::string_view> text) {
++    Expect("r");
++    const auto reference = Word();
++    if (reference != memo_.size()) {
++      Fail("Unexpected AST memo index");
++    }
++    memo_.push_back(text);
++    return reference;
++  }
++
++  uint32_t ReadReference() {
++    Expect("j");
++    const auto reference = Word();
++    if (reference >= memo_.size()) {
++      Fail("Unknown AST memo reference");
++    }
++    return reference;
++  }
++
++  uint32_t Word() {
++    uint32_t result = 0;
++    for (unsigned shift = 0; shift < 32; shift += 8) {
++      result |= uint32_t(static_cast<unsigned char>(Peek())) << shift;
++      ++cursor_;
++    }
++    return result;
++  }
++
++  char Peek() const {
++    if (cursor_ == bytes_.size()) {
++      Fail("Unexpected end of AST group");
++    }
++    return bytes_[cursor_];
++  }
++
++  void Expect(std::string_view expected) {
++    if (!bytes_.substr(cursor_).starts_with(expected)) {
++      Fail("Unexpected opcode or object layout");
++    }
++    cursor_ += expected.size();
++  }
++
++  [[noreturn]] void Fail(std::string_view message) const {
++    throw std::runtime_error(std::string(input_path_) + " at byte " +
++                             std::to_string(cursor_) + ": " + std::string(message));
++  }
++
++  std::string_view bytes_;
++  std::string_view input_path_;
++  size_t cursor_ = 0;
++  // An empty entry represents an IDLNode. Strings retain their input views.
++  std::vector<std::optional<std::string_view>> memo_;
++};
++
++}  // namespace
++
++AstGroup ReadAstGroup(std::string_view bytes, std::string_view input_path) {
++  return AstReader(bytes, input_path).Read();
++}
++
++}  // namespace qt_filc::web_idl
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.h
+@@ -0,0 +1,58 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_DEFINITIONS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_DEFINITIONS_H_
++
++#include "qt_filc_web_idl_ast_reader.h"
++
++#include <map>
++
++namespace qt_filc::web_idl {
++
++enum class DefinitionKind {
++  kInterface,
++  kMixin,
++  kDictionary,
++  kNamespace,
++  kCallbackFunction,
++  kCallbackInterface,
++  kEnumeration,
++  kTypedef,
++};
++
++struct Fragment {
++  size_t group;
++  size_t file;
++  size_t definition;
++};
++
++struct Member {
++  Fragment fragment;
++  size_t child;
++};
++
++struct Definition {
++  DefinitionKind kind;
++  Fragment primary;
++  std::vector<Fragment> partials;
++  std::vector<std::string> mixins;
++  std::vector<std::string> ancestors;
++  std::vector<Member> own_members;
++};
++
++struct DefinitionGraph {
++  const AstNode& Get(Fragment fragment) const;
++  const AstNode& Get(Member member) const;
++  std::string Location(Fragment fragment) const;
++  std::vector<AstGroup> groups;
++  std::map<std::string, Definition, std::less<>> definitions;
++};
++
++DefinitionGraph BuildDefinitionGraph(std::vector<AstGroup> groups);
++std::string_view NameOf(DefinitionKind kind);
++
++}  // namespace qt_filc::web_idl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEB_IDL_DEFINITIONS_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_web_idl_definitions.cc
+@@ -0,0 +1,219 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_web_idl_definitions.h"
++
++#include <algorithm>
++#include <set>
++#include <span>
++#include <stdexcept>
++#include <utility>
++
++namespace qt_filc::web_idl {
++namespace {
++
++const Property* FindProperty(const AstNode& node, std::string_view key) {
++  const auto entry = std::ranges::find(
++      node.properties, key, &decltype(node.properties)::value_type::first);
++  return entry == node.properties.end() ? nullptr : &entry->second;
++}
++
++bool HasFlag(const AstNode& node, std::string_view key) {
++  const auto* value = FindProperty(node, key);
++  return value && std::get<bool>(*value);
++}
++
++std::string_view TextProperty(const AstNode& node, std::string_view key) {
++  const auto* value = FindProperty(node, key);
++  return value ? std::get<std::string>(*value) : std::string_view{};
++}
++
++const AstNode* FindChild(const AstNode& node, std::string_view node_class) {
++  const auto child = std::ranges::find(node.children, node_class, &AstNode::node_class);
++  return child == node.children.end() ? nullptr : &*child;
++}
++
++DefinitionKind Classify(const AstNode& declaration) {
++  if (declaration.node_class == "Interface") {
++    if (HasFlag(declaration, "CALLBACK")) {
++      return DefinitionKind::kCallbackInterface;
++    }
++    return HasFlag(declaration, "MIXIN") ? DefinitionKind::kMixin : DefinitionKind::kInterface;
++  }
++  if (declaration.node_class == "Dictionary") {
++    return DefinitionKind::kDictionary;
++  }
++  if (declaration.node_class == "Namespace") {
++    return DefinitionKind::kNamespace;
++  }
++  if (declaration.node_class == "Callback") {
++    return DefinitionKind::kCallbackFunction;
++  }
++  if (declaration.node_class == "Enum") {
++    return DefinitionKind::kEnumeration;
++  }
++  if (declaration.node_class == "Typedef") {
++    return DefinitionKind::kTypedef;
++  }
++  throw std::runtime_error("Unknown Web IDL definition class " + declaration.node_class);
++}
++
++void AppendMembers(const DefinitionGraph& graph, Fragment fragment, std::vector<Member>& members) {
++  const auto& nodes = graph.Get(fragment).children;
++  constexpr std::string_view member_classes[]{
++      "AsyncIterable", "Attribute", "Const", "Constructor", "EnumItem",
++      "Iterable", "Key", "Maplike", "Operation", "Setlike", "Stringifier"};
++  for (size_t index = 0; index < nodes.size(); ++index) {
++    if (std::ranges::contains(member_classes, nodes[index].node_class)) {
++      members.push_back({fragment, index});
++    }
++  }
++}
++
++void MergePartialDefinitions(DefinitionGraph& graph, std::span<const Fragment> partials) {
++  for (const auto fragment : partials) {
++    const auto& node = graph.Get(fragment);
++    const auto target = graph.definitions.find(node.Name());
++    if (target == graph.definitions.end() || target->second.kind != Classify(node)) {
++      throw std::runtime_error(graph.Location(fragment) + ": no full definition for partial " +
++                               std::string(node.Name()));
++    }
++    auto& definition = target->second;
++    definition.partials.push_back(fragment);
++    AppendMembers(graph, fragment, definition.own_members);
++  }
++}
++
++void MergeMixins(DefinitionGraph& graph, std::span<const Fragment> includes) {
++  for (const auto fragment : includes) {
++    const auto& node = graph.Get(fragment);
++    const auto target = graph.definitions.find(node.Name());
++    if (target == graph.definitions.end() ||
++        (target->second.kind != DefinitionKind::kInterface &&
++         target->second.kind != DefinitionKind::kMixin)) {
++      throw std::runtime_error(graph.Location(fragment) + ": unknown interface " +
++                               std::string(node.Name()) + " in includes declaration");
++    }
++    const auto name = TextProperty(node, "REFERENCE");
++    const auto mixin = graph.definitions.find(name);
++    if (mixin == graph.definitions.end() || mixin->second.kind != DefinitionKind::kMixin) {
++      throw std::runtime_error(graph.Location(fragment) + ": unknown mixin " +
++                               std::string(name) + " in includes declaration");
++    }
++    auto& definition = target->second;
++    if (std::ranges::contains(definition.mixins, name)) {
++      throw std::runtime_error(graph.Location(fragment) + ": duplicate inclusion of mixin " +
++                               std::string(name));
++    }
++    definition.mixins.emplace_back(name);
++    // Match Blink's compiler, which materializes direct includes on concrete interfaces.
++    if (definition.kind == DefinitionKind::kInterface) {
++      const auto& members = mixin->second.own_members;
++      definition.own_members.insert(definition.own_members.end(), members.begin(), members.end());
++    }
++  }
++}
++
++void ResolveInheritance(DefinitionGraph& graph) {
++  for (auto& [name, definition] : graph.definitions) {
++    std::set<std::string_view> visited{name};
++    auto fragment = definition.primary;
++    while (const auto* parent = FindChild(graph.Get(fragment), "Inherit")) {
++      const auto target = graph.definitions.find(parent->Name());
++      if (target == graph.definitions.end() || target->second.kind != definition.kind) {
++        throw std::runtime_error(graph.Location(fragment) +
++                                 ": unknown or incompatible parent " + std::string(parent->Name()));
++      }
++      if (!visited.insert(target->first).second) {
++        throw std::runtime_error(graph.Location(fragment) + ": inheritance cycle at " + target->first);
++      }
++      definition.ancestors.push_back(target->first);
++      fragment = target->second.primary;
++    }
++    if (definition.kind == DefinitionKind::kDictionary) {
++      std::ranges::stable_sort(definition.own_members, {}, [&](Member member) {
++        return graph.Get(member).Name();
++      });
++    }
++  }
++}
++
++}  // namespace
++
++const AstNode& DefinitionGraph::Get(Fragment fragment) const {
++  return groups.at(fragment.group).files.at(fragment.file).children.at(fragment.definition);
++}
++
++const AstNode& DefinitionGraph::Get(Member member) const {
++  return Get(member.fragment).children.at(member.child);
++}
++
++std::string DefinitionGraph::Location(Fragment fragment) const {
++  const auto& file = groups.at(fragment.group).files.at(fragment.file);
++  return std::string(file.Name()) + ':' + std::to_string(Get(fragment).line);
++}
++
++std::string_view NameOf(DefinitionKind kind) {
++  switch (kind) {
++    case DefinitionKind::kInterface:
++      return "interface";
++    case DefinitionKind::kMixin:
++      return "interface mixin";
++    case DefinitionKind::kDictionary:
++      return "dictionary";
++    case DefinitionKind::kNamespace:
++      return "namespace";
++    case DefinitionKind::kCallbackFunction:
++      return "callback function";
++    case DefinitionKind::kCallbackInterface:
++      return "callback interface";
++    case DefinitionKind::kEnumeration:
++      return "enumeration";
++    case DefinitionKind::kTypedef:
++      return "typedef";
++  }
++  throw std::runtime_error("Unknown Web IDL definition kind");
++}
++
++DefinitionGraph BuildDefinitionGraph(std::vector<AstGroup> groups) {
++  DefinitionGraph graph{std::move(groups), {}};
++  std::vector<Fragment> partials;
++  std::vector<Fragment> includes;
++  for (size_t group = 0; group < graph.groups.size(); ++group) {
++    const auto& files = graph.groups[group].files;
++    for (size_t file = 0; file < files.size(); ++file) {
++      const auto& declarations = files[file].children;
++      for (size_t index = 0; index < declarations.size(); ++index) {
++        const auto& declaration = declarations[index];
++        const Fragment fragment{group, file, index};
++        if (declaration.Name().empty()) {
++          throw std::runtime_error(graph.Location(fragment) + ": unnamed Web IDL declaration");
++        }
++        if (declaration.node_class == "Includes") {
++          includes.push_back(fragment);
++          continue;
++        }
++        if (HasFlag(declaration, "PARTIAL")) {
++          partials.push_back(fragment);
++          continue;
++        }
++        Definition definition{Classify(declaration), fragment, {}, {}, {}, {}};
++        AppendMembers(graph, fragment, definition.own_members);
++        const auto [existing, inserted] = graph.definitions.try_emplace(
++            std::string(declaration.Name()), std::move(definition));
++        if (!inserted) {
++          throw std::runtime_error(graph.Location(fragment) + ": duplicate definition " +
++                                   existing->first + ", first defined at " +
++                                   graph.Location(existing->second.primary));
++        }
++      }
++    }
++  }
++  MergePartialDefinitions(graph, partials);
++  MergeMixins(graph, includes);
++  ResolveInheritance(graph);
++  return graph;
++}
++
++}  // namespace qt_filc::web_idl

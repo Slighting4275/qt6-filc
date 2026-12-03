@@ -1,0 +1,417 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1461,6 +1461,10 @@
+       qt_filc::GenerateBlinkPublicRuntimeFeatures(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-common-runtime-features" && argc == 5) {
+       qt_filc::GenerateBlinkCommonRuntimeFeatures(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-runtime-state-headers" && argc == 5) {
++      qt_filc::GenerateBlinkRuntimeStateHeaders(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-runtime-state-implementation" && argc == 5) {
++      qt_filc::GenerateBlinkRuntimeStateImplementation(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-internal-settings" && argc == 4) {
+       qt_filc::GenerateBlinkInternalSettings(argv[2], argv[3]);
+     } else if (command == "blink-settings-base" && argc == 4) {
+@@ -1541,6 +1545,7 @@
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+           "blink-internal-runtime-flags, blink-public-runtime-features, "
+           "blink-common-runtime-features, "
++          "blink-runtime-state-headers, blink-runtime-state-implementation, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, permissions-policy-features, "
+           "permissions-policy-public-names, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -402,6 +402,8 @@
+   std::string condition;
+   std::vector<std::string> prerequisites;
+   bool browser_access;
++  bool browser_write_access;
++  bool origin_trial_allows_third_party;
+   bool origin_trial;
+   bool in_origin_trial;
+   bool implied;
+@@ -452,6 +454,7 @@
+   const bool read = enabled("browser_process_read_access");
+   const bool write = enabled("browser_process_read_write_access");
+   const bool origin_trial = !text("origin_trial_feature_name").empty();
++  const bool allows_third_party = enabled("origin_trial_allows_third_party");
+   const bool settable = enabled("settable_from_internals");
+   const bool public_access = enabled("public");
+   auto base_feature = std::string(text("base_feature"));
+@@ -510,6 +513,8 @@
+           .condition = std::string(condition),
+           .prerequisites = implied ? std::move(implied_by) : std::move(depends_on),
+           .browser_access = read || write,
++          .browser_write_access = write,
++          .origin_trial_allows_third_party = allows_third_party,
+           .origin_trial = origin_trial,
+           .in_origin_trial = origin_trial,
+           .implied = implied,
+@@ -2531,6 +2536,196 @@
+   }
+ }
+ 
++void GenerateBlinkRuntimeStateHeaders(const fs::path& source,
++                                      const fs::path& overrides,
++                                      const fs::path& output_dir) {
++  const auto features = LoadRuntimeFeatures(source, overrides);
++  const auto write_header = [&](std::string_view name, const std::string& body) {
++    const auto header = std::string(name) + ".h";
++    const auto guard = HeaderGuard(
++        "third_party/blink/public/common/runtime_feature_state/" + header);
++    WriteGeneratedFile(output_dir / header,
++        Preamble("templates/" + header + ".tmpl", source, "2022") +
++        "#ifndef " + guard + "\n#define " + guard + "\n\n" + body +
++        "\n#endif  // " + guard + '\n');
++  };
++  std::string read = R"CPP(#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/check.h"
++#include "base/containers/flat_map.h"
++#include "base/containers/span.h"
++#include "base/time/time.h"
++#include "base/types/pass_key.h"
++#include "third_party/blink/public/common/common_export.h"
++#include "third_party/blink/public/common/origin_trials/origin_trials.h"
++#include "third_party/blink/public/common/origin_trials/trial_token_result.h"
++#include "third_party/blink/public/common/origin_trials/trial_token_validator.h"
++#include "third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom-shared.h"
++#include "url/origin.h"
++
++namespace content {
++class OriginTrialStateHostImpl;
++class RuntimeFeatureStateDocumentData;
++}  // namespace content
++
++namespace blink {
++
++// Reads the feature states attached to a committed navigation.
++class BLINK_COMMON_EXPORT RuntimeFeatureStateReadContext {
++ public:
++  const base::flat_map<blink::mojom::RuntimeFeature, bool>&
++  GetFeatureOverrides() const {
++    return feature_overrides_;
++  }
++
++)CPP";
++  std::string write = R"CPP(#include "third_party/blink/public/common/common_export.h"
++#include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_read_context.h"
++#include "third_party/blink/public/mojom/runtime_feature_state/runtime_feature.mojom-shared.h"
++
++namespace blink {
++
++// Allows browser-controlled navigation features to be set before commit.
++class BLINK_COMMON_EXPORT RuntimeFeatureStateContext
++    : public RuntimeFeatureStateReadContext {
++ public:
++  explicit RuntimeFeatureStateContext() { PopulateInitialValues(); }
++
++)CPP";
++  for (const auto& feature : features) {
++    if (feature.browser_access) {
++      read += "  bool Is" + feature.name + "Enabled() const {\n"
++              "    return IsEnabled(blink::mojom::RuntimeFeature::k" + feature.name + ");\n"
++              "  }\n";
++    }
++    if (feature.browser_write_access) {
++      write += "  void Set" + feature.name + "Enabled(bool enabled) {\n"
++               "    SetIsEnabled(blink::mojom::RuntimeFeature::k" + feature.name + ", enabled);\n"
++               "  }\n";
++    }
++  }
++  read += "\n";
++  for (const auto& feature : features) {
++    if (feature.browser_access && feature.origin_trial_allows_third_party) {
++      read += "  bool Is" + feature.name + "EnabledForThirdParty(\n"
++              "      const base::span<url::Origin>& third_party_origins) const {\n"
++              "    return IsEnabledForThirdParty(\n"
++              "        blink::mojom::RuntimeFeature::k" + feature.name + ", third_party_origins);\n"
++              "  }\n";
++    }
++  }
++  read += R"CPP(
++ protected:
++  RuntimeFeatureStateReadContext() = default;
++
++  bool IsEnabled(blink::mojom::RuntimeFeature feature) const {
++    auto override_it = feature_overrides_.find(feature);
++    if (override_it != feature_overrides_.end())
++      return override_it->second;
++
++    auto initial_it = initial_values_.find(feature);
++    CHECK(initial_it != initial_values_.end());
++    return initial_it->second;
++  }
++
++  bool IsEnabledForThirdParty(
++      blink::mojom::RuntimeFeature feature,
++      const base::span<url::Origin>& third_party_origins) const {
++    auto override_it = possible_third_party_feature_overrides_.find(feature);
++    if (override_it == possible_third_party_feature_overrides_.end())
++      return false;
++
++    blink::TrialTokenValidator validator;
++    for (const auto& token : override_it->second) {
++      blink::TrialTokenResult result = validator.ValidateTokenAndTrial(
++          token, origin(), third_party_origins, base::Time::Now());
++      if (result.Status() == blink::OriginTrialTokenStatus::kSuccess &&
++          result.ParsedToken()->is_third_party()) {
++        return blink::origin_trials::IsTrialValid(result.ParsedToken()->feature_name()) &&
++               blink::origin_trials::IsTrialEnabledForBrowserProcessReadAccess(
++                   result.ParsedToken()->feature_name());
++      }
++    }
++    return false;
++  }
++
++  const url::Origin& origin() const {
++    CHECK(origin_.has_value());
++    return *origin_;
++  }
++
++  base::flat_map<blink::mojom::RuntimeFeature, bool> feature_overrides_;
++  base::flat_map<blink::mojom::RuntimeFeature, std::vector<std::string>>
++      possible_third_party_feature_overrides_;
++  base::flat_map<blink::mojom::RuntimeFeature, bool> initial_values_;
++  std::optional<url::Origin> origin_;
++
++ private:
++  friend class ::content::OriginTrialStateHostImpl;
++  friend class ::content::RuntimeFeatureStateDocumentData;
++
++  void ApplyFeatureChange(
++      const base::flat_map<blink::mojom::RuntimeFeature, bool>& modified_features,
++      const base::flat_map<blink::mojom::RuntimeFeature, std::vector<std::string>>&
++          possible_third_party_features) {
++    for (const auto& feature : modified_features) {
++      feature_overrides_.insert_or_assign(feature.first, feature.second);
++    }
++    for (const auto& feature : possible_third_party_features) {
++      possible_third_party_feature_overrides_.insert_or_assign(feature.first,
++                                                               feature.second);
++    }
++  }
++
++  void set_origin_on_navigation(
++      const url::Origin& origin,
++      base::PassKey<content::RuntimeFeatureStateDocumentData>) {
++    origin_ = origin;
++  }
++};
++
++}  // namespace blink
++)CPP";
++  write += R"CPP(
++ private:
++  void PopulateInitialValues();
++
++  void SetIsEnabled(blink::mojom::RuntimeFeature feature, bool enabled) {
++    feature_overrides_[feature] = enabled;
++  }
++};
++
++}  // namespace blink
++)CPP";
++  write_header("runtime_feature_state_read_context", read);
++  write_header("runtime_feature_state_context", write);
++}
++
++void GenerateBlinkRuntimeStateImplementation(const fs::path& source,
++                                             const fs::path& overrides,
++                                             const fs::path& output) {
++  const auto features = LoadRuntimeFeatures(source, overrides);
++  auto contents = Preamble("templates/runtime_feature_state_context.cc.tmpl", source, "2022");
++  contents += R"CPP(#include "third_party/blink/public/common/runtime_feature_state/runtime_feature_state_context.h"
++
++namespace blink {
++
++void RuntimeFeatureStateContext::PopulateInitialValues() {
++)CPP";
++  const auto count = std::ranges::count(features, true, &RuntimeFeature::browser_access);
++  contents += "  initial_values_.reserve(" + std::to_string(count) + ");\n";
++  for (const auto& feature : features) {
++    if (feature.browser_access) {
++      contents += "  initial_values_.insert({blink::mojom::RuntimeFeature::k" +
++                  feature.name + ", false});\n";
++    }
++  }
++  contents += "}\n\n}  // namespace blink\n";
++  WriteGeneratedFile(output, contents);
++}
++
+ void GenerateBlinkInternalSettings(const fs::path& source,
+                                     const fs::path& output_dir) {
+   try {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -36,6 +36,12 @@
+ void GenerateBlinkCommonRuntimeFeatures(const std::filesystem::path& source,
+                                         const std::filesystem::path& overrides,
+                                         const std::filesystem::path& output);
++void GenerateBlinkRuntimeStateHeaders(const std::filesystem::path& source,
++                                      const std::filesystem::path& overrides,
++                                      const std::filesystem::path& output_dir);
++void GenerateBlinkRuntimeStateImplementation(const std::filesystem::path& source,
++                                             const std::filesystem::path& overrides,
++                                             const std::filesystem::path& output);
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
+ void GenerateBlinkSettingsBase(const std::filesystem::path& source,
+diff --git a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/common/BUILD.gn
+@@ -115,27 +115,32 @@
+   ]
+ }
+ 
+-blink_python_runner("make_runtime_feature_state_contexts_impl") {
+-  script =
+-      "../renderer/build/scripts/make_runtime_feature_state_contexts_impl.py"
+-
+-  inputs = scripts_for_json5_files + [
+-             "../renderer/build/scripts/make_runtime_features_utilities.py",
+-             "../renderer/build/scripts/make_runtime_features.py",
+-             "../renderer/build/scripts/templates/runtime_feature_state_context.cc.tmpl",
+-             "../renderer/platform/runtime_enabled_features.json5",
+-             "../renderer/platform/runtime_enabled_features.override.json5",
+-           ]
+-
+-  outputs = [ "$root_gen_dir/third_party/blink/common/runtime_feature_state/runtime_feature_state_context.cc" ]
+-
+-  args = [
+-    rebase_path("../renderer/platform/runtime_enabled_features.json5",
+-                root_build_dir),
+-    "--output_dir",
+-    rebase_path("$root_gen_dir/third_party/blink/common/runtime_feature_state/",
+-                root_build_dir),
+-  ]
++runtime_state_impl_outputs = [ "$root_gen_dir/third_party/blink/common/runtime_feature_state/runtime_feature_state_context.cc" ]
++if (qt_filc_header_generators != "") {
++  action("make_runtime_feature_state_contexts_impl") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = runtime_features_data
++    outputs = runtime_state_impl_outputs
++    args = [ "blink-runtime-state-implementation" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_runtime_feature_state_contexts_impl") {
++    script =
++        "../renderer/build/scripts/make_runtime_feature_state_contexts_impl.py"
++    inputs = scripts_for_json5_files + runtime_features_data + [
++               "../renderer/build/scripts/make_runtime_features_utilities.py",
++               "../renderer/build/scripts/make_runtime_features.py",
++               "../renderer/build/scripts/templates/runtime_feature_state_context.cc.tmpl",
++             ]
++    outputs = runtime_state_impl_outputs
++    args = [
++      rebase_path(runtime_features_data[0], root_build_dir),
++      "--output_dir",
++      rebase_path(get_path_info(outputs[0], "dir"), root_build_dir),
++    ]
++  }
+ }
+ 
+ config("blink_common_implementation") {
+diff --git a/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/common/BUILD.gn
+@@ -18,11 +18,11 @@
+ }
+ 
+ _permissions_policy_action = "blink_python_runner"
+-_permissions_policy_generator = ""
++_filc_header_generators = ""
+ if (path_exists("//build/config/filc.gni")) {
+   import("//build/config/filc.gni")
+-  _permissions_policy_generator = qt_filc_header_generators
+-  if (_permissions_policy_generator != "") {
++  _filc_header_generators = qt_filc_header_generators
++  if (_filc_header_generators != "") {
+     _permissions_policy_action = "action"
+   }
+ }
+@@ -31,8 +31,8 @@
+   _source =
+       "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5"
+   outputs = [ "$root_gen_dir/third_party/blink/public/common/permissions_policy/policy_helper_public.cc" ]
+-  if (_permissions_policy_generator != "") {
+-    script = _permissions_policy_generator
++  if (_filc_header_generators != "") {
++    script = _filc_header_generators
+     run_script_directly = true
+     inputs = [ _source ]
+     args = [ "permissions-policy-public-names" ] +
+@@ -54,31 +54,41 @@
+   }
+ }
+ 
+-blink_python_runner("make_runtime_feature_state_contexts_headers") {
+-  script = "../../renderer/build/scripts/make_runtime_feature_state_contexts_headers.py"
+-
+-  inputs = scripts_for_json5_files + [
+-             "../../renderer/build/scripts/make_runtime_features_utilities.py",
+-             "../../renderer/build/scripts/make_runtime_features.py",
+-             "../../renderer/build/scripts/templates/runtime_feature_state_context.h.tmpl",
+-             "../../renderer/build/scripts/templates/runtime_feature_state_read_context.h.tmpl",
+-             "../../renderer/platform/runtime_enabled_features.json5",
+-             "../../renderer/platform/runtime_enabled_features.override.json5",
+-           ]
+-
+-  outputs = [
+-    "$root_gen_dir/third_party/blink/public/common/runtime_feature_state/runtime_feature_state_context.h",
+-    "$root_gen_dir/third_party/blink/public/common/runtime_feature_state/runtime_feature_state_read_context.h",
+-  ]
+-
+-  args = [
+-    rebase_path("../../renderer/platform/runtime_enabled_features.json5",
+-                root_build_dir),
+-    "--output_dir",
+-    rebase_path(
+-        "$root_gen_dir/third_party/blink/public/common/runtime_feature_state/",
+-        root_build_dir),
+-  ]
++runtime_state_data = [
++  "../../renderer/platform/runtime_enabled_features.json5",
++  "../../renderer/platform/runtime_enabled_features.override.json5",
++]
++runtime_state_output_dir =
++    "$root_gen_dir/third_party/blink/public/common/runtime_feature_state"
++runtime_state_header_outputs = [
++  "$runtime_state_output_dir/runtime_feature_state_context.h",
++  "$runtime_state_output_dir/runtime_feature_state_read_context.h",
++]
++if (_filc_header_generators != "") {
++  action("make_runtime_feature_state_contexts_headers") {
++    script = _filc_header_generators
++    run_script_directly = true
++    inputs = runtime_state_data
++    outputs = runtime_state_header_outputs
++    args = [ "blink-runtime-state-headers" ] +
++           rebase_path(inputs + [ runtime_state_output_dir ], root_build_dir)
++  }
++} else {
++  blink_python_runner("make_runtime_feature_state_contexts_headers") {
++    script = "../../renderer/build/scripts/make_runtime_feature_state_contexts_headers.py"
++    inputs = scripts_for_json5_files + runtime_state_data + [
++               "../../renderer/build/scripts/make_runtime_features_utilities.py",
++               "../../renderer/build/scripts/make_runtime_features.py",
++               "../../renderer/build/scripts/templates/runtime_feature_state_context.h.tmpl",
++               "../../renderer/build/scripts/templates/runtime_feature_state_read_context.h.tmpl",
++             ]
++    outputs = runtime_state_header_outputs
++    args = [
++      rebase_path(runtime_state_data[0], root_build_dir),
++      "--output_dir",
++      rebase_path(runtime_state_output_dir, root_build_dir),
++    ]
++  }
+ }
+ 
+ # Public common API headers, mojom and libraries that can be linked and

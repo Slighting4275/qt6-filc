@@ -1,0 +1,158 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -74,6 +74,7 @@
+   bool stable = false;
+   std::optional<MojomCondition> condition;
+   bool custom_serializer = false;
++  std::optional<std::string> renamed_from = std::nullopt;
+ };
+ 
+ struct MojomUnion {
+@@ -161,6 +162,7 @@
+   std::optional<std::string> uuid;
+   std::optional<MojomCondition> condition;
+   bool custom_serializer = false;
++  std::optional<std::string> renamed_from;
+ };
+ 
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+@@ -215,18 +217,7 @@
+         if (attribute != "JavaPackage" || module.java_package) {
+           Error("Unsupported or duplicate Mojom module attribute " + attribute);
+         }
+-        Expect("=");
+-        Expect("\"");
+-        const auto start = cursor_;
+-        while (cursor_ != source_.size() &&
+-               (IsIdentifierCharacter(source_[cursor_]) || source_[cursor_] == '.')) {
+-          ++cursor_;
+-        }
+-        if (cursor_ == start || cursor_ == source_.size() || source_[cursor_] != '"') {
+-          Error("Expected a quoted Mojom Java package name");
+-        }
+-        module.java_package = std::string(source_.substr(start, cursor_ - start));
+-        ++cursor_;
++        module.java_package = ReadNameAttributeValue(attribute);
+       });
+     }
+     module.namespace_name = ParseNamespace();
+@@ -247,7 +238,7 @@
+       auto attributes = ReadDefinitionAttributes();
+       if (for_module && Consume("const")) {
+         if (attributes.stable || attributes.extensible || attributes.uuid ||
+-            attributes.condition || attributes.custom_serializer) {
++            attributes.condition || attributes.custom_serializer || attributes.renamed_from) {
+           Error("Unsupported Mojom constant attributes");
+         }
+         Expect("uint32");
+@@ -407,6 +398,22 @@
+     return name;
+   }
+ 
++  std::string ReadNameAttributeValue(std::string_view attribute) {
++    Expect("=");
++    Expect("\"");
++    const auto start = cursor_;
++    while (cursor_ != source_.size() &&
++           (IsIdentifierCharacter(source_[cursor_]) || source_[cursor_] == '.')) {
++      ++cursor_;
++    }
++    if (cursor_ == start || cursor_ == source_.size() || source_[cursor_] != '"') {
++      Error("Expected a quoted name for Mojom attribute " + std::string(attribute));
++    }
++    const auto name = source_.substr(start, cursor_ - start);
++    ++cursor_;
++    return std::string(name);
++  }
++
+   fs::path ImportPath() {
+     Expect("\"");
+     const auto end = source_.find_first_of("\"\r\n", cursor_);
+@@ -547,6 +554,8 @@
+         attributes.uuid = Uuid();
+       } else if (attribute == "CustomSerializer") {
+         attributes.custom_serializer = true;
++      } else if (attribute == "RenamedFrom" && !attributes.renamed_from) {
++        attributes.renamed_from = ReadNameAttributeValue(attribute);
+       } else if (!ReadCondition(attribute, attributes.condition)) {
+         Error("Unsupported Mojom definition attribute " + attribute);
+       }
+@@ -555,8 +564,8 @@
+   }
+ 
+   MojomEnum ParseEnum(DefinitionAttributes attributes) {
+-    if (attributes.custom_serializer) {
+-      Error("CustomSerializer requires a Mojom struct");
++    if (attributes.custom_serializer || attributes.renamed_from) {
++      Error("Unsupported Mojom enum attributes");
+     }
+     MojomEnum definition;
+     definition.name = Identifier();
+@@ -646,11 +655,13 @@
+     definition.condition = std::move(attributes.condition);
+     definition.fields = ReadRecordFields(definition.condition, true);
+     definition.custom_serializer = attributes.custom_serializer;
++    definition.renamed_from = std::move(attributes.renamed_from);
+     return definition;
+   }
+ 
+   MojomUnion ParseUnion(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.uuid || attributes.custom_serializer) {
++    if (attributes.extensible || attributes.uuid || attributes.custom_serializer ||
++        attributes.renamed_from) {
+       Error("Unsupported Mojom union attributes");
+     }
+     MojomUnion definition;
+@@ -758,7 +769,8 @@
+   }
+ 
+   MojomInterface ParseInterface(DefinitionAttributes attributes) {
+-    if (attributes.extensible || attributes.uuid || attributes.custom_serializer) {
++    if (attributes.extensible || attributes.uuid || attributes.custom_serializer ||
++        attributes.renamed_from) {
+       Error("Unsupported Mojom interface attributes");
+     }
+     MojomInterface definition;
+@@ -1562,8 +1574,9 @@
+ 
+ void WriteRecordAttributes(ModuleWriter& writer, bool stable,
+                            const std::optional<MojomCondition>& condition,
+-                           bool custom_serializer = false) {
+-  if (stable || condition || custom_serializer) {
++                           bool custom_serializer = false,
++                           const std::optional<std::string>& renamed_from = std::nullopt) {
++  if (stable || condition || custom_serializer || renamed_from) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+@@ -1572,6 +1585,9 @@
+       if (custom_serializer) {
+         writer.Property("CustomSerializer", [&] { writer.Bool(true); });
+       }
++      if (renamed_from) {
++        writer.TextProperty("RenamedFrom", *renamed_from);
++      }
+       WriteCondition(writer, condition);
+     });
+   } else {
+@@ -1614,7 +1630,8 @@
+     if (!exported && !definition.stable) {
+       writer.Property("attributes", [&] { writer.EmptyDict(); });
+     } else {
+-      WriteRecordAttributes(writer, definition.stable, definition.condition, definition.custom_serializer);
++      WriteRecordAttributes(writer, definition.stable, definition.condition,
++                            definition.custom_serializer, definition.renamed_from);
+     }
+   });
+   WritePackedFields(writer, structure, definition.fields, field_references);
+--- a/src/3rdparty/chromium/skia/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/skia/public/mojom/BUILD.gn
+@@ -30,6 +30,8 @@
+ }
+ 
+ mojom("mojom") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
+   generate_java = true
+   sources = [
+     "bitmap.mojom",

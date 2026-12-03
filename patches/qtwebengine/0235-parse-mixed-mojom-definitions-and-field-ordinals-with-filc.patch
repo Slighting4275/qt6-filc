@@ -1,0 +1,463 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -45,6 +45,8 @@
+ 
+   std::string name;
+   std::string spec;
++  int32_t ordinal = 0;
++  std::optional<uint32_t> explicit_ordinal;
+   int32_t size = 0;
+   std::string cpp_type = {};
+   bool reference = false;
+@@ -69,6 +71,7 @@
+ 
+   std::string namespace_name;
+   std::vector<MojomStruct> structs;
++  std::vector<MojomEnum> enums;
+   std::vector<ArrayKind> arrays;
+   fs::path path;
+   std::vector<fs::path> import_paths;
+@@ -76,6 +79,13 @@
+   std::set<std::string, std::less<>> referenced_imports;
+ };
+ 
++struct DefinitionAttributes {
++  bool stable = false;
++  bool extensible = false;
++  std::optional<std::string> uuid;
++  std::optional<MojomCondition> condition;
++};
++
+ std::string StructSpec(const StructModule& module, std::string_view name) {
+   return "x:" + module.namespace_name + '.' + std::string(name);
+ }
+@@ -104,7 +114,9 @@
+     SkipWhitespace();
+     const bool has_definition = cursor_ < source_.size();
+     while (cursor_ < source_.size()) {
+-      auto definition = ParseEnum();
++      auto attributes = ReadDefinitionAttributes();
++      Expect("enum");
++      auto definition = ParseEnum(std::move(attributes));
+       if (Enabled(definition.condition)) {
+         if (!names.insert(definition.name).second) {
+           Error("Duplicate enum " + definition.name);
+@@ -136,12 +148,24 @@
+     SkipWhitespace();
+     const bool has_definition = cursor_ < source_.size();
+     while (cursor_ < source_.size()) {
+-      auto definition = ParseStruct();
+-      if (Enabled(definition.condition)) {
+-        if (!names.insert(definition.name).second) {
+-          Error("Duplicate Mojom struct " + definition.name);
++      auto attributes = ReadDefinitionAttributes();
++      if (for_module && Consume("enum")) {
++        auto definition = ParseEnum(std::move(attributes));
++        if (Enabled(definition.condition)) {
++          if (!names.insert(definition.name).second) {
++            Error("Duplicate Mojom definition " + definition.name);
++          }
++          module.enums.push_back(std::move(definition));
++        }
++      } else {
++        Expect("struct");
++        auto definition = ParseStruct(std::move(attributes));
++        if (Enabled(definition.condition)) {
++          if (!names.insert(definition.name).second) {
++            Error("Duplicate Mojom definition " + definition.name);
++          }
++          module.structs.push_back(std::move(definition));
+         }
+-        module.structs.push_back(std::move(definition));
+       }
+       SkipWhitespace();
+     }
+@@ -335,21 +359,29 @@
+     return !condition || (features_.contains(condition->feature) != condition->negated);
+   }
+ 
+-  MojomEnum ParseEnum() {
+-    MojomEnum definition;
++  DefinitionAttributes ReadDefinitionAttributes() {
++    DefinitionAttributes attributes;
+     ReadAttributes([&](const std::string& attribute) {
+       if (attribute == "Stable") {
+-        definition.stable = true;
++        attributes.stable = true;
+       } else if (attribute == "Extensible") {
+-        definition.extensible = true;
++        attributes.extensible = true;
+       } else if (attribute == "Uuid") {
+-        definition.uuid = Uuid();
+-      } else if (!ReadCondition(attribute, definition.condition)) {
+-        Error("Unsupported Mojom enum attribute " + attribute);
++        attributes.uuid = Uuid();
++      } else if (!ReadCondition(attribute, attributes.condition)) {
++        Error("Unsupported Mojom definition attribute " + attribute);
+       }
+     });
+-    Expect("enum");
++    return attributes;
++  }
++
++  MojomEnum ParseEnum(DefinitionAttributes attributes) {
++    MojomEnum definition;
+     definition.name = Identifier();
++    definition.stable = attributes.stable;
++    definition.extensible = attributes.extensible;
++    definition.uuid = std::move(attributes.uuid);
++    definition.condition = std::move(attributes.condition);
+     Expect("{");
+     std::map<std::string, size_t, std::less<>> names;
+     int64_t previous = -1;
+@@ -422,17 +454,14 @@
+     return definition;
+   }
+ 
+-  MojomStruct ParseStruct() {
++  MojomStruct ParseStruct(DefinitionAttributes attributes) {
++    if (attributes.extensible || attributes.uuid) {
++      Error("A Mojom struct cannot be Extensible or have an enum UUID");
++    }
+     MojomStruct definition;
+-    ReadAttributes([&](const std::string& attribute) {
+-      if (attribute == "Stable") {
+-        definition.stable = true;
+-      } else if (!ReadCondition(attribute, definition.condition)) {
+-        Error("Unsupported Mojom struct attribute " + attribute);
+-      }
+-    });
+-    Expect("struct");
+     definition.name = Identifier();
++    definition.stable = attributes.stable;
++    definition.condition = std::move(attributes.condition);
+     Expect("{");
+     std::set<std::string> names;
+     while (!Consume("}")) {
+@@ -463,6 +492,9 @@
+         field.arrays.push_back({length, Consume("?")});
+       }
+       field.name = Identifier();
++      if (Consume("@")) {
++        field.explicit_ordinal = ReadUnsignedDecimal("Mojom field ordinal").second;
++      }
+       Expect(";");
+       if (Enabled(definition.condition) && Enabled(field.condition)) {
+         if (!names.insert(field.name).second) {
+@@ -472,19 +504,39 @@
+       }
+     }
+     Expect(";");
++    std::vector<bool> ordinals(definition.fields.size());
++    uint32_t next = 0;
++    for (auto& field : definition.fields) {
++      const auto ordinal = field.explicit_ordinal.value_or(next);
++      if (ordinal >= ordinals.size() || ordinal > std::numeric_limits<int32_t>::max() ||
++          ordinals[ordinal]) {
++        Error("Mojom struct ordinals must be unique and contiguous from zero");
++      }
++      ordinals[ordinal] = true;
++      field.ordinal = static_cast<int32_t>(ordinal);
++      next = ordinal + 1;
++    }
+     return definition;
+   }
+ 
+-  uint32_t FixedArrayLength() {
++  std::pair<std::string_view, uint32_t> ReadUnsignedDecimal(std::string_view description) {
+     SkipWhitespace();
+     const auto begin = cursor_;
+     while (cursor_ < source_.size() && IsDigit(source_[cursor_])) {
+       ++cursor_;
+     }
+     const auto token = source_.substr(begin, cursor_ - begin);
+-    uint32_t length = 0;
+-    const auto result = std::from_chars(token.data(), token.data() + token.size(), length);
+-    if (result.ec != std::errc{} || token.starts_with('0') || length == 0) {
++    uint32_t value = 0;
++    const auto result = std::from_chars(token.data(), token.data() + token.size(), value);
++    if (result.ec != std::errc{}) {
++      Error("Invalid " + std::string(description));
++    }
++    return {token, value};
++  }
++
++  uint32_t FixedArrayLength() {
++    const auto [token, length] = ReadUnsignedDecimal("fixed Mojom array length");
++    if (token.starts_with('0') || length == 0) {
+       Error("Invalid fixed Mojom array length");
+     }
+     return length;
+@@ -533,19 +585,32 @@
+       field.size = reference->size;
+     } else {
+       const auto spec = field.spec.contains('.') ? "x:" + field.spec : StructSpec(module, field.spec);
+-      const auto find_struct = [&](const StructModule& owner) -> const MojomStruct* {
++      struct NamedKind {
++        std::string_view name;
++        bool stable;
++        bool is_enum;
++      };
++      const auto find_kind = [&](const StructModule& owner) -> std::optional<NamedKind> {
+         const auto prefix = "x:" + owner.namespace_name + '.';
+         if (!spec.starts_with(prefix)) {
+-          return nullptr;
++          return std::nullopt;
+         }
+         const auto name = std::string_view(spec).substr(prefix.size());
+-        const auto match = std::ranges::find(owner.structs, name, &MojomStruct::name);
+-        return match == owner.structs.end() ? nullptr : &*match;
++        if (const auto structure = std::ranges::find(owner.structs, name, &MojomStruct::name);
++            structure != owner.structs.end()) {
++          return NamedKind{structure->name, structure->stable, false};
++        }
++        if (const auto enumeration = std::ranges::find(owner.enums, name, &MojomEnum::name);
++            enumeration != owner.enums.end()) {
++          return NamedKind{enumeration->name, enumeration->stable, true};
++        }
++        return std::nullopt;
+       };
+-      const auto* kind = find_struct(module);
++      auto kind = find_kind(module);
+       if (!kind) {
+         for (const auto* import : module.imports) {
+-          if ((kind = find_struct(*import))) {
++          kind = find_kind(*import);
++          if (kind) {
+             module.referenced_imports.insert(spec);
+             break;
+           }
+@@ -555,12 +620,12 @@
+         Error("Unsupported Mojom struct field type " + field.spec);
+       }
+       if (definition.stable && !kind->stable) {
+-        Error("A stable Mojom struct cannot depend on an unstable struct");
++        Error("A stable Mojom struct cannot depend on an unstable kind");
+       }
+       field.spec = spec;
+-      field.size = 8;
++      field.size = kind->is_enum ? 4 : 8;
+       field.cpp_type = kind->name;
+-      field.reference = true;
++      field.reference = !kind->is_enum;
+     }
+     if (field.nullable) {
+       field.spec.insert(0, 1, '?');
+@@ -728,8 +793,8 @@
+   }
+ }
+ 
+-std::string EnumSpec(const EnumModule& module, const MojomEnum& definition) {
+-  return "x:" + module.namespace_name + '.' + definition.name;
++std::string EnumSpec(std::string_view namespace_name, const MojomEnum& definition) {
++  return "x:" + std::string(namespace_name) + '.' + definition.name;
+ }
+ 
+ void WriteNamedValue(ModuleWriter& writer,
+@@ -790,13 +855,13 @@
+ }
+ 
+ EnumReferences WriteEnum(ModuleWriter& writer,
+-                         const EnumModule& module,
++                         std::string_view namespace_name,
+                          ModuleWriter::Reference module_reference,
+                          const MojomEnum& definition) {
+   EnumReferences references{writer.New("Enum"), {}, {}};
+   references.values.resize(definition.fields.size());
+   writer.EmptyDict();
+-  WriteKindState(writer, EnumSpec(module, definition), module_reference);
++  WriteKindState(writer, EnumSpec(namespace_name, definition), module_reference);
+   writer.Property("shared_definition", [&] {
+     writer.EmptyDict();
+     writer.TextProperty("mojom_name", definition.name);
+@@ -883,26 +948,35 @@
+                  const std::vector<EnumReferences>& enums) {
+   WritePrimitiveKinds(writer);
+   for (size_t index = 0; index < module.enums.size(); ++index) {
+-    writer.ReferenceProperty(EnumSpec(module, module.enums[index]),
++    writer.ReferenceProperty(EnumSpec(module.namespace_name, module.enums[index]),
+                               enums[index].definition);
+   }
+ }
+ 
+ void WriteValues(ModuleWriter& writer,
+-                  const EnumModule& module,
++                  std::string_view namespace_name,
++                  std::span<const MojomEnum> definitions,
+                   ModuleWriter::Reference module_reference,
+-                  std::vector<EnumReferences>& enums) {
++                  std::vector<EnumReferences>& enums,
++                  KindReferences* local_values = nullptr,
++                  const KindReferences& imported_values = {}) {
+   writer.EmptyDict();
+-  for (size_t index = 0; index < module.enums.size(); ++index) {
+-    const auto& definition = module.enums[index];
++  for (const auto& [name, reference] : imported_values) {
++    writer.ReferenceProperty(name, reference);
++  }
++  for (size_t index = 0; index < definitions.size(); ++index) {
++    const auto& definition = definitions[index];
+     auto& references = enums[index];
+     for (size_t field_index = 0; field_index < definition.fields.size(); ++field_index) {
+       const auto& field = definition.fields[field_index];
+-      const auto key = module.namespace_name + '.' + definition.name + '.' + field.name;
++      const auto key = std::string(namespace_name) + '.' + definition.name + '.' + field.name;
+       writer.Property(key, [&] {
+         WriteNamedValue(writer, module_reference, definition, references,
+                         field_index);
+       });
++      if (local_values) {
++        local_values->emplace(key, *references.values[field_index]);
++      }
+     }
+   }
+ }
+@@ -943,14 +1017,14 @@
+   writer.Property("enums", [&] {
+     writer.EmptyList();
+     for (const auto& definition : module.enums) {
+-      enums.push_back(WriteEnum(writer, module, module_reference, definition));
++      enums.push_back(WriteEnum(writer, module.namespace_name, module_reference, definition));
+       writer.Append();
+     }
+   });
+   writer.Property("kinds", [&] { WriteKinds(writer, module, enums); });
+   WriteMetadata(writer, metadata);
+   writer.Property("values", [&] {
+-    WriteValues(writer, module, module_reference, enums);
++    WriteValues(writer, module.namespace_name, module.enums, module_reference, enums);
+   });
+   writer.Build();
+   return writer.Finish();
+@@ -963,6 +1037,7 @@
+ 
+ struct StructLayout {
+   std::vector<FieldPlacement> placements;
++  std::vector<size_t> ordinal_order;
+   std::vector<size_t> packed_order;
+   int32_t payload_size = 0;
+ };
+@@ -977,8 +1052,12 @@
+   }
+   StructLayout layout;
+   layout.placements.resize(fields.size());
++  layout.ordinal_order.resize(fields.size());
++  for (size_t index = 0; index < fields.size(); ++index) {
++    layout.ordinal_order[fields[index].ordinal] = index;
++  }
+   auto& order = layout.packed_order;
+-  for (size_t field = 0; field < fields.size(); ++field) {
++  for (const auto field : layout.ordinal_order) {
+     auto position = order.begin();
+     auto& placement = layout.placements[field];
+     if (!order.empty()) {
+@@ -1010,21 +1089,21 @@
+                        const std::vector<StructField>& fields,
+                        const std::vector<ModuleWriter::Reference>& field_references) {
+   const auto layout = PackFields(fields);
+-  std::vector<ModuleWriter::Reference> packed_references;
++  std::vector<ModuleWriter::Reference> packed_references(fields.size());
+   writer.Property("packed", [&] {
+     writer.New("PackedStruct", "mojom.generate.pack");
+     writer.EmptyDict();
+     writer.ReferenceProperty("struct", structure);
+     writer.Property("packed_fields_in_ordinal_order", [&] {
+       writer.EmptyList();
+-      for (size_t index = 0; index < fields.size(); ++index) {
++      for (const auto index : layout.ordinal_order) {
+         const auto position = static_cast<int32_t>(index);
+         const auto size = fields[index].size;
+-        packed_references.push_back(writer.New("PackedField", "mojom.generate.pack"));
++        packed_references[index] = writer.New("PackedField", "mojom.generate.pack");
+         writer.EmptyDict();
+         writer.ReferenceProperty("field", field_references[index]);
+         writer.NumberProperty("index", position);
+-        writer.NumberProperty("ordinal", position);
++        writer.NumberProperty("ordinal", fields[index].ordinal);
+         writer.NoneProperty("original_field");
+         writer.NoneProperty("sub_ordinal");
+         writer.NoneProperty("linked_value_packed_field");
+@@ -1113,7 +1192,7 @@
+         writer.TextProperty("mojom_name", field.name);
+         writer.NoneProperty("name");
+         writer.ReferenceProperty("kind", kinds.at(field.spec));
+-        writer.NumberProperty("ordinal", static_cast<int32_t>(field_references.size() - 1));
++        writer.NumberProperty("ordinal", field.ordinal);
+         writer.NoneProperty("default");
+         if (field.condition) {
+           writer.Property("attributes", [&] {
+@@ -1149,6 +1228,7 @@
+ struct StructModuleReferences {
+   ModuleWriter::Reference module;
+   KindReferences definitions;
++  KindReferences values;
+ };
+ 
+ void WriteStructModule(ModuleWriter& writer, const StructModule& module,
+@@ -1159,13 +1239,24 @@
+     return;
+   }
+   const auto module_reference = writer.New("Module");
+-  auto& definitions = written.emplace(&module,
+-      StructModuleReferences{module_reference, {}}).first->second.definitions;
++  auto& references = written.emplace(&module,
++      StructModuleReferences{module_reference, {}, {}}).first->second;
+   writer.EmptyDict();
+   writer.TextProperty("path", module.path.generic_string());
+   writer.TextProperty("mojom_namespace", module.namespace_name);
+   writer.NoneProperty("namespace");
+-  for (const auto* property : {"enums", "unions", "interfaces", "features", "constants"}) {
++  std::vector<EnumReferences> enums;
++  writer.Property("enums", [&] {
++    writer.EmptyList();
++    for (const auto& definition : module.enums) {
++      auto enumeration = WriteEnum(writer, module.namespace_name, module_reference, definition);
++      references.definitions.emplace(EnumSpec(module.namespace_name, definition),
++                                      enumeration.definition);
++      enums.push_back(std::move(enumeration));
++      writer.Append();
++    }
++  });
++  for (const auto* property : {"unions", "interfaces", "features", "constants"}) {
+     writer.Property(property, [&] { writer.EmptyList(); });
+   }
+   writer.Property("imports", [&] {
+@@ -1190,6 +1281,12 @@
+         }
+       }
+     }
++    for (const auto& [name, reference] : references.definitions) {
++      if (!kinds.emplace(name, reference).second) {
++        throw std::runtime_error("Conflicting Mojom local kind " + name);
++      }
++      writer.ReferenceProperty(name, reference);
++    }
+     for (const auto& definition : module.structs) {
+       const auto spec = StructSpec(module, definition.name);
+       writer.Property(spec, [&] {
+@@ -1197,7 +1294,7 @@
+         if (!kinds.emplace(spec, reference).second) {
+           throw std::runtime_error("Conflicting Mojom local kind " + spec);
+         }
+-        definitions.emplace(spec, reference);
++        references.definitions.emplace(spec, reference);
+       });
+     }
+     KindReferences array_definitions;
+@@ -1235,7 +1332,15 @@
+     }
+   });
+   WriteMetadata(writer, metadata, referenced_imports);
+-  writer.Property("values", [&] { writer.EmptyDict(); });
++  KindReferences imported_values;
++  for (const auto* import : module.imports) {
++    const auto& values = written.at(import).values;
++    imported_values.insert(values.begin(), values.end());
++  }
++  writer.Property("values", [&] {
++    WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
++                &references.values, imported_values);
++  });
+   writer.Build();
+ }
+ 

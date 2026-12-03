@@ -1,0 +1,509 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_builders.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_builders.cc
+@@ -0,0 +1,342 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "qt_filc_write_generated_file.h"
++
++#include <libxml/parser.h>
++#include <libxml/tree.h>
++#include <openssl/evp.h>
++
++#include <array>
++#include <cstdint>
++#include <filesystem>
++#include <iostream>
++#include <memory>
++#include <set>
++#include <span>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace {
++
++namespace fs = std::filesystem;
++
++struct Format {
++  std::string_view name;
++  std::string_view directory;
++  std::string_view base_class;
++  bool dwa;
++};
++
++struct HashedName {
++  std::string original;
++  std::string identifier;
++  uint64_t hash;
++};
++
++struct Event {
++  HashedName name;
++  std::vector<HashedName> metrics;
++  std::vector<HashedName> studies;
++};
++
++bool IsLetter(char value) {
++  return (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z');
++}
++
++bool IsDigit(char value) {
++  return value >= '0' && value <= '9';
++}
++
++std::string Identifier(std::string_view name) {
++  std::string result;
++  for (const char value : name) {
++    result += IsLetter(value) || IsDigit(value) || value == '_' ? value : '_';
++  }
++  return result;
++}
++
++std::string_view Tag(const xmlNode* node) {
++  return reinterpret_cast<const char*>(node->name);
++}
++
++bool HasChild(const xmlNode* node, std::string_view tag) {
++  for (const auto* child = node->children; child; child = child->next) {
++    if (child->type == XML_ELEMENT_NODE && Tag(child) == tag) {
++      return true;
++    }
++  }
++  return false;
++}
++
++uint64_t MetricHash(std::string_view name, bool study) {
++  std::array<unsigned char, EVP_MAX_MD_SIZE> digest;
++  unsigned int size;
++  if (EVP_Digest(name.data(), name.size(), digest.data(), &size,
++                 study ? EVP_sha1() : EVP_md5(), nullptr) != 1 ||
++      size != (study ? 20U : 16U)) {
++    throw std::runtime_error("Could not hash a metrics name");
++  }
++  uint64_t hash = 0;
++  if (study) {
++    for (size_t index = 0; index < 4; ++index) {
++      hash |= uint64_t(digest[index]) << (8 * index);
++    }
++  } else {
++    for (size_t index = 0; index < 8; ++index) {
++      hash = (hash << 8) | digest[index];
++    }
++  }
++  return hash;
++}
++
++HashedName ReadName(xmlNode* node, std::set<std::string>& identifiers) {
++  const std::unique_ptr<xmlChar, decltype(xmlFree)> name(
++      xmlGetProp(node, BAD_CAST "name"), xmlFree);
++  if (!name || !IsLetter(static_cast<char>(*name.get()))) {
++    throw std::runtime_error("Expected a named metrics " + std::string(Tag(node)));
++  }
++  const std::string original(reinterpret_cast<const char*>(name.get()));
++  const bool study = Tag(node) == "study";
++  for (const char value : original) {
++    if (!IsLetter(value) && !IsDigit(value) && value != '.' &&
++        (value != '_' || Tag(node) == "event") && (value != '-' || !study)) {
++      throw std::runtime_error("Invalid metrics name " + original);
++    }
++  }
++  auto identifier = Identifier(original);
++  if (!identifiers.insert(identifier).second) {
++    throw std::runtime_error("Duplicate metrics identifier " + identifier);
++  }
++  return {original, std::move(identifier), MetricHash(original, study)};
++}
++
++std::vector<Event> ReadEvents(const fs::path& source, const Format& format) {
++  const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> doc(
++      xmlReadFile(source.c_str(), "UTF-8", XML_PARSE_NONET), xmlFreeDoc);
++  auto* root = doc ? xmlDocGetRootElement(doc.get()) : nullptr;
++  if (!root || Tag(root) != std::string(format.name) + "-configuration" ||
++      doc->intSubset || doc->extSubset) {
++    throw std::runtime_error("Invalid metrics configuration " + source.string());
++  }
++  std::set<std::string> event_names;
++  std::vector<Event> events;
++  for (auto* node = xmlFirstElementChild(root); node; node = xmlNextElementSibling(node)) {
++    if (Tag(node) != "event" || (!format.dwa && HasChild(node, "obsolete"))) {
++      continue;
++    }
++    Event event{ReadName(node, event_names), {}, {}};
++    std::set<std::string> member_names;
++    for (auto* child = xmlFirstElementChild(node); child; child = xmlNextElementSibling(child)) {
++      if (Tag(child) == "metric" && (format.dwa || !HasChild(child, "obsolete"))) {
++        event.metrics.push_back(ReadName(child, member_names));
++      }
++      if (format.dwa && Tag(child) == "study") {
++        event.studies.push_back(ReadName(child, member_names));
++      }
++    }
++    events.push_back(std::move(event));
++  }
++  return events;
++}
++
++std::string HeaderGuard(const Format& format, std::string_view suffix) {
++  auto guard = Identifier(std::string(format.directory) + "/" +
++                          std::string(format.name) + std::string(suffix) + ".h");
++  for (char& value : guard) {
++    if (value >= 'a' && value <= 'z') {
++      value = static_cast<char>(value - 'a' + 'A');
++    }
++  }
++  return guard;
++}
++
++void WritePreamble(std::ostream& out, const Format& format) {
++  out << "// Generated from " << format.name << ".xml. Do not edit.\n\n";
++}
++
++void WriteNamespace(std::ostream& out, const Format& format, bool close) {
++  if (close) {
++    out << "\n}  // namespace builders\n}  // namespace " << format.name << '\n';
++  } else {
++    out << "\nnamespace " << format.name << " {\nnamespace builders {\n\n";
++  }
++}
++
++std::string BuildersHeader(const Format& format, std::span<const Event> events) {
++  std::ostringstream out;
++  WritePreamble(out, format);
++  const auto guard = HeaderGuard(format, "_builders");
++  out << "#ifndef " << guard << "\n#define " << guard << "\n\n#include <cstdint>\n";
++  if (format.dwa) {
++    out << "#include <string_view>\n";
++  }
++  out << "\n#include \"" << format.directory << '/' << format.name << "_entry_builder_base.h\"\n";
++  WriteNamespace(out, format, false);
++  for (const auto& event : events) {
++    const auto& name = event.name.identifier;
++    out << "class " << name << " final : public " << format.base_class << " {\n public:\n";
++    if (format.dwa) {
++      out << "  explicit " << name << "();\n";
++    } else {
++      out << "  explicit " << name << "(ukm::SourceId source_id);\n"
++          << "  explicit " << name << "(ukm::SourceIdObj source_id);\n";
++    }
++    out << "  " << name << '(' << name << "&&);\n"
++        << "  " << name << "& operator=(" << name << "&&);\n"
++        << "  ~" << name << "() override;\n\n"
++        << "  static const char kEntryName[];\n"
++        << "  static constexpr uint64_t kEntryNameHash = UINT64_C(" << event.name.hash << ");\n";
++    if (format.dwa) {
++      out << "  " << name << "& SetContent(std::string_view content);\n";
++    }
++    for (const auto& metric : event.metrics) {
++      out << "\n  static const char k" << metric.identifier << "Name[];\n"
++          << "  static constexpr uint64_t k" << metric.identifier << "NameHash = UINT64_C("
++          << metric.hash << ");\n"
++          << "  " << name << "& Set" << metric.identifier << "(int64_t value);\n";
++    }
++    for (const auto& study : event.studies) {
++      out << "\n  static constexpr char k" << study.identifier << "Name[] = \"" << study.original
++          << "\";\n  static constexpr uint32_t k" << study.identifier
++          << "NameHash = UINT32_C(" << study.hash << ");\n";
++    }
++    out << "};\n\n";
++  }
++  WriteNamespace(out, format, true);
++  out << "\n#endif  // " << guard << '\n';
++  return std::move(out).str();
++}
++
++std::string BuildersSource(const Format& format, std::span<const Event> events) {
++  std::ostringstream out;
++  WritePreamble(out, format);
++  out << "#include \"" << format.directory << '/' << format.name << "_builders.h\"\n";
++  if (format.dwa) {
++    out << "\n#include \"base/metrics/metrics_hashes.h\"\n";
++  }
++  WriteNamespace(out, format, false);
++  for (const auto& event : events) {
++    const auto& name = event.name.identifier;
++    out << "const char " << name << "::kEntryName[] = \"" << event.name.original << "\";\n"
++        << "const uint64_t " << name << "::kEntryNameHash;\n\n";
++    if (format.dwa) {
++      out << name << "::" << name << "() : " << format.base_class << "(kEntryNameHash) {\n";
++      for (const auto& study : event.studies) {
++        out << "  AddToStudiesOfInterestInternal(k" << study.identifier << "Name);\n";
++      }
++      out << "}\n\n";
++    } else {
++      for (const std::string_view source_id : {"ukm::SourceId", "ukm::SourceIdObj"}) {
++        out << name << "::" << name << '(' << source_id << " source_id)\n    : "
++            << format.base_class << "(source_id, kEntryNameHash) {}\n\n";
++      }
++    }
++    out << name << "::" << name << '(' << name << "&&) = default;\n\n"
++        << name << "& " << name << "::operator=(" << name << "&&) = default;\n\n"
++        << name << "::~" << name << "() = default;\n\n";
++    if (format.dwa) {
++      out << name << "& " << name << "::SetContent(std::string_view content) {\n"
++          << "  SetContentInternal(base::HashMetricName(SanitizeContent(content)));\n"
++          << "  return *this;\n}\n\n";
++    }
++    for (const auto& metric : event.metrics) {
++      out << "const char " << name << "::k" << metric.identifier << "Name[] = \"" << metric.original
++          << "\";\nconst uint64_t " << name << "::k" << metric.identifier << "NameHash;\n\n"
++          << name << "& " << name << "::Set" << metric.identifier << "(int64_t value) {\n"
++          << "  SetMetricInternal(k" << metric.identifier << "NameHash, value);\n"
++          << "  return *this;\n}\n\n";
++    }
++  }
++  WriteNamespace(out, format, true);
++  return std::move(out).str();
++}
++
++std::string DecodeHeader(const Format& format) {
++  std::ostringstream out;
++  WritePreamble(out, format);
++  const auto guard = HeaderGuard(format, "_decode");
++  out << "#ifndef " << guard << "\n#define " << guard << "\n\n#include <cstdint>\n#include <map>\n";
++  WriteNamespace(out, format, false);
++  out << "using MetricDecodeMap = std::map<uint64_t, const char*>;\n";
++  if (format.dwa) {
++    out << "using StudyDecodeMap = std::map<uint32_t, const char*>;\n";
++  }
++  out << "struct EntryDecoder {\n  const char* name;\n  const MetricDecodeMap metric_map;\n";
++  if (format.dwa) {
++    out << "  const StudyDecodeMap study_map;\n";
++  }
++  out << "};\nusing DecodeMap = std::map<uint64_t, EntryDecoder>;\nDecodeMap CreateDecodeMap();\n";
++  WriteNamespace(out, format, true);
++  out << "\n#endif  // " << guard << '\n';
++  return std::move(out).str();
++}
++
++std::string DecodeSource(const Format& format, std::span<const Event> events) {
++  std::ostringstream out;
++  WritePreamble(out, format);
++  out << "#include \"" << format.directory << '/' << format.name << "_decode.h\"\n"
++      << "#include \"" << format.directory << '/' << format.name << "_builders.h\"\n";
++  WriteNamespace(out, format, false);
++  out << "DecodeMap CreateDecodeMap() {\n  return {\n";
++  for (const auto& event : events) {
++    const auto& name = event.name.identifier;
++    out << "      {" << name << "::kEntryNameHash,\n       {" << name << "::kEntryName,\n        {\n";
++    const auto write_names = [&](std::span<const HashedName> names) {
++      for (const auto& item : names) {
++        const auto constant = name + "::k" + item.identifier + "Name";
++        out << "            {" << constant << "Hash, " << constant << "},\n";
++      }
++    };
++    write_names(event.metrics);
++    if (format.dwa) {
++      out << "        },\n        {\n";
++      write_names(event.studies);
++    }
++    out << "        }}},\n";
++  }
++  out << "  };\n}\n";
++  WriteNamespace(out, format, true);
++  return std::move(out).str();
++}
++
++void Generate(const Format& format, const fs::path& input, const fs::path& output) {
++  const auto events = ReadEvents(input, format);
++  const std::string prefix(format.name);
++  qt_filc::WriteGeneratedFile(output / (prefix + "_builders.h"), BuildersHeader(format, events));
++  qt_filc::WriteGeneratedFile(output / (prefix + "_builders.cc"), BuildersSource(format, events));
++  qt_filc::WriteGeneratedFile(output / (prefix + "_decode.h"), DecodeHeader(format));
++  qt_filc::WriteGeneratedFile(output / (prefix + "_decode.cc"), DecodeSource(format, events));
++}
++
++}  // namespace
++
++int main(int argc, char* argv[]) {
++  try {
++    if (argc != 4) {
++      throw std::runtime_error("usage: qt_filc_metrics_builders ukm|dwa INPUT OUTPUT");
++    }
++    const std::string_view mode(argv[1]);
++    if (mode == "ukm") {
++      Generate({"ukm", "services/metrics/public/cpp", "::ukm::internal::UkmEntryBuilderBase", false},
++               argv[2], argv[3]);
++    } else if (mode == "dwa") {
++      Generate({"dwa", "components/metrics/dwa", "::dwa::internal::DwaEntryBuilderBase", true},
++               argv[2], argv[3]);
++    } else {
++      throw std::runtime_error("Expected the ukm or dwa metrics configuration");
++    }
++  } catch (const std::exception& error) {
++    std::cerr << "Metrics builders: " << error.what() << '\n';
++    return 1;
++  }
++}
+--- a/src/3rdparty/chromium/build/config/filc.gni
++++ b/src/3rdparty/chromium/build/config/filc.gni
+@@ -23,6 +23,7 @@
+   qt_filc_dawn_extract = ""
+   qt_filc_devtools_compress = ""
+   qt_filc_metrics_allowlist = ""
++  qt_filc_metrics_builders = ""
+   qt_filc_grit_resource_ids = ""
+   qt_filc_grit_data_pack = ""
+   qt_filc_ozone_lists = ""
+--- a/src/3rdparty/chromium/components/metrics/dwa/BUILD.gn
++++ b/src/3rdparty/chromium/components/metrics/dwa/BUILD.gn
+@@ -2,6 +2,8 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
++
+ component("dwa_recorder") {
+   sources = [
+     "dwa_recorder.cc",
+@@ -79,14 +81,6 @@
+ }
+ 
+ action("gen_dwa_builders") {
+-  script = "//tools/metrics/dwa/gen_builders.py"
+-
+-  # Re-generate the outputs if the codegen code changes:
+-  inputs = [
+-    "//tools/metrics/dwa/builders_template.py",
+-    "//tools/metrics/dwa/decode_template.py",
+-    "//tools/metrics/dwa/codegen.py",
+-  ]
+   sources = [ "//tools/metrics/dwa/dwa.xml" ]
+ 
+   outdir = "$target_gen_dir"
+@@ -98,12 +92,28 @@
+     outdir + "/dwa_decode.h",
+   ]
+ 
+-  args = [
+-    "--input",
+-    rebase_path(sources[0], root_build_dir),
+-    "--output",
+-    rebase_path(outdir, root_build_dir),
+-  ]
++  if (qt_filc_metrics_builders != "") {
++    script = qt_filc_metrics_builders
++    run_script_directly = true
++    args = [
++      "dwa",
++      rebase_path(sources[0], root_build_dir),
++      rebase_path(outdir, root_build_dir),
++    ]
++  } else {
++    script = "//tools/metrics/dwa/gen_builders.py"
++    inputs = [
++      "//tools/metrics/dwa/builders_template.py",
++      "//tools/metrics/dwa/decode_template.py",
++      "//tools/metrics/dwa/codegen.py",
++    ]
++    args = [
++      "--input",
++      rebase_path(sources[0], root_build_dir),
++      "--output",
++      rebase_path(outdir, root_build_dir),
++    ]
++  }
+ }
+ 
+ static_library("dwa_builders") {
+--- a/src/3rdparty/chromium/services/metrics/public/cpp/BUILD.gn
++++ b/src/3rdparty/chromium/services/metrics/public/cpp/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ component("metrics_cpp") {
+@@ -64,14 +65,6 @@
+ }
+ 
+ action("gen_ukm_builders") {
+-  script = "//tools/metrics/ukm/gen_builders.py"
+-
+-  # Re-generate the outputs if the codegen code changes:
+-  inputs = [
+-    "//tools/metrics/ukm/builders_template.py",
+-    "//tools/metrics/ukm/decode_template.py",
+-    "//tools/metrics/ukm/codegen.py",
+-  ]
+   sources = [ "//tools/metrics/ukm/ukm.xml" ]
+ 
+   outdir = "$target_gen_dir"
+@@ -83,12 +76,28 @@
+     outdir + "/ukm_decode.h",
+   ]
+ 
+-  args = [
+-    "--input",
+-    rebase_path(sources[0], root_build_dir),
+-    "--output",
+-    rebase_path(outdir, root_build_dir),
+-  ]
++  if (qt_filc_metrics_builders != "") {
++    script = qt_filc_metrics_builders
++    run_script_directly = true
++    args = [
++      "ukm",
++      rebase_path(sources[0], root_build_dir),
++      rebase_path(outdir, root_build_dir),
++    ]
++  } else {
++    script = "//tools/metrics/ukm/gen_builders.py"
++    inputs = [
++      "//tools/metrics/ukm/builders_template.py",
++      "//tools/metrics/ukm/decode_template.py",
++      "//tools/metrics/ukm/codegen.py",
++    ]
++    args = [
++      "--input",
++      rebase_path(sources[0], root_build_dir),
++      "--output",
++      rebase_path(outdir, root_build_dir),
++    ]
++  }
+ }
+ 
+ static_library("ukm_builders") {
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -882,6 +882,22 @@
+             endif()
+             list(APPEND arg_GN_ARGS
+                 "qt_filc_metrics_allowlist=\"${filc_generator_dir}/${filc_metrics_allowlist_target}\"")
++            set(filc_metrics_builders_target qt_filc_metrics_builders)
++            if(NOT TARGET ${filc_metrics_builders_target})
++                add_executable(${filc_metrics_builders_target} EXCLUDE_FROM_ALL
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_metrics_builders.cc")
++                target_compile_features(${filc_metrics_builders_target} PRIVATE cxx_std_23)
++                target_include_directories(${filc_metrics_builders_target} SYSTEM PRIVATE
++                    "${filc_xml_include}" "${filc_toolchain_dir}/include")
++                target_link_libraries(${filc_metrics_builders_target} PRIVATE
++                    "${filc_xml_library}" "${filc_toolchain_dir}/lib/libcrypto.so")
++                set_target_properties(${filc_metrics_builders_target} PROPERTIES
++                    AUTOMOC OFF
++                    RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
++                )
++            endif()
++            list(APPEND arg_GN_ARGS
++                "qt_filc_metrics_builders=\"${filc_generator_dir}/${filc_metrics_builders_target}\"")
+             set(filc_grit_resource_ids_target qt_filc_grit_resource_ids)
+             if(NOT TARGET ${filc_grit_resource_ids_target})
+                 add_executable(${filc_grit_resource_ids_target} EXCLUDE_FROM_ALL
+@@ -1033,6 +1049,7 @@
+             ${filc_dawn_extract_target}
+             ${filc_devtools_compress_target}
+             ${filc_metrics_allowlist_target}
++            ${filc_metrics_builders_target}
+             ${filc_grit_resource_ids_target}
+             ${filc_ozone_lists_target}
+             ${filc_localization_target}

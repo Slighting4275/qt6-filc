@@ -1,0 +1,215 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -2966,13 +2966,20 @@
+     }
+     return type.nullable ? "std::optional<std::string>" : "std::string";
+   }
+-  if (type.name == "array") {
+-    const auto& element = type.parameters.front();
++  const auto wrapper_element = [&](const MojomType& element) {
+     const auto& kind = element.resolved;
+-    const auto element_type = CppWrapperType(
+-        element, kind.spec, kind.cpp_type, blink, typemap, kind.size != 4);
+-    const auto vector = (blink ? "::blink::Vector<" : "std::vector<") + element_type + '>';
+-    return type.nullable ? "std::optional<" + vector + '>' : vector;
++    return CppWrapperType(element, kind.spec, kind.cpp_type, blink, typemap, kind.size != 4);
++  };
++  if (type.name == "array") {
++    const auto container = (blink ? "::blink::Vector<" : "std::vector<") +
++                           wrapper_element(type.parameters.front()) + '>';
++    return type.nullable ? "std::optional<" + container + '>' : container;
++  }
++  if (type.name == "map") {
++    const auto container = (blink ? "::blink::HashMap<" : "base::flat_map<") +
++                           wrapper_element(type.parameters.front()) + ", " +
++                           wrapper_element(type.parameters.back()) + '>';
++    return type.nullable ? "std::optional<" + container + '>' : container;
+   }
+   if (reference && !MojomTypemapName(spec).empty()) {
+     return typemap ? std::string(cpp_type) + "Ptr" : "::gfx::" + std::string(cpp_type);
+@@ -3002,15 +3009,15 @@
+       clones << ", ";
+     }
+     const auto type = CppWrapperFieldType(field, blink, typemap);
+-    const bool pass_array_by_value = field.type.name == "array";
+-    if (field.reference && !pass_array_by_value) {
++    const bool pass_container_by_value = field.type.name == "array" || field.type.name == "map";
++    if (field.reference && !pass_container_by_value) {
+       parameters << "const " << type << "& ";
+     } else {
+       parameters << type << ' ';
+     }
+     parameters << field.name << "_in";
+     initializers << field.name << '(';
+-    if (pass_array_by_value) {
++    if (pass_container_by_value) {
+       initializers << "std::move(" << field.name << "_in)";
+     } else {
+       initializers << field.name << "_in";
+@@ -3232,11 +3239,13 @@
+       return std::ranges::any_of(structure.fields, predicate);
+     });
+   };
+-  const bool has_array = has_field([](const auto& field) { return field.type.name == "array"; });
+-  if (has_array || has_field([](const auto& field) { return field.type.nullable; })) {
++  const bool has_container = has_field([](const auto& field) {
++    return field.type.name == "array" || field.type.name == "map";
++  });
++  if (has_container || has_field([](const auto& field) { return field.type.nullable; })) {
+     header << "#include <optional>\n";
+   }
+-  if (has_array || has_field([](const auto& field) { return field.type.name == "string"; })) {
++  if (has_container || has_field([](const auto& field) { return field.type.name == "string"; })) {
+     if (blink) {
+       header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n"
+                 "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n";
+@@ -3244,7 +3253,7 @@
+       header << "#include <string>\n";
+     }
+   }
+-  if (blink && has_array) {
++  if (blink && has_container) {
+     header << "#include \"mojo/public/cpp/bindings/lib/wtf_serialization.h\"\n";
+   }
+   header << include("-features.h") << include("-shared.h") << include("-send-validation.h")
+@@ -3432,20 +3441,21 @@
+                                                const rapidjson::Document& typemap) {
+   std::set<std::string> headers;
+   const auto check_type = [&](auto&& check, const MojomType& type, std::string_view spec,
+-                               bool reference, bool array_element = false) -> void {
++                               bool reference, bool container_element = false) -> void {
+     if (!reference || type.name == "string") {
+       return;
+     }
+-    if (type.name == "array") {
+-      const auto& element = type.parameters.front();
+-      const auto& resolved = element.resolved;
+-      if (resolved.size == 4 && !MojomTypemapName(resolved.spec).empty()) {
+-        throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ enum array " +
+-                                 element.name);
++    if (type.name == "array" || type.name == "map") {
++      for (const auto& element : type.parameters) {
++        const auto& resolved = element.resolved;
++        const bool named = !MojomTypemapName(resolved.spec).empty();
++        if (resolved.size == 4 && named) {
++          throw std::runtime_error(module.path.string() + ": unsupported Mojom C++ container enum " +
++                                   element.name);
++        }
++        const bool element_reference = resolved.cpp_type.empty() || named;
++        check(check, element, resolved.spec, element_reference, true);
+       }
+-      const bool element_reference = resolved.cpp_type.empty() ||
+-          (resolved.size != 4 && !MojomTypemapName(resolved.spec).empty());
+-      check(check, element, resolved.spec, element_reference, true);
+       return;
+     }
+     const auto kind = MojomTypemapName(spec);
+@@ -3457,7 +3467,7 @@
+       AppendTypemapHeaders(headers, *mapping, kind);
+       return;
+     }
+-    if (array_element && !mapping &&
++    if (container_element && !mapping &&
+         std::ranges::any_of(module.structs, [&](const auto& structure) {
+           return kind == module.namespace_name + '.' + structure.name;
+         })) {
+--- a/src/3rdparty/chromium/gpu/ipc/common/BUILD.gn
++++ b/src/3rdparty/chromium/gpu/ipc/common/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//build/config/ui.gni")
+ import("//gpu/vulkan/features.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+@@ -335,6 +336,38 @@
+   ]
+ }
+ 
++memory_stats_typemap = {
++  types = [
++    {
++      mojom = "gpu.mojom.VideoMemoryProcessStats"
++      cpp = "::gpu::VideoMemoryUsageStats::ProcessStats"
++    },
++    {
++      mojom = "gpu.mojom.VideoMemoryUsageStats"
++      cpp = "::gpu::VideoMemoryUsageStats"
++    },
++  ]
++  traits_headers = [ "memory_stats_mojom_traits.h" ]
++}
++
++use_filc_memory_stats = qt_filc_mojo_files != "" && !is_component_build
++if (use_filc_memory_stats) {
++  mojom("memory_stats") {
++    filc_struct_parser = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = [ "memory_stats.mojom" ]
++    cpp_typemaps = [ memory_stats_typemap ]
++    export_class_attribute = "GPU_EXPORT"
++    export_header = "gpu/gpu_export.h"
++    cpp_configs = [ "//gpu:gpu_implementation" ]
++    export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++    export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++    export_header_blink = "third_party/blink/public/platform/web_common.h"
++    component_output_prefix = "gpu_memory_stats"
++  }
++}
++
+ mojom("interfaces") {
+   generate_java = true
+   sources = [
+@@ -348,7 +381,6 @@
+     "gpu_peak_memory.mojom",
+     "mailbox.mojom",
+     "mailbox_holder.mojom",
+-    "memory_stats.mojom",
+     "shared_image_capabilities.mojom",
+     "shared_image_metadata.mojom",
+     "shared_image_pool_id.mojom",
+@@ -371,6 +403,11 @@
+     "//ui/gfx/mojom",
+     "//ui/gl/mojom",
+   ]
++  if (use_filc_memory_stats) {
++    public_deps += [ ":memory_stats" ]
++  } else {
++    sources += [ "memory_stats.mojom" ]
++  }
+   enabled_features = []
+   if (enable_vulkan) {
+     public_deps += [ ":vulkan_interface" ]
+@@ -564,19 +601,6 @@
+     {
+       types = [
+         {
+-          mojom = "gpu.mojom.VideoMemoryProcessStats"
+-          cpp = "::gpu::VideoMemoryUsageStats::ProcessStats"
+-        },
+-        {
+-          mojom = "gpu.mojom.VideoMemoryUsageStats"
+-          cpp = "::gpu::VideoMemoryUsageStats"
+-        },
+-      ]
+-      traits_headers = [ "memory_stats_mojom_traits.h" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "gpu.mojom.VulkanYCbCrInfo"
+           cpp = "::gpu::VulkanYCbCrInfo"
+           copyable_pass_by_value = true
+@@ -619,6 +643,10 @@
+     },
+   ]
+ 
++  if (!use_filc_memory_stats) {
++    cpp_typemaps += [ memory_stats_typemap ]
++  }
++
+   if (is_win) {
+     cpp_typemaps += [
+       {

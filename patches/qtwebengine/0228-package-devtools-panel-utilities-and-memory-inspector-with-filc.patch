@@ -1,0 +1,156 @@
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/utils/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/utils/BUILD.gn
+@@ -8,6 +8,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "utils.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = [
+     "../../core/common:bundle",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/js_timeline/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/js_timeline/BUILD.gn
+@@ -8,6 +8,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "js_timeline.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = []
+ 
+@@ -21,6 +23,8 @@
+ 
+ devtools_entrypoint("meta") {
+   entrypoint = "js_timeline-meta.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = [
+     ":bundle",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/live-metrics/web-vitals-injected/spec/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/models/live-metrics/web-vitals-injected/spec/BUILD.gn
+@@ -6,6 +6,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "spec.ts"
++  native_annotated_functions = true
++  native_unbundled_entrypoint = true
+ 
+   deps = [
+     "../../../../third_party/web-vitals:bundle",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/linear_memory_inspector/components/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/panels/linear_memory_inspector/components/BUILD.gn
+@@ -21,6 +21,8 @@
+ }
+ 
+ devtools_module("components") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
+   sources = [
+     "LinearMemoryHighlightChipList.ts",
+     "LinearMemoryInspector.ts",
+@@ -49,6 +51,8 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "components.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [ ":components", ":css_files" ]
+ 
+   deps = [
+     ":components",
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/BUILD.gn
+@@ -206,6 +206,7 @@
+       "front_end/panels/layers",
+       "front_end/panels/lighthouse",
+       "front_end/panels/linear_memory_inspector",
++      "front_end/panels/linear_memory_inspector/components",
+       "front_end/panels/media",
+       "front_end/panels/network/components",
+       "front_end/panels/protocol_monitor",
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1511,7 +1511,7 @@
+   return TypeText(source, type);
+ }
+ 
+-std::string ImportedMemberArrayElementType(
++std::string EnumArrayElementType(
+     std::string_view source, TSNode array,
+     const std::set<std::string_view>& namespaces) {
+   if (Kind(array) != "array") {
+@@ -1532,7 +1532,10 @@
+       needs_element = true;
+       continue;
+     }
+-    const auto owner = ImportedQualifiedName(source, Field(item, "object"), namespaces);
++    auto owner = ImportedQualifiedName(source, Field(item, "object"), namespaces);
++    if (owner.empty()) {
++      owner = LocalEnumType(source, item);
++    }
+     if (!needs_element || kind != "member_expression" || owner.empty() ||
+         HasToken(item, "optional_chain") || (!type.empty() && type != owner)) {
+       return {};
+@@ -1543,6 +1546,36 @@
+   return type;
+ }
+ 
++std::string ArrayInitializerType(const fs::path& path,
++                                std::string_view source,
++                                TSNode array,
++                                const std::set<std::string_view>& namespaces,
++                                size_t depth = 0) {
++  if (depth >= 32) {
++    Unsupported(path, array);
++  }
++  if (const auto primitive = PrimitiveArrayElementType(source, array); !primitive.empty()) {
++    return std::string(primitive) + "[]";
++  }
++  if (auto element = EnumArrayElementType(source, array, namespaces); !element.empty()) {
++    return element + "[]";
++  }
++  std::string element_type;
++  for (const auto element : DataElements(path, array)) {
++    std::string candidate;
++    if (Kind(element) == "array") {
++      candidate = ArrayInitializerType(path, source, element, namespaces, depth + 1);
++    } else if (Kind(element) == "object") {
++      candidate = ObjectConstantType(path, source, element, false, namespaces, depth + 1);
++    }
++    if (candidate.empty() || (!element_type.empty() && element_type != candidate)) {
++      return {};
++    }
++    element_type = std::move(candidate);
++  }
++  return element_type.empty() ? std::string{} : element_type + "[]";
++}
++
+ bool IsArrayJoinCall(std::string_view source, TSNode call) {
+   const auto method = Field(call, "function");
+   const auto arguments = Field(call, "arguments");
+@@ -1608,7 +1641,7 @@
+         NodeText(source, constructor) == "Set" &&
+         ts_node_is_null(Field(value, "type_arguments")) &&
+         ts_node_named_child_count(arguments) == 1) {
+-      const auto element = ImportedMemberArrayElementType(
++      const auto element = EnumArrayElementType(
+           source, ts_node_named_child(arguments, 0), namespaces);
+       if (!element.empty()) {
+         constructed_type = "Set<" + element + ">";
+@@ -1636,13 +1669,7 @@
+     constructed_type = ConstTupleType(source, initializer);
+     type = constructed_type;
+   } else if (Kind(value) == "array") {
+-    constructed_type = PrimitiveArrayElementType(source, value);
+-    if (constructed_type.empty()) {
+-      constructed_type = ImportedMemberArrayElementType(source, value, namespaces);
+-    }
+-    if (!constructed_type.empty()) {
+-      constructed_type += "[]";
+-    }
++    constructed_type = ArrayInitializerType(path, source, value, namespaces);
+     type = constructed_type;
+   } else if (Kind(value) == "instantiation_expression" &&
+              Kind(ts_node_named_child(value, 0)) == "identifier" &&

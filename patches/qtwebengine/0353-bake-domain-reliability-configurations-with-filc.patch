@@ -1,0 +1,591 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -45,6 +45,7 @@
+ #include "toolchain/qt_filc_devtools_collect_strings.h"
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
++#include "toolchain/qt_filc_domain_reliability_origins.h"
+ #include "toolchain/qt_filc_extension_features.h"
+ #include "toolchain/qt_filc_dafsa.h"
+ #include "toolchain/qt_filc_geolanguage.h"
+@@ -905,6 +906,68 @@
+   }
+ }
+ 
++bool BakedConfigOriginAllowed(std::string_view origin) {
++  constexpr std::string_view scheme = "https://";
++  if (!origin.starts_with(scheme) || !origin.ends_with('/') || origin.size() <= scheme.size()) {
++    return false;
++  }
++  auto domain = origin.substr(scheme.size(), origin.size() - scheme.size() - 1);
++  constexpr std::string_view host_characters = "abcdefghijklmnopqrstuvwxyz0123456789-.";
++  if (domain.empty() || !std::ranges::all_of(domain, [&](char character) {
++        return host_characters.contains(character);
++      })) {
++    return false;
++  }
++  for (;;) {
++    if (std::ranges::binary_search(qt_filc::kBakedConfigDomains, domain)) {
++      return true;
++    }
++    const auto dot = domain.find('.');
++    if (dot == domain.npos) {
++      return false;
++    }
++    domain.remove_prefix(dot + 1);
++  }
++}
++
++void GenerateBakedDomainConfigs(const fs::path& response_file, const fs::path& output) {
++  const auto paths = qt_filc::SplitShellWords(ReadBinaryFile(response_file));
++  std::ostringstream source;
++  source << "// Generated from Chromium's domain reliability configurations.\n"
++         << "#include \"components/domain_reliability/baked_in_configs.h\"\n\n"
++         << "namespace domain_reliability {\n\nconst char* const kBakedInJsonConfigs[] = {\n";
++  for (const auto& path : paths) {
++    const auto input = ReadBinaryFile(path);
++    rapidjson::Document config;
++    config.Parse<rapidjson::kParseFullPrecisionFlag | rapidjson::kParseValidateEncodingFlag>(
++        input.data(), input.size());
++    if (config.HasParseError() || !config.IsObject() || input.contains('\0')) {
++      throw std::invalid_argument(path + ": invalid domain reliability JSON");
++    }
++    const auto origin = config.FindMember("origin");
++    if (origin == config.MemberEnd() || !origin->value.IsString() ||
++        std::ranges::count_if(config.GetObject(), [](const auto& member) {
++          return std::string_view(member.name.GetString(), member.name.GetStringLength()) == "origin";
++        }) != 1 ||
++        !BakedConfigOriginAllowed({origin->value.GetString(), origin->value.GetStringLength()})) {
++      throw std::invalid_argument(path + ": origin is outside the baked configuration allowlist");
++    }
++    rapidjson::StringBuffer buffer;
++    rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>, rapidjson::ASCII<>> json(buffer);
++    if (!config.Accept(json)) {
++      throw std::invalid_argument(path + ": could not encode domain reliability JSON");
++    }
++    const std::string_view text(buffer.GetString(), buffer.GetSize());
++    constexpr size_t line_width = 72;
++    for (size_t offset = 0; offset < text.size(); offset += line_width) {
++      source << "  " << qt_filc::QuoteCString(text.substr(offset, line_width));
++      source << (offset + line_width < text.size() ? "\n" : ",\n");
++    }
++  }
++  source << "  nullptr\n};\n\n}  // namespace domain_reliability\n";
++  qt_filc::WriteGeneratedFile(output, source.str());
++}
++
+ void MinifyDevToolsJson(const fs::path& output_dir,
+                         std::span<char* const> files) {
+   // Parse the entire batch before replacing any output.
+@@ -1439,6 +1502,8 @@
+     } else if (command == "extension-features" && argc >= 8) {
+       qt_filc::GenerateExtensionFeatures(argv[2], argv[3], argv[4], argv[5], argv[6],
+                                         std::span(argv + 7, argc - 7));
++    } else if (command == "baked-domain-configs" && argc == 4) {
++      GenerateBakedDomainConfigs(argv[2], argv[3]);
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1572,7 +1637,7 @@
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
+-          "blink-web-idl-typedefs, extension-features, "
++          "blink-web-idl-typedefs, extension-features, baked-domain-configs, "
+           "blink-web-idl-dictionaries, "
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+--- a/src/3rdparty/chromium/components/domain_reliability/BUILD.gn
++++ b/src/3rdparty/chromium/components/domain_reliability/BUILD.gn
+@@ -2,11 +2,17 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//build/config/jumbo.gni")
+ 
+ action("bake_in_configs") {
+   visibility = [ ":*" ]
+-  script = "bake_in_configs.py"
++  if (qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++  } else {
++    script = "bake_in_configs.py"
++  }
+ 
+   inputs = [
+     "baked_in_configs/c_android_clients_google_com.json",
+@@ -37,12 +43,20 @@
+   # The JSON file list is too long for the command line on Windows, so put
+   # them in a response file.
+   response_file_contents = rebase_path(inputs, root_build_dir)
+-  args = [
+-    "--file-list",
+-    "{{response_file_name}}",
+-    "--output",
+-    rebase_path(output_file, root_build_dir),
+-  ]
++  if (qt_filc_header_generators != "") {
++    args = [
++      "baked-domain-configs",
++      "{{response_file_name}}",
++      rebase_path(output_file, root_build_dir),
++    ]
++  } else {
++    args = [
++      "--file-list",
++      "{{response_file_name}}",
++      "--output",
++      rebase_path(output_file, root_build_dir),
++    ]
++  }
+ }
+ 
+ jumbo_component("domain_reliability") {
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_domain_reliability_origins.h
+@@ -0,0 +1,443 @@
++// Copyright 2014 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DOMAIN_RELIABILITY_ORIGINS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DOMAIN_RELIABILITY_ORIGINS_H_
++
++#include <string_view>
++
++namespace qt_filc {
++
++// Origin allowlist from components/domain_reliability/bake_in_configs.py.
++inline constexpr std::string_view kBakedConfigDomains[]{
++    "2mdn.net",
++    "admob.biz",
++    "admob.co.in",
++    "admob.co.kr",
++    "admob.co.nz",
++    "admob.co.uk",
++    "admob.co.za",
++    "admob.com",
++    "admob.com.br",
++    "admob.com.es",
++    "admob.com.fr",
++    "admob.com.mx",
++    "admob.com.pt",
++    "admob.de",
++    "admob.dk",
++    "admob.es",
++    "admob.fi",
++    "admob.fr",
++    "admob.gr",
++    "admob.hk",
++    "admob.ie",
++    "admob.in",
++    "admob.it",
++    "admob.jp",
++    "admob.kr",
++    "admob.mobi",
++    "admob.no",
++    "admob.ph",
++    "admob.pt",
++    "admob.sg",
++    "admob.tw",
++    "admob.us",
++    "admob.vn",
++    "dartmotif.com",
++    "doubleclick.com",
++    "doubleclick.ne.jp",
++    "doubleclick.net",
++    "doubleclickusercontent.com",
++    "g.co",
++    "ggpht.com",
++    "gmodules.com",
++    "goo.gl",
++    "google-analytics.com",
++    "google-syndication.com",
++    "google.ac",
++    "google.ad",
++    "google.ae",
++    "google.af",
++    "google.ag",
++    "google.al",
++    "google.am",
++    "google.as",
++    "google.at",
++    "google.az",
++    "google.ba",
++    "google.be",
++    "google.bf",
++    "google.bg",
++    "google.bi",
++    "google.bj",
++    "google.bs",
++    "google.bt",
++    "google.by",
++    "google.ca",
++    "google.cat",
++    "google.cc",
++    "google.cd",
++    "google.cf",
++    "google.cg",
++    "google.ch",
++    "google.ci",
++    "google.cl",
++    "google.cm",
++    "google.cn",
++    "google.co.ao",
++    "google.co.bw",
++    "google.co.ck",
++    "google.co.cr",
++    "google.co.hu",
++    "google.co.id",
++    "google.co.il",
++    "google.co.im",
++    "google.co.in",
++    "google.co.je",
++    "google.co.jp",
++    "google.co.ke",
++    "google.co.kr",
++    "google.co.ls",
++    "google.co.ma",
++    "google.co.mz",
++    "google.co.nz",
++    "google.co.th",
++    "google.co.tz",
++    "google.co.ug",
++    "google.co.uk",
++    "google.co.uz",
++    "google.co.ve",
++    "google.co.vi",
++    "google.co.za",
++    "google.co.zm",
++    "google.co.zw",
++    "google.com",
++    "google.com.af",
++    "google.com.ag",
++    "google.com.ai",
++    "google.com.ar",
++    "google.com.au",
++    "google.com.bd",
++    "google.com.bh",
++    "google.com.bn",
++    "google.com.bo",
++    "google.com.br",
++    "google.com.by",
++    "google.com.bz",
++    "google.com.cn",
++    "google.com.co",
++    "google.com.cu",
++    "google.com.cy",
++    "google.com.do",
++    "google.com.ec",
++    "google.com.eg",
++    "google.com.et",
++    "google.com.fj",
++    "google.com.ge",
++    "google.com.gh",
++    "google.com.gi",
++    "google.com.gr",
++    "google.com.gt",
++    "google.com.hk",
++    "google.com.iq",
++    "google.com.jm",
++    "google.com.jo",
++    "google.com.kh",
++    "google.com.kw",
++    "google.com.lb",
++    "google.com.ly",
++    "google.com.mm",
++    "google.com.mt",
++    "google.com.mx",
++    "google.com.my",
++    "google.com.na",
++    "google.com.nf",
++    "google.com.ng",
++    "google.com.ni",
++    "google.com.np",
++    "google.com.nr",
++    "google.com.om",
++    "google.com.pa",
++    "google.com.pe",
++    "google.com.pg",
++    "google.com.ph",
++    "google.com.pk",
++    "google.com.pl",
++    "google.com.pr",
++    "google.com.py",
++    "google.com.qa",
++    "google.com.ru",
++    "google.com.sa",
++    "google.com.sb",
++    "google.com.sg",
++    "google.com.sl",
++    "google.com.sv",
++    "google.com.tj",
++    "google.com.tn",
++    "google.com.tr",
++    "google.com.tw",
++    "google.com.ua",
++    "google.com.uy",
++    "google.com.vc",
++    "google.com.ve",
++    "google.com.vn",
++    "google.cv",
++    "google.cz",
++    "google.de",
++    "google.dj",
++    "google.dk",
++    "google.dm",
++    "google.dz",
++    "google.ee",
++    "google.es",
++    "google.fi",
++    "google.fm",
++    "google.fr",
++    "google.ga",
++    "google.ge",
++    "google.gg",
++    "google.gl",
++    "google.gm",
++    "google.gp",
++    "google.gr",
++    "google.gy",
++    "google.hk",
++    "google.hn",
++    "google.hr",
++    "google.ht",
++    "google.hu",
++    "google.ie",
++    "google.im",
++    "google.info",
++    "google.iq",
++    "google.ir",
++    "google.is",
++    "google.it",
++    "google.it.ao",
++    "google.je",
++    "google.jo",
++    "google.jobs",
++    "google.jp",
++    "google.kg",
++    "google.ki",
++    "google.kz",
++    "google.la",
++    "google.li",
++    "google.lk",
++    "google.lt",
++    "google.lu",
++    "google.lv",
++    "google.md",
++    "google.me",
++    "google.mg",
++    "google.mk",
++    "google.ml",
++    "google.mn",
++    "google.ms",
++    "google.mu",
++    "google.mv",
++    "google.mw",
++    "google.ne",
++    "google.ne.jp",
++    "google.net",
++    "google.ng",
++    "google.nl",
++    "google.no",
++    "google.nr",
++    "google.nu",
++    "google.off.ai",
++    "google.org",
++    "google.pk",
++    "google.pl",
++    "google.pn",
++    "google.ps",
++    "google.pt",
++    "google.ro",
++    "google.rs",
++    "google.ru",
++    "google.rw",
++    "google.sc",
++    "google.se",
++    "google.sh",
++    "google.si",
++    "google.sk",
++    "google.sm",
++    "google.sn",
++    "google.so",
++    "google.sr",
++    "google.st",
++    "google.td",
++    "google.tg",
++    "google.tk",
++    "google.tl",
++    "google.tm",
++    "google.tn",
++    "google.to",
++    "google.tt",
++    "google.us",
++    "google.uz",
++    "google.vg",
++    "google.vu",
++    "google.ws",
++    "googleadservices.com",
++    "googleadsserving.cn",
++    "googlealumni.com",
++    "googleapis.com",
++    "googleapps.com",
++    "googlecbs.com",
++    "googlecommerce.com",
++    "googledrive.com",
++    "googleenterprise.com",
++    "googlegoro.com",
++    "googlehosted.com",
++    "googlepayments.com",
++    "googlesource.com",
++    "googlesyndication.com",
++    "googletagmanager.com",
++    "googletagservices.com",
++    "googleusercontent.com",
++    "googlevideo.com",
++    "gstatic.com",
++    "gvt1.com",
++    "gvt2.com",
++    "gvt6.com",
++    "withgoogle.com",
++    "youtu.be",
++    "youtube-3rd-party.com",
++    "youtube-nocookie.com",
++    "youtube.ae",
++    "youtube.al",
++    "youtube.am",
++    "youtube.at",
++    "youtube.az",
++    "youtube.ba",
++    "youtube.be",
++    "youtube.bg",
++    "youtube.bh",
++    "youtube.bo",
++    "youtube.ca",
++    "youtube.cat",
++    "youtube.ch",
++    "youtube.cl",
++    "youtube.co",
++    "youtube.co.ae",
++    "youtube.co.at",
++    "youtube.co.hu",
++    "youtube.co.id",
++    "youtube.co.il",
++    "youtube.co.in",
++    "youtube.co.jp",
++    "youtube.co.ke",
++    "youtube.co.kr",
++    "youtube.co.ma",
++    "youtube.co.nz",
++    "youtube.co.th",
++    "youtube.co.ug",
++    "youtube.co.uk",
++    "youtube.co.ve",
++    "youtube.co.za",
++    "youtube.com",
++    "youtube.com.ar",
++    "youtube.com.au",
++    "youtube.com.az",
++    "youtube.com.bh",
++    "youtube.com.bo",
++    "youtube.com.br",
++    "youtube.com.by",
++    "youtube.com.co",
++    "youtube.com.do",
++    "youtube.com.ee",
++    "youtube.com.eg",
++    "youtube.com.es",
++    "youtube.com.gh",
++    "youtube.com.gr",
++    "youtube.com.gt",
++    "youtube.com.hk",
++    "youtube.com.hr",
++    "youtube.com.jm",
++    "youtube.com.jo",
++    "youtube.com.kw",
++    "youtube.com.lb",
++    "youtube.com.lv",
++    "youtube.com.mk",
++    "youtube.com.mt",
++    "youtube.com.mx",
++    "youtube.com.my",
++    "youtube.com.ng",
++    "youtube.com.om",
++    "youtube.com.pe",
++    "youtube.com.ph",
++    "youtube.com.pk",
++    "youtube.com.pt",
++    "youtube.com.qa",
++    "youtube.com.ro",
++    "youtube.com.sa",
++    "youtube.com.sg",
++    "youtube.com.tn",
++    "youtube.com.tr",
++    "youtube.com.tw",
++    "youtube.com.ua",
++    "youtube.com.uy",
++    "youtube.com.ve",
++    "youtube.cz",
++    "youtube.de",
++    "youtube.dk",
++    "youtube.ee",
++    "youtube.es",
++    "youtube.fi",
++    "youtube.fr",
++    "youtube.ge",
++    "youtube.gr",
++    "youtube.gt",
++    "youtube.hk",
++    "youtube.hr",
++    "youtube.hu",
++    "youtube.ie",
++    "youtube.in",
++    "youtube.is",
++    "youtube.it",
++    "youtube.jo",
++    "youtube.jp",
++    "youtube.kr",
++    "youtube.lk",
++    "youtube.lt",
++    "youtube.lv",
++    "youtube.ma",
++    "youtube.md",
++    "youtube.me",
++    "youtube.mk",
++    "youtube.mx",
++    "youtube.my",
++    "youtube.ng",
++    "youtube.nl",
++    "youtube.no",
++    "youtube.pe",
++    "youtube.ph",
++    "youtube.pk",
++    "youtube.pl",
++    "youtube.pr",
++    "youtube.pt",
++    "youtube.qa",
++    "youtube.ro",
++    "youtube.rs",
++    "youtube.ru",
++    "youtube.sa",
++    "youtube.se",
++    "youtube.sg",
++    "youtube.si",
++    "youtube.sk",
++    "youtube.sn",
++    "youtube.tn",
++    "youtube.ua",
++    "youtube.ug",
++    "youtube.uy",
++    "youtube.vn",
++    "youtubeeducation.com",
++    "youtubemobilesupport.com",
++    "ytimg.com",
++};
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DOMAIN_RELIABILITY_ORIGINS_H_

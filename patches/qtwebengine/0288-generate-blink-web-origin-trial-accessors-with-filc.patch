@@ -1,0 +1,211 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1471,6 +1471,8 @@
+       qt_filc::GenerateBlinkRendererRuntimeState(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-runtime-features" && argc == 5) {
+       qt_filc::GenerateBlinkRuntimeFeatures(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-web-origin-trials" && argc == 5) {
++      qt_filc::GenerateBlinkWebOriginTrials(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-internal-settings" && argc == 4) {
+       qt_filc::GenerateBlinkInternalSettings(argv[2], argv[3]);
+     } else if (command == "blink-settings-base" && argc == 4) {
+@@ -1553,7 +1555,7 @@
+           "blink-common-runtime-features, "
+           "blink-runtime-state-headers, blink-runtime-state-implementation, "
+           "blink-origin-trials, blink-renderer-runtime-state, "
+-          "blink-runtime-features, "
++          "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, permissions-policy-features, "
+           "permissions-policy-public-names, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -3557,6 +3557,37 @@
+   WriteGeneratedFile(output_dir / "../build/scripts/runtime_enabled_features.pickle", metadata);
+ }
+ 
++void GenerateBlinkWebOriginTrials(const fs::path& source,
++                                 const fs::path& overrides,
++                                 const fs::path& output) {
++  const auto features = LoadRuntimeFeatures(source, overrides);
++  auto contents = Preamble("templates/web_origin_trials.cc.tmpl", source);
++  contents += R"CPP(#include "third_party/blink/public/web/web_origin_trials.h"
++
++#include "third_party/blink/public/web/web_document.h"
++#include "third_party/blink/renderer/core/dom/document.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++namespace blink {
++
++)CPP";
++  for (const auto& feature : features) {
++    if (feature.public_access && feature.in_origin_trial) {
++      const auto access = "RuntimeEnabledFeatures::" + feature.name + "Enabled(";
++      const auto method = "bool WebOriginTrials::Is" + feature.name + "Enabled(";
++      contents += method + "const WebDocument* web_document) {\n"
++                  "  if (!web_document) return false;\n"
++                  "  Document* document = *web_document;\n"
++                  "  return " + access + "document->GetExecutionContext());\n}\n\n";
++      contents += method + "const v8::Local<v8::Context> context) {\n"
++                  "  return " + access + "ExecutionContext::From(context));\n}\n\n";
++    }
++  }
++  contents += "}  // namespace blink\n";
++  WriteGeneratedFile(output, contents);
++}
++
+ void GenerateBlinkInternalSettings(const fs::path& source,
+                                     const fs::path& output_dir) {
+   try {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -51,6 +51,9 @@
+ void GenerateBlinkRuntimeFeatures(const std::filesystem::path& source,
+                                  const std::filesystem::path& overrides,
+                                  const std::filesystem::path& output_dir);
++void GenerateBlinkWebOriginTrials(const std::filesystem::path& source,
++                                 const std::filesystem::path& overrides,
++                                 const std::filesystem::path& output);
+ void GenerateBlinkInternalSettings(const std::filesystem::path& source,
+                                     const std::filesystem::path& output_dir);
+ void GenerateBlinkSettingsBase(const std::filesystem::path& source,
+diff --git a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -609,6 +609,39 @@
+   }
+ }
+ 
++mojom("mojom_request_policy_enums") {
++  filc_enum_parser = true
++  generate_java = true
++  sources = [
++    "referrer_policy.mojom",
++    "request_priority.mojom",
++  ]
++  if (!is_ios) {
++    export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++    export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++    export_header_blink = "third_party/blink/public/platform/web_common.h"
++  }
++  shared_typemaps = [
++    {
++      types = [
++        {
++          mojom = "network.mojom.RequestPriority"
++          cpp = "::net::RequestPriority"
++        },
++        {
++          mojom = "network.mojom.URLRequestReferrerPolicy"
++          cpp = "::net::ReferrerPolicy"
++        },
++      ]
++      traits_headers =
++          [ "//services/network/public/cpp/url_request_param_mojom_traits.h" ]
++      traits_public_deps = [ "//net" ]
++    },
++  ]
++  cpp_typemaps = shared_typemaps
++  blink_cpp_typemaps = shared_typemaps
++}
++
+ # These .mojom files are put in their own target to avoid a circular dependency,
+ # which comes from the fact that the typemap for url_loader.mojom
+ # (ResourceRequest) depends on them.
+@@ -645,8 +678,6 @@
+     "no_vary_search.mojom",
+     "parsed_headers.mojom",
+     "parsed_request_cookie.mojom",
+-    "referrer_policy.mojom",
+-    "request_priority.mojom",
+     "service_worker_router_info.mojom",
+     "shared_dictionary_access_observer.mojom",
+     "source_type.mojom",
+@@ -678,6 +709,7 @@
+     ":mojom_network_param",
+     ":mojom_permissions_policy",
+     ":mojom_proxy_config",
++    ":mojom_request_policy_enums",
+     ":mojom_schemeful_site",
+     ":mojom_shared_dictionary",
+     ":mojom_shared_storage",
+@@ -717,21 +749,6 @@
+     {
+       types = [
+         {
+-          mojom = "network.mojom.RequestPriority"
+-          cpp = "::net::RequestPriority"
+-        },
+-        {
+-          mojom = "network.mojom.URLRequestReferrerPolicy"
+-          cpp = "::net::ReferrerPolicy"
+-        },
+-      ]
+-      traits_headers =
+-          [ "//services/network/public/cpp/url_request_param_mojom_traits.h" ]
+-      traits_public_deps = [ "//net" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "network.mojom.ConnectionInfo"
+           cpp = "::net::HttpConnectionInfo"
+         },
+diff --git a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1359,22 +1359,34 @@
+   ]
+ }
+ 
+-blink_python_runner("make_core_generated_web_origin_trials") {
+-  script = "../build/scripts/make_web_origin_trials.py"
+-
+-  inputs = scripts_for_json5_files + [
+-             "../build/scripts/make_runtime_features.py",
+-             "../build/scripts/make_runtime_features_utilities.py",
+-             "../build/scripts/templates/web_origin_trials.cc.tmpl",
+-             "../platform/runtime_enabled_features.json5",
+-           ]
+-  outputs = [ "$blink_core_output_dir/exported/web_origin_trials.cc" ]
+-
+-  args = [
+-    rebase_path("../platform/runtime_enabled_features.json5", root_build_dir),
+-    "--output_dir",
+-    "$rel_blink_core_gen_dir/exported",
+-  ]
++web_origin_trials_inputs = [
++  "../platform/runtime_enabled_features.json5",
++  "../platform/runtime_enabled_features.override.json5",
++]
++web_origin_trials_outputs = [ "$blink_core_output_dir/exported/web_origin_trials.cc" ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_web_origin_trials") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = web_origin_trials_inputs
++    outputs = web_origin_trials_outputs
++    args = [ "blink-web-origin-trials" ] + rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_core_generated_web_origin_trials") {
++    script = "../build/scripts/make_web_origin_trials.py"
++    inputs = scripts_for_json5_files + web_origin_trials_inputs + [
++               "../build/scripts/make_runtime_features.py",
++               "../build/scripts/make_runtime_features_utilities.py",
++               "../build/scripts/templates/web_origin_trials.cc.tmpl",
++             ]
++    outputs = web_origin_trials_outputs
++    args = [
++      rebase_path(web_origin_trials_inputs[0], root_build_dir),
++      "--output_dir",
++      "$rel_blink_core_gen_dir/exported",
++    ]
++  }
+ }
+ 
+ # Targets from above that generate outputs that need to be compiled.

@@ -1,0 +1,321 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -86,6 +86,7 @@
+   std::optional<MojomCondition> condition;
+   bool custom_serializer = false;
+   std::optional<std::string> renamed_from = std::nullopt;
++  bool native_only = false;
+ };
+ 
+ struct MojomUnion {
+@@ -888,15 +889,20 @@
+ 
+   MojomStruct ParseStruct(DefinitionAttributes attributes, std::string_view namespace_name,
+                          std::vector<MojomEnum>* nested_enums) {
+-    if (attributes.native || attributes.extensible || attributes.uuid || attributes.require_context) {
++    if (attributes.extensible || attributes.uuid || attributes.require_context) {
+       Error("Unsupported Mojom struct attributes");
+     }
+     MojomStruct definition;
+     definition.name = Identifier();
+     definition.stable = attributes.stable;
+     definition.condition = std::move(attributes.condition);
+-    definition.fields = ReadRecordFields(definition.condition, true, namespace_name,
+-                                         definition.name, nested_enums);
++    definition.native_only = attributes.native;
++    if (definition.native_only) {
++      Expect(";");
++    } else {
++      definition.fields = ReadRecordFields(definition.condition, true, namespace_name,
++                                           definition.name, nested_enums);
++    }
+     definition.custom_serializer = attributes.custom_serializer;
+     definition.renamed_from = std::move(attributes.renamed_from);
+     return definition;
+@@ -2248,13 +2254,18 @@
+                            bool custom_serializer = false,
+                            const std::optional<std::string>& renamed_from = std::nullopt,
+                            const std::optional<std::string>& uuid = std::nullopt,
+-                           std::optional<ModuleWriter::Reference> require_context = std::nullopt) {
+-  if (stable || condition || custom_serializer || renamed_from || uuid || require_context) {
++                           std::optional<ModuleWriter::Reference> require_context = std::nullopt,
++                           bool native_only = false) {
++  if (stable || condition || custom_serializer || renamed_from || uuid || require_context ||
++      native_only) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+         writer.Property("Stable", [&] { writer.Bool(true); });
+       }
++      if (native_only) {
++        writer.Property("Native", [&] { writer.Bool(true); });
++      }
+       if (custom_serializer) {
+         writer.Property("CustomSerializer", [&] { writer.Bool(true); });
+       }
+@@ -2297,7 +2308,7 @@
+     }
+     writer.TextProperty("mojom_name", definition.name);
+     writer.NoneProperty("name");
+-    writer.Property("native_only", [&] { writer.Bool(false); });
++    writer.Property("native_only", [&] { writer.Bool(definition.native_only); });
+     writer.Property("custom_serializer", [&] { writer.Bool(definition.custom_serializer); });
+     writer.Property("fields", [&] {
+       writer.EmptyList();
+@@ -2318,7 +2329,8 @@
+       writer.Property("attributes", [&] { writer.EmptyDict(); });
+     } else {
+       WriteRecordAttributes(writer, definition.stable, definition.condition,
+-                            definition.custom_serializer, definition.renamed_from);
++                            definition.custom_serializer, definition.renamed_from,
++                            std::nullopt, std::nullopt, definition.native_only);
+     }
+   });
+   WritePackedFields(writer, structure, definition.fields, field_references, kinds, values);
+@@ -3553,6 +3565,7 @@
+       std::ranges::any_of(module.structs, has_endpoint) ||
+       std::ranges::any_of(module.unions, has_endpoint) ||
+       std::ranges::any_of(parameters, has_endpoint);
++  const bool has_native_structs = std::ranges::any_of(module.structs, &MojomStruct::native_only);
+ 
+   std::ostringstream internal;
+   internal << enums.internal << "#include <stdint.h>\n"
+@@ -3572,11 +3585,19 @@
+   if (!exports.header.empty()) {
+     internal << "#include \"" << exports.header << "\"\n";
+   }
++  if (has_native_structs) {
++    internal << "#include \"mojo/public/interfaces/bindings/native_struct.mojom-shared-internal.h\"\n";
++  }
+   include_imports(internal, "-shared-internal.h");
+   internal << "\nnamespace mojo::internal { class ValidationContext; }\n"
+               "\nnamespace " << cpp_namespace << "::internal {\n";
+   for (const auto& structure : module.structs) {
+-    internal << "class " << structure.name << "_Data;\n";
++    if (structure.native_only) {
++      internal << "using " << structure.name
++               << "_Data = ::mojo::native::internal::NativeStruct_Data;\n";
++    } else {
++      internal << "class " << structure.name << "_Data;\n";
++    }
+   }
+   for (const auto& definition : module.unions) {
+     internal << "class " << definition.name << "_Data;\n";
+@@ -3595,13 +3616,20 @@
+   if (uses_interfaces) {
+     view << "#include \"mojo/public/cpp/bindings/lib/interface_serialization.h\"\n";
+   }
++  if (has_native_structs) {
++    view << "#include \"mojo/public/interfaces/bindings/native_struct.mojom-data-view.h\"\n";
++  }
+   include_imports(view, "-data-view.h");
+   view << "\nnamespace " << cpp_namespace << " {\n";
+   for (const auto& interface : module.interfaces) {
+     WriteInterfaceDataViews(view, interface);
+   }
+   for (const auto& structure : module.structs) {
+-    view << "class " << structure.name << "DataView;\n";
++    if (structure.native_only) {
++      view << "using " << structure.name << "DataView = ::mojo::native::NativeStructDataView;\n";
++    } else {
++      view << "class " << structure.name << "DataView;\n";
++    }
+   }
+   for (const auto& definition : module.unions) {
+     view << "class " << definition.name << "DataView;\n";
+@@ -3613,6 +3641,9 @@
+             "#include \"mojo/public/cpp/bindings/lib/serialization.h\"\n"
+             "#include \"third_party/perfetto/include/perfetto/tracing/traced_value_forward.h\"\n"
+          << include("-data-view.h");
++  if (has_native_structs) {
++    shared << "#include \"mojo/public/cpp/bindings/lib/native_struct_serialization.h\"\n";
++  }
+   include_imports(shared, "-shared.h");
+   shared << "\nnamespace mojo::internal {\n";
+ 
+@@ -3642,6 +3673,9 @@
+     WriteUnionValidation(source, definition, cpp_namespace);
+   }
+   for (const auto& structure : module.structs) {
++    if (structure.native_only) {
++      continue;
++    }
+     const auto layout = PackFields(structure.fields);
+     WriteStructData(internal, structure, layout, cpp_namespace, exports);
+     WriteStructView(view_definitions, structure, cpp_namespace);
+@@ -3653,6 +3687,9 @@
+   }
+   internal << "\n#pragma pack(pop)\n";
+   for (const auto& structure : module.structs) {
++    if (structure.native_only) {
++      continue;
++    }
+     internal << "\ntemplate <typename UserType, typename DataView>\n"
+                 "struct " << structure.name << "_UnserializedMessageContext\n"
+                 "    : mojo::internal::UnserializedMessageContext {\n"
+@@ -3675,6 +3712,9 @@
+ 
+   view << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo::internal {\n";
+   for (const auto& structure : module.structs) {
++    if (structure.native_only) {
++      continue;
++    }
+     view << "\ntemplate <>\nstruct MojomTypeTraits<::" << cpp_namespace << "::" << structure.name << "DataView> {\n"
+             "  using Data = ::" << cpp_namespace << "::internal::" << structure.name << "_Data;\n"
+             "  using DataAsArrayElement = Pointer<Data>;\n"
+@@ -3692,7 +3732,9 @@
+        << view_definitions.str() << "\n}  // namespace " << cpp_namespace << "\n";
+   shared << "\n}  // namespace mojo::internal\n\nnamespace " << cpp_namespace << " {\n";
+   for (const auto& structure : module.structs) {
+-    WriteStructViewDefinitions(shared, structure, cpp_namespace);
++    if (!structure.native_only) {
++      WriteStructViewDefinitions(shared, structure, cpp_namespace);
++    }
+   }
+   for (const auto& definition : module.unions) {
+     for (const auto& field : definition.fields) {
+@@ -5038,6 +5080,9 @@
+     forward << "#include <stdint.h>\n";
+   }
+   forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
++  if (std::ranges::any_of(module.structs, &MojomStruct::native_only)) {
++    forward << "#include \"mojo/public/interfaces/bindings/native_struct.mojom-forward.h\"\n";
++  }
+   if (std::ranges::any_of(module.enums, &MojomEnum::native_only)) {
+     forward << "namespace mojo { enum class NativeEnum : int32_t; }\n\n";
+   }
+@@ -5045,7 +5090,9 @@
+     forward << "namespace " << shared_namespace << " {\n";
+     if (!blink) {
+       for (const auto& structure : module.structs) {
+-        forward << "class " << structure.name << "DataView;\n";
++        if (!structure.native_only) {
++          forward << "class " << structure.name << "DataView;\n";
++        }
+       }
+       for (const auto& definition : module.unions) {
+         forward << "class " << definition.name << "DataView;\n";
+@@ -5082,9 +5129,15 @@
+             << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
+   }
+   for (const auto& structure : module.structs) {
+-    forward << "class " << structure.name << ";\nusing " << structure.name << "Ptr = mojo::"
+-            << (InlineStruct(structure) ? "InlinedStructPtr" : "StructPtr") << '<'
+-            << structure.name << ">;\n";
++    if (structure.native_only) {
++      forward << "using " << structure.name << "DataView = ::mojo::native::NativeStructDataView;\n"
++              << "using " << structure.name << " = ::mojo::native::NativeStruct;\n"
++              << "using " << structure.name << "Ptr = ::mojo::native::NativeStructPtr;\n";
++    } else {
++      forward << "class " << structure.name << ";\nusing " << structure.name << "Ptr = mojo::"
++              << (InlineStruct(structure) ? "InlinedStructPtr" : "StructPtr") << '<'
++              << structure.name << ">;\n";
++    }
+   }
+   for (const auto& definition : module.unions) {
+     forward << "class " << definition.name << ";\nusing " << definition.name << "Ptr = mojo::"
+@@ -5234,7 +5287,7 @@
+     test_utils << "\n}  // namespace " << cpp_namespace << '\n';
+   }
+   for (const auto& structure : module.structs) {
+-    if (InlineStruct(structure)) {
++    if (!structure.native_only && InlineStruct(structure)) {
+       WriteStructWrapper(header, source, wrapper_templates, structure, exports, blink, typemap,
+                          module.nested_enums, shared_namespace);
+     }
+@@ -5250,7 +5303,7 @@
+     }
+   }
+   for (const auto& structure : module.structs) {
+-    if (!InlineStruct(structure)) {
++    if (!structure.native_only && !InlineStruct(structure)) {
+       WriteStructWrapper(header, source, wrapper_templates, structure, exports, blink, typemap,
+                          module.nested_enums, shared_namespace);
+     }
+@@ -5262,7 +5315,9 @@
+   header << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   source << "\n}  // namespace " << cpp_namespace << "\n\nnamespace mojo {\n";
+   for (const auto& structure : module.structs) {
+-    WriteStructTraits(header, source, structure, module, cpp_namespace, exports);
++    if (!structure.native_only) {
++      WriteStructTraits(header, source, structure, module, cpp_namespace, exports);
++    }
+   }
+   for (const auto& definition : module.unions) {
+     WriteUnionTraits(header, source, definition, context, cpp_namespace, exports);
+--- a/src/3rdparty/chromium/cc/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/cc/mojom/BUILD.gn
+@@ -4,13 +4,18 @@
+ 
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+-cc_native_enum_sources = [
++cc_native_type_sources = [
+   "browser_controls_state.mojom",
++  "overscroll_behavior.mojom",
+   "touch_action.mojom",
+ ]
+-cc_native_enum_typemap = {
++cc_native_type_typemap = {
+   types = [
+     {
++      mojom = "cc.mojom.OverscrollBehavior"
++      cpp = "::cc::OverscrollBehavior"
++    },
++    {
+       mojom = "cc.mojom.BrowserControlsState"
+       cpp = "::cc::BrowserControlsState"
+     },
+@@ -24,12 +29,12 @@
+ }
+ 
+ if (qt_filc_mojo_files != "") {
+-  mojom("native_enums") {
++  mojom("native_types") {
+     filc_struct_parser = true
+     filc_struct_variants = true
+     generate_java = true
+-    sources = cc_native_enum_sources
+-    cpp_typemaps = [ cc_native_enum_typemap ]
++    sources = cc_native_type_sources
++    cpp_typemaps = [ cc_native_type_typemap ]
+     blink_cpp_typemaps = cpp_typemaps
+ 
+     export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
+@@ -70,8 +75,8 @@
+     "//ui/gfx/geometry/mojom",
+   ]
+   if (qt_filc_mojo_files != "") {
+-    sources -= cc_native_enum_sources
+-    public_deps += [ ":native_enums" ]
++    sources -= cc_native_type_sources
++    public_deps += [ ":native_types" ]
+   }
+ 
+   export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
+@@ -82,16 +87,6 @@
+     {
+       types = [
+         {
+-          mojom = "cc.mojom.OverscrollBehavior"
+-          cpp = "::cc::OverscrollBehavior"
+-        },
+-      ]
+-      traits_headers = [ "//cc/ipc/cc_param_traits_macros.h" ]
+-      traits_public_deps = [ "//cc/ipc" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "cc.mojom.RenderFrameMetadata"
+           cpp = "::cc::RenderFrameMetadata"
+         },
+@@ -101,7 +96,7 @@
+     },
+   ]
+   if (qt_filc_mojo_files == "") {
+-    shared_typemap += [ cc_native_enum_typemap ]
++    shared_typemap += [ cc_native_type_typemap ]
+   }
+ 
+   cpp_typemaps = shared_typemap

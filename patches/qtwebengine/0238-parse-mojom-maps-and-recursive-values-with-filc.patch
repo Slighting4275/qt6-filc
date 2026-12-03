@@ -1,0 +1,384 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -37,21 +37,22 @@
+ 
+ namespace fs = std::filesystem;
+ 
+-struct StructField {
+-  struct ArrayExtent {
+-    std::optional<uint32_t> length;
+-    bool nullable;
+-  };
++struct MojomType {
++  std::string name;
++  std::vector<MojomType> parameters;
++  std::optional<uint32_t> length;
++  bool nullable = false;
++};
+ 
++struct StructField {
+   std::string name;
++  MojomType type;
+   std::string spec;
+   int32_t ordinal = 0;
+   std::optional<uint32_t> explicit_ordinal;
+   int32_t size = 0;
+   std::string cpp_type = {};
+   bool reference = false;
+-  bool nullable = false;
+-  std::vector<ArrayExtent> arrays;
+   std::optional<MojomCondition> condition;
+ };
+ 
+@@ -70,9 +71,10 @@
+ };
+ 
+ struct StructModule {
+-  struct ArrayKind {
++  struct ContainerKind {
+     std::string spec;
+-    std::string element;
++    std::string value;
++    std::string key;
+     std::optional<uint32_t> length;
+   };
+ 
+@@ -80,7 +82,7 @@
+   std::vector<MojomStruct> structs;
+   std::vector<MojomEnum> enums;
+   std::vector<MojomUnion> unions;
+-  std::vector<ArrayKind> arrays;
++  std::vector<ContainerKind> containers;
+   fs::path path;
+   std::vector<fs::path> import_paths;
+   std::vector<const StructModule*> imports;
+@@ -502,6 +504,40 @@
+     return definition;
+   }
+ 
++  std::string TypeName() {
++    auto name = Identifier();
++    while (Consume(".")) {
++      name += '.' + Identifier();
++    }
++    return name;
++  }
++
++  MojomType ReadFieldType() {
++    MojomType type;
++    type.name = TypeName();
++    if (type.name == "array") {
++      Expect("<");
++      type.parameters.push_back(ReadFieldType());
++      if (Consume(",")) {
++        type.length = FixedArrayLength();
++      }
++      Expect(">");
++    } else if (type.name == "map") {
++      Expect("<");
++      MojomType key;
++      key.name = TypeName();
++      type.parameters.push_back(std::move(key));
++      Expect(",");
++      type.parameters.push_back(ReadFieldType());
++      Expect(">");
++    } else if (type.name == "handle" && Consume("<")) {
++      type.name += '<' + Identifier() + '>';
++      Expect(">");
++    }
++    type.nullable = Consume("?");
++    return type;
++  }
++
+   std::vector<StructField> ReadRecordFields(const std::optional<MojomCondition>& condition,
+                                              bool is_struct) {
+     Expect("{");
+@@ -514,26 +550,7 @@
+           Error("Unsupported Mojom field attribute " + attribute);
+         }
+       });
+-      size_t dimensions = 0;
+-      while (Consume("array")) {
+-        Expect("<");
+-        ++dimensions;
+-      }
+-      field.spec = Identifier();
+-      if (field.spec == "handle" && Consume("<")) {
+-        field.spec += '<' + Identifier() + '>';
+-        Expect(">");
+-      } else {
+-        while (Consume(".")) {
+-          field.spec += '.' + Identifier();
+-        }
+-      }
+-      field.nullable = Consume("?");
+-      for (size_t index = 0; index < dimensions; ++index) {
+-        const auto length = Consume(",") ? std::optional(FixedArrayLength()) : std::nullopt;
+-        Expect(">");
+-        field.arrays.push_back({length, Consume("?")});
+-      }
++      field.type = ReadFieldType();
+       field.name = Identifier();
+       if (Consume("@")) {
+         field.explicit_ordinal = ReadUnsignedDecimal("Mojom field ordinal").second;
+@@ -584,10 +601,16 @@
+     return length;
+   }
+ 
+-  void ResolveStructField(StructModule& module,
+-                          bool stable,
+-                          StructField& field,
+-                          bool for_module) const {
++  struct FieldKind {
++    std::string spec;
++    std::string_view cpp_type;
++    int32_t size;
++    bool reference;
++    bool map_key;
++  };
++
++  FieldKind ResolveScalarKind(StructModule& module, bool stable,
++                             const MojomType& type, bool container_element) const {
+     struct Primitive {
+       std::string_view name;
+       std::string_view spec;
+@@ -609,93 +632,110 @@
+         {"handle<shared_buffer>", "h:s", 4, {}},
+         {"handle<platform>", "h:p", 4, {}},
+     };
+-    const auto primitive = std::ranges::find(primitives, field.spec, &Primitive::name);
+-    const auto reference = std::ranges::find(reference_types, field.spec, &Primitive::name);
+-    if (!for_module && (field.nullable || !field.arrays.empty() ||
+-                        reference != std::end(reference_types))) {
+-      Error("Unsupported Mojom C++ binding field type " + field.spec);
+-    }
++    const auto primitive = std::ranges::find(primitives, type.name, &Primitive::name);
++    const auto reference = std::ranges::find(reference_types, type.name, &Primitive::name);
+     if (primitive != std::end(primitives)) {
+-      if (field.nullable && field.arrays.empty()) {
+-        Error("Unsupported nullable Mojom value field " + field.name);
++      if (type.nullable && !container_element) {
++        Error("Unsupported nullable Mojom value field type " + type.name);
+       }
+-      field.spec = primitive->spec;
+-      field.size = primitive->size;
+-      field.cpp_type = primitive->cpp_type;
+-    } else if (reference != std::end(reference_types)) {
+-      field.spec = reference->spec;
+-      field.size = reference->size;
+-    } else {
+-      const auto spec = field.spec.contains('.') ? "x:" + field.spec : StructSpec(module, field.spec);
+-      struct NamedKind {
+-        std::string_view name;
+-        bool stable;
+-        int32_t size;
+-      };
+-      const auto find_kind = [&](const StructModule& owner) -> std::optional<NamedKind> {
+-        const auto prefix = "x:" + owner.namespace_name + '.';
+-        if (!spec.starts_with(prefix)) {
+-          return std::nullopt;
+-        }
+-        const auto name = std::string_view(spec).substr(prefix.size());
+-        if (const auto structure = std::ranges::find(owner.structs, name, &MojomStruct::name);
+-            structure != owner.structs.end()) {
+-          return NamedKind{structure->name, structure->stable, 8};
+-        }
+-        if (const auto enumeration = std::ranges::find(owner.enums, name, &MojomEnum::name);
+-            enumeration != owner.enums.end()) {
+-          return NamedKind{enumeration->name, enumeration->stable, 4};
+-        }
+-        if (const auto union_type = std::ranges::find(owner.unions, name, &MojomUnion::name);
+-            union_type != owner.unions.end()) {
+-          return NamedKind{union_type->name, union_type->stable, 16};
+-        }
++      const auto spec = std::string(type.nullable ? "?" : "") + std::string(primitive->spec);
++      return {spec, primitive->cpp_type, primitive->size, false, !type.nullable};
++    }
++    if (reference != std::end(reference_types)) {
++      const auto spec = std::string(type.nullable ? "?" : "") + std::string(reference->spec);
++      return {spec, {}, reference->size, true, type.name == "string" && !type.nullable};
++    }
++    const auto spec = type.name.contains('.') ? "x:" + type.name : StructSpec(module, type.name);
++    struct NamedKind {
++      std::string_view name;
++      bool stable;
++      int32_t size;
++    };
++    const auto find_kind = [&](const StructModule& owner) -> std::optional<NamedKind> {
++      const auto prefix = "x:" + owner.namespace_name + '.';
++      if (!spec.starts_with(prefix)) {
+         return std::nullopt;
+-      };
+-      auto kind = find_kind(module);
+-      if (!kind) {
+-        for (const auto* import : module.imports) {
+-          kind = find_kind(*import);
+-          if (kind) {
+-            module.referenced_imports.insert(spec);
+-            break;
+-          }
+-        }
+       }
+-      if (!kind || field.nullable) {
+-        Error("Unsupported Mojom struct field type " + field.spec);
++      const auto name = std::string_view(spec).substr(prefix.size());
++      if (const auto structure = std::ranges::find(owner.structs, name, &MojomStruct::name);
++          structure != owner.structs.end()) {
++        return NamedKind{structure->name, structure->stable, 8};
++      }
++      if (const auto enumeration = std::ranges::find(owner.enums, name, &MojomEnum::name);
++          enumeration != owner.enums.end()) {
++        return NamedKind{enumeration->name, enumeration->stable, 4};
++      }
++      if (const auto union_type = std::ranges::find(owner.unions, name, &MojomUnion::name);
++          union_type != owner.unions.end()) {
++        return NamedKind{union_type->name, union_type->stable, 16};
+       }
+-      if (stable && !kind->stable) {
+-        Error("A stable Mojom definition cannot depend on an unstable kind");
++      return std::nullopt;
++    };
++    auto kind = find_kind(module);
++    if (!kind) {
++      for (const auto* import : module.imports) {
++        kind = find_kind(*import);
++        if (kind) {
++          module.referenced_imports.insert(spec);
++          break;
++        }
+       }
+-      field.spec = spec;
+-      field.size = kind->size;
+-      field.cpp_type = kind->name;
+-      field.reference = kind->size != 4;
+-    }
+-    if (field.nullable) {
+-      field.spec.insert(0, 1, '?');
+-    }
+-    for (const auto& dimension : field.arrays) {
+-      std::string array = "a";
+-      if (dimension.length) {
+-        array += std::to_string(*dimension.length);
+-      }
+-      array += ':' + field.spec;
+-      const auto register_kind = [&](const std::string& spec) {
+-        if (std::ranges::find(module.arrays, spec, &StructModule::ArrayKind::spec) ==
+-            module.arrays.end()) {
+-          module.arrays.push_back({spec, field.spec, dimension.length});
+-        }
+-      };
+-      register_kind(array);
+-      if (dimension.nullable) {
+-        array.insert(0, 1, '?');
+-        register_kind(array);
++    }
++    if (!kind || type.nullable) {
++      Error("Unsupported Mojom struct field type " + type.name);
++    }
++    if (stable && !kind->stable) {
++      Error("A stable Mojom definition cannot depend on an unstable kind");
++    }
++    return {spec, kind->name, kind->size, kind->size != 4, kind->size == 4};
++  }
++
++  FieldKind ResolveFieldType(StructModule& module, bool stable, const MojomType& type,
++                            bool container_element = false) const {
++    if (type.parameters.empty()) {
++      return ResolveScalarKind(module, stable, type, container_element);
++    }
++    auto value = ResolveFieldType(module, stable, type.parameters.back(), true);
++    std::string spec;
++    std::string key_spec;
++    if (type.name == "array") {
++      spec = "a";
++      if (type.length) {
++        spec += std::to_string(*type.length);
++      }
++      spec += ':' + value.spec;
++    } else {
++      auto key = ResolveFieldType(module, stable, type.parameters.front(), true);
++      if (!key.map_key) {
++        Error("Invalid Mojom map key type " + type.parameters.front().name);
++      }
++      key_spec = std::move(key.spec);
++      spec = "m[" + key_spec + "][" + value.spec + "]";
++    }
++    const auto register_kind = [&](const std::string& kind) {
++      if (std::ranges::find(module.containers, kind, &StructModule::ContainerKind::spec) ==
++          module.containers.end()) {
++        module.containers.push_back({kind, value.spec, key_spec, type.length});
+       }
+-      field.spec = std::move(array);
+-      field.size = 8;
++    };
++    register_kind(spec);
++    if (type.nullable) {
++      spec.insert(0, 1, '?');
++      register_kind(spec);
+     }
++    return {std::move(spec), {}, 8, true, false};
++  }
++
++  void ResolveStructField(StructModule& module, bool stable, StructField& field,
++                          bool for_module) const {
++    const auto kind = ResolveFieldType(module, stable, field.type);
++    if (!for_module && (field.type.nullable || kind.cpp_type.empty())) {
++      Error("Unsupported Mojom C++ binding field type " + field.type.name);
++    }
++    field.spec = kind.spec;
++    field.size = kind.size;
++    field.cpp_type = kind.cpp_type;
++    field.reference = kind.reference;
+   }
+ 
+   const fs::path& input_;
+@@ -1386,26 +1426,33 @@
+     for (const auto& definition : module.unions) {
+       add_record_kind(definition.name, "Union");
+     }
+-    KindReferences array_definitions;
+-    for (const auto& array : module.arrays) {
+-      writer.Property(array.spec, [&] {
+-        kinds.emplace(array.spec, writer.New("Array"));
++    KindReferences container_definitions;
++    for (const auto& container : module.containers) {
++      writer.Property(container.spec, [&] {
++        const bool array = container.key.empty();
++        kinds.emplace(container.spec, writer.New(array ? "Array" : "Map"));
+         writer.EmptyDict();
+-        WriteKindState(writer, array.spec, std::nullopt);
+-        if (array.spec.starts_with('?')) {
+-          writer.ReferenceProperty("shared_definition", array_definitions.at(array.spec.substr(1)));
++        WriteKindState(writer, container.spec, std::nullopt);
++        if (container.spec.starts_with('?')) {
++          writer.ReferenceProperty("shared_definition",
++                                   container_definitions.at(container.spec.substr(1)));
+         } else {
+           writer.Property("shared_definition", [&] {
+             writer.EmptyDict();
+-            array_definitions.emplace(array.spec, writer.Remember());
+-            writer.ReferenceProperty("kind", kinds.at(array.element));
+-            writer.Property("length", [&] {
+-              if (array.length) {
+-                writer.UnsignedNumber(*array.length);
+-              } else {
+-                writer.None();
+-              }
+-            });
++            container_definitions.emplace(container.spec, writer.Remember());
++            if (array) {
++              writer.ReferenceProperty("kind", kinds.at(container.value));
++              writer.Property("length", [&] {
++                if (container.length) {
++                  writer.UnsignedNumber(*container.length);
++                } else {
++                  writer.None();
++                }
++              });
++            } else {
++              writer.ReferenceProperty("key_kind", kinds.at(container.key));
++              writer.ReferenceProperty("value_kind", kinds.at(container.value));
++            }
+           });
+         }
+         writer.Build();

@@ -1,0 +1,592 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -51,6 +51,7 @@
+   int32_t ordinal = 0;
+   std::optional<uint32_t> explicit_ordinal;
+   int32_t size = 0;
++  int32_t alignment = 0;
+   std::string cpp_type = {};
+   bool reference = false;
+   std::optional<MojomCondition> condition;
+@@ -70,18 +71,55 @@
+   std::optional<MojomCondition> condition;
+ };
+ 
++struct MojomMethod {
++  std::string name;
++  int32_t ordinal = 0;
++  std::optional<uint32_t> explicit_ordinal;
++  std::vector<StructField> parameters;
++  std::optional<std::vector<StructField>> response;
++  std::optional<MojomCondition> condition;
++};
++
++struct MojomInterface {
++  std::string name;
++  std::vector<MojomMethod> methods;
++  bool stable = false;
++  std::optional<MojomCondition> condition;
++};
++
++struct EndpointKind {
++  std::string_view name;
++  std::string_view prefix;
++  std::string_view object_type;
++  int32_t size;
++};
++
++constexpr EndpointKind endpoint_kinds[]{
++    {"pending_remote", "rmt:", "PendingRemote", 8},
++    {"pending_receiver", "rcv:", "PendingReceiver", 4},
++    {"pending_associated_remote", "rma:", "PendingAssociatedRemote", 8},
++    {"pending_associated_receiver", "rca:", "PendingAssociatedReceiver", 4},
++};
++
++const EndpointKind* FindEndpointKind(std::string_view name) {
++  const auto kind = std::ranges::find(endpoint_kinds, name, &EndpointKind::name);
++  return kind == std::end(endpoint_kinds) ? nullptr : kind;
++}
++
+ struct StructModule {
+   struct ContainerKind {
+     std::string spec;
+     std::string value;
+     std::string key;
+     std::optional<uint32_t> length;
++    std::string_view object_type;
+   };
+ 
+   std::string namespace_name;
+   std::vector<MojomStruct> structs;
+   std::vector<MojomEnum> enums;
+   std::vector<MojomUnion> unions;
++  std::vector<MojomInterface> interfaces;
+   std::vector<ContainerKind> containers;
+   fs::path path;
+   std::vector<fs::path> import_paths;
+@@ -175,6 +213,14 @@
+           }
+           module.unions.push_back(std::move(definition));
+         }
++      } else if (for_module && Consume("interface")) {
++        auto definition = ParseInterface(std::move(attributes));
++        if (Enabled(definition.condition)) {
++          if (!names.insert(definition.name).second) {
++            Error("Duplicate Mojom definition " + definition.name);
++          }
++          module.interfaces.push_back(std::move(definition));
++        }
+       } else {
+         Expect("struct");
+         auto definition = ParseStruct(std::move(attributes));
+@@ -210,6 +256,18 @@
+         }
+       }
+     }
++    for (auto& definition : module.interfaces) {
++      for (auto& method : definition.methods) {
++        for (auto& parameter : method.parameters) {
++          ResolveStructField(module, definition.stable, parameter, true);
++        }
++        if (method.response) {
++          for (auto& parameter : *method.response) {
++            ResolveStructField(module, definition.stable, parameter, true);
++          }
++        }
++      }
++    }
+   }
+ 
+  private:
+@@ -533,6 +591,12 @@
+     } else if (type.name == "handle" && Consume("<")) {
+       type.name += '<' + Identifier() + '>';
+       Expect(">");
++    } else if (FindEndpointKind(type.name)) {
++      Expect("<");
++      MojomType interface_type;
++      interface_type.name = TypeName();
++      type.parameters.push_back(std::move(interface_type));
++      Expect(">");
+     }
+     type.nullable = Consume("?");
+     return type;
+@@ -544,38 +608,110 @@
+     std::vector<StructField> fields;
+     std::set<std::string> names;
+     while (!Consume("}")) {
+-      StructField field;
++      auto field = ReadField();
++      Expect(";");
++      if (Enabled(condition) && Enabled(field.condition)) {
++        if (!names.insert(field.name).second) {
++          Error("Duplicate Mojom field " + field.name);
++        }
++        fields.push_back(std::move(field));
++      }
++    }
++    Expect(";");
++    AssignOrdinals(fields, is_struct);
++    return fields;
++  }
++
++  StructField ReadField() {
++    StructField field;
++    ReadAttributes([&](const std::string& attribute) {
++      if (!ReadCondition(attribute, field.condition)) {
++        Error("Unsupported Mojom field attribute " + attribute);
++      }
++    });
++    field.type = ReadFieldType();
++    field.name = Identifier();
++    if (Consume("@")) {
++      field.explicit_ordinal = ReadUnsignedDecimal("Mojom field ordinal").second;
++    }
++    return field;
++  }
++
++  std::vector<StructField> ReadParameters() {
++    Expect("(");
++    std::vector<StructField> parameters;
++    std::set<std::string> names;
++    while (!Consume(")")) {
++      auto parameter = ReadField();
++      if (Enabled(parameter.condition)) {
++        if (!names.insert(parameter.name).second) {
++          Error("Duplicate Mojom method parameter " + parameter.name);
++        }
++        parameters.push_back(std::move(parameter));
++      }
++      if (!Consume(",")) {
++        Expect(")");
++        break;
++      }
++    }
++    AssignOrdinals(parameters, true);
++    return parameters;
++  }
++
++  MojomInterface ParseInterface(DefinitionAttributes attributes) {
++    if (attributes.extensible || attributes.uuid) {
++      Error("Unsupported Mojom interface attributes");
++    }
++    MojomInterface definition;
++    definition.name = Identifier();
++    definition.stable = attributes.stable;
++    definition.condition = std::move(attributes.condition);
++    std::set<std::string> names;
++    Expect("{");
++    while (!Consume("}")) {
++      MojomMethod method;
+       ReadAttributes([&](const std::string& attribute) {
+-        if (!ReadCondition(attribute, field.condition)) {
+-          Error("Unsupported Mojom field attribute " + attribute);
++        if (!ReadCondition(attribute, method.condition)) {
++          Error("Unsupported Mojom method attribute " + attribute);
+         }
+       });
+-      field.type = ReadFieldType();
+-      field.name = Identifier();
++      method.name = Identifier();
+       if (Consume("@")) {
+-        field.explicit_ordinal = ReadUnsignedDecimal("Mojom field ordinal").second;
++        method.explicit_ordinal = ReadUnsignedDecimal("Mojom method ordinal").second;
++      }
++      method.parameters = ReadParameters();
++      if (Consume("=>")) {
++        method.response = ReadParameters();
+       }
+       Expect(";");
+-      if (Enabled(condition) && Enabled(field.condition)) {
+-        if (!names.insert(field.name).second) {
+-          Error("Duplicate Mojom field " + field.name);
++      if (Enabled(definition.condition) && Enabled(method.condition)) {
++        if (!names.insert(method.name).second) {
++          Error("Duplicate Mojom method " + method.name);
+         }
+-        fields.push_back(std::move(field));
++        if (definition.stable && !method.explicit_ordinal) {
++          Error("A stable Mojom interface requires explicit method ordinals");
++        }
++        definition.methods.push_back(std::move(method));
+       }
+     }
+     Expect(";");
++    AssignOrdinals(definition.methods, false);
++    return definition;
++  }
++
++  template <typename Member>
++  void AssignOrdinals(std::vector<Member>& members, bool contiguous) const {
+     std::set<uint32_t> ordinals;
+     uint32_t next = 0;
+-    for (auto& field : fields) {
+-      const auto ordinal = field.explicit_ordinal.value_or(next);
+-      if ((is_struct && ordinal >= fields.size()) || ordinal > std::numeric_limits<int32_t>::max() ||
++    for (auto& member : members) {
++      const auto ordinal = member.explicit_ordinal.value_or(next);
++      if ((contiguous && ordinal >= members.size()) || ordinal > std::numeric_limits<int32_t>::max() ||
+           !ordinals.insert(ordinal).second) {
+-        Error("Invalid or repeated Mojom field ordinal");
++        Error("Invalid or repeated Mojom ordinal");
+       }
+-      field.ordinal = static_cast<int32_t>(ordinal);
++      member.ordinal = static_cast<int32_t>(ordinal);
+       next = ordinal + 1;
+     }
+-    return fields;
+   }
+ 
+   std::pair<std::string_view, uint32_t> ReadUnsignedDecimal(std::string_view description) {
+@@ -607,6 +743,8 @@
+     int32_t size;
+     bool reference;
+     bool map_key;
++    int32_t alignment = 0;
++    bool interface_type = false;
+   };
+ 
+   FieldKind ResolveScalarKind(StructModule& module, bool stable,
+@@ -650,6 +788,7 @@
+       std::string_view name;
+       bool stable;
+       int32_t size;
++      bool interface_type = false;
+     };
+     const auto find_kind = [&](const StructModule& owner) -> std::optional<NamedKind> {
+       const auto prefix = "x:" + owner.namespace_name + '.';
+@@ -669,6 +808,11 @@
+           union_type != owner.unions.end()) {
+         return NamedKind{union_type->name, union_type->stable, 16};
+       }
++      if (const auto interface_type =
++              std::ranges::find(owner.interfaces, name, &MojomInterface::name);
++          interface_type != owner.interfaces.end()) {
++        return NamedKind{interface_type->name, interface_type->stable, 8, true};
++      }
+       return std::nullopt;
+     };
+     auto kind = find_kind(module);
+@@ -687,7 +831,9 @@
+     if (stable && !kind->stable) {
+       Error("A stable Mojom definition cannot depend on an unstable kind");
+     }
+-    return {spec, kind->name, kind->size, kind->size != 4, kind->size == 4};
++    return {spec, kind->interface_type ? std::string_view{} : kind->name, kind->size,
++            kind->size != 4, kind->size == 4, kind->interface_type ? 4 : 0,
++            kind->interface_type};
+   }
+ 
+   FieldKind ResolveFieldType(StructModule& module, bool stable, const MojomType& type,
+@@ -698,13 +844,26 @@
+     auto value = ResolveFieldType(module, stable, type.parameters.back(), true);
+     std::string spec;
+     std::string key_spec;
++    std::string_view object_type;
++    int32_t size = 8;
++    int32_t alignment = 8;
+     if (type.name == "array") {
++      object_type = "Array";
+       spec = "a";
+       if (type.length) {
+         spec += std::to_string(*type.length);
+       }
+       spec += ':' + value.spec;
++    } else if (const auto* endpoint = FindEndpointKind(type.name)) {
++      if (!value.interface_type) {
++        Error("A Mojom endpoint requires an interface type");
++      }
++      spec = std::string(endpoint->prefix) + value.spec;
++      object_type = endpoint->object_type;
++      size = endpoint->size;
++      alignment = 4;
+     } else {
++      object_type = "Map";
+       auto key = ResolveFieldType(module, stable, type.parameters.front(), true);
+       if (!key.map_key) {
+         Error("Invalid Mojom map key type " + type.parameters.front().name);
+@@ -715,7 +874,7 @@
+     const auto register_kind = [&](const std::string& kind) {
+       if (std::ranges::find(module.containers, kind, &StructModule::ContainerKind::spec) ==
+           module.containers.end()) {
+-        module.containers.push_back({kind, value.spec, key_spec, type.length});
++        module.containers.push_back({kind, value.spec, key_spec, type.length, object_type});
+       }
+     };
+     register_kind(spec);
+@@ -723,7 +882,7 @@
+       spec.insert(0, 1, '?');
+       register_kind(spec);
+     }
+-    return {std::move(spec), {}, 8, true, false};
++    return {std::move(spec), {}, size, true, false, alignment};
+   }
+ 
+   void ResolveStructField(StructModule& module, bool stable, StructField& field,
+@@ -734,6 +893,7 @@
+     }
+     field.spec = kind.spec;
+     field.size = kind.size;
++    field.alignment = kind.alignment ? kind.alignment : std::min(kind.size, 8);
+     field.cpp_type = kind.cpp_type;
+     field.reference = kind.reference;
+   }
+@@ -1153,7 +1313,7 @@
+         if (fields[field].spec == "b" && fields[previous].spec == "b" && bit < 7) {
+           placement = {offset, bit + 1};
+         } else {
+-          placement = {Align(offset + fields[previous].size, std::min(fields[field].size, 8)), 0};
++          placement = {Align(offset + fields[previous].size, fields[field].alignment), 0};
+         }
+         if (position == order.end() ||
+             placement.offset + fields[field].size <= layout.placements[*position].offset) {
+@@ -1194,7 +1354,7 @@
+         writer.NoneProperty("sub_ordinal");
+         writer.NoneProperty("linked_value_packed_field");
+         writer.NumberProperty("size", size);
+-        writer.NumberProperty("alignment", std::min(size, 8));
++        writer.NumberProperty("alignment", fields[index].alignment);
+         writer.NumberProperty("offset", layout.placements[index].offset);
+         writer.NumberProperty("bit", layout.placements[index].bit);
+         writer.NumberProperty("min_version", 0);
+@@ -1261,7 +1421,11 @@
+   writer.TextProperty("mojom_name", field.name);
+   writer.NoneProperty("name");
+   writer.ReferenceProperty("kind", kinds.at(field.spec));
+-  writer.NumberProperty("ordinal", field.ordinal);
++  if (type == "Parameter" && !field.explicit_ordinal) {
++    writer.NoneProperty("ordinal");
++  } else {
++    writer.NumberProperty("ordinal", field.ordinal);
++  }
+   writer.NoneProperty("default");
+   if (field.condition) {
+     writer.Property("attributes", [&] {
+@@ -1294,9 +1458,12 @@
+                  ModuleWriter::Reference module,
+                  const MojomStruct& definition,
+                  const std::string& spec,
+-                 const KindReferences& kinds) {
+-  const auto structure = kinds.at(spec);
+-  writer.ObjectReference(structure);
++                 const KindReferences& kinds,
++                 bool exported = true) {
++  const auto structure = exported ? kinds.at(spec) : writer.New("Struct");
++  if (exported) {
++    writer.ObjectReference(structure);
++  }
+   writer.EmptyDict();
+   WriteKindState(writer, spec, module);
+   std::vector<ModuleWriter::Reference> field_references;
+@@ -1315,10 +1482,14 @@
+     });
+     writer.Property("enums", [&] { writer.EmptyList(); });
+     writer.Property("constants", [&] { writer.EmptyList(); });
+-    WriteRecordAttributes(writer, definition.stable, definition.condition);
++    if (!exported && !definition.stable) {
++      writer.Property("attributes", [&] { writer.EmptyDict(); });
++    } else {
++      WriteRecordAttributes(writer, definition.stable, definition.condition);
++    }
+   });
+   WritePackedFields(writer, structure, definition.fields, field_references);
+-  writer.Property("exported", [&] { writer.Bool(true); });
++  writer.Property("exported", [&] { writer.Bool(exported); });
+   writer.Build();
+ }
+ 
+@@ -1345,6 +1516,76 @@
+   writer.Build();
+ }
+ 
++void WriteMethod(ModuleWriter& writer, ModuleWriter::Reference module,
++                 ModuleWriter::Reference interface_kind, const MojomInterface& interface,
++                 const MojomMethod& method, const KindReferences& kinds) {
++  writer.New("Method");
++  writer.EmptyDict();
++  writer.ReferenceProperty("interface", interface_kind);
++  writer.TextProperty("mojom_name", method.name);
++  writer.NoneProperty("name");
++  if (method.explicit_ordinal) {
++    writer.NumberProperty("explicit_ordinal", method.ordinal);
++  } else {
++    writer.NoneProperty("explicit_ordinal");
++  }
++  writer.NumberProperty("ordinal", method.ordinal);
++  writer.NumberProperty("sequential_ordinal", method.ordinal);
++  const auto write_parameters = [&](const std::vector<StructField>& parameters) {
++    writer.EmptyList();
++    for (const auto& parameter : parameters) {
++      WriteRecordField(writer, parameter, "Parameter", kinds);
++      writer.Append();
++    }
++  };
++  const auto write_parameter_struct = [&](const std::vector<StructField>& parameters,
++                                          std::string_view suffix) {
++    const auto name = interface.name + '_' + method.name + std::string(suffix);
++    const MojomStruct structure{name, parameters, interface.stable, {}};
++    WriteStruct(writer, module, structure, "x:" + name, kinds, false);
++  };
++  writer.Property("parameters", [&] { write_parameters(method.parameters); });
++  writer.Property("param_struct", [&] { write_parameter_struct(method.parameters, "_Params"); });
++  if (method.response) {
++    writer.Property("response_parameters", [&] { write_parameters(*method.response); });
++    writer.Property("response_param_struct", [&] {
++      write_parameter_struct(*method.response, "_ResponseParams");
++    });
++  } else {
++    writer.NoneProperty("response_parameters");
++    writer.NoneProperty("response_param_struct");
++  }
++  writer.NoneProperty("result_response");
++  WriteRecordAttributes(writer, false, method.condition);
++  writer.Build();
++}
++
++void WriteInterface(ModuleWriter& writer, ModuleWriter::Reference module,
++                    const MojomInterface& definition, const std::string& spec,
++                    const KindReferences& kinds) {
++  const auto interface_kind = kinds.at(spec);
++  writer.ObjectReference(interface_kind);
++  writer.EmptyDict();
++  WriteKindState(writer, spec, module);
++  writer.Property("shared_definition", [&] {
++    writer.EmptyDict();
++    writer.TextProperty("mojom_name", definition.name);
++    writer.NoneProperty("name");
++    writer.Property("methods", [&] {
++      writer.EmptyList();
++      for (const auto& method : definition.methods) {
++        WriteMethod(writer, module, interface_kind, definition, method, kinds);
++        writer.Append();
++      }
++    });
++    writer.Property("enums", [&] { writer.EmptyList(); });
++    writer.Property("constants", [&] { writer.EmptyList(); });
++    WriteRecordAttributes(writer, definition.stable, definition.condition);
++  });
++  writer.NumberProperty("version", 0);
++  writer.Build();
++}
++
+ struct StructModuleReferences {
+   ModuleWriter::Reference module;
+   KindReferences definitions;
+@@ -1379,7 +1620,10 @@
+   if (module.unions.empty()) {
+     writer.Property("unions", [&] { writer.EmptyList(); });
+   }
+-  for (const auto* property : {"interfaces", "features", "constants"}) {
++  if (module.interfaces.empty()) {
++    writer.Property("interfaces", [&] { writer.EmptyList(); });
++  }
++  for (const auto* property : {"features", "constants"}) {
+     writer.Property(property, [&] { writer.EmptyList(); });
+   }
+   writer.Property("imports", [&] {
+@@ -1426,11 +1670,13 @@
+     for (const auto& definition : module.unions) {
+       add_record_kind(definition.name, "Union");
+     }
++    for (const auto& definition : module.interfaces) {
++      add_record_kind(definition.name, "Interface");
++    }
+     KindReferences container_definitions;
+     for (const auto& container : module.containers) {
+       writer.Property(container.spec, [&] {
+-        const bool array = container.key.empty();
+-        kinds.emplace(container.spec, writer.New(array ? "Array" : "Map"));
++        kinds.emplace(container.spec, writer.New(container.object_type));
+         writer.EmptyDict();
+         WriteKindState(writer, container.spec, std::nullopt);
+         if (container.spec.starts_with('?')) {
+@@ -1440,7 +1686,7 @@
+           writer.Property("shared_definition", [&] {
+             writer.EmptyDict();
+             container_definitions.emplace(container.spec, writer.Remember());
+-            if (array) {
++            if (container.object_type == "Array") {
+               writer.ReferenceProperty("kind", kinds.at(container.value));
+               writer.Property("length", [&] {
+                 if (container.length) {
+@@ -1449,9 +1695,11 @@
+                   writer.None();
+                 }
+               });
+-            } else {
++            } else if (container.object_type == "Map") {
+               writer.ReferenceProperty("key_kind", kinds.at(container.key));
+               writer.ReferenceProperty("value_kind", kinds.at(container.value));
++            } else {
++              writer.ReferenceProperty("kind", kinds.at(container.value));
+             }
+           });
+         }
+@@ -1476,6 +1724,16 @@
+         writer.Append();
+       }
+     });
++  }
++  if (!module.interfaces.empty()) {
++    writer.Property("interfaces", [&] {
++      writer.EmptyList();
++      for (const auto& definition : module.interfaces) {
++        WriteInterface(writer, module_reference, definition,
++                       StructSpec(module, definition.name), kinds);
++        writer.Append();
++      }
++    });
+   }
+   WriteMetadata(writer, metadata, referenced_imports);
+   KindReferences imported_values;
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -786,8 +786,8 @@
+         script = qt_filc_mojo_files
+         run_script_directly = true
+         inputs = [ build_metadata_filename ]
+-        # These native parsers accept import-free schemas. Keep explicit
+-        # parser dependencies for generated sources.
++        # The native parser resolves imports from this action's sources.
++        # Keep explicit parser dependencies for generated inputs.
+         public_deps = [ ":$build_metadata_target_name" ]
+         if (defined(invoker.parser_deps)) {
+           public_deps += invoker.parser_deps
+@@ -834,13 +834,6 @@
+         ]
+       }
+ 
+-      foreach(enabled_feature, enabled_features) {
+-        args += [
+-          "--enable-feature",
+-          enabled_feature,
+-        ]
+-      }
+-
+       if (_filc_parser) {
+         args = []
+         _parse_command = "parse-enum-mojom"
+@@ -866,6 +859,13 @@
+         }
+       }
+ 
++      foreach(enabled_feature, enabled_features) {
++        args += [
++          "--enable-feature",
++          enabled_feature,
++        ]
++      }
++
+       if (defined(invoker.webui_module_path)) {
+         args += [
+           "--add-module-metadata",
+--- a/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
+@@ -6,6 +6,7 @@
+ import("//third_party/protobuf/proto_library.gni")
+ 
+ mojom_component("base") {
++  filc_struct_parser = true
+   generate_java = true
+   generate_rust = true
+   sources = [

@@ -1,0 +1,300 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -2436,21 +2436,25 @@
+ 
+ void WriteFieldSerializer(std::ostream& out, const StructField& field,
+                           std::string_view cpp_namespace, std::string_view owner,
+-                          bool send_validation, bool in_union) {
++                          bool send_validation, bool in_union,
++                          std::string_view method_parameter = {}) {
+   const auto& name = field.name;
+   const auto slot = (in_union ? "fragment->data.f_" : "fragment->") + name;
+   const auto setting = send_validation ? "send_validation" : "SendValidation::kDefault";
+-  const auto owner_kind = in_union ? " union" : " struct";
++  const bool for_method = !method_parameter.empty();
++  const auto owner_kind = for_method ? " method" : (in_union ? " union" : " struct");
++  const auto input = for_method ? std::string(method_parameter) : "Traits::" + name + "(input)";
+   if (IsCppEnumField(field)) {
+     out << "    mojo::internal::Serialize<" << CppNamedField(field, {})
+-        << ">(Traits::" << name << "(input), &" << slot << ");\n";
++        << ">(" << input << ", &" << slot << ");\n";
+     return;
+   }
+   if (!field.reference) {
+-    out << "    " << slot << " = Traits::" << name << "(input);\n";
++    out << "    " << slot << " = " << input << ";\n";
+     return;
+   }
+-  out << "    decltype(Traits::" << name << "(input)) in_" << name << " = Traits::" << name << "(input);\n";
++  out << "    " << (for_method ? "auto&" : "decltype(" + input + ')') << " in_" << name
++      << " = " << input << ";\n";
+   if (const auto handle = DescribeCppHandle(field)) {
+     const auto error = handle->associated ? "VALIDATION_ERROR_UNEXPECTED_INVALID_INTERFACE_ID"
+                                           : "VALIDATION_ERROR_UNEXPECTED_INVALID_HANDLE";
+@@ -3207,12 +3211,69 @@
+          (uint32_t{digest[2]} << 8) | uint32_t{digest[3]};
+ }
+ 
++struct CppMethodParameter {
++  std::string type;
++  bool by_value;
++};
++
++CppMethodParameter DescribeMethodParameter(const StructField& field, const StructModule& module,
++                                          bool blink) {
++  if (const auto* endpoint = FindEndpointKind(field.type.name)) {
++    const auto spec = std::string_view(field.type.parameters.front().resolved.spec);
++    const auto name_space = spec.substr(2, spec.rfind('.') - 2);
++    const auto name = spec.substr(spec.rfind('.') + 1);
++    if (!endpoint->associated && name_space == module.namespace_name &&
++        std::ranges::find(module.interfaces, name, &MojomInterface::name) != module.interfaces.end()) {
++      return {"::mojo::" + std::string(endpoint->object_type) + '<' + std::string(name) + '>', true};
++    }
++  } else if (field.type.name == "string") {
++    return {CppWrapperFieldType(field, blink, nullptr), false};
++  } else if (!field.reference && !IsCppEnumField(field)) {
++    return {field.cpp_type, true};
++  } else if (const auto kind = MojomTypemapName(field.spec);
++             field.reference && !kind.empty() &&
++             std::ranges::any_of(module.structs, [&](const auto& structure) {
++               return kind == module.namespace_name + '.' + structure.name;
++             })) {
++    return {field.cpp_type + "Ptr", true};
++  }
++  throw std::runtime_error(module.path.string() + ": unsupported C++ parameter kind " + field.type.name);
++}
++
++std::string MethodParameters(const MojomMethod& method, const StructModule& module, bool blink) {
++  std::ostringstream result;
++  for (const auto& field : method.parameters) {
++    const auto parameter = DescribeMethodParameter(field, module, blink);
++    if (result.tellp() > 0) {
++      result << ", ";
++    }
++    if (parameter.by_value) {
++      result << parameter.type << ' ';
++    } else {
++      result << "const " << parameter.type << "& ";
++    }
++    result << "param_" << field.name;
++  }
++  return std::move(result).str();
++}
++
++std::string ForwardMethodParameters(const MojomMethod& method, std::string_view prefix) {
++  std::ostringstream result;
++  for (const auto& field : method.parameters) {
++    if (result.tellp() > 0) {
++      result << ", ";
++    }
++    result << "std::move(" << prefix << field.name << ')';
++  }
++  return std::move(result).str();
++}
++
+ void WriteOneWayInterface(std::ostream& header, std::ostream& source,
+                           std::ostream& test_utils, const MojomInterface& definition,
+-                          std::string_view mojom_namespace, std::string_view cpp_namespace,
+-                          const MojomCppExport& exports) {
++                          const StructModule& module, std::string_view cpp_namespace,
++                          const MojomCppExport& exports, bool blink) {
+   const auto& name = definition.name;
+-  const std::string ipc_name = std::string(mojom_namespace) + '.' + name;
++  const std::string ipc_name = module.namespace_name + '.' + name;
+   const std::string cpp_name = std::string(cpp_namespace) + "::" + name;
+   const std::string base = name + "InterfaceBase";
+   const std::string proxy = name + "Proxy";
+@@ -3249,13 +3310,15 @@
+     header << "#endif\n";
+   }
+   for (const auto& method : definition.methods) {
+-    header << "  virtual void " << method.name << "() = 0;\n";
++    header << "  virtual void " << method.name << '(' << MethodParameters(method, module, blink)
++           << ") = 0;\n";
+   }
+   header << "};\n\nclass " << prefix << proxy << " : public " << name << " {\n public:\n"
+          << "  using InterfaceType = " << name << ";\n"
+          << "  explicit " << proxy << "(mojo::MessageReceiverWithResponder* receiver);\n";
+   for (const auto& method : definition.methods) {
+-    header << "  void " << method.name << "() final;\n";
++    header << "  void " << method.name << '(' << MethodParameters(method, module, blink)
++           << ") final;\n";
+   }
+   header << "\n private:\n  mojo::MessageReceiverWithResponder* receiver_;\n};\n\n"
+          << "class " << prefix << dispatch << " {\n public:\n"
+@@ -3324,16 +3387,32 @@
+   source << '\n' << proxy << "::" << proxy << "(mojo::MessageReceiverWithResponder* receiver)\n"
+          << "    : receiver_(receiver) {}\n";
+   for (const auto& method : definition.methods) {
+-    source << "\nvoid " << proxy << "::" << method.name << "() {\n"
+-           << "#if BUILDFLAG(MOJO_TRACE_ENABLED)\n"
+-           << "  TRACE_EVENT0(\"mojom\", \"Send " << cpp_name << "::" << method.name << "\");\n"
+-           << "#endif\n"
++    source << "\nvoid " << proxy << "::" << method.name << '('
++           << MethodParameters(method, module, blink) << ") {\n"
++           << "#if BUILDFLAG(MOJO_TRACE_ENABLED)\n";
++    if (method.parameters.empty()) {
++      source << "  TRACE_EVENT0(\"mojom\", \"Send " << cpp_name << "::" << method.name << "\");\n";
++    } else {
++      source << "  TRACE_EVENT1(\"mojom\", \"Send " << cpp_name << "::" << method.name
++             << "\", \"input_parameters\", [&](perfetto::TracedValue context) {\n"
++             << "    auto values = std::move(context).WriteDictionary();\n";
++      for (const auto& field : method.parameters) {
++        source << "    perfetto::WriteIntoTracedValueWithFallback(values.AddItem(\"" << field.name
++               << "\"), param_" << field.name << ", \"<value>\");\n";
++      }
++      source << "  });\n";
++    }
++    source << "#endif\n  using namespace mojo::internal;\n"
+            << "  mojo::Message message(static_cast<uint32_t>(messages::" << name << "::k"
+            << method.name << "), 0, 0);\n"
+            << "  mojo::internal::MessageFragment<internal::" << name << '_' << method.name
+-           << "_Params_Data> params(message);\n"
+-           << "  params.Allocate();\n"
+-           << "#if defined(ENABLE_IPC_FUZZER)\n"
++           << "_Params_Data> fragment(message);\n"
++           << "  fragment.Allocate();\n";
++    for (const auto& field : method.parameters) {
++      WriteFieldSerializer(source, field, cpp_namespace, ipc_name + '.' + method.name,
++                           false, false, "param_" + field.name);
++    }
++    source << "#if defined(ENABLE_IPC_FUZZER)\n"
+            << "  message.set_interface_name(" << name << "::Name_);\n"
+            << "  message.set_method_name(\"" << method.name << "\");\n#endif\n"
+            << "  mojo::internal::SendMojoMessage(*receiver_, message);\n}\n";
+@@ -3344,8 +3423,33 @@
+     source << "  DCHECK(message->is_serialized());\n"
+            << "  switch (static_cast<messages::" << name << ">(message->name())) {\n";
+     for (const auto& method : definition.methods) {
+-      source << "    case messages::" << name << "::k" << method.name << ":\n"
+-             << "      DCHECK(impl);\n      impl->" << method.name << "();\n      return true;\n";
++      source << "    case messages::" << name << "::k" << method.name << ": {\n";
++      if (!method.parameters.empty()) {
++        const auto params = name + '_' + method.name + "_Params";
++        source << "      auto* payload = reinterpret_cast<internal::" << params
++               << "_Data*>(message->mutable_payload());\n"
++               << "      " << params << "DataView input(payload, message);\n";
++        for (const auto& field : method.parameters) {
++          const auto suffix = MojomAccessorSuffix(field.name);
++          if (DescribeCppHandle(field)) {
++            const auto parameter = DescribeMethodParameter(field, module, blink);
++            source << "      auto decoded_" << field.name << " = input.Take" << suffix
++                   << '<' << parameter.type << ">();\n";
++          } else if (field.reference) {
++            const auto parameter = DescribeMethodParameter(field, module, blink);
++            source << "      " << parameter.type << " decoded_" << field.name << "{};\n"
++                   << "      if (!input.Read" << suffix << "(&decoded_" << field.name << ")) {\n"
++                   << "        mojo::internal::ReportValidationErrorForMessage(message,\n"
++                   << "            mojo::internal::VALIDATION_ERROR_DESERIALIZATION_FAILED,\n"
++                   << "            " << name << "::Name_, " << method.ordinal << ", false);\n"
++                   << "        return false;\n      }\n";
++          } else {
++            source << "      auto decoded_" << field.name << " = input." << field.name << "();\n";
++          }
++        }
++      }
++      source << "      DCHECK(impl);\n      impl->" << method.name << '('
++             << ForwardMethodParameters(method, "decoded_") << ");\n      return true;\n    }\n";
+     }
+     source << "  }\n";
+   }
+@@ -3368,8 +3472,9 @@
+   test_utils << "\nclass " << name << "InterceptorForTesting : public " << name << " {\n public:\n"
+              << "  virtual " << name << "* GetForwardingInterface() = 0;\n";
+   for (const auto& method : definition.methods) {
+-    test_utils << "  void " << method.name << "() override { GetForwardingInterface()->"
+-               << method.name << "(); }\n";
++    test_utils << "  void " << method.name << '(' << MethodParameters(method, module, blink)
++               << ") override { GetForwardingInterface()->" << method.name << '('
++               << ForwardMethodParameters(method, "param_") << "); }\n";
+   }
+   test_utils << "};\n";
+ }
+@@ -3438,10 +3543,18 @@
+   const bool has_container = has_field([](const auto& field) {
+     return field.type.name == "array" || field.type.name == "map";
+   });
++  const bool has_string_parameter = std::ranges::any_of(module.interfaces, [](const auto& interface) {
++    return std::ranges::any_of(interface.methods, [](const auto& method) {
++      return std::ranges::any_of(method.parameters, [](const auto& field) {
++        return field.type.name == "string";
++      });
++    });
++  });
+   if (has_container || has_field([](const auto& field) { return field.type.nullable; })) {
+     header << "#include <optional>\n";
+   }
+-  if (has_container || has_field([](const auto& field) { return field.type.name == "string"; })) {
++  if (has_container || has_string_parameter ||
++      has_field([](const auto& field) { return field.type.name == "string"; })) {
+     if (blink) {
+       header << "#include \"mojo/public/cpp/bindings/string_traits_wtf.h\"\n"
+                 "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n";
+@@ -3456,6 +3569,8 @@
+          << include(variant + "-forward.h");
+   if (!module.interfaces.empty()) {
+     header << "#include \"base/compiler_specific.h\"\n"
++              "#include \"mojo/public/cpp/bindings/pending_receiver.h\"\n"
++              "#include \"mojo/public/cpp/bindings/pending_remote.h\"\n"
+               "#include \"mojo/public/cpp/bindings/raw_ptr_impl_ref_traits.h\"\n";
+   }
+   for (const auto& public_header : public_headers) {
+@@ -3480,6 +3595,7 @@
+               "#include \"base/trace_event/trace_event.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/generated_code_util.h\"\n"
+               "#include \"mojo/public/cpp/bindings/lib/send_message_helper.h\"\n"
++              "#include \"mojo/public/cpp/bindings/lib/validation_errors.h\"\n"
+            << include("-params-data.h") << include("-shared-message-ids.h");
+   }
+   std::ostringstream test_utils;
+@@ -3490,7 +3606,7 @@
+     test_utils << "\nnamespace " << cpp_namespace << " {\n";
+     for (const auto& interface : module.interfaces) {
+       WriteOneWayInterface(header, source, test_utils, interface,
+-                           module.namespace_name, shared_namespace, exports);
++                           module, shared_namespace, exports, blink);
+     }
+     test_utils << "\n}  // namespace " << cpp_namespace << '\n';
+   }
+@@ -4098,9 +4214,9 @@
+       }
+       for (const auto& interface : module.interfaces) {
+         if (std::ranges::any_of(interface.methods, [](const MojomMethod& method) {
+-              return !method.parameters.empty() || method.response.has_value();
++              return method.response.has_value();
+             })) {
+-          throw std::runtime_error(relative + ": unsupported Mojom parameterized method for C++ variants");
++          throw std::runtime_error(relative + ": unsupported Mojom response method for C++ variants");
+         }
+       }
+       const auto headers = StructVariantHeaders(module, typemap);
+--- a/src/3rdparty/chromium/components/metrics/dwa/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/components/metrics/dwa/mojom/BUILD.gn
+@@ -6,6 +6,7 @@
+ 
+ mojom("mojom") {
+   filc_struct_parser = true
++  filc_struct_variants = true
+   sources = [ "dwa_interface.mojom" ]
+   deps = [ "//mojo/public/mojom/base" ]
+ }
+--- a/src/3rdparty/chromium/services/metrics/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/metrics/public/mojom/BUILD.gn
+@@ -6,6 +6,7 @@
+ 
+ mojom("mojom") {
+   filc_struct_parser = true
++  filc_struct_variants = true
+   sources = [ "ukm_interface.mojom" ]
+ 
+   public_deps = [ "//url/mojom:url_mojom_gurl" ]
+--- a/src/3rdparty/chromium/components/metrics/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/components/metrics/public/mojom/BUILD.gn
+@@ -23,6 +23,7 @@
+ 
+ mojom("single_sample_metrics_mojo_bindings") {
+   filc_struct_parser = true
++  filc_struct_variants = true
+   sources = [ "single_sample_metrics.mojom" ]
+ }
+ 

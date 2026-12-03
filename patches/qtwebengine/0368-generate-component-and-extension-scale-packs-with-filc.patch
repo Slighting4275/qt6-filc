@@ -1,0 +1,94 @@
+--- a/src/3rdparty/chromium/extensions/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/BUILD.gn
+@@ -53,6 +53,7 @@
+ }
+ 
+ grit("extensions_browser_resources") {
++  filc_binary_data_pack = is_linux && !is_chromeos
+   source = "browser/resources/extensions_browser_resources.grd"
+   outputs = [
+     "grit/extensions_browser_resources.h",
+--- a/src/3rdparty/chromium/components/resources/BUILD.gn
++++ b/src/3rdparty/chromium/components/resources/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//build/config/android/config.gni")
++import("//build/config/chrome_build.gni")
+ import("//build/config/features.gni")
+ import("//components/safe_browsing/buildflags.gni")
+ import("//components/site_isolation/site_isolation.gni")
+@@ -116,6 +117,13 @@
+ }
+ 
+ grit("components_scaled_resources") {
++  filc_binary_data_pack = is_linux && !is_chromeos &&
++                          !is_chrome_branded && !is_chrome_for_testing_branded
++  filc_pack_source_root = "//"
++  defines = [
++    "_google_chrome=$is_chrome_branded",
++    "_is_chrome_for_testing_branded=$is_chrome_for_testing_branded",
++  ]
+   source = "components_scaled_resources.grd"
+ 
+   outputs = [
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -632,6 +632,7 @@
+   std::vector<BinaryPackOutput> packages;
+   std::vector<std::string> header_preludes;
+   std::vector<BinaryPackGroup> groups;
++  std::set<fs::path> parts;
+ };
+ 
+ bool PackBoolean(std::string_view value, bool default_value) {
+@@ -924,7 +925,30 @@
+     BinaryPackGroup resources{std::string(type), {}};
+     std::map<std::string, size_t> offsets;
+     std::set<std::string> active_names;
+-    VisitGritChildren(group, true, options.defines, [&](xmlNode* node, bool active) {
++    std::set<fs::path> open_parts;
++    const auto read_resource = [&](auto&& self, xmlNode* node, bool active,
++                                   const fs::path& part_dir) -> void {
++      if (Tag(node) == "part") {
++        CheckAttributes(node, {"file"});
++        const auto part = PackSourcePath(Attribute(node, "file"), part_dir, options.source_root);
++        if (part.extension() != ".grdp" || xmlFirstElementChild(node) ||
++            !open_parts.insert(part).second) {
++          FileError("Invalid or cyclic GRIT binary pack part", part);
++        }
++        const std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> document(
++            xmlReadFile(part.c_str(), nullptr, XML_PARSE_NONET), xmlFreeDoc);
++        auto* root = document ? xmlDocGetRootElement(document.get()) : nullptr;
++        if (!root || Tag(root) != "grit-part" || document->intSubset || document->extSubset) {
++          FileError("Invalid GRIT binary pack part", part);
++        }
++        CheckAttributes(root, {});
++        pack.parts.insert(part);
++        VisitGritChildren(root, active, options.defines, [&](xmlNode* child, bool child_active) {
++          self(self, child, child_active, part.parent_path());
++        });
++        open_parts.erase(part);
++        return;
++      }
+       BinaryPackResource resource;
+       if (!pack.resource_script.empty()) {
+         if (active || type != "includes" || Tag(node) != "include" ||
+@@ -957,6 +981,9 @@
+       resource.id_offset = offset->second;
+       resource.active = active;
+       resources.resources.push_back(std::move(resource));
++    };
++    VisitGritChildren(group, true, options.defines, [&](xmlNode* node, bool active) {
++      read_resource(read_resource, node, active, pack.source_dir);
+     });
+     resources.id_count = offsets.size();
+     if (resources.resources.empty()) {
+@@ -1453,6 +1480,7 @@
+   CheckPackOutputs(expected, required);
+   auto header = PackHeader(pack.header_preludes, options.allowlist);
+   std::set<fs::path> dependencies{grd, ids, expected};
++  dependencies.insert(pack.parts.begin(), pack.parts.end());
+   std::vector<std::pair<uint16_t, const BinaryPackResource*>> resources;
+   std::set<uint16_t> assigned;
+   for (const auto& group : pack.groups) {

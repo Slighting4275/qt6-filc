@@ -1,0 +1,363 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -178,7 +178,7 @@
+   std::vector<MojomConstant> constants;
+   std::vector<MojomFeature> features;
+   std::vector<ContainerKind> containers;
+-  std::map<std::string, std::string> nullable_records;
++  std::map<std::string, std::string> nullable_named_kinds;
+   fs::path path;
+   std::vector<fs::path> import_paths;
+   std::vector<const StructModule*> imports;
+@@ -1190,7 +1190,7 @@
+       bool stable;
+       int32_t size;
+       bool interface_type = false;
+-      std::string_view record_type;
++      std::string_view object_type;
+     };
+     const auto find_kind = [&](const StructModule& owner) -> std::optional<NamedKind> {
+       const auto prefix = "x:" + owner.namespace_name + '.';
+@@ -1204,13 +1204,13 @@
+       }
+       if (const auto enumeration = std::ranges::find(owner.enums, name, &MojomEnum::name);
+           enumeration != owner.enums.end()) {
+-        return NamedKind{enumeration->name, enumeration->stable, 4, false, {}};
++        return NamedKind{enumeration->name, enumeration->stable, 4, false, "Enum"};
+       }
+       const auto nested = std::ranges::find_if(owner.nested_enums, [&](const auto& enumeration) {
+         return EnumSpec(owner.namespace_name, enumeration) == spec;
+       });
+       if (nested != owner.nested_enums.end()) {
+-        return NamedKind{nested->flattened_name, nested->stable, 4, false, {}};
++        return NamedKind{nested->flattened_name, nested->stable, 4, false, "Enum"};
+       }
+       if (const auto union_type = std::ranges::find(owner.unions, name, &MojomUnion::name);
+           union_type != owner.unions.end()) {
+@@ -1240,16 +1240,16 @@
+       spec = StructSpec(module, type.name);
+       kind = lookup();
+     }
+-    if (!kind || (type.nullable && kind->record_type.empty())) {
++    if (!kind || (type.nullable && kind->object_type.empty())) {
+       Error("Unsupported Mojom struct field type " + type.name);
+     }
+     if (stable && !kind->stable) {
+       Error("A stable Mojom definition cannot depend on an unstable kind");
+     }
+     if (type.nullable) {
+-      module.nullable_records.try_emplace('?' + spec, kind->record_type);
++      module.nullable_named_kinds.try_emplace('?' + spec, kind->object_type);
+     }
+-    const bool map_key = !type.nullable && (kind->size == 4 || kind->record_type == "Struct");
++    const bool map_key = !type.nullable && (kind->size == 4 || kind->object_type == "Struct");
+     return {type.nullable ? '?' + spec : spec,
+             kind->interface_type ? std::string_view{} : kind->name, kind->size,
+             kind->size != 4, map_key, kind->interface_type ? 4 : 0,
+@@ -1600,6 +1600,7 @@
+   std::vector<ModuleWriter::Reference> fields;
+   std::vector<std::optional<ModuleWriter::Reference>> values;
+   std::optional<ModuleWriter::Reference> parent;
++  std::optional<ModuleWriter::Reference> shared_definition;
+ };
+ 
+ void WriteKindState(ModuleWriter& writer,
+@@ -1692,13 +1693,17 @@
+                          std::string_view namespace_name,
+                          ModuleWriter::Reference module_reference,
+                          const MojomEnum& definition,
+-                         std::optional<ModuleWriter::Reference> parent = std::nullopt) {
+-  EnumReferences references{writer.New("Enum"), {}, {}, parent};
++                         std::optional<ModuleWriter::Reference> parent = std::nullopt,
++                         bool remember_shared_definition = false) {
++  EnumReferences references{writer.New("Enum"), {}, {}, parent, {}};
+   references.values.resize(definition.fields.size());
+   writer.EmptyDict();
+   WriteKindState(writer, EnumSpec(namespace_name, definition), module_reference, parent);
+   writer.Property("shared_definition", [&] {
+     writer.EmptyDict();
++    if (remember_shared_definition) {
++      references.shared_definition = writer.Remember();
++    }
+     writer.TextProperty("mojom_name", definition.name);
+     writer.NoneProperty("name");
+     writer.Property("native_only", [&] { writer.Bool(false); });
+@@ -2376,7 +2381,8 @@
+   ModuleWriter::Reference module;
+   KindReferences definitions;
+   KindReferences values;
+-  KindReferences shared_records;
++  KindReferences shared_definitions;
++  KindReferences enum_parents;
+ };
+ 
+ void WriteStructModule(ModuleWriter& writer, const StructModule& module,
+@@ -2388,7 +2394,7 @@
+   }
+   const auto module_reference = writer.New("Module");
+   auto& references = written.emplace(&module,
+-      StructModuleReferences{module_reference, {}, {}, {}}).first->second;
++      StructModuleReferences{module_reference, {}, {}, {}, {}}).first->second;
+   writer.EmptyDict();
+   writer.TextProperty("path", module.path.generic_string());
+   writer.TextProperty("mojom_namespace", module.namespace_name);
+@@ -2397,9 +2403,13 @@
+   writer.Property("enums", [&] {
+     writer.EmptyList();
+     for (const auto& definition : module.enums) {
+-      auto enumeration = WriteEnum(writer, module.namespace_name, module_reference, definition);
+-      references.definitions.emplace(EnumSpec(module.namespace_name, definition),
+-                                      enumeration.definition);
++      const auto spec = EnumSpec(module.namespace_name, definition);
++      auto enumeration = WriteEnum(writer, module.namespace_name, module_reference, definition,
++                                   std::nullopt, aliases.contains(spec));
++      references.definitions.emplace(spec, enumeration.definition);
++      if (enumeration.shared_definition) {
++        references.shared_definitions.emplace(spec, *enumeration.shared_definition);
++      }
+       enums.push_back(std::move(enumeration));
+       writer.Append();
+     }
+@@ -2462,11 +2472,16 @@
+       const auto spec = EnumSpec(module.namespace_name, definition);
+       writer.Property(spec, [&] {
+         const auto parent = kinds.at(StructSpec(module, definition.owner));
+-        auto enumeration = WriteEnum(writer, module.namespace_name, module_reference, definition, parent);
++        auto enumeration = WriteEnum(writer, module.namespace_name, module_reference, definition,
++                                     parent, aliases.contains(spec));
+         if (!kinds.emplace(spec, enumeration.definition).second) {
+           throw std::runtime_error("Conflicting Mojom local kind " + spec);
+         }
+         references.definitions.emplace(spec, enumeration.definition);
++        if (enumeration.shared_definition) {
++          references.shared_definitions.emplace(spec, *enumeration.shared_definition);
++          references.enum_parents.emplace(spec, parent);
++        }
+         nested_enums.push_back(std::move(enumeration));
+       });
+     }
+@@ -2479,7 +2494,7 @@
+     for (const auto& feature : module.features) {
+       add_record_kind(feature.name, "Feature");
+     }
+-    for (const auto& [spec, type] : module.nullable_records) {
++    for (const auto& [spec, type] : module.nullable_named_kinds) {
+       writer.Property(spec, [&] { kinds.emplace(spec, writer.New(type)); });
+     }
+     KindReferences container_definitions;
+@@ -2581,7 +2596,7 @@
+       for (const auto& definition : module.unions) {
+         const auto spec = StructSpec(module, definition.name);
+         WriteUnion(writer, module_reference, definition, spec, kinds,
+-                   aliases.contains(spec) ? &references.shared_records : nullptr);
++                   aliases.contains(spec) ? &references.shared_definitions : nullptr);
+         writer.Append();
+       }
+     });
+@@ -2636,17 +2651,17 @@
+         }
+       }
+       WriteStruct(writer, module_reference, definition, spec, kinds, true,
+-                  aliases.contains(spec) ? &references.shared_records : nullptr,
++                  aliases.contains(spec) ? &references.shared_definitions : nullptr,
+                   member_enums, imported_values);
+       writer.Append();
+     }
+   });
+-  for (const auto& [alias, type] : module.nullable_records) {
++  for (const auto& [alias, type] : module.nullable_named_kinds) {
+     const auto spec = alias.substr(1);
+     const StructModuleReferences* owner = &references;
+-    if (!references.shared_records.contains(spec)) {
++    if (!references.shared_definitions.contains(spec)) {
+       const auto match = std::ranges::find_if(module.imports, [&](const auto* imported) {
+-        return written.at(imported).shared_records.contains(spec);
++        return written.at(imported).shared_definitions.contains(spec);
+       });
+       if (match == module.imports.end()) {
+         throw std::runtime_error("Missing Mojom definition for nullable kind " + alias);
+@@ -2655,8 +2670,10 @@
+     }
+     writer.ObjectReference(kinds.at(alias));
+     writer.EmptyDict();
+-    WriteKindState(writer, alias, owner->module);
+-    writer.ReferenceProperty("shared_definition", owner->shared_records.at(spec));
++    const auto parent = owner->enum_parents.find(spec);
++    WriteKindState(writer, alias, owner->module,
++                   parent == owner->enum_parents.end() ? std::nullopt : std::optional(parent->second));
++    writer.ReferenceProperty("shared_definition", owner->shared_definitions.at(spec));
+     writer.Build();
+     writer.Pop();
+   }
+@@ -2751,15 +2768,23 @@
+   if (spec.starts_with("x:") && !name.empty()) {
+     const auto data = CppNamedType(spec, name, {}, "_Data", true);
+     if (type.resolved.size == 4) {
+-      return {"int32_t", CppNamedType(spec, name, {}), {}, data + "::Validate"};
++      auto view = CppNamedType(spec, name, {});
++      if (type.nullable) {
++        return {"std::optional<int32_t>", "std::optional<" + view + '>', {}, data + "::Validate"};
++      }
++      return {"int32_t", std::move(view), {}, data + "::Validate"};
+     }
+     const auto view = CppNamedType(spec, name, {}, "DataView");
+     return {type.resolved.size == 16 ? data : "mojo::internal::Pointer<" + data + '>',
+             view, {}, {}};
+   }
+-  if (name.empty() || type.nullable) {
++  if (name.empty()) {
+     throw std::runtime_error("Unsupported Mojom C++ container element " + type.name);
+   }
++  if (type.nullable) {
++    const auto optional = "std::optional<" + name + '>';
++    return {optional, optional, {}, {}};
++  }
+   return {name, name, {}, {}};
+ }
+ 
+@@ -2847,7 +2872,7 @@
+ }
+ 
+ bool IsCppEnumField(const StructField& field) {
+-  return !field.reference && field.spec.starts_with("x:");
++  return !field.reference && (field.spec.starts_with("x:") || field.spec.starts_with("?x:"));
+ }
+ 
+ void WriteStructData(std::ostream& out, const MojomStruct& structure,
+@@ -2958,11 +2983,29 @@
+   for (const auto& field : structure.fields) {
+     const auto suffix = MojomAccessorSuffix(field.name);
+     if (IsNullableValueField(field)) {
+-      out << "  std::optional<" << field.cpp_type << "> " << field.name << "() const {\n"
+-          << "    if (!(" << StructFieldValue(field, "data_->" + field.name + "_$flag", "false")
+-          << "))\n      return std::nullopt;\n"
+-          << "    return static_cast<" << field.cpp_type << ">(data_->" << field.name
+-          << "_$value);\n  }\n";
++      const auto flag = StructFieldValue(field, "data_->" + field.name + "_$flag", "false");
++      const auto value = "data_->" + field.name + "_$value";
++      const bool enumeration = IsCppEnumField(field);
++      const auto type = enumeration ? CppNamedField(field, cpp_namespace) : field.cpp_type;
++      if (enumeration) {
++        out << "  template <typename UserType>\n"
++               "  [[nodiscard]] bool Read" << suffix << "(UserType* output) const {\n"
++               "    if (!(" << flag << ")) {\n"
++               "      *output = std::nullopt;\n"
++               "      return true;\n"
++               "    }\n"
++               "    return mojo::internal::Deserialize<" << type << ">("
++            << value << ", &output->emplace());\n"
++               "  }\n";
++      }
++      out << "  std::optional<" << type << "> " << field.name << "() const {\n"
++          << "    if (!(" << flag << "))\n      return std::nullopt;\n"
++          << "    return ";
++      if (enumeration) {
++        out << "mojo::internal::ToKnownEnumValueHelper(";
++      }
++      out << "static_cast<" << type << ">(" << value << ')' << (enumeration ? ")" : "")
++          << ";\n  }\n";
+       continue;
+     }
+     if (const auto handle = DescribeCppHandle(field)) {
+@@ -3098,8 +3141,18 @@
+   const auto input = for_method ? std::string(method_parameter) : "Traits::" + name + "(input)";
+   if (IsNullableValueField(field)) {
+     out << "    const auto in_" << name << " = " << input << ";\n"
+-        << "    " << slot << "_$flag = in_" << name << ".has_value();\n"
+-        << "    " << slot << "_$value = in_" << name << ".value_or(" << field.cpp_type << "{});\n";
++        << "    " << slot << "_$flag = in_" << name << ".has_value();\n";
++    if (IsCppEnumField(field)) {
++      const auto type = CppNamedField(field, {});
++      out << "    if (in_" << name << ".has_value()) {\n"
++          << "      mojo::internal::Serialize<" << type << ">(in_" << name << ".value(), &"
++          << slot << "_$value);\n"
++          << "    } else {\n"
++          << "      " << slot << "_$value = static_cast<int32_t>(" << type << "::kMinValue);\n"
++          << "    }\n";
++    } else {
++      out << "    " << slot << "_$value = in_" << name << ".value_or(" << field.cpp_type << "{});\n";
++    }
+     return;
+   }
+   if (IsCppEnumField(field)) {
+@@ -3238,7 +3291,8 @@
+   const auto indent = in_union ? "      " : "  ";
+   if (IsCppEnumField(field)) {
+     const auto type = CppNamedField(field, cpp_namespace, "_Data", true);
+-    out << indent << "if (!" << type << "::Validate(" << slot << ", context))\n"
++    out << indent << "if (!" << type << "::Validate(" << slot
++        << (field.type.nullable ? "_$value" : "") << ", context))\n"
+         << indent << "  return false;\n";
+   } else if (DescribeCppHandle(field)) {
+     out << indent << "if (";
+@@ -3814,7 +3868,8 @@
+       const auto name_space = CppNamespace(kind.substr(0, kind.rfind('.')));
+       return "::" + name_space + (blink ? "::blink::" : "::") + std::string(cpp_type) + "Ptr";
+     }
+-    return CppNamedType(spec, cpp_type, {});
++    auto named = CppNamedType(spec, cpp_type, {});
++    return type.nullable ? "std::optional<" + named + '>' : named;
+   }
+   if (type.nullable && !cpp_type.empty()) {
+     return "std::optional<" + std::string(cpp_type) + '>';
+@@ -5308,6 +5363,9 @@
+       append_mapping(*mapping, name);
+     }
+   }
++  for (const auto* import : module.imports) {
++    headers.insert(import->path.generic_string() + (blink ? "-blink-forward.h" : "-forward.h"));
++  }
+   const auto add_record_header = [&](std::string_view kind) {
+     const auto* owner = FindRecordOwner(module, kind);
+     if (owner && owner != &module) {
+@@ -5663,7 +5721,7 @@
+   const auto parsed = ReadStructModules(options, inputs);
+   std::set<std::string, std::less<>> aliases;
+   for (const auto& [path, module] : parsed.modules) {
+-    for (const auto& [spec, type] : module->nullable_records) {
++    for (const auto& [spec, type] : module->nullable_named_kinds) {
+       aliases.insert(spec.substr(1));
+     }
+   }
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -529,6 +529,9 @@
+ }
+ 
+ mojom("mojom_integrity_metadata") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "integrity_metadata.mojom" ]
+   public_deps = [ ":mojom_integrity_algorithm" ]
+@@ -558,6 +561,9 @@
+ }
+ 
+ mojom("mojom_unencoded_digest") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "unencoded_digest.mojom" ]
+   public_deps = [ ":mojom_integrity_metadata" ]
+@@ -592,6 +598,9 @@
+ }
+ 
+ mojom("mojom_content_security_policy") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [ "content_security_policy.mojom" ]
+   public_deps = [
+@@ -1679,6 +1688,9 @@
+ }
+ 
+ mojom("mojom_permissions_policy") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [
+     "permissions_policy/permissions_policy.mojom",

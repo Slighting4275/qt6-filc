@@ -1,0 +1,406 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -87,6 +87,21 @@
+   return result;
+ }
+ 
++std::string NamespaceName(std::string_view name) {
++  std::string result;
++  for (;;) {
++    const auto separator = name.find('.');
++    if (!result.empty()) {
++      result += '_';
++    }
++    result += FieldName(name.substr(0, separator));
++    if (separator == name.npos) {
++      return result;
++    }
++    name.remove_prefix(separator + 1);
++  }
++}
++
+ std::string EnumName(std::string_view value) {
+   if (value.empty()) {
+     return "kEmptyString";
+@@ -174,13 +189,20 @@
+   rapidjson::Document Parse() {
+     Expect("namespace");
+     Value api(rapidjson::kObjectType);
+-    api.AddMember("namespace", String(Name()), allocator());
++    auto name = std::string(Name());
++    while (Take(".")) {
++      name += '.';
++      name += Name();
++    }
++    api.AddMember("namespace", String(name), allocator());
+     Expect("{");
+     Value types(rapidjson::kArrayType);
+     Value functions(rapidjson::kArrayType);
+     while (!Take("}")) {
+       if (Take("enum")) {
+         types.PushBack(ReadEnum(), allocator());
++      } else if (Take("dictionary")) {
++        types.PushBack(ReadDictionary(), allocator());
+       } else if (Take("callback")) {
+         ReadCallback();
+       } else {
+@@ -286,6 +308,29 @@
+     return value;
+   }
+ 
++  Value ReadDictionary() {
++    Value dictionary(rapidjson::kObjectType);
++    dictionary.AddMember("id", String(Name()), allocator());
++    dictionary.AddMember("type", "object", allocator());
++    Expect("{");
++    Value properties(rapidjson::kObjectType);
++    while (!Take("}")) {
++      const auto type = Name();
++      const bool optional = Take("?");
++      const auto name = Name();
++      auto parameter = Parameter(type, name, optional);
++      parameter.RemoveMember("name");
++      if (properties.HasMember(String(name))) {
++        Error("Repeated legacy extension dictionary field");
++      }
++      properties.AddMember(String(name), std::move(parameter), allocator());
++      Expect(";");
++    }
++    Expect(";");
++    dictionary.AddMember("properties", properties, allocator());
++    return dictionary;
++  }
++
+   void ReadCallback() {
+     const auto callback = Name();
+     Expect("=");
+@@ -359,6 +404,7 @@
+ 
+ using EnumValues = std::vector<std::pair<std::string, std::string>>;
+ using Enums = std::map<std::string, EnumValues, std::less<>>;
++using DictionaryTypes = std::map<std::string, const Value*, std::less<>>;
+ 
+ Enums ReadEnums(const Value& schema) {
+   Enums enums;
+@@ -366,6 +412,9 @@
+     if (Flag(type, "nocompile")) {
+       continue;
+     }
++    if (Text(type, "type") == "object") {
++      continue;
++    }
+     const auto id = std::string(Text(type, "id"));
+     const auto literals = Array(type, "enum");
+     if (!Identifier(id) || Text(type, "type") != "string" || literals.empty()) {
+@@ -388,54 +437,118 @@
+   return enums;
+ }
+ 
++enum class ParameterKind { kScalar, kEnum, kDictionary };
++
+ struct Parameter {
+   std::string name;
+   std::string type;
+   std::string_view getter;
+   std::string_view check;
+   bool optional;
+-  bool enumeration;
++  ParameterKind kind = ParameterKind::kScalar;
+ 
+   std::string DeclarationType() const {
+-    return optional && !enumeration ? "std::optional<" + type + '>' : type;
++    return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+   }
+ };
+ 
+-std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums) {
++Parameter ReadParameter(const Value& param, std::string_view field_name,
++                        const Enums& enums, const DictionaryTypes& dictionaries) {
++  auto name = FieldName(field_name);
++  const auto optional = Flag(param, "optional");
++  if (Find(param, "choices") || Find(param, "enum") || Find(param, "default")) {
++    throw std::invalid_argument("Unsupported compound or defaulted extension parameter " + name);
++  }
++  if (const auto* reference = Find(param, "$ref")) {
++    const auto target = Text(*reference);
++    if (enums.contains(target)) {
++      return {std::move(name), ClassName(target), "GetString", "is_string", optional,
++              ParameterKind::kEnum};
++    }
++    if (dictionaries.contains(target)) {
++      return {std::move(name), ClassName(target), {}, {}, optional, ParameterKind::kDictionary};
++    }
++    throw std::invalid_argument("Unsupported extension reference " + std::string(target));
++  }
++  const auto type = Text(param, "type");
++  if (type == "integer") {
++    return {std::move(name), "int", "GetInt", "is_int", optional};
++  }
++  if (type == "boolean") {
++    return {std::move(name), "bool", "GetBool", "is_bool", optional};
++  }
++  if (type == "number") {
++    return {std::move(name), "double", "GetDouble", "is_double", optional};
++  }
++  if (type == "string") {
++    return {std::move(name), "std::string", "GetString", "is_string", optional};
++  }
++  throw std::invalid_argument("Unsupported extension schema parameter " + std::string(type));
++}
++
++std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums,
++                                      const DictionaryTypes& dictionaries) {
+   std::vector<Parameter> parameters;
+   std::set<std::string, std::less<>> names;
+   for (const auto& param : Array(function, "parameters")) {
+-    auto name = FieldName(Text(param, "name"));
++    auto parameter = ReadParameter(param, Text(param, "name"), enums, dictionaries);
++    const auto& name = parameter.name;
+     if (!names.insert(name).second) {
+       throw std::invalid_argument("Duplicate extension parameter " + name);
+     }
+-    const auto optional = Flag(param, "optional");
+-    if (Find(param, "choices") || Find(param, "enum") || Find(param, "default")) {
+-      throw std::invalid_argument("Unsupported compound or defaulted extension parameter " + name);
+-    }
+-    if (const auto* reference = Find(param, "$ref")) {
+-      const auto target = enums.find(Text(*reference));
+-      if (target == enums.end()) {
+-        throw std::invalid_argument("Unsupported extension reference " + std::string(Text(*reference)));
+-      }
+-      parameters.push_back({std::move(name), ClassName(target->first), "GetString", "is_string",
+-                            optional, true});
++    parameters.push_back(std::move(parameter));
++  }
++  return parameters;
++}
++
++DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums) {
++  DictionaryTypes records;
++  for (const auto& type : Array(schema, "types")) {
++    if (Flag(type, "nocompile") || Text(type, "type") != "object") {
+       continue;
+     }
+-    const auto type = Text(param, "type");
+-    if (type == "integer") {
+-      parameters.push_back({std::move(name), "int", "GetInt", "is_int", optional, false});
+-    } else if (type == "boolean") {
+-      parameters.push_back({std::move(name), "bool", "GetBool", "is_bool", optional, false});
+-    } else if (type == "number") {
+-      parameters.push_back({std::move(name), "double", "GetDouble", "is_double", optional, false});
+-    } else if (type == "string") {
+-      parameters.push_back({std::move(name), "std::string", "GetString", "is_string", optional, false});
++    const auto id = Text(type, "id");
++    const auto* properties = Find(type, "properties");
++    if (!Identifier(id) || enums.contains(id) || !properties || !properties->IsObject() ||
++        Find(type, "additionalProperties") || !records.emplace(id, properties).second) {
++      throw std::invalid_argument("Unsupported or repeated extension dictionary " + std::string(id));
++    }
++  }
++  return records;
++}
++
++void RenderDictionary(std::ostream& header, std::ostream& source,
++                      std::string_view id, const Value& properties) {
++  const auto type = ClassName(id);
++  header << "struct " << type << " {\n"
++         << "  " << type << "();\n  ~" << type << "();\n"
++         << "  " << type << "(const " << type << "&) = delete;\n"
++         << "  " << type << "& operator=(const " << type << "&) = delete;\n"
++         << "  " << type << '(' << type << "&&) noexcept;\n"
++         << "  " << type << "& operator=(" << type << "&&) noexcept;\n"
++         << "  base::Value::Dict ToValue() const;\n\n";
++  source << type << "::" << type << "() = default;\n"
++         << type << "::~" << type << "() = default;\n"
++         << type << "::" << type << '(' << type << "&&) noexcept = default;\n"
++         << type << "& " << type << "::operator=(" << type << "&&) noexcept = default;\n\n"
++         << "base::Value::Dict " << type << "::ToValue() const {\n  base::Value::Dict value;\n";
++  std::set<std::string> names;
++  for (const auto& property : properties.GetObject()) {
++    const auto key = Text(property.name);
++    const auto member = ReadParameter(property.value, key, {}, {});
++    if (!names.insert(member.name).second) {
++      throw std::invalid_argument("Repeated extension dictionary field " + member.name);
++    }
++    header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
++    if (member.optional) {
++      source << "  if (" << member.name << ")\n"
++             << "    value.Set(" << QuoteCString(key) << ", *" << member.name << ");\n";
+     } else {
+-      throw std::invalid_argument("Unsupported extension schema parameter " + std::string(type));
++      source << "  value.Set(" << QuoteCString(key) << ", " << member.name << ");\n";
+     }
+   }
+-  return parameters;
++  header << "};\n\n";
++  source << "  return value;\n}\n\n";
+ }
+ 
+ void RenderEnum(std::ostream& header, std::ostream& source, const std::string& identifier,
+@@ -477,6 +590,11 @@
+   if (params.empty()) {
+     return;
+   }
++  if (std::ranges::any_of(params, [](const Parameter& parameter) {
++        return parameter.kind == ParameterKind::kDictionary;
++      })) {
++    throw std::invalid_argument("Extension dictionaries are supported as result values");
++  }
+   header << "struct Params {\n"
+          << "  static std::optional<Params> Create(const base::Value::List& args);\n"
+          << "  Params(const Params&) = delete;\n  Params& operator=(const Params&) = delete;\n"
+@@ -498,8 +616,12 @@
+     const auto& param = params[index];
+     source << "  if (args.size() > " << index << " && !args[" << index << "].is_none()) {\n"
+            << "    const auto& input = args[" << index << "];\n"
+-           << "    if (!input." << param.check << "())\n      return std::nullopt;\n";
+-    if (param.enumeration) {
++           << "    if (!input." << param.check << "()";
++    if (param.type == "double") {
++      source << " && !input.is_int()";
++    }
++    source << ")\n      return std::nullopt;\n";
++    if (param.kind == ParameterKind::kEnum) {
+       source << "    params." << param.name << " = Parse" << param.type << "(input.GetString());\n"
+              << "    if (params." << param.name << " == " << param.type << "::kNone)\n"
+              << "      return std::nullopt;\n";
+@@ -525,7 +647,7 @@
+       throw std::invalid_argument("Optional extension result is unsupported: " + param.name);
+     }
+     signature << delimiter;
+-    if (param.type == "std::string" || param.enumeration) {
++    if (param.type == "std::string" || param.kind != ParameterKind::kScalar) {
+       signature << "const " << param.type << '&';
+     } else {
+       signature << param.type;
+@@ -538,8 +660,10 @@
+   source << signature.str() << " {\n  base::Value::List result;\n";
+   for (const auto& param : params) {
+     source << "  result.Append(";
+-    if (param.enumeration) {
++    if (param.kind == ParameterKind::kEnum) {
+       source << "ToString(" << param.name << ')';
++    } else if (param.kind == ParameterKind::kDictionary) {
++      source << param.name << ".ToValue()";
+     } else {
+       source << param.name;
+     }
+@@ -613,7 +737,7 @@
+   }
+   const auto& api = schema[0];
+   const auto name = Text(api, "namespace");
+-  if (!Identifier(name) || Find(api, "compiler_options") || Find(api, "properties")) {
++  if (Find(api, "compiler_options") || Find(api, "properties")) {
+     throw std::invalid_argument(input.string() + ": unsupported scalar extension namespace");
+   }
+   auto namespace_name = std::string(namespace_pattern);
+@@ -622,7 +746,7 @@
+   if (position == namespace_name.npos) {
+     throw std::invalid_argument("Extension C++ namespace pattern requires %(namespace)s");
+   }
+-  namespace_name.replace(position, marker.size(), name);
++  namespace_name.replace(position, marker.size(), NamespaceName(name));
+   for (std::string_view part = namespace_name;;) {
+     const auto separator = part.find("::");
+     if (!Identifier(part.substr(0, separator))) {
+@@ -661,9 +785,13 @@
+   }
+   source << "\nnamespace " << namespace_name << " {\n\n";
+   const auto enums = ReadEnums(api);
++  const auto dictionaries = ReadDictionaries(api, enums);
+   for (const auto& [id, values] : enums) {
+     RenderEnum(header, source, id, values);
+   }
++  for (const auto& [id, dictionary] : dictionaries) {
++    RenderDictionary(header, source, id, *dictionary);
++  }
+   if (manifest) {
+     RenderManifestKeys(header, source, *manifest, enums);
+   }
+@@ -680,11 +808,11 @@
+     }
+     header << "namespace " << section << " {\n";
+     source << "namespace " << section << " {\n";
+-    RenderParams(header, source, ReadParameters(function, enums));
++    RenderParams(header, source, ReadParameters(function, enums, dictionaries));
+     if (const auto* results = Find(function, "returns_async")) {
+       header << "namespace Results {\n";
+       source << "namespace Results {\n";
+-      RenderResults(header, source, ReadParameters(*results, enums));
++      RenderResults(header, source, ReadParameters(*results, enums, dictionaries));
+       header << "}  // namespace Results\n";
+       source << "}  // namespace Results\n";
+     }
+@@ -700,7 +828,7 @@
+     header << "namespace " << section << " {\nextern const char kEventName[];\n";
+     source << "namespace " << section << " {\nconst char kEventName[] = "
+            << QuoteCString(std::string(name) + '.' + std::string(event_name)) << ";\n";
+-    RenderResults(header, source, ReadParameters(event, enums));
++    RenderResults(header, source, ReadParameters(event, enums, dictionaries));
+     header << "}  // namespace " << section << "\n\n";
+     source << "}  // namespace " << section << "\n\n";
+   }
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -54,9 +54,11 @@
+ generated_types("generated_api_types") {
+   sources = extensions_api_schema_files + extensions_types_only_schema_files
+   filc_scalar_sources = get_path_info([
++                                       "dns.idl",
+                                        "idle.json",
+                                        "incognito.json",
+                                        "power.idl",
++                                       "system_memory.idl",
+                                      ],
+                                      "abspath")
+   filc_scalar_smoke_sources = [ "qt_filc_scalar_schema_smoke.cc" ]
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -2,16 +2,20 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/common/api/dns.h"
+ #include "extensions/common/api/idle.h"
+ #include "extensions/common/api/incognito.h"
+ #include "extensions/common/api/power.h"
++#include "extensions/common/api/system_memory.h"
+ 
+ #include <string_view>
+ #include <type_traits>
+ 
++namespace dns = extensions::api::dns;
+ namespace idle = extensions::api::idle;
+ namespace incognito = extensions::api::incognito;
+ namespace power = extensions::api::power;
++namespace system_memory = extensions::api::system_memory;
+ 
+ static_assert(idle::IdleState::kNone == static_cast<idle::IdleState>(0));
+ static_assert(idle::IdleState::kMaxValue == idle::IdleState::kLocked);
+@@ -78,4 +82,26 @@
+     if (power::RequestKeepAwake::Params::Create(power_arguments) ||
+         power::ParseLevel("system") != power::Level::kSystem)
+         return 10;
++
++    base::Value::List dns_arguments;
++    dns_arguments.Append("example.test");
++    const auto resolve = dns::Resolve::Params::Create(dns_arguments);
++    dns::ResolveCallbackResolveInfo dns_info;
++    dns_info.result_code = -1;
++    const auto missing_address = dns_info.ToValue();
++    dns_info.address = "192.0.2.10";
++    const auto resolved = dns::Resolve::Results::Create(dns_info);
++    if (!resolve || resolve->hostname != "example.test" || missing_address.contains("address") ||
++        missing_address.FindInt("resultCode") != -1 || resolved.size() != 1 ||
++        !resolved[0].GetDict().FindString("address") ||
++        *resolved[0].GetDict().FindString("address") != "192.0.2.10")
++        return 11;
++
++    system_memory::MemoryInfo memory;
++    memory.capacity = 8192.5;
++    memory.available_capacity = 4096.25;
++    const auto memory_result = system_memory::GetInfo::Results::Create(memory);
++    if (memory_result.size() != 1 || memory_result[0].GetDict().FindDouble("capacity") != 8192.5 ||
++        memory_result[0].GetDict().FindDouble("availableCapacity") != 4096.25)
++        return 12;
+ }

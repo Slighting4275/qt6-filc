@@ -1,0 +1,376 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -49,6 +49,11 @@
+   std::string cpp;
+ };
+ 
++struct MojomConstant {
++  std::string name;
++  MojomLiteral literal;
++};
++
+ struct MojomType {
+   struct Kind {
+     std::string spec;
+@@ -117,6 +122,7 @@
+ struct MojomInterface {
+   std::string name;
+   std::vector<MojomMethod> methods;
++  std::vector<MojomConstant> constants;
+   bool stable = false;
+   std::optional<MojomCondition> condition;
+   std::optional<std::string> uuid;
+@@ -150,11 +156,6 @@
+   return kind == std::end(endpoint_kinds) ? nullptr : kind;
+ }
+ 
+-struct MojomConstant {
+-  std::string name;
+-  MojomLiteral literal;
+-};
+-
+ struct MojomFeature {
+   std::string name;
+   std::vector<MojomConstant> constants;
+@@ -278,7 +279,7 @@
+         const auto path = ImportPath();
+         if (Enabled(attributes.condition)) {
+           if (!imports.insert(path).second) {
+-            Error("Duplicate Mojom import " + path.string());
++            Error("Duplicate Mojom import " + path);
+           }
+           module.import_paths.push_back(path);
+         }
+@@ -292,15 +293,11 @@
+             attributes.require_context || attributes.service_sandbox) {
+           Error("Unsupported Mojom constant attributes");
+         }
+-        const auto type = Identifier();
+-        auto name = Identifier();
+-        Expect("=");
+-        auto literal = ReadLiteral(type);
+-        Expect(";");
+-        if (!names.insert(name).second) {
+-          Error("Duplicate Mojom definition " + name);
++        auto constant = ReadConstant();
++        if (!names.insert(constant.name).second) {
++          Error("Duplicate Mojom definition " + constant.name);
+         }
+-        module.constants.push_back({std::move(name), std::move(literal)});
++        module.constants.push_back(std::move(constant));
+       } else if (for_module && Consume("enum")) {
+         auto definition = ParseEnum(std::move(attributes), module.namespace_name);
+         if (Enabled(definition.condition)) {
+@@ -683,6 +680,15 @@
+     return {kind->spec, kind->cpp_type, std::move(token.text), std::move(cpp)};
+   }
+ 
++  MojomConstant ReadConstant() {
++    const auto type = Identifier();
++    auto name = Identifier();
++    Expect("=");
++    auto literal = ReadLiteral(type);
++    Expect(";");
++    return {std::move(name), std::move(literal)};
++  }
++
+   std::string Uuid() {
+     Expect("=");
+     Expect("\"");
+@@ -1098,21 +1104,17 @@
+         }
+       });
+       Expect("const");
+-      const auto type = Identifier();
+-      auto name = Identifier();
+-      Expect("=");
+-      auto literal = ReadLiteral(type);
+-      Expect(";");
++      auto constant = ReadConstant();
+       if (Enabled(feature.condition) && Enabled(condition)) {
+-        if ((name != "name" || type != "string") &&
+-            (name != "default_state" || type != "bool")) {
+-          Error("Unexpected Mojom feature constant " + name);
++        if ((constant.name != "name" || constant.literal.spec != "s") &&
++            (constant.name != "default_state" || constant.literal.spec != "b")) {
++          Error("Unexpected Mojom feature constant " + constant.name);
+         }
+-        if (std::ranges::find(feature.constants, name, &MojomConstant::name) !=
++        if (std::ranges::find(feature.constants, constant.name, &MojomConstant::name) !=
+             feature.constants.end()) {
+-          Error("Duplicate Mojom feature constant " + name);
++          Error("Duplicate Mojom feature constant " + constant.name);
+         }
+-        feature.constants.push_back({std::move(name), std::move(literal)});
++        feature.constants.push_back(std::move(constant));
+       }
+     }
+     Expect(";");
+@@ -1158,6 +1160,19 @@
+           Error("Unsupported Mojom method attribute " + attribute);
+         }
+       });
++      if (Consume("const")) {
++        if (method.sync || method.no_interrupt || method.minimum_version || method.allowed_context) {
++          Error("Unsupported Mojom interface constant attributes");
++        }
++        auto constant = ReadConstant();
++        if (Enabled(definition.condition) && Enabled(method.condition)) {
++          if (!names.insert(constant.name).second) {
++            Error("Duplicate Mojom interface member " + constant.name);
++          }
++          definition.constants.push_back(std::move(constant));
++        }
++        continue;
++      }
+       method.name = Identifier();
+       if (Consume("@")) {
+         method.explicit_ordinal = ReadUnsignedDecimal("Mojom method ordinal").second;
+@@ -2451,7 +2466,8 @@
+ 
+ void WriteInterface(ModuleWriter& writer, ModuleWriter::Reference module,
+                     const MojomInterface& definition, const std::string& spec,
+-                    const KindReferences& kinds, const KindReferences& values) {
++                    const KindReferences& kinds, const KindReferences& values,
++                    std::span<const ModuleWriter::Reference> constants) {
+   const auto interface_kind = kinds.at(spec);
+   writer.ObjectReference(interface_kind);
+   writer.EmptyDict();
+@@ -2468,7 +2484,13 @@
+       }
+     });
+     writer.Property("enums", [&] { writer.EmptyList(); });
+-    writer.Property("constants", [&] { writer.EmptyList(); });
++    writer.Property("constants", [&] {
++      writer.EmptyList();
++      for (const auto constant : constants) {
++        writer.ObjectReference(constant);
++        writer.Append();
++      }
++    });
+     const auto required = definition.require_context
+         ? std::optional{values.at(definition.require_context->value)} : std::nullopt;
+     const auto sandbox = definition.service_sandbox
+@@ -2656,13 +2678,14 @@
+       writer.NoneProperty("parent_kind");
+     }
+     writer.Build();
+-    writer.Append();
++    return reference;
+   };
+   if (!module.constants.empty()) {
+     writer.Property("constants", [&] {
+       writer.EmptyList();
+       for (const auto& constant : module.constants) {
+         write_constant(constant, module.namespace_name, std::nullopt);
++        writer.Append();
+       }
+     });
+   }
+@@ -2685,6 +2708,7 @@
+             const auto scope = module.namespace_name + '.' + feature.name;
+             for (const auto& constant : feature.constants) {
+               write_constant(constant, scope, reference);
++              writer.Append();
+             }
+           });
+         });
+@@ -2709,6 +2733,16 @@
+     const auto& values = written.at(import).values;
+     imported_values.insert(values.begin(), values.end());
+   }
++  std::vector<std::vector<ModuleWriter::Reference>> interface_constants;
++  for (const auto& definition : module.interfaces) {
++    auto& members = interface_constants.emplace_back();
++    const auto parent = kinds.at(StructSpec(module, definition.name));
++    const auto scope = module.namespace_name + '.' + definition.name;
++    for (const auto& constant : definition.constants) {
++      members.push_back(write_constant(constant, scope, parent));
++      writer.Pop();
++    }
++  }
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
+                 &references.values, imported_values);
+@@ -2736,9 +2770,11 @@
+   if (!module.interfaces.empty()) {
+     writer.Property("interfaces", [&] {
+       writer.EmptyList();
+-      for (const auto& definition : module.interfaces) {
++      for (size_t index = 0; index < module.interfaces.size(); ++index) {
++        const auto& definition = module.interfaces[index];
+         WriteInterface(writer, module_reference, definition,
+-                       StructSpec(module, definition.name), kinds, imported_values);
++                       StructSpec(module, definition.name), kinds, imported_values,
++                       interface_constants[index]);
+         writer.Append();
+       }
+     });
+@@ -4909,7 +4945,12 @@
+     header << "    k" << method.name << "MinVersion = " << method.minimum_version.value_or(0)
+            << ",\n";
+   }
+-  header << "  };\n\n  virtual ~" << name << "() = default;\n";
++  header << "  };\n\n";
++  for (const auto& constant : definition.constants) {
++    header << "  static constexpr " << constant.literal.cpp_type << ' ' << constant.name
++           << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
++  }
++  header << "  virtual ~" << name << "() = default;\n";
+   if (!definition.methods.empty()) {
+     header << "#if !BUILDFLAG(IS_FUCHSIA)\n";
+     for (const auto& method : definition.methods) {
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -869,6 +869,47 @@
+   traits_public_deps = [ "//net" ]
+ }
+ 
++loader_interface_sources = [
++  "device_bound_sessions.mojom",
++  "url_loader.mojom",
++  "url_response_head.mojom",
++]
++
++loader_interface_typemaps = [
++  {
++    types = [
++      {
++        mojom = "network.mojom.URLRequestRedirectInfo"
++        cpp = "::net::RedirectInfo"
++      },
++    ]
++    traits_headers =
++        [ "//services/network/public/cpp/network_ipc_param_traits.h" ]
++    traits_public_deps = [ "//net" ]
++  },
++  {
++    types = [
++      {
++        mojom = "network.mojom.DeviceBoundSessionKey"
++        cpp = "::net::device_bound_sessions::SessionKey"
++      },
++      {
++        mojom = "network.mojom.DeviceBoundSessionAccess"
++        cpp = "::net::device_bound_sessions::SessionAccess"
++      },
++      {
++        mojom = "network.mojom.DeviceBoundSessionDeletionReason"
++        cpp = "::net::device_bound_sessions::DeletionReason"
++      },
++    ]
++    traits_headers =
++        [ "//services/network/public/cpp/device_bound_sessions_mojom_traits.h" ]
++    traits_sources =
++        [ "//services/network/public/cpp/device_bound_sessions_mojom_traits.cc" ]
++    traits_public_deps = [ "//net" ]
++  },
++]
++
+ if (qt_filc_mojo_files != "") {
+   mojom("cross_origin_policies") {
+     filc_struct_parser = true
+@@ -987,6 +1028,38 @@
+       export_header_blink = "third_party/blink/public/platform/web_common.h"
+     }
+   }
++
++  mojom("loader_interface") {
++    filc_struct_parser = true
++    filc_imports_from_metadata = true
++    filc_struct_variants = true
++    generate_java = true
++    sources = loader_interface_sources
++    public_deps = [
++      ":cross_origin_policies",
++      ":ip_address_space",
++      ":loader_status",
++      ":mojom_attribution",
++      ":mojom_ip_address",
++      ":mojom_network_param",
++      ":mojom_request_policy_enums",
++      ":mojom_schemeful_site",
++      ":mojom_unencoded_digest",
++      ":network_timing",
++      ":request_support",
++      ":response_headers",
++      "//mojo/public/mojom/base",
++      "//sandbox/policy/mojom",
++      "//services/proxy_resolver/public/mojom",
++      "//url/mojom:url_mojom_gurl",
++    ]
++    cpp_typemaps = loader_interface_typemaps
++    if (!is_ios) {
++      export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
++      export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
++      export_header_blink = "third_party/blink/public/platform/web_common.h"
++    }
++  }
+ }
+ 
+ # These .mojom files are put in their own target to avoid a circular dependency,
+@@ -1072,6 +1145,7 @@
+ 
+   if (qt_filc_mojo_files != "") {
+     sources -= cross_origin_policy_sources
++    sources -= loader_interface_sources
+     sources -= loader_status_sources
+     sources -= network_timing_sources
+     sources -= request_support_sources
+@@ -1080,6 +1154,7 @@
+     public_deps += [
+       ":cross_origin_policies",
+       ":ip_address_space",
++      ":loader_interface",
+       ":loader_status",
+       ":network_timing",
+       ":request_support",
+@@ -1197,40 +1272,6 @@
+     {
+       types = [
+         {
+-          mojom = "network.mojom.URLRequestRedirectInfo"
+-          cpp = "::net::RedirectInfo"
+-        },
+-      ]
+-      traits_headers =
+-          [ "//services/network/public/cpp/network_ipc_param_traits.h" ]
+-      traits_public_deps = [ "//net" ]
+-    },
+-    {
+-      types = [
+-        {
+-          mojom = "network.mojom.DeviceBoundSessionKey"
+-          cpp = "::net::device_bound_sessions::SessionKey"
+-        },
+-        {
+-          mojom = "network.mojom.DeviceBoundSessionAccess"
+-          cpp = "::net::device_bound_sessions::SessionAccess"
+-        },
+-        {
+-          mojom = "network.mojom.DeviceBoundSessionDeletionReason"
+-          cpp = "::net::device_bound_sessions::DeletionReason"
+-        },
+-      ]
+-      traits_headers = [
+-        "//services/network/public/cpp/device_bound_sessions_mojom_traits.h",
+-      ]
+-      traits_sources = [
+-        "//services/network/public/cpp/device_bound_sessions_mojom_traits.cc",
+-      ]
+-      traits_public_deps = [ "//net" ]
+-    },
+-    {
+-      types = [
+-        {
+           mojom = "network.mojom.WebTransportError"
+           cpp = "::net::WebTransportError"
+         },
+@@ -1245,6 +1286,7 @@
+   ]
+ 
+   if (qt_filc_mojo_files == "") {
++    cpp_typemaps += loader_interface_typemaps
+     shared_typemaps += loader_status_typemaps
+     shared_typemaps += network_timing_typemaps
+     shared_typemaps += request_support_typemaps

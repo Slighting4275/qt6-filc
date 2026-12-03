@@ -1,0 +1,370 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -8,6 +8,7 @@
+ 
+ #include <algorithm>
+ #include <charconv>
++#include <cmath>
+ #include <cstdint>
+ #include <limits>
+ #include <map>
+@@ -241,6 +242,8 @@
+   bool numeric;
+ };
+ 
++constexpr int64_t kMaxSafeEnumInteger = 9007199254740991;
++
+ std::optional<int64_t> EnumIntegerLiteral(std::string_view input) {
+   const bool negative = input.starts_with('-');
+   if (negative) {
+@@ -250,6 +253,12 @@
+   if (input.starts_with("0x") || input.starts_with("0X")) {
+     input.remove_prefix(2);
+     radix = 16;
++  } else if (input.starts_with("0b") || input.starts_with("0B")) {
++    input.remove_prefix(2);
++    radix = 2;
++  } else if (input.starts_with("0o") || input.starts_with("0O")) {
++    input.remove_prefix(2);
++    radix = 8;
+   }
+   if (input.empty()) {
+     return std::nullopt;
+@@ -258,13 +267,43 @@
+   const auto end = input.data() + input.size();
+   const auto [stop, error] =
+       std::from_chars(input.data(), end, magnitude, radix);
+-  if (error != std::errc{} || stop != end || magnitude > 9007199254740991) {
++  if (error != std::errc{} || stop != end ||
++      magnitude > static_cast<uint64_t>(kMaxSafeEnumInteger)) {
+     return std::nullopt;
+   }
+   const auto value = static_cast<int64_t>(magnitude);
+   return negative ? -value : value;
+ }
+ 
++std::optional<double> EnumNumberLiteral(std::string_view input) {
++  if (const auto integer = EnumIntegerLiteral(input)) {
++    return static_cast<double>(*integer);
++  }
++  if (input.find_first_of(".eE") == std::string_view::npos) {
++    return std::nullopt;
++  }
++  double value = 0;
++  const auto end = input.data() + input.size();
++  const auto [stop, error] = std::from_chars(input.data(), end, value);
++  if (error != std::errc{} || stop != end || !std::isfinite(value) ||
++      std::abs(value) > kMaxSafeEnumInteger) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++std::string WriteEnumNumber(double value) {
++  if (std::trunc(value) == value) {
++    return std::to_string(static_cast<int64_t>(value));
++  }
++  char text[32];
++  const auto [end, error] = std::to_chars(text, text + sizeof(text), value);
++  if (error != std::errc{}) {
++    throw std::logic_error("Failed to format a DevTools enum member");
++  }
++  return std::string(text, end);
++}
++
+ std::vector<EnumMember> ReadEnumMembers(const fs::path& path,
+                                         std::string_view source,
+                                         TSNode declaration) {
+@@ -274,8 +313,7 @@
+   }
+   std::vector<EnumMember> entries;
+   std::set<std::string_view> member_names;
+-  std::optional<int64_t> next = 0;
+-  constexpr int64_t max_safe_integer = 9007199254740991;
++  std::optional<double> next = 0;
+   for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
+     const auto member = ts_node_named_child(body, i);
+     if (Kind(member) == "comment") {
+@@ -301,7 +339,7 @@
+       if (!next) {
+         Unsupported(path, member);
+       }
+-      initializer = std::to_string(*next);
++      initializer = WriteEnumNumber(*next);
+     } else {
+       while (Kind(value) == "parenthesized_expression" &&
+              ts_node_named_child_count(value) == 1) {
+@@ -313,11 +351,11 @@
+         numeric = false;
+         next.reset();
+       } else {
+-        auto number = EnumIntegerLiteral(raw);
++        auto number = EnumNumberLiteral(raw);
+         if (Kind(value) == "identifier") {
+           const auto prior = std::ranges::find(entries, raw, &EnumMember::name);
+           if (prior != entries.end() && prior->numeric) {
+-            number = EnumIntegerLiteral(prior->value);
++            number = EnumNumberLiteral(prior->value);
+           }
+         } else if (Kind(value) == "binary_expression" &&
+                    Kind(Field(value, "operator")) == "<<") {
+@@ -331,12 +369,12 @@
+         if (!number) {
+           Unsupported(path, member);
+         }
+-        initializer = std::to_string(*number);
++        initializer = WriteEnumNumber(*number);
+         next = number;
+       }
+     }
+     if (next) {
+-      if (*next == max_safe_integer) {
++      if (*next >= kMaxSafeEnumInteger) {
+         next.reset();
+       } else {
+         ++*next;
+@@ -445,7 +483,9 @@
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+       kind == "interface_declaration" || kind == "implements_clause" ||
+       kind == "abstract_method_signature" || kind == "method_signature" ||
+-      (kind == "public_field_definition" && HasToken(node, "declare"))) {
++      (kind == "public_field_definition" &&
++       (HasToken(node, "declare") ||
++        (HasToken(node, "abstract") && ts_node_is_null(Field(node, "value")))))) {
+     edits.push_back(RemoveNode(node));
+     return;
+   }
+@@ -597,7 +637,7 @@
+   if (IsNumericLiteral(value)) {
+     return NodeText(source, value).ends_with('n') ? "bigint" : "number";
+   }
+-  if (kind == "string") {
++  if (kind == "string" || kind == "template_string") {
+     return "string";
+   }
+   if (kind == "true" || kind == "false") {
+@@ -744,6 +784,33 @@
+ 
+ TSNode TopLevelConstant(std::string_view source, TSNode node, std::string_view name);
+ 
++std::string_view EnclosingClassStaticFieldType(std::string_view source, TSNode value) {
++  const auto object = Field(value, "object");
++  const auto property = Field(value, "property");
++  if (Kind(value) != "member_expression" || Kind(object) != "identifier" ||
++      Kind(property) != "property_identifier" || HasToken(value, "optional_chain")) {
++    return {};
++  }
++  auto declaration = ts_node_parent(value);
++  while (!ts_node_is_null(declaration) && !IsClassDeclaration(Kind(declaration))) {
++    declaration = ts_node_parent(declaration);
++  }
++  if (NodeText(source, Field(declaration, "name")) != NodeText(source, object)) {
++    return {};
++  }
++  const auto body = Field(declaration, "body");
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto member = ts_node_named_child(body, i);
++    const auto type = Field(member, "type");
++    if (Kind(member) == "public_field_definition" && HasToken(member, "static") &&
++        Kind(type) == "type_annotation" &&
++        NodeText(source, Field(member, "name")) == NodeText(source, property)) {
++      return TypeText(source, type);
++    }
++  }
++  return {};
++}
++
+ void AppendDeclarationParameters(const fs::path& path,
+                                  std::string_view source,
+                                  TSNode parameters,
+@@ -803,6 +870,9 @@
+     if (!annotated && type.empty()) {
+       type = LocalEnumType(source, value);
+     }
++    if (type.empty()) {
++      type = EnclosingClassStaticFieldType(source, value);
++    }
+     if (type.empty() && Kind(value) == "object") {
+       type = ObjectConstantType(path, source, value, false);
+     }
+@@ -880,6 +950,9 @@
+   if (HasLocalClass(source, value, name)) {
+     return std::string(name);
+   }
++  if (name == "EventTarget" && ts_node_named_child_count(Field(value, "arguments")) == 0) {
++    return "EventTarget";
++  }
+   if (name == "Uint8Array") {
+     const auto values = Field(value, "arguments");
+     const auto size = ts_node_named_child(values, 0);
+@@ -1298,6 +1371,15 @@
+   }
+   const auto function = Field(value, "function");
+   const auto callee = ImportedQualifiedName(source, function, namespaces);
++  if (callee.ends_with(".StaticHtml.literal") &&
++      Kind(Field(value, "arguments")) == "template_string") {
++    return "ReturnType<typeof " + callee + ">";
++  }
++  if (callee.ends_with(".Timing.milliToMicro") && !HasToken(value, "optional_chain") &&
++      ts_node_is_null(Field(value, "type_arguments")) &&
++      ts_node_named_child_count(Field(value, "arguments")) == 1) {
++    return "ReturnType<typeof " + callee + ">";
++  }
+   if (const auto directive = DirectiveClass(source, value, callee); !directive.empty()) {
+     return "ReturnType<typeof " + callee + "<typeof " + std::string(directive) + ">>";
+   }
+@@ -1348,35 +1430,40 @@
+   return "OmitThisParameter<typeof " + member + ">";
+ }
+ 
+-std::string_view AnnotatedLocalCallType(std::string_view source, TSNode call) {
+-  const auto callee = Field(call, "function");
+-  if (Kind(call) != "call_expression" || Kind(callee) != "identifier" ||
+-      HasToken(call, "optional_chain") ||
+-      !ts_node_is_null(Field(call, "type_arguments"))) {
+-    return {};
+-  }
+-  auto root = ts_node_parent(call);
++TSNode TopLevelFunction(std::string_view source, TSNode node, std::string_view name) {
++  auto root = ts_node_parent(node);
+   while (!ts_node_is_null(root) && Kind(root) != "program") {
+     root = ts_node_parent(root);
+   }
+-  const auto name = NodeText(source, callee);
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+     auto declaration = ts_node_named_child(root, i);
+     if (Kind(declaration) == "export_statement") {
+       declaration = Field(declaration, "declaration");
+     }
+-    const auto result = Field(declaration, "return_type");
+     if (Kind(declaration) == "function_declaration" &&
+-        Kind(result) == "type_annotation" &&
+-        NodeText(source, Field(declaration, "name")) == name &&
+-        ts_node_is_null(Field(declaration, "type_parameters")) &&
+-        !HasToken(declaration, "async")) {
+-      return TypeText(source, result);
++        NodeText(source, Field(declaration, "name")) == name) {
++      return declaration;
+     }
+   }
+   return {};
+ }
+ 
++std::string_view AnnotatedLocalCallType(std::string_view source, TSNode call) {
++  const auto callee = Field(call, "function");
++  if (Kind(call) != "call_expression" || Kind(callee) != "identifier" ||
++      HasToken(call, "optional_chain") ||
++      !ts_node_is_null(Field(call, "type_arguments"))) {
++    return {};
++  }
++  const auto declaration = TopLevelFunction(source, call, NodeText(source, callee));
++  const auto type = Field(declaration, "return_type");
++  if (Kind(type) != "type_annotation" || HasToken(declaration, "async") ||
++      !ts_node_is_null(Field(declaration, "type_parameters"))) {
++    return {};
++  }
++  return TypeText(source, type);
++}
++
+ std::string ImportedMemberArrayElementType(
+     std::string_view source, TSNode array,
+     const std::set<std::string_view>& namespaces) {
+@@ -1487,8 +1574,13 @@
+   } else if (Kind(value) == "regex") {
+     type = "RegExp";
+   } else if (Kind(value) == "identifier") {
+-    const auto binding = TopLevelConstant(source, value, NodeText(source, value));
+-    constructed_type = ConstructedType(source, Field(binding, "value"));
++    const auto name = NodeText(source, value);
++    if (!ambient_namespace && !ts_node_is_null(TopLevelFunction(source, value, name))) {
++      constructed_type = "typeof " + std::string(name);
++    } else {
++      const auto binding = TopLevelConstant(source, value, name);
++      constructed_type = ConstructedType(source, Field(binding, "value"));
++    }
+     type = constructed_type;
+   } else if (Kind(initializer) == "object") {
+     constructed_type = ObjectConstantType(path, source, initializer, const_assertion, namespaces);
+@@ -1707,6 +1799,24 @@
+              value_kind == "true" || value_kind == "false")) {
+           value_type = DefaultParameterType(source, value);
+         }
++        if (value_type.empty() && (value_kind == "member_expression" ||
++                                   value_kind == "call_expression")) {
++          value_type = ImportedValueType(path, source, value, namespaces);
++        }
++        if (value_type.empty() && value_kind == "call_expression" &&
++            NodeText(source, Field(value, "function")) == "this.attachShadow" &&
++            ClassBaseName(source, declaration) == "HTMLElement" &&
++            !HasToken(member, "static") &&
++            !HasToken(value, "optional_chain")) {
++          value_type = "ShadowRoot";
++        }
++        if (value_type.empty() && value_kind == "identifier") {
++          const auto binding = TopLevelConstant(source, value, NodeText(source, value));
++          const auto initializer = Field(binding, "value");
++          if (Kind(initializer) == "template_string") {
++            value_type = "string";
++          }
++        }
+         if (value_type.empty()) {
+           value_type = FactoryCallType(source, value);
+         }
+@@ -2327,11 +2437,27 @@
+     edits.push_back(RemoveNode(statement));
+     return false;
+   }
+-  const auto clause = ModuleClause(path, statement, "export_clause");
+   const auto from = Field(statement, "source");
+   if (!ts_node_is_null(from) && Kind(from) != "string") {
+     Unsupported(path, statement);
+   }
++  if (Kind(from) == "string") {
++    if (HasToken(statement, "*")) {
++      ModuleClause(path, statement, {});
++      return true;
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++      if (Kind(ts_node_named_child(statement, i)) == "namespace_export") {
++        const auto clause = ModuleClause(path, statement, "namespace_export");
++        if (ts_node_named_child_count(clause) != 1 ||
++            Kind(ts_node_named_child(clause, 0)) != "identifier") {
++          Unsupported(path, clause);
++        }
++        return true;
++      }
++    }
++  }
++  const auto clause = ModuleClause(path, statement, "export_clause");
+   bool erased = false;
+   std::string bindings;
+   for (uint32_t i = 0; i < ts_node_named_child_count(clause); ++i) {
+@@ -4399,6 +4525,20 @@
+       const auto declaration = Field(statement, "declaration");
+       if (Kind(statement) == "export_statement" &&
+           Kind(declaration) == "lexical_declaration") {
++        if (HasToken(declaration, "const")) {
++          for (uint32_t j = 0; j < ts_node_named_child_count(declaration); ++j) {
++            const auto variable = ts_node_named_child(declaration, j);
++            const auto value = Field(variable, "value");
++            if (Kind(value) != "identifier" || !ts_node_is_null(Field(variable, "type"))) {
++              continue;
++            }
++            const auto name = NodeText(source, value);
++            const auto local = local_declarations.find(name);
++            if (local != local_declarations.end() && Kind(local->second) == "function_declaration") {
++              required_local_declarations.insert(name);
++            }
++          }
++        }
+         const auto variable = ts_node_named_child(declaration, 0);
+         const auto value = Field(variable, "value");
+         const auto callee = ImportedQualifiedName(source, Field(value, "function"), namespaces);
+@@ -4546,6 +4686,7 @@
+     } else if (annotated && (kind == "function_declaration" ||
+                              kind == "generator_function_declaration" ||
+                              kind == "expression_statement" ||
++                             kind == "if_statement" ||
+                              kind == "for_statement" ||
+                              kind == "for_in_statement" ||
+                              (kind == "lexical_declaration" &&

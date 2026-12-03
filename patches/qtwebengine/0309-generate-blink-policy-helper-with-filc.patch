@@ -1,0 +1,363 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1427,6 +1427,8 @@
+                                   std::span(argv + 4, argc - 4));
+     } else if (command == "blink-event-factory" && argc >= 4) {
+       qt_filc::GenerateBlinkEventFactory(argv[2], std::span(argv + 3, argc - 3));
++    } else if (command == "blink-policy-helper" && argc == 7) {
++      qt_filc::GenerateBlinkPolicyHelper(argv[2], argv[3], argv[4], argv[5], argv[6]);
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1559,7 +1561,7 @@
+           "blink-origin-trials, blink-renderer-runtime-state, "
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+-          "blink-document-policy-features, permissions-policy-features, "
++          "blink-document-policy-features, blink-policy-helper, permissions-policy-features, "
+           "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+           "inspector-protocol, inspector-compat, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -15,6 +15,11 @@
+                         std::span<char* const> sources);
+ void GenerateBlinkEventFactory(const std::filesystem::path& output,
+                                std::span<char* const> sources);
++void GenerateBlinkPolicyHelper(const std::filesystem::path& runtime_features,
++                               const std::filesystem::path& overrides,
++                               const std::filesystem::path& permissions_policy,
++                               const std::filesystem::path& document_policy,
++                               const std::filesystem::path& output);
+ void GenerateBlinkMediaFeatures(const std::filesystem::path& output_dir,
+                                 const std::filesystem::path& include_dir,
+                                 const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -2476,6 +2476,255 @@
+   WriteGeneratedFile(output, code.str());
+ }
+ 
++namespace {
++
++struct PolicyHelperFeature {
++  std::string name;
++  std::string token;
++  std::vector<std::string> runtime_dependencies;
++  std::vector<std::string> trial_dependencies;
++  bool isolated = false;
++  bool sensitive = false;
++};
++
++std::vector<PolicyHelperFeature> ReadPolicyHelperFeatures(
++    const fs::path& source, const char* policy_name,
++    const std::map<std::string_view, bool, std::less<>>& runtime_features) {
++  try {
++    const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++    std::vector<PolicyHelperFeature> policies;
++    for (const auto& [name, entry] : ReadPolicyEntries(doc)) {
++      PolicyHelperFeature policy{name, Parameter(doc, *entry, policy_name), {}, {}};
++      if (policy.token.empty()) {
++        throw std::invalid_argument("Missing policy token for " + name);
++      }
++      const auto visibility = Parameter(doc, *entry, "visibility");
++      if (!visibility.empty() && visibility != "All" && visibility != "IsolatedContext") {
++        throw std::invalid_argument("Invalid visibility for " + name);
++      }
++      policy.isolated = visibility == "IsolatedContext";
++      if (const auto* sensitive = ParameterValue(doc, *entry, "privacy_sensitive");
++          sensitive && !sensitive->IsNull()) {
++        if (!sensitive->IsBool()) {
++          throw std::invalid_argument("Expected Boolean privacy sensitivity for " + name);
++        }
++        policy.sensitive = sensitive->GetBool();
++      }
++      if (const auto* dependencies = ParameterValue(doc, *entry, "depends_on");
++          dependencies && !dependencies->IsNull()) {
++        if (!dependencies->IsArray()) {
++          throw std::invalid_argument("Expected an array of policy dependencies for " + name);
++        }
++        for (const auto& dependency : dependencies->GetArray()) {
++          const auto flag = AsString(dependency, "policy dependency");
++          const auto runtime = runtime_features.find(flag);
++          if (runtime == runtime_features.end()) {
++            throw std::invalid_argument(name + " depends on unknown runtime feature " + std::string(flag));
++          }
++          auto& flags = runtime->second ? policy.trial_dependencies : policy.runtime_dependencies;
++          flags.emplace_back(flag);
++        }
++      }
++      policies.push_back(std::move(policy));
++    }
++    return policies;
++  } catch (const std::exception& error) {
++    throw std::runtime_error(source.string() + ": " + error.what());
++  }
++}
++
++std::string ProtocolPolicyName(std::string_view token) {
++  std::string name;
++  bool uppercase = true;
++  for (const unsigned char character : token) {
++    if (character == '-') {
++      uppercase = true;
++    } else {
++      name += static_cast<char>(uppercase ? std::toupper(character) : std::tolower(character));
++      uppercase = false;
++    }
++  }
++  if (!IsIdentifier(name)) {
++    throw std::invalid_argument("Invalid DevTools policy name for " + std::string(token));
++  }
++  return name;
++}
++
++template <typename Insert>
++void RenderPolicyAvailability(std::ostringstream& code,
++                              const std::vector<PolicyHelperFeature>& policies,
++                              std::string_view indent, Insert insert) {
++  std::map<std::string_view, std::vector<const PolicyHelperFeature*>, std::less<>> runtime_groups;
++  for (const auto& policy : policies) {
++    if (policy.runtime_dependencies.empty() || !policy.trial_dependencies.empty()) {
++      insert(policy, indent);
++    }
++    for (const auto& dependency : policy.runtime_dependencies) {
++      runtime_groups[dependency].push_back(&policy);
++    }
++  }
++  for (const auto& [flag, dependents] : runtime_groups) {
++    code << indent << "if (RuntimeEnabledFeatures::" << flag << "Enabled()) {\n";
++    for (const auto* policy : dependents) {
++      insert(*policy, std::string(indent) + "  ");
++    }
++    code << indent << "}\n";
++  }
++}
++
++void RenderPolicyTrials(std::ostringstream& code,
++                        const std::vector<PolicyHelperFeature>& policies, bool document) {
++  code << "bool DisabledByOriginTrial("
++       << (document ? "mojom::blink::DocumentPolicyFeature feature" : "const String& feature_name")
++       << ", FeatureContext* feature_context) {\n";
++  std::map<std::string_view, const PolicyHelperFeature*, std::less<>> trial_policies;
++  for (const auto& policy : policies) {
++    if (!policy.trial_dependencies.empty()) {
++      trial_policies.emplace(policy.name, &policy);
++    }
++  }
++  for (const auto& [name, policy] : trial_policies) {
++    if (document) {
++      code << "  if (feature == mojom::DocumentPolicyFeature::k" << name << ") {\n";
++    } else {
++      code << "  if (feature_name == k" << name << "PolicyName) {\n";
++    }
++    code << "    return ";
++    for (size_t index = 0; index < policy->trial_dependencies.size(); ++index) {
++      if (index != 0) {
++        code << " &&\n           ";
++      }
++      code << "!RuntimeEnabledFeatures::" << policy->trial_dependencies[index]
++           << "Enabled(feature_context)";
++    }
++    code << ";\n  }\n";
++  }
++  code << "  return false;\n}\n\n";
++}
++
++}  // namespace
++
++void GenerateBlinkPolicyHelper(const fs::path& runtime_features,
++                               const fs::path& overrides,
++                               const fs::path& permissions_policy,
++                               const fs::path& document_policy,
++                               const fs::path& output) {
++  const auto features = LoadRuntimeFeatures(runtime_features, overrides);
++  std::map<std::string_view, bool, std::less<>> runtime_index;
++  for (const auto& feature : features) {
++    runtime_index.emplace(feature.name, feature.in_origin_trial);
++  }
++  const auto permissions = ReadPolicyHelperFeatures(
++      permissions_policy, "permissions_policy_name", runtime_index);
++  const auto document = ReadPolicyHelperFeatures(document_policy, "document_policy_name", runtime_index);
++  std::ostringstream code;
++  code << R"CPP(// Generated by the Fil-C Blink policy helper. Do not edit.
++#include "third_party/blink/renderer/core/permissions_policy/policy_helper.h"
++
++#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
++#include "third_party/blink/public/mojom/permissions_policy/document_policy_feature.mojom-blink.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/inspector/protocol/page.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++namespace blink {
++namespace {
++
++)CPP";
++  for (const auto& policy : permissions) {
++    code << "const char k" << policy.name << "PolicyName[] = " << CppString(policy.token) << ";\n";
++  }
++  code << R"CPP(
++}  // namespace
++
++const FeatureNameMap GetDefaultFeatureNameMap(bool is_isolated_context) {
++  DEFINE_STATIC_LOCAL(FeatureNameMapCache, default_feature_name_map_cache, ());
++  FeatureNameMapCacheKey key(is_isolated_context);
++  if (default_feature_name_map_cache.Contains(key) &&
++      !default_feature_name_map_cache.at(key).empty()) {
++    return default_feature_name_map_cache.at(key);
++  }
++
++  FeatureNameMap default_feature_name_map;
++)CPP";
++  RenderPolicyAvailability(code, permissions, "  ", [&](const auto& policy, std::string_view indent) {
++    if (policy.isolated) {
++      code << indent << "if (is_isolated_context) {\n" << indent << "  ";
++    } else {
++      code << indent;
++    }
++    code << "default_feature_name_map.Set(k" << policy.name
++         << "PolicyName, network::mojom::PermissionsPolicyFeature::k" << policy.name << ");\n";
++    if (policy.isolated) {
++      code << indent << "}\n";
++    }
++  });
++  code << R"CPP(
++  if (default_feature_name_map_cache.Contains(key)) {
++    CHECK(default_feature_name_map_cache.at(key).empty());
++  }
++  default_feature_name_map_cache.Set(key, default_feature_name_map);
++  return default_feature_name_map;
++}
++
++DocumentPolicyFeatureSet& GetAvailableDocumentPolicyFeaturesInternal() {
++  DEFINE_STATIC_LOCAL(DocumentPolicyFeatureSet, features, ());
++  return features;
++}
++
++void ResetAvailableDocumentPolicyFeaturesForTest() {
++  GetAvailableDocumentPolicyFeaturesInternal().clear();
++}
++
++bool IsPrivacySensitiveFeature(network::mojom::blink::PermissionsPolicyFeature feature) {
++  switch (feature) {
++)CPP";
++  for (const auto& policy : permissions) {
++    if (policy.sensitive) {
++      code << "    case network::mojom::PermissionsPolicyFeature::k" << policy.name
++           << ":\n      return true;\n";
++    }
++  }
++  code << R"CPP(    default:
++      return false;
++  }
++  NOTREACHED();
++}
++
++const DocumentPolicyFeatureSet& GetAvailableDocumentPolicyFeatures() {
++  DocumentPolicyFeatureSet& features = GetAvailableDocumentPolicyFeaturesInternal();
++  if (features.empty()) {
++)CPP";
++  RenderPolicyAvailability(code, document, "    ", [&](const auto& policy, std::string_view indent) {
++    code << indent << "features.insert(mojom::DocumentPolicyFeature::k" << policy.name << ");\n";
++  });
++  code << "  }\n  return features;\n}\n\n";
++  RenderPolicyTrials(code, permissions, false);
++  RenderPolicyTrials(code, document, true);
++  code << R"CPP(String PermissionsPolicyFeatureToProtocol(network::mojom::PermissionsPolicyFeature feature,
++                                          ExecutionContext* execution_context) {
++  if (execution_context && execution_context->IsIsolatedContext()) {
++    switch (feature) {
++)CPP";
++  for (const auto& policy : permissions) {
++    if (policy.isolated) {
++      code << "      case network::mojom::PermissionsPolicyFeature::k" << policy.name
++           << ":\n        return protocol::Page::PermissionsPolicyFeatureEnum::"
++           << ProtocolPolicyName(policy.token) << ";\n";
++    }
++  }
++  code << "      default:\n        break;\n    }\n  }\n  switch (feature) {\n";
++  for (const auto& policy : permissions) {
++    if (!policy.isolated) {
++      code << "    case network::mojom::PermissionsPolicyFeature::k" << policy.name
++           << ":\n      return protocol::Page::PermissionsPolicyFeatureEnum::"
++           << ProtocolPolicyName(policy.token) << ";\n";
++    }
++  }
++  code << "    default:\n      NOTREACHED();\n  }\n}\n\n}  // namespace blink\n";
++  WriteGeneratedFile(output, code.str());
++}
++
+ void GenerateBlinkMediaFeatures(const fs::path& output_dir,
+                                 const fs::path& include_dir,
+                                 const fs::path& source,
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1292,29 +1292,47 @@
+   outputs = [ "$blink_core_output_dir/css/css_primitive_value_unit_trie.cc" ]
+ }
+ 
+-blink_python_runner("make_core_generated_permissions_policy_helper") {
+-  script = "../build/scripts/make_policy_helper.py"
++policy_helper_runtime_features = "../platform/runtime_enabled_features.json5"
++policy_helper_runtime_overrides =
++    "../platform/runtime_enabled_features.override.json5"
++policy_helper_permissions =
++    "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5"
++policy_helper_document = "permissions_policy/document_policy_features.json5"
++policy_helper_inputs = [
++  policy_helper_runtime_features,
++  policy_helper_runtime_overrides,
++  policy_helper_permissions,
++  policy_helper_document,
++]
++policy_helper_output = "$blink_core_output_dir/permissions_policy/policy_helper.cc"
+ 
+-  inputs = scripts_for_json5_files + [
+-             "../build/scripts/make_runtime_features_utilities.py",
+-             "../build/scripts/templates/policy_helper.cc.tmpl",
+-             "../platform/runtime_enabled_features.json5",
+-             "../platform/runtime_enabled_features.override.json5",
+-             "./permissions_policy/document_policy_features.json5",
+-             "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5",
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_permissions_policy_helper") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = policy_helper_inputs
++    outputs = [ policy_helper_output ]
++    args = [ "blink-policy-helper" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  blink_python_runner("make_core_generated_permissions_policy_helper") {
++    script = "../build/scripts/make_policy_helper.py"
++    inputs = scripts_for_json5_files + policy_helper_inputs + [
++               "../build/scripts/make_runtime_features_utilities.py",
++               "../build/scripts/templates/policy_helper.cc.tmpl",
++             ]
++    outputs = [ policy_helper_output ]
++    args = rebase_path([
++                         policy_helper_runtime_features,
++                         policy_helper_permissions,
++                         policy_helper_document,
++                       ],
++                       root_build_dir) + [
++             "--output_dir",
++             "$rel_blink_core_gen_dir/permissions_policy",
+            ]
+-  outputs = [ "$blink_core_output_dir/permissions_policy/policy_helper.cc" ]
+-
+-  args = [
+-    rebase_path("../platform/runtime_enabled_features.json5", root_build_dir),
+-    rebase_path(
+-        "//services/network/public/cpp/permissions_policy/permissions_policy_features.json5",
+-        root_build_dir),
+-    rebase_path("./permissions_policy/document_policy_features.json5",
+-                root_build_dir),
+-    "--output_dir",
+-    "$rel_blink_core_gen_dir/permissions_policy",
+-  ]
++  }
+ }
+ 
+ blink_lookup_trie("make_core_generated_html_element_lookup_trie") {

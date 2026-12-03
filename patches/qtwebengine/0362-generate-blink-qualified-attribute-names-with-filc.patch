@@ -1,0 +1,185 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1577,6 +1577,8 @@
+     } else if (command == "blink-make-names" && argc >= 5) {
+       qt_filc::GenerateBlinkNames(argv[2], argv[3],
+                                   std::span(argv + 4, argc - 4));
++    } else if (command == "blink-qualified-attribute-names" && argc == 5) {
++      qt_filc::GenerateBlinkQualifiedAttributeNames(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-event-factory" && argc >= 4) {
+       qt_filc::GenerateBlinkEventFactory(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "blink-policy-helper" && argc == 7) {
+@@ -1717,7 +1719,8 @@
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+-          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, blink-event-factory, "
++          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
++          "blink-qualified-attribute-names, blink-event-factory, "
+           "v8-build-config, "
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -13,6 +13,9 @@
+ void GenerateBlinkNames(const std::filesystem::path& output_dir,
+                         const std::filesystem::path& include_dir,
+                         std::span<char* const> sources);
++void GenerateBlinkQualifiedAttributeNames(const std::filesystem::path& output_dir,
++                                          const std::filesystem::path& include_dir,
++                                          const std::filesystem::path& source);
+ void GenerateBlinkEventFactory(const std::filesystem::path& output,
+                                std::span<char* const> sources);
+ void GenerateBlinkPolicyHelper(const std::filesystem::path& runtime_features,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -2376,6 +2376,111 @@
+   }
+ }
+ 
++void GenerateBlinkQualifiedAttributeNames(const fs::path& output_dir,
++                                          const fs::path& include_dir,
++                                          const fs::path& source) {
++  const auto doc = ParseBlinkJson5(ReadNormalizedText(source));
++  const auto* metadata = Member(doc, "metadata");
++  const auto* attributes = Member(doc, "data");
++  if (!metadata || !metadata->IsObject() || !attributes ||
++      !attributes->IsArray() || attributes->Empty()) {
++    throw std::invalid_argument("Expected Blink qualified attribute names");
++  }
++  const auto name_space = MetadataValue(*metadata, "namespace");
++  const auto uri = MetadataValue(*metadata, "namespaceURI");
++  const auto export_macro = MetadataValue(*metadata, "export");
++  auto prefix = MetadataValue(*metadata, "namespacePrefix");
++  if (prefix.empty()) {
++    prefix = "k";
++  }
++  if (!IsIdentifier(name_space) || uri.empty() || !IsIdentifier(prefix) ||
++      (!export_macro.empty() && export_macro != "CORE_EXPORT")) {
++    throw std::invalid_argument("Invalid Blink qualified-name metadata");
++  }
++  const auto* null_namespace = Member(*metadata, "attrsNullNamespace");
++  const bool uses_namespace = !null_namespace || null_namespace->IsNull();
++  const auto symbol_export = export_macro.empty() ? "" : export_macro + " ";
++  const auto uri_symbol = prefix + "NamespaceURI";
++  const auto cpp_namespace = Lower(name_space) + "_names";
++  const auto include = (include_dir / (cpp_namespace + ".h")).generic_string();
++  const auto guard = HeaderGuard(include);
++  std::vector<Name> names;
++  std::set<std::string> symbols;
++  for (const auto& attribute : attributes->GetArray()) {
++    const auto name = attribute.IsString() ? std::string(AsString(attribute, "name"))
++                                           : StringMember(attribute, "name");
++    const auto symbol = SymbolFor(name) + "Attr";
++    if (name.empty() || name.contains('\0') || !IsIdentifier(symbol) ||
++        !symbols.insert(symbol).second) {
++      throw std::invalid_argument("Invalid or duplicate Blink qualified name " + name);
++    }
++    names.push_back({name, symbol, name});
++  }
++  std::ranges::sort(names, {}, &Name::original);
++
++  std::ostringstream header;
++  header << Preamble("templates/make_qualified_names.h.tmpl", source)
++         << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++         << "#include \"base/containers/heap_array.h\"\n";
++  if (!export_macro.empty()) {
++    header << "#include \"" << ExportHeader(export_macro) << "\"\n";
++  }
++  header << "#include \"third_party/blink/renderer/core/dom/qualified_name.h\"\n\n"
++         << "namespace blink {\n\nclass " << name_space
++         << "QualifiedName : public QualifiedName {};\n\nnamespace " << cpp_namespace << " {\n\n"
++         << symbol_export << "extern const AtomicString& " << uri_symbol << ";\n";
++  for (const auto& name : names) {
++    header << symbol_export << "extern const QualifiedName& " << name.symbol << ";\n";
++  }
++  header << "\nconstexpr unsigned kAttrsCount = " << names.size() << ";\n"
++         << "base::HeapArray<const QualifiedName*> GetAttrs();\n"
++         << "void Init();\n\n}  // namespace " << cpp_namespace << '\n'
++         << "}  // namespace blink\n\n#endif  // " << guard << '\n';
++
++  std::ostringstream implementation;
++  implementation << Preamble("templates/make_qualified_names.cc.tmpl", source)
++                 << "#include " << QuoteCString(include) << "\n\n"
++                 << "#include <cstddef>\n#include <new>\n#include <string_view>\n\n"
++                 << "#include \"base/containers/span.h\"\n"
++                 << "#include \"third_party/blink/renderer/platform/wtf/static_constructors.h\"\n\n"
++                 << "namespace blink::" << cpp_namespace << " {\n\n"
++                 << "DEFINE_GLOBAL(, AtomicString, " << uri_symbol << ");\n\n"
++                 << "namespace {\n"
++                 << "alignas(QualifiedName) std::byte attr_storage[kAttrsCount][sizeof(QualifiedName)];\n\n"
++                 << "constexpr std::string_view kAttributeNames[kAttrsCount] = {\n";
++  for (const auto& name : names) {
++    implementation << "    " << QuoteCString(name.original) << ",\n";
++  }
++  implementation << "};\n}  // namespace\n\n";
++  for (size_t index = 0; index < names.size(); ++index) {
++    implementation << "const QualifiedName& " << names[index].symbol
++                   << " = *reinterpret_cast<const QualifiedName*>(attr_storage[" << index << "]);\n";
++  }
++  implementation << R"CPP(
++base::HeapArray<const QualifiedName*> GetAttrs() {
++  auto attrs = base::HeapArray<const QualifiedName*>::Uninit(kAttrsCount);
++  for (size_t i = 0; i < kAttrsCount; ++i) {
++    attrs[i] = reinterpret_cast<const QualifiedName*>(attr_storage[i]);
++  }
++  return attrs;
++}
++
++void Init() {
++)CPP"
++                 << "  new (const_cast<AtomicString*>(&" << uri_symbol << ")) AtomicString("
++                 << QuoteCString(uri) << ");\n"
++                 << "  for (size_t i = 0; i < kAttrsCount; ++i) {\n"
++                 << "    const auto name = kAttributeNames[i];\n"
++                 << "    auto* impl = StringImpl::CreateStatic(base::span(name.data(), name.size()));\n"
++                 << "    QualifiedName::CreateStatic(attr_storage[i], impl";
++  if (uses_namespace) {
++    implementation << ", " << uri_symbol;
++  }
++  implementation << ");\n  }\n}\n\n}  // namespace blink::" << cpp_namespace << '\n';
++  WriteGeneratedFile(output_dir / (cpp_namespace + ".h"), header.str());
++  WriteGeneratedFile(output_dir / (cpp_namespace + ".cc"), implementation.str());
++}
++
+ void GenerateBlinkEventFactory(const fs::path& output,
+                                std::span<char* const> sources) {
+   // These are the event interfaces exposed through Document::createEvent().
+--- a/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
++++ b/src/3rdparty/chromium/third_party/blink/renderer/build/scripts/scripts.gni
+@@ -368,12 +368,29 @@
+ #   in_files: list of input ".json5" files to process.
+ #   outputs: list of output files
+ template("make_qualified_names") {
+-  process_json5_files(target_name) {
+-    script =
+-        "//third_party/blink/renderer/build/scripts/make_qualified_names.py"
+-    in_files = invoker.in_files
+-    other_inputs = make_qualified_names_files
+-    outputs = invoker.outputs
++  _attribute_files = invoker.in_files
++  if (_filc_blink_names != "" && _attribute_files == [ _attribute_files[0] ]) {
++    action(target_name) {
++      script = _filc_blink_names
++      run_script_directly = true
++      inputs = invoker.in_files
++      outputs = invoker.outputs
++      _output_dir = get_path_info(outputs[0], "dir")
++      args = [
++        "blink-qualified-attribute-names",
++        rebase_path(_output_dir, root_build_dir),
++        rebase_path(_output_dir, root_gen_dir),
++        rebase_path(inputs[0], root_build_dir),
++      ]
++    }
++  } else {
++    process_json5_files(target_name) {
++      script =
++          "//third_party/blink/renderer/build/scripts/make_qualified_names.py"
++      in_files = invoker.in_files
++      other_inputs = make_qualified_names_files
++      outputs = invoker.outputs
++    }
+   }
+ }
+ 
