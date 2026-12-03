@@ -4,9 +4,13 @@ Build scripts and patches for **Qt 6.12.1** on x86-64 Linux. Fil-C is a Clang-ba
 
 The target Qt libraries, their linked dependencies, and the application use the Fil-C ABI and are built with `filcc` and `fil++`. Build-time generators such as `moc` can run from a matching native Qt installation. The Fil-C build driver generates toolchain settings for CMake and compiles and runs the smoke program and regression suites.
 
-## Contributing and support
+## Project status
 
-The entire port is in **alpha**. Expect bugs, including in configurations that have passed smoke tests.
+The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. Qt WebEngine and Qt WebView still need end-to-end browser verification. QDoc C++ rendering and the native QV4 JIT are also open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
+
+The changelog covers the initial import through the latest port checkpoint, with a dated summary and a complete commit index. [Changelog](CHANGELOG.md)
+
+## Contributing and support
 
 - **Source and wikis** are available on [GitHub](https://github.com/Slighting4275/qt6-filc) or [GitLab](https://gitlab.com/exalted6165/qt6-filc). Browse the [GitHub wiki](https://github.com/Slighting4275/qt6-filc/wiki), [GitLab wiki](https://gitlab.com/exalted6165/qt6-filc/-/wikis/home), or [wiki source](docs/wiki/Home.md).
 - **Build and test** with the [shared desktop build guide](#shared-qtbase-build) and check the [Qt module status](docs/qt-module-status.md).
@@ -25,7 +29,7 @@ The shared x86-64 Linux build runs Qt Widgets, QML, and Qt Quick on X11 and Wayl
 
 The upstream `QProperty` suite recorded 75 passes. The `QJSValue` suite recorded 185 passes and 157 skips, matching native Qt's results for that suite.
 
-The module inventory records the runtime checks for each add-on and the work still in progress. [Qt module status](docs/qt-module-status.md)
+Separate smoke tests cover Qt 3D and Qt Quick 3D pixel readback, the Quick Effect Maker editor, Qt PDF, and selected network, multimedia, and input add-ons. [Runtime checks](docs/qt-module-status.md#runtime-checks)
 
 ## Default static build
 
@@ -272,7 +276,7 @@ cmake --build build/qt-webengine-gn --target Gn
 
 Pass the absolute path to `build/qt-webengine-gn/Release/gn` as `-DGn_EXECUTABLE` when configuring WebEngine or Qt PDF. The Fil-C profiles build the Chromium, PartitionAlloc, and Perfetto header generators with Fil-C. During GN configuration, Fil-C tools discover WebEngine Core's `moc` inputs, read Chromium's version, calculate its build timestamp, size Ninja's action and link pools, and run `pkg-config` queries. Ninja uses a Fil-C wrapper for Linux executable and shared-library links, including optional linker maps and DWP debug packaging. Map compression uses the Fil-C toolchain's `gzip`. Point `-DQT_FILC_MOC_EXECUTABLE=/path/to/libexec/moc` at a Fil-C build of QtBase's `moc` to use it in the WebEngine GN actions. Chromium still uses upstream Python tools for other build steps, and WebEngine configuration checks for Python's `html5lib` module. [Build tool verification](docs/qt-module-status.md#webengine-build-tools)
 
-GN uses the Fil-C toolchain's `pkg-config` when it can load the system pkgconf search and filtering defaults. Custom host and target `pkg-config` executables take priority.
+GN uses the Fil-C toolchain's `pkg-config` when it can load the system pkgconf search and filtering defaults. Target queries include the staged package search paths from CMake, including the Fil-C JPEG, NSS, and NSPR prefixes. Custom host and target `pkg-config` executables take priority.
 
 The Qt WebEngine dependency build uses NSPR 4.41 and NSS 3.134. Put GYP on `PATH` or set `GYP` to its executable before building NSS. The NSPR build runs its atomic and arena tests. The NSS build checks SHA-256, AES-GCM, and TLS 1.3 version discovery, then creates and reopens a temporary SQLite certificate database.
 
@@ -284,7 +288,7 @@ build/qt-filc test-nss
 
 Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 and Oilpan probes cover sandbox reservation, stack markers on the current thread and a worker, and tracing two objects inside one arena. The patched Fil-C compiler and runtime also recover roots from bounded locals moved to GC storage and preserve live roots across `longjmp`. The V8 smoke test checks that explicitly registered tagged roots stay scoped to their owning `Stack`. [Stack-root experiments and regression commands](docs/qt-module-status.md#webengine-stack-root-experiment)
 
-Full WebEngine linking and browser startup remain unverified. The standalone stack-root experiment still needs integration with V8 and Blink collection paths.
+The opt-in stack-root integration has passed focused Oilpan collection tests. The V8 JavaScript heap still needs root integration. Qt WebView's C++ and Qt Quick libraries and QML plugin built, and a probe verified load-status metadata. Its Linux backend requires a working Qt WebEngine Core and Quick build. [Remaining module work](docs/qt-module-status.md#remaining-module-work)
 
 ## Vulkan loader
 
