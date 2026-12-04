@@ -1,0 +1,127 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -3863,6 +3863,7 @@
+   std::string initializer;
+   bool required;
+   bool initialize_in_constructor = false;
++  bool move_effective = false;
+ 
+   bool HasPresenceFlag() const { return !required && initializer.empty(); }
+   std::string Value() const { return gc_class.empty() ? field : field + ".Get()"; }
+@@ -3927,6 +3928,14 @@
+   } else if (is_unsigned_long) {
+     result.storage_type = result.api_type = "uint32_t";
+     result.native_type = enforce_range ? "IDLUnsignedLongEnforceRange" : "IDLUnsignedLong";
++  } else if (type.kind == web_idl::TypeKind::kFrozenArray && !type.nullable &&
++             type.operands.size() == 1 && type.operands.front().kind == web_idl::TypeKind::kString &&
++             type.operands.front().name == "DOMString" && !type.operands.front().nullable &&
++             type.operands.front().extended_attributes.empty()) {
++    result.storage_type = "Vector<String>";
++    result.api_type = "const Vector<String>&";
++    result.native_type = "IDLArray<IDLString>";
++    result.move_effective = true;
+   } else if (type.kind == web_idl::TypeKind::kDefinition && !type.nullable &&
+              graph.definitions.at(type.name).kind == web_idl::DefinitionKind::kEnumeration) {
+     const auto origin = graph.definitions.at(type.name).primary;
+@@ -4009,6 +4018,7 @@
+   std::set<std::string, std::less<>> enum_headers;
+   std::set<std::string, std::less<>> source_headers;
+   bool required = false;
++  bool has_string_array = false;
+   for (const auto member : definition.own_members) {
+     auto binding = BindDictionaryMember(graph, member);
+     if (!binding.gc_class.empty()) {
+@@ -4019,6 +4029,7 @@
+       enum_headers.insert(binding.enum_header);
+     }
+     required |= binding.required;
++    has_string_array |= binding.move_effective;
+     members.push_back(std::move(binding));
+   }
+   for (const auto& ancestor : definition.ancestors) {
+@@ -4035,6 +4046,11 @@
+          << "#include <cstdint>\n\n"
+          << "#include \"base/check.h\"\n"
+          << "#include \"base/containers/span.h\"\n";
++  if (has_string_array) {
++    header << "#include <utility>\n"
++           << "#include \"third_party/blink/renderer/platform/wtf/text/wtf_string.h\"\n"
++           << "#include \"third_party/blink/renderer/platform/wtf/vector.h\"\n";
++  }
+   if (!group.for_testing) {
+     header << "#include \"third_party/blink/renderer/" << component.export_header << "\"\n";
+   }
+@@ -4079,20 +4095,33 @@
+     header << "    return " << member.Value() << ";\n"
+            << "  }\n";
+     if (member.HasPresenceFlag()) {
+-      header << "  " << member.api_type << " get" << member.suffix << "Or(" << member.api_type
++      const auto fallback_type = member.move_effective ? member.storage_type : member.api_type;
++      header << "  " << fallback_type << " get" << member.suffix << "Or(" << member.api_type
+              << " fallback) const {\n"
+              << "    return has" << member.suffix << "() ? " << member.Value() << " : fallback;\n"
+              << "  }\n";
++      if (member.move_effective) {
++        header << "  " << fallback_type << " get" << member.suffix << "Or(" << fallback_type
++               << "&& fallback) const {\n"
++               << "    return has" << member.suffix << "() ? " << member.Value() << " : std::move(fallback);\n"
++               << "  }\n";
++      }
+     }
+-    header << "  void set" << member.suffix << '(' << member.api_type << " value) {\n"
+-           << "    " << member.field << " = value;\n";
+-    if (member.HasPresenceFlag()) {
+-      header << "    " << presence << " = true;\n";
+-    }
+-    if (!member.gc_class.empty() && !member.native_type.starts_with("IDLNullable<")) {
+-      header << "    DCHECK(" << member.field << ");\n";
++    const auto emit_setter = [&](std::string_view type, std::string_view assignment) {
++      header << "  void set" << member.suffix << '(' << type << " value) {\n"
++             << "    " << member.field << " = " << assignment << ";\n";
++      if (member.HasPresenceFlag()) {
++        header << "    " << presence << " = true;\n";
++      }
++      if (!member.gc_class.empty() && !member.native_type.starts_with("IDLNullable<")) {
++        header << "    DCHECK(" << member.field << ");\n";
++      }
++      header << "  }\n\n";
++    };
++    emit_setter(member.api_type, "value");
++    if (member.move_effective) {
++      emit_setter(member.storage_type + "&&", "std::move(value)");
+     }
+-    header << "  }\n\n";
+     if (!member.enum_header.empty()) {
+       header << "  void set" << member.suffix << '(' << member.native_type
+              << "::Enum value) { set" << member.suffix << '(' << member.native_type
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -168,6 +168,8 @@
+     "$bindings_gen_dir/core/v8/v8_animation_trigger_options.h",
+     "$bindings_gen_dir/core/v8/v8_image_bitmap_options.cc",
+     "$bindings_gen_dir/core/v8/v8_image_bitmap_options.h",
++    "$bindings_gen_dir/core/v8/v8_part_init.cc",
++    "$bindings_gen_dir/core/v8/v8_part_init.h",
+     "$bindings_gen_dir/core/v8/v8_timeline_range_offset.cc",
+     "$bindings_gen_dir/core/v8/v8_timeline_range_offset.h",
+   ]
+@@ -180,6 +182,8 @@
+     "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_string_unrestricteddouble.h",
+     "$bindings_gen_dir/core/v8/v8_union_double_string_timelinerangeoffset.cc",
+     "$bindings_gen_dir/core/v8/v8_union_double_string_timelinerangeoffset.h",
++    "$bindings_gen_dir/core/v8/v8_union_node_string.cc",
++    "$bindings_gen_dir/core/v8/v8_union_node_string.h",
+     "$bindings_gen_dir/core/v8/v8_union_node_string_trustedscript.cc",
+     "$bindings_gen_dir/core/v8/v8_union_node_string_trustedscript.h",
+     "$bindings_gen_dir/core/v8/v8_union_string_timelinerangeoffset.cc",
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/dom/child_node_part.h
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/dom/child_node_part.h
+@@ -5,7 +5,7 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_CORE_DOM_CHILD_NODE_PART_H_
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_DOM_CHILD_NODE_PART_H_
+ 
+-#include "third_party/blink/renderer/bindings/core/v8/v8_union_node_string_trustedscript.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_union_node_string.h"
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/dom/container_node.h"
+ #include "third_party/blink/renderer/core/dom/node.h"

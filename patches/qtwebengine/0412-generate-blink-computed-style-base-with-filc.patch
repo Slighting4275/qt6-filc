@@ -1,0 +1,1311 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -5574,6 +5574,1222 @@
+   WriteGeneratedFile(output_dir / "computed_style_base_constants.cc", source.str());
+ }
+ 
++namespace {
++
++enum class StyleFieldKind {
++  kKeyword,
++  kMultiKeyword,
++  kBitsetKeyword,
++  kPrimitive,
++  kExternal,
++  kPointer,
++  kDerivedFlag,
++  kMonotonicFlag,
++};
++
++struct ComputedStyleField {
++  std::string property;
++  std::string name;
++  std::string method;
++  std::string type;
++  std::string wrapper;
++  std::string default_value;
++  std::string getter;
++  std::string setter;
++  std::string derives_from;
++  std::vector<std::string> custom;
++  std::vector<std::string> protected_methods;
++  std::vector<std::string> invalidation;
++  StyleFieldKind kind = StyleFieldKind::kPrimitive;
++  std::optional<unsigned> bits;
++  size_t group = 0;
++  bool inherited = false;
++  bool independent = false;
++  bool semi_independent = false;
++  bool inherits_flag = false;
++  bool reset_on_new_style = false;
++  bool custom_compare = false;
++  bool mutable_field = false;
++
++  bool TracedMember() const { return wrapper == "Member"; }
++};
++
++struct ComputedStyleGroup {
++  std::string name;
++  std::string member;
++  std::string type;
++  size_t parent = 0;
++  std::vector<size_t> children;
++  std::vector<size_t> fields;
++  bool inherited = false;
++  bool has_invalidation = false;
++};
++
++struct ComputedStyleModel {
++  std::vector<ComputedStyleField> fields;
++  std::vector<ComputedStyleGroup> groups{1};
++  std::set<std::string> includes;
++  std::set<std::string> friends;
++  std::vector<std::string> invalidations;
++};
++
++std::vector<std::string> ReadStyleFieldStrings(const Value* list, const char* key) {
++  std::vector<std::string> values;
++  if (list && !list->IsNull()) {
++    if (!list->IsArray()) {
++      throw std::invalid_argument(std::string("Expected computed-style list ") + key);
++    }
++    for (const auto& item : list->GetArray()) {
++      values.emplace_back(AsString(item, key));
++    }
++  }
++  return values;
++}
++
++std::string ReadStyleDefaultLiteral(const Value* value) {
++  if (!value || value->IsNull()) {
++    return {};
++  }
++  if (value->IsString()) {
++    return std::string(AsString(*value, "default_value"));
++  }
++  if (value->IsNumber() || value->IsBool()) {
++    rapidjson::StringBuffer buffer;
++    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++    value->Accept(writer);
++    return buffer.GetString();
++  }
++  return {};
++}
++
++size_t FindOrAddComputedStyleGroup(ComputedStyleModel& model, std::string_view path) {
++  size_t parent = 0;
++  while (!path.empty()) {
++    const auto separator = path.find("->");
++    const auto name = path.substr(0, separator);
++    if (name.empty()) {
++      throw std::invalid_argument("Empty computed-style group name");
++    }
++    auto& children = model.groups[parent].children;
++    const auto found = std::ranges::find_if(children, [&](size_t child) {
++      return model.groups[child].name == name;
++    });
++    if (found != children.end()) {
++      parent = *found;
++    } else {
++      std::string spelling(name);
++      const auto id = model.groups.size();
++      children.push_back(id);
++      model.groups.push_back({.name = spelling,
++                              .member = SnakeName(spelling) + "_data_",
++                              .type = "Style" + SymbolFor(spelling).substr(1) + "Data",
++                              .parent = parent, .children = {}, .fields = {}});
++      parent = id;
++    }
++    if (separator == path.npos) {
++      break;
++    }
++    path.remove_prefix(separator + 2);
++  }
++  return parent;
++}
++
++std::optional<unsigned> ReadComputedStyleBitWidth(const ComputedStyleField& field,
++                                                  const Value* size, size_t keyword_count) {
++  switch (field.kind) {
++    case StyleFieldKind::kKeyword:
++      if (keyword_count < 2 || (size && !size->IsNull())) {
++        throw std::invalid_argument("Invalid keyword bit width for " + field.property);
++      }
++      return std::bit_width(static_cast<unsigned>(keyword_count - 1));
++    case StyleFieldKind::kMultiKeyword:
++      if (keyword_count < 2) {
++        throw std::invalid_argument("Invalid computed-style multi-keyword " + field.property);
++      }
++      return static_cast<unsigned>(keyword_count - 1);
++    case StyleFieldKind::kBitsetKeyword:
++      return static_cast<unsigned>(keyword_count);
++    case StyleFieldKind::kDerivedFlag:
++      return 2;
++    case StyleFieldKind::kMonotonicFlag:
++      return 1;
++    case StyleFieldKind::kExternal:
++    case StyleFieldKind::kPointer:
++      return std::nullopt;
++    case StyleFieldKind::kPrimitive:
++      if (field.type == "bool") {
++        return 1;
++      }
++      if (!size || size->IsNull()) {
++        return std::nullopt;
++      }
++      if (!size->IsUint()) {
++        throw std::invalid_argument("Invalid computed-style bit width for " + field.property);
++      }
++      return size->GetUint();
++  }
++  throw std::logic_error("Unexpected computed-style field kind");
++}
++
++void OrderComputedStyleGroup(ComputedStyleModel& model, size_t group_index) {
++  constexpr std::string_view alignment_order[] = {
++      "ScaleTransformOperation", "RotateTransformOperation", "TranslateTransformOperation",
++      "GridTrackList", "StyleHighlightData", "FilterOperations", "DynamicRangeLimit",
++      "std::optional<gfx::Size>", "double", "StyleViewTransitionGroup", "Superellipse", "ItemTolerance",
++      "NamedGridLinesMap", "NamedGridAreaMap", "TransformOperations", "Vector<CSSPropertyID>",
++      "Vector<AtomicString>", "Vector<TimelineAttachment>", "Vector<TimelineAxis>",
++      "Vector<TimelineInset>", "Vector<std::optional<Vector<AtomicString>>>", "GridPosition",
++      "ScrollStartData", "AtomicString", "scoped_refptr", "std::unique_ptr", "Vector<String>",
++      "Font", "FillLayer", "NinePieceImage", "SVGPaint", "IntrinsicLength", "TextBoxEdge",
++      "TextDecorationThickness", "TextOverflowData", "StyleAnchorScope", "StyleAspectRatio",
++      "StyleIntrinsicLength", "std::optional<StyleOverflowClipMargin>",
++      "std::optional<blink::PositionAreaOffsets>", "std::optional<PhysicalOffset>",
++      "GapDataList<StyleColor>", "GapDataList<int>", "GapDataList<EBorderStyle>", "Member",
++      "std::optional<Length>", "StyleInitialLetter", "StyleOffsetRotation", "TransformOrigin",
++      "ScrollPadding", "ScrollMargin", "LengthBox", "LengthSize", "gfx::SizeF", "LengthPoint",
++      "Length", "UnzoomedLength", "TextSizeAdjust", "FitText", "TabSize", "float",
++      "cc::ScrollSnapType", "cc::ScrollSnapAlign", "BorderValue", "StyleColor", "StyleAutoColor",
++      "Color", "StyleHyphenateLimitChars", "LayoutUnit", "LineClampValue", "OutlineValue",
++      "unsigned", "size_t", "wtf_size_t", "int", "PositionArea", "StyleFlexWrapData",
++      "unsigned short", "short", "StyleSelfAlignmentData", "StyleContentAlignmentData", "uint8_t",
++      "char", "bool",
++  };
++  auto& group = model.groups[group_index];
++  std::vector<size_t> bit_fields;
++  const auto bits = std::ranges::stable_partition(group.fields, [&](size_t id) {
++    return !model.fields[id].bits.has_value();
++  });
++  bit_fields.assign(bits.begin(), bits.end());
++  group.fields.erase(bits.begin(), bits.end());
++  const auto alignment = [&](size_t id) {
++    const auto& field = model.fields[id];
++    const std::string_view type = field.wrapper.empty() ? field.type : field.wrapper;
++    const auto position = std::ranges::find(alignment_order, type);
++    if (position == std::end(alignment_order)) {
++      throw std::invalid_argument("Unknown computed-style alignment for " + field.property + ": " +
++                                  std::string(type));
++    }
++    return position - std::begin(alignment_order);
++  };
++  for (const auto id : group.fields) {
++    alignment(id);
++  }
++  std::ranges::stable_sort(group.fields, {}, alignment);
++  std::ranges::sort(bit_fields, {}, [&](size_t id) {
++    const auto& field = model.fields[id];
++    return std::tuple{-static_cast<int>(*field.bits), std::string_view(field.name)};
++  });
++  struct BitWord {
++    unsigned used = 0;
++    std::vector<size_t> fields;
++  };
++  std::vector<BitWord> words;
++  for (const auto id : bit_fields) {
++    const auto width = *model.fields[id].bits;
++    if (width == 0 || width > 32) {
++      throw std::invalid_argument("Computed-style bit width out of range for " + model.fields[id].property);
++    }
++    auto word = std::ranges::find_if(words, [width](const auto& bucket) {
++      return bucket.used + width <= 32;
++    });
++    if (word == words.end()) {
++      words.push_back({});
++      word = std::prev(words.end());
++    }
++    word->fields.push_back(id);
++    word->used += width;
++  }
++  for (const auto& word : words) {
++    group.fields.insert(group.fields.end(), word.fields.begin(), word.fields.end());
++  }
++
++  bool inherited = false;
++  bool non_inherited = false;
++  for (const auto child : group.children) {
++    OrderComputedStyleGroup(model, child);
++    inherited |= model.groups[child].inherited;
++    non_inherited |= !model.groups[child].inherited;
++    group.has_invalidation |= model.groups[child].has_invalidation;
++  }
++  for (const auto id : group.fields) {
++    const auto& field = model.fields[id];
++    inherited |= field.inherited;
++    non_inherited |= !field.inherited;
++    group.has_invalidation |= !field.invalidation.empty();
++  }
++  if (group_index && inherited && non_inherited) {
++    throw std::invalid_argument("Computed-style group mixes inherited and non-inherited fields: " + group.name);
++  }
++  group.inherited = inherited;
++}
++
++ComputedStyleModel ReadComputedStyleModel(const Value& properties_doc, const Value& aliases_doc,
++                                           const Value& extras_doc) {
++  constexpr std::pair<std::string_view, StyleFieldKind> kinds[] = {
++      {"keyword", StyleFieldKind::kKeyword}, {"multi_keyword", StyleFieldKind::kMultiKeyword},
++      {"bitset_keyword", StyleFieldKind::kBitsetKeyword}, {"primitive", StyleFieldKind::kPrimitive},
++      {"external", StyleFieldKind::kExternal}, {"pointer", StyleFieldKind::kPointer},
++      {"derived_flag", StyleFieldKind::kDerivedFlag}, {"monotonic_flag", StyleFieldKind::kMonotonicFlag},
++  };
++  ComputedStyleModel model;
++  const auto aliases = ReadStyleFieldAliases(aliases_doc);
++  const auto* parameters = Member(properties_doc, "parameters");
++  const auto* invalidate = parameters ? Member(*parameters, "invalidate") : nullptr;
++  model.invalidations = ReadStyleFieldStrings(invalidate ? Member(*invalidate, "valid_values") : nullptr,
++                                             "invalidate.valid_values");
++  if (model.invalidations.empty() || model.invalidations.size() > 64) {
++    throw std::invalid_argument("Computed-style invalidation reasons do not fit the mask");
++  }
++  for (auto& name : model.invalidations) {
++    name = SymbolFor(name);
++  }
++  std::map<std::string, const Value*, std::less<>> rows;
++  for (const auto& row : StyleDataRows(properties_doc)) {
++    rows.emplace(StringMember(row, "name"), &row);
++  }
++  std::set<std::string> storage_names;
++  size_t misc_field_count[2]{};
++  const auto group_for = [&](std::string path, bool inherited, std::optional<unsigned> bits) {
++    if (path == "*") {
++      path = inherited ? "misc-inherited" : "misc";
++      if (!bits || *bits >= 8) {
++        const auto number = misc_field_count[inherited]++ / 16 + 1;
++        path += "->" + path + std::to_string(number);
++      }
++    }
++    return FindOrAddComputedStyleGroup(model, path);
++  };
++  const auto add_field = [&](const Value& row, const CssPropertyName* property) {
++    const auto value = [&](const char* key) { return ExpandedStyleField(properties_doc, row, aliases, key); };
++    const auto text = [&](const char* key) {
++      const auto* item = value(key);
++      return item && !item->IsNull() ? std::string(AsString(*item, key)) : std::string();
++    };
++    const auto flag = [&](const char* key) {
++      const auto* item = value(key);
++      if (!item || item->IsNull()) {
++        return false;
++      }
++      if (!item->IsBool()) {
++        throw std::invalid_argument(std::string("Invalid computed-style flag ") + key);
++      }
++      return item->GetBool();
++    };
++    auto custom = ReadStyleFieldStrings(value("computed_style_custom_functions"), "computed_style_custom_functions");
++    auto protected_methods = ReadStyleFieldStrings(value("computed_style_protected_functions"),
++                                                   "computed_style_protected_functions");
++    if (property && property->is_property && (!custom.empty() || !protected_methods.empty())) {
++      model.friends.insert(property->symbol.substr(1));
++    }
++    for (auto& header : ReadStyleFieldStrings(value("include_paths"), "include_paths")) {
++      model.includes.insert(std::move(header));
++    }
++    const auto kind_name = text("field_template");
++    if (kind_name.empty()) {
++      group_for(text("field_group"), flag("inherited"), {});
++      return;
++    }
++    const auto kind = std::ranges::find_if(kinds, [&](const auto& entry) { return entry.first == kind_name; });
++    if (kind == std::end(kinds)) {
++      throw std::invalid_argument("Unknown computed-style field template " + kind_name);
++    }
++    ComputedStyleField field;
++    field.property = StringMember(row, "name");
++    field.method = StyleMethodName(properties_doc, row);
++    field.name = SnakeName(field.method) + '_';
++    field.kind = kind->second;
++    field.type = text("type_name");
++    if (field.type.empty()) {
++      field.type = 'E' + field.method;
++    }
++    field.getter = text("getter");
++    if (field.getter.empty()) {
++      const auto scope = field.type.rfind("::");
++      const std::string_view simple_type = scope == field.type.npos
++          ? std::string_view(field.type) : std::string_view(field.type).substr(scope + 2);
++      field.getter = simple_type == field.method ? "Get" + field.method : field.method;
++    }
++    field.setter = text("setter");
++    if (field.setter.empty()) {
++      field.setter = "Set" + field.method;
++    }
++    field.wrapper = text("wrapper_pointer_name");
++    field.derives_from = text("derived_from");
++    field.inherited = flag("inherited");
++    field.independent = flag("independent");
++    field.semi_independent = flag("semi_independent_variable");
++    field.reset_on_new_style = flag("reset_on_new_style");
++    field.custom_compare = flag("custom_compare");
++    field.mutable_field = flag("mutable");
++    field.custom = std::move(custom);
++    field.protected_methods = std::move(protected_methods);
++    for (const auto& invalidation : ReadStyleFieldStrings(value("invalidate"), "invalidate")) {
++      auto symbol = SymbolFor(invalidation);
++      if (!std::ranges::contains(model.invalidations, symbol)) {
++        throw std::invalid_argument("Unknown computed-style invalidation " + invalidation);
++      }
++      field.invalidation.push_back(std::move(symbol));
++    }
++
++    const auto keywords = ReadStyleFieldStrings(value("keywords"), "keywords");
++    field.bits = ReadComputedStyleBitWidth(field, value("field_size"), keywords.size());
++    field.default_value = ReadStyleDefaultLiteral(value("default_value"));
++    if (field.kind == StyleFieldKind::kDerivedFlag) {
++      field.type = "unsigned";
++      field.default_value = "0";
++    } else if (field.kind == StyleFieldKind::kMonotonicFlag) {
++      field.type = "bool";
++      field.default_value = "false";
++    } else if (field.kind == StyleFieldKind::kKeyword || field.kind == StyleFieldKind::kMultiKeyword ||
++               field.kind == StyleFieldKind::kBitsetKeyword) {
++      field.default_value = field.type + "::" + SymbolFor(field.default_value);
++    } else if (field.kind == StyleFieldKind::kExternal && !field.wrapper.empty()) {
++      field.type = field.wrapper + '<' + field.type + '>';
++    }
++    if (field.default_value.empty() || (field.independent && !field.inherited)) {
++      throw std::invalid_argument("Invalid computed-style field " + field.property);
++    }
++
++    field.group = group_for(text("field_group"), field.inherited, field.bits);
++    if (!field.derives_from.empty() && field.group) {
++      throw std::invalid_argument("Derived flag must be in the computed-style root: " + field.property);
++    }
++    const auto add_to_group = [&](ComputedStyleField item) {
++      if (!storage_names.insert(item.name).second) {
++        throw std::invalid_argument("Duplicate computed-style field " + item.name);
++      }
++      model.groups[item.group].fields.push_back(model.fields.size());
++      model.fields.push_back(std::move(item));
++    };
++    if (field.independent) {
++      ComputedStyleField inherited;
++      inherited.property = field.property;
++      inherited.method = field.method + "IsInherited";
++      inherited.name = SnakeName(inherited.method) + '_';
++      inherited.type = "bool";
++      inherited.bits = 1;
++      inherited.default_value = "true";
++      inherited.getter = inherited.method;
++      inherited.setter = "Set" + inherited.method;
++      inherited.custom = field.custom;
++      inherited.protected_methods = field.protected_methods;
++      inherited.inherits_flag = true;
++      add_to_group(std::move(inherited));
++    }
++    add_to_group(std::move(field));
++  };
++
++  auto properties = ReadCssPropertyNames(properties_doc);
++  SortCssPropertiesWithAliases(properties);
++  for (const auto& property : properties) {
++    if (!property.longhand_count && property.alias_for.empty()) {
++      add_field(*rows.at(property.name), &property);
++    }
++  }
++  for (const auto& row : StyleDataRows(extras_doc)) {
++    add_field(row, nullptr);
++  }
++  OrderComputedStyleGroup(model, 0);
++  return model;
++}
++
++}  // namespace
++
++namespace {
++
++bool UsesCustomStyleMethod(const ComputedStyleField& field, std::string_view method) {
++  return std::ranges::contains(field.custom, method);
++}
++
++bool IsProtectedStyleMethod(const ComputedStyleField& field, std::string_view method) {
++  return UsesCustomStyleMethod(field, method) || std::ranges::contains(field.protected_methods, method);
++}
++
++std::string StyleGetter(const ComputedStyleField& field) {
++  return UsesCustomStyleMethod(field, "getter") ? field.method + "Internal" : field.getter;
++}
++
++std::string StyleSetter(const ComputedStyleField& field) {
++  return field.setter + (UsesCustomStyleMethod(field, "setter") ? "Internal" : "");
++}
++
++std::string StyleResetter(const ComputedStyleField& field) {
++  return "Reset" + field.method + (UsesCustomStyleMethod(field, "resetter") ? "Internal" : "");
++}
++
++std::string StyleEncode(const ComputedStyleField& field, std::string_view value) {
++  return field.bits ? "static_cast<unsigned>(" + std::string(value) + ')' : std::string(value);
++}
++
++std::string StyleDecode(const ComputedStyleField& field, std::string_view value) {
++  return field.bits ? "static_cast<" + field.type + ">(" + std::string(value) + ')' : std::string(value);
++}
++
++std::string StyleConstReference(const ComputedStyleField& field) {
++  return field.bits || field.kind == StyleFieldKind::kPrimitive ? field.type : "const " + field.type + '&';
++}
++
++std::string StyleStorage(const ComputedStyleField& field) {
++  if (field.bits) {
++    return std::string(field.mutable_field ? "mutable " : "") + "unsigned " + field.name +
++        " : " + std::to_string(*field.bits) + ';';
++  }
++  const auto type = field.kind == StyleFieldKind::kPointer ? field.wrapper + '<' + field.type + '>' : field.type;
++  return type + ' ' + field.name + ';';
++}
++
++std::string StyleGroupRead(const ComputedStyleModel& model, size_t id) {
++  const auto& group = model.groups[id];
++  return group.parent ? StyleGroupRead(model, group.parent) + "->" + group.member : group.member;
++}
++
++std::string StyleGroupWrite(const ComputedStyleModel& model, size_t id) {
++  const auto& group = model.groups[id];
++  const auto receiver = group.parent ? StyleGroupWrite(model, group.parent) + "->" : std::string();
++  return "Access(" + receiver + group.member + ", access_." + group.member + ')';
++}
++
++std::string StyleFieldRead(const ComputedStyleModel& model, const ComputedStyleField& field) {
++  if (!field.derives_from.empty()) {
++    return StyleGetter(field) + "()";
++  }
++  if (field.group) {
++    return StyleGroupRead(model, field.group) + "->" + field.name;
++  }
++  return field.TracedMember() ? field.name : "data_." + field.name;
++}
++
++std::string StyleFieldWrite(const ComputedStyleModel& model, const ComputedStyleField& field) {
++  if (field.group) {
++    return StyleGroupWrite(model, field.group) + "->" + field.name;
++  }
++  return field.TracedMember() ? field.name : "data_." + field.name;
++}
++
++void RenderStyleFieldMethods(std::ostream& output, const ComputedStyleModel& model,
++                             const ComputedStyleField& field, bool builder, bool protected_section) {
++  if ((builder && field.mutable_field) ||
++      (field.kind == StyleFieldKind::kBitsetKeyword && protected_section) ||
++      (field.kind == StyleFieldKind::kPointer && !builder && protected_section)) {
++    return;
++  }
++  const bool getter = IsProtectedStyleMethod(field, "getter") == protected_section;
++  const bool setter = IsProtectedStyleMethod(field, "setter") == protected_section;
++  const bool resetter = IsProtectedStyleMethod(field, "resetter") == protected_section;
++  if (field.kind == StyleFieldKind::kDerivedFlag) {
++    if (!builder && getter) {
++      output << "  CORE_EXPORT bool " << StyleGetter(field) << "() const;\n";
++    }
++    return;
++  }
++  const auto read = StyleFieldRead(model, field);
++  const auto write = StyleFieldWrite(model, field);
++  const auto assign = [&](std::string_view value, bool move) {
++    const auto encoded = StyleEncode(field, value);
++    const auto assignment = move ? "std::move(" + encoded + ')' : encoded;
++    if (field.group) {
++      output << "    if (!(" << read << " == " << encoded << "))\n  ";
++    }
++    output << "    " << write << " = " << assignment << ";\n";
++  };
++
++  if (field.kind == StyleFieldKind::kPointer) {
++    const bool raw_builder_member = builder && !field.group && field.TracedMember();
++    if (getter) {
++      const auto unwrap = field.TracedMember() ? (raw_builder_member ? "" : ".Get()") : ".get()";
++      output << "  " << field.type << "* " << StyleGetter(field) << "() const {\n"
++             << "    return " << read << unwrap << ";\n  }\n";
++    }
++    if (builder && setter) {
++      const auto type = raw_builder_member ? field.type + '*' : field.wrapper + '<' + field.type + '>';
++      output << "  void " << StyleSetter(field) << '(' << type << " value) {\n";
++      assign("value", true);
++      output << "  }\n";
++    }
++    return;
++  }
++
++  const bool monotonic = field.kind == StyleFieldKind::kMonotonicFlag;
++  if (getter && (!monotonic || !protected_section)) {
++    output << "  " << StyleConstReference(field) << ' ' << StyleGetter(field)
++           << "() const {\n    return " << StyleDecode(field, read) << ";\n  }\n";
++  }
++  if (monotonic && !protected_section && (builder || field.mutable_field)) {
++    output << "  void " << field.setter << "() " << (field.mutable_field ? "const " : "") << "{\n";
++    assign("true", false);
++    output << "  }\n";
++  }
++  if (!builder) {
++    return;
++  }
++  if (setter && (!monotonic || protected_section)) {
++    if (field.kind != StyleFieldKind::kExternal || field.wrapper.empty() || !protected_section) {
++      output << "  void " << StyleSetter(field) << '(' << StyleConstReference(field) << " value) {\n";
++      assign("value", false);
++      output << "  }\n";
++    }
++    if (field.kind == StyleFieldKind::kExternal) {
++      output << "  void " << StyleSetter(field) << '(' << field.type << "&& value) {\n";
++      assign("value", true);
++      output << "  }\n";
++    }
++  }
++  if (resetter && !monotonic) {
++    output << "  void " << StyleResetter(field) << "() {\n    " << write << " = "
++           << StyleEncode(field, field.default_value) << ";\n  }\n";
++  }
++  if (protected_section && !monotonic) {
++    const auto type = field.bits || field.kind == StyleFieldKind::kPrimitive ? field.type : field.type + '&';
++    output << "  " << type << " Mutable" << field.method << "Internal() {\n"
++           << "    return " << StyleDecode(field, write) << ";\n  }\n";
++  }
++}
++
++std::string StyleEqual(const ComputedStyleField& field, std::string_view a, std::string_view b) {
++  if (field.wrapper.empty()) {
++    return std::string(a) + " == " + std::string(b);
++  }
++  return "base::ValuesEquivalent(" + std::string(a) + ", " + std::string(b) + ')';
++}
++
++void RenderStyleGroupClass(std::ostream& output, const ComputedStyleModel& model, size_t id) {
++  const auto& group = model.groups[id];
++  for (const auto child : group.children) {
++    RenderStyleGroupClass(output, model, child);
++  }
++  output << "  class " << group.type << " : public GarbageCollected<" << group.type << "> {\n"
++         << "   public:\n    explicit " << group.type << "();\n"
++         << "    CORE_EXPORT " << group.type << "(const " << group.type << "&);\n"
++         << "    static " << group.type << "* Create() {\n"
++         << "      return MakeGarbageCollected<" << group.type << ">();\n    }\n"
++         << "    " << group.type << "* Copy() const {\n"
++         << "      return MakeGarbageCollected<" << group.type << ">(*this);\n    }\n"
++         << "    CORE_EXPORT void Trace(Visitor* visitor) const {\n";
++  for (const auto child : group.children) {
++    output << "      visitor->Trace(" << model.groups[child].member << ");\n";
++  }
++  for (const auto field_id : group.fields) {
++    const auto& field = model.fields[field_id];
++    if (field.TracedMember()) {
++      output << "      visitor->Trace(" << field.name << ");\n";
++    } else if (!field.bits && field.wrapper.empty()) {
++      output << "      TraceIfNeeded<" << field.type << ">::Trace(visitor, " << field.name << ");\n";
++    }
++  }
++  output << "    }\n    bool operator==(const " << group.type << "& other) const {\n      return true";
++  for (const auto child : group.children) {
++    const auto& member = model.groups[child].member;
++    output << "\n          && base::ValuesEquivalent(" << member << ", other." << member << ')';
++  }
++  for (const auto field_id : group.fields) {
++    const auto& field = model.fields[field_id];
++    if (!field.custom_compare) {
++      output << "\n          && " << StyleEqual(field, field.name, "other." + field.name);
++    }
++  }
++  output << ";\n    }\n    bool operator!=(const " << group.type
++         << "& other) const { return !(*this == other); }\n";
++  for (const auto child : group.children) {
++    const auto& subgroup = model.groups[child];
++    output << "    Member<" << subgroup.type << "> " << subgroup.member << ";\n";
++  }
++  for (const auto field_id : group.fields) {
++    output << "    " << StyleStorage(model.fields[field_id]) << '\n';
++  }
++  output << "  };\n\n";
++}
++
++template <typename Include>
++std::pair<size_t, size_t> StyleComparisonCount(const ComputedStyleModel& model, size_t id,
++                                               const Include& include, bool include_custom) {
++  size_t compared = 0;
++  size_t total = 0;
++  const auto& group = model.groups[id];
++  for (const auto child : group.children) {
++    const auto [sub_compared, sub_total] = StyleComparisonCount(model, child, include, include_custom);
++    compared += sub_compared;
++    total += sub_total;
++  }
++  for (const auto field_id : group.fields) {
++    const auto& field = model.fields[field_id];
++    if (include_custom || !field.custom_compare) {
++      compared += include(field);
++      ++total;
++    }
++  }
++  return {compared, total};
++}
++
++template <typename Include>
++void RenderStyleComparisons(std::ostream& output, const ComputedStyleModel& model, size_t id,
++                            const Include& include, bool include_custom) {
++  const auto& group = model.groups[id];
++  output << "true";
++  for (const auto child : group.children) {
++    const auto [compared, total] = StyleComparisonCount(model, child, include, include_custom);
++    if (compared == 0) {
++      continue;
++    }
++    const auto expression = StyleGroupRead(model, child);
++    if (compared == total) {
++      const auto pointer = include_custom ? expression + ".Get()" : expression;
++      output << "\n        && base::ValuesEquivalent(" << pointer << ", o." << pointer << ')';
++    } else {
++      output << "\n        && (" << expression << ".Get() == o." << expression << ".Get() || (";
++      RenderStyleComparisons(output, model, child, include, include_custom);
++      output << "))";
++    }
++  }
++  for (const auto field_id : group.fields) {
++    const auto& field = model.fields[field_id];
++    if ((include_custom || !field.custom_compare) && include(field)) {
++      const auto expression = StyleFieldRead(model, field);
++      output << "\n        && " << StyleEqual(field, expression, "o." + expression);
++    }
++  }
++}
++
++std::vector<const ComputedStyleField*> StyleFieldsByName(const ComputedStyleModel& model) {
++  std::vector<const ComputedStyleField*> fields;
++  for (const auto& field : model.fields) {
++    fields.push_back(&field);
++  }
++  std::ranges::sort(fields, {}, &ComputedStyleField::name);
++  return fields;
++}
++
++std::vector<const ComputedStyleGroup*> StyleGroupsByName(const ComputedStyleModel& model) {
++  std::vector<const ComputedStyleGroup*> groups;
++  for (const auto& group : std::span(model.groups).subspan(1)) {
++    groups.push_back(&group);
++  }
++  std::ranges::sort(groups, {}, &ComputedStyleGroup::name);
++  return groups;
++}
++
++void RenderStyleComparisonMethods(std::ostream& output, const ComputedStyleModel& model) {
++  const auto method = [&](std::string_view name, const auto& include, bool include_custom = false) {
++    output << "  bool " << name << "(const ComputedStyleBase& o) const {\n    return ";
++    RenderStyleComparisons(output, model, 0, include, include_custom);
++    output << ";\n  }\n";
++  };
++  method("IndependentInheritedEqual", [](const auto& field) {
++    return field.inherited && field.independent && !field.semi_independent;
++  });
++  method("NonIndependentInheritedEqual", [](const auto& field) {
++    return field.inherited && !field.independent && !field.semi_independent;
++  });
++  method("InheritedVariablesEqual", [](const auto& field) {
++    return field.inherited && !field.independent && field.semi_independent;
++  });
++  output << R"CPP(  bool InheritedEqual(const ComputedStyleBase& o) const {
++    return IndependentInheritedEqual(o) && NonIndependentInheritedEqual(o);
++  }
++)CPP";
++  method("NonInheritedEqual", [](const auto& field) {
++    return !field.inherits_flag && !field.inherited;
++  });
++  method("InheritedDataShared", [](const auto& field) {
++    return field.inherited;
++  }, true);
++}
++
++std::string RenderComputedStyleHeader(const ComputedStyleModel& model, const fs::path& properties) {
++  std::ostringstream output;
++  output << Preamble("core/style/templates/computed_style_base.h.tmpl", properties) << R"CPP(
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_BASE_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_BASE_H_
++
++#include <cstring>
++#include <type_traits>
++#include <utility>
++
++#include "base/memory/values_equivalent.h"
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/core/style/computed_style_constants.h"
++#include "third_party/blink/renderer/core/style/computed_style_initial_values.h"
++#include "third_party/blink/renderer/core/style/member_copy.h"
++#include "third_party/blink/renderer/core/style/style_cached_data.h"
++)CPP";
++  for (const auto& include : model.includes) {
++    output << "#include " << CppString(include) << '\n';
++  }
++  output << "\nnamespace blink {\n\nclass ComputedStyle;\nclass ComputedStyleBuilderBase;\n";
++  for (const auto& type : model.friends) {
++    output << "namespace css_longhand { class " << type << "; }\n";
++  }
++  output << "\nclass ComputedStyleBase : public GarbageCollected<ComputedStyleBase> {\n";
++  for (const auto& type : model.friends) {
++    output << "  friend class css_longhand::" << type << ";\n";
++  }
++  output << "\n public:\n";
++  RenderStyleComparisonMethods(output, model);
++  const auto fields = StyleFieldsByName(model);
++  const auto groups = StyleGroupsByName(model);
++  const auto& root = model.groups.front();
++  output << '\n';
++  for (const auto* field : fields) {
++    RenderStyleFieldMethods(output, model, *field, false, false);
++  }
++  output << "\n#if DCHECK_IS_ON()\n  enum class DebugField {\n";
++  for (const auto* field : fields) {
++    output << "    " << field->name << ",\n";
++  }
++  output << R"CPP(  };
++  struct DebugDiff {
++    DebugField field;
++    std::string correct;
++    std::string actual;
++  };
++  CORE_EXPORT static String DebugFieldToString(DebugField);
++  CORE_EXPORT Vector<DebugDiff> DebugDiffFields(const ComputedStyleBase& o) const;
++#endif
++
++  Vector<std::pair<String, size_t>> FindChangedGroups(const ComputedStyleBase& other_style) const;
++  CORE_EXPORT void Trace(Visitor*) const;
++  void TraceAfterDispatch(Visitor* visitor) const {
++)CPP";
++  for (const auto group : root.children) {
++    output << "    visitor->Trace(" << model.groups[group].member << ");\n";
++  }
++  for (const auto id : root.fields) {
++    const auto& field = model.fields[id];
++    if (field.TracedMember()) {
++      output << "    visitor->Trace(" << field.name << ");\n";
++    }
++  }
++  output << "  }\n\n public:\n";
++  for (const auto id : root.children) {
++    RenderStyleGroupClass(output, model, id);
++  }
++  output << R"CPP( protected:
++  ComputedStyleBase();
++  ComputedStyleBase(const ComputedStyleBase& initial_style) = default;
++  explicit ComputedStyleBase(const ComputedStyleBuilderBase&);
++
++)CPP";
++  for (const auto* field : fields) {
++    RenderStyleFieldMethods(output, model, *field, false, true);
++  }
++  output << "\n  struct Data {\n";
++  for (const auto id : root.fields) {
++    if (!model.fields[id].TracedMember()) {
++      output << "    " << StyleStorage(model.fields[id]) << '\n';
++    }
++  }
++  output << "  };\n\n  enum FieldDifference : uint64_t {\n";
++  for (size_t index = 0; index < model.invalidations.size(); ++index) {
++    output << "    " << model.invalidations[index] << " = uint64_t{1} << " << index << ",\n";
++  }
++  output << R"CPP(  };
++  static uint64_t FieldInvalidationDiff(const ComputedStyle& a, const ComputedStyle& b);
++
++ private:
++  friend class ComputedStyleBuilder;
++  friend class ComputedStyleBuilderBase;
++)CPP";
++  for (const auto id : root.children) {
++    const auto& group = model.groups[id];
++    output << "  Member<" << group.type << "> " << group.member << ";\n";
++  }
++  for (const auto id : root.fields) {
++    if (model.fields[id].TracedMember()) {
++      output << "  " << StyleStorage(model.fields[id]) << '\n';
++    }
++  }
++  output << R"CPP(  Data data_;
++};
++
++class ComputedStyleBuilderBase {
++  STACK_ALLOCATED();
++ public:
++  enum IsAtShadowBoundary {
++    kAtShadowBoundary,
++    kNotAtShadowBoundary,
++  };
++
++)CPP";
++  for (const auto* field : fields) {
++    RenderStyleFieldMethods(output, model, *field, true, false);
++  }
++  output << R"CPP(
++ protected:
++  ComputedStyleBuilderBase() = delete;
++  explicit ComputedStyleBuilderBase(const ComputedStyleBase&);
++  ComputedStyleBuilderBase(const ComputedStyleBase& source_for_noninherited,
++                           const ComputedStyleBase& parent_style);
++  void PropagateIndependentInheritedProperties(const ComputedStyleBase&);
++
++)CPP";
++  for (const auto* field : fields) {
++    RenderStyleFieldMethods(output, model, *field, true, true);
++  }
++  output << R"CPP(
++  void ResetAccess() const { memset(&access_, 0, sizeof(access_)); }
++
++ private:
++  friend class ComputedStyleBase;
++  mutable struct {
++)CPP";
++  for (const auto* group : groups) {
++    output << "    bool " << group->member << " = false;\n";
++  }
++  output << R"CPP(  } access_;
++
++  template <typename T>
++  static T* Access(T*& data, bool& access_flag) {
++    if (!access_flag) {
++      access_flag = true;
++      data = data->Copy();
++    }
++    return data;
++  }
++
++  template <typename T>
++  static T* Access(Member<T>& data, bool& access_flag) {
++    if (!access_flag) {
++      access_flag = true;
++      data = data->Copy();
++    }
++    return data.Get();
++  }
++
++)CPP";
++  for (const auto id : root.children) {
++    const auto& group = model.groups[id];
++    output << "  using " << group.type << " = ComputedStyleBase::" << group.type << ";\n"
++           << "  " << group.type << "* " << group.member << ";\n";
++  }
++  for (const auto id : root.fields) {
++    const auto& field = model.fields[id];
++    if (field.TracedMember()) {
++      output << "  " << field.type << "* " << field.name << ";\n";
++    }
++  }
++  output << "  ComputedStyleBase::Data data_;\n};\n\n";
++  for (const auto* group : groups) {
++    output << "template <typename T>\n"
++           << "struct ThreadingTrait<T, std::enable_if_t<std::is_base_of_v<ComputedStyleBase::"
++           << group->type << ", T>>> {\n"
++           << "  static constexpr ThreadAffinity kAffinity = kMainThreadOnly;\n};\n";
++  }
++  output << R"CPP(template <typename T>
++struct ThreadingTrait<T, std::enable_if_t<std::is_base_of_v<ComputedStyleBase, T>>> {
++  static constexpr ThreadAffinity kAffinity = kMainThreadOnly;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_COMPUTED_STYLE_BASE_H_
++)CPP";
++  return output.str();
++}
++
++void RenderStyleInitializerList(std::ostream& output, std::span<const std::string> initializers) {
++  if (initializers.empty()) {
++    return;
++  }
++  output << "\n    : " << initializers.front();
++  for (const auto& initializer : initializers.subspan(1)) {
++    output << ",\n      " << initializer;
++  }
++}
++
++void RenderStyleGroupDefinitions(std::ostream& output, const ComputedStyleModel& model, size_t id) {
++  const auto& group = model.groups[id];
++  for (const auto child : group.children) {
++    RenderStyleGroupDefinitions(output, model, child);
++  }
++  std::vector<std::string> initializers;
++  std::vector<std::string> copied;
++  for (const auto child : group.children) {
++    const auto& subgroup = model.groups[child];
++    initializers.push_back(subgroup.member + '(' + subgroup.type + "::Create())");
++    copied.push_back(subgroup.member + "(other." + subgroup.member + ')');
++  }
++  for (const auto field_id : group.fields) {
++    const auto& field = model.fields[field_id];
++    initializers.push_back(field.name + '(' + StyleEncode(field, field.default_value) + ')');
++    const auto other = "other." + field.name;
++    const auto value = field.wrapper.empty() ? other : "MemberCopy(" + other + ')';
++    copied.push_back(field.name + '(' + value + ')');
++  }
++  const auto qualified = "ComputedStyleBase::" + group.type + "::" + group.type;
++  output << qualified << "()";
++  RenderStyleInitializerList(output, initializers);
++  output << " {}\n\n" << qualified << "(const " << group.type << "& other)";
++  RenderStyleInitializerList(output, copied);
++  output << " {}\n\n";
++}
++
++void RenderStyleInvalidation(std::ostream& output, const ComputedStyleModel& model, size_t id,
++                             std::string indent) {
++  const auto& group = model.groups[id];
++  for (const auto child : group.children) {
++    if (!model.groups[child].has_invalidation) {
++      continue;
++    }
++    const auto path = StyleGroupRead(model, child);
++    output << indent << "if (a." << path << ".Get() != b." << path << ".Get()) {\n";
++    RenderStyleInvalidation(output, model, child, indent + "  ");
++    output << indent << "}\n";
++  }
++  for (const auto field_id : group.fields) {
++    const auto& field = model.fields[field_id];
++    if (field.invalidation.empty()) {
++      continue;
++    }
++    const auto expression = StyleFieldRead(model, field);
++    const auto differs = field.wrapper.empty()
++        ? "a." + expression + " != b." + expression
++        : "!" + StyleEqual(field, "a." + expression, "b." + expression);
++    output << indent << "if (" << differs << ") {\n";
++    for (const auto& invalidation : field.invalidation) {
++      output << indent << "  diff |= " << invalidation << ";\n";
++    }
++    output << indent << "}\n";
++  }
++}
++
++std::string StyleRootData(std::span<const std::string> values) {
++  std::string output = "{";
++  for (const auto& value : values) {
++    output += "\n        " + value + ',';
++  }
++  return output + "\n      }";
++}
++
++void RenderStyleDebugFields(std::ostream& output, const ComputedStyleModel& model) {
++  const auto fields = StyleFieldsByName(model);
++  output << R"CPP(#if DCHECK_IS_ON()
++String ComputedStyleBase::DebugFieldToString(DebugField field) {
++  switch (field) {
++)CPP";
++  for (const auto* field : fields) {
++    output << "    case DebugField::" << field->name << ": return " << CppString(field->name) << ";\n";
++  }
++  output << R"CPP(  }
++}
++
++template <typename, typename = void>
++constexpr bool HasLogging = false;
++template <typename T>
++constexpr bool HasLogging<T, std::void_t<decltype(std::stringstream() << std::declval<T>())>> = true;
++template <typename> constexpr bool IsPersistent = false;
++template <typename T> constexpr bool IsPersistent<Persistent<T>> = true;
++template <typename> constexpr bool IsScopedRefPtr = false;
++template <typename T> constexpr bool IsScopedRefPtr<scoped_refptr<T>> = true;
++
++template <typename T>
++static std::string DebugStringForField(const T& value) {
++  if constexpr (std::is_same_v<T, bool>) {
++    return value ? "true" : "false";
++  }
++  if constexpr (IsPersistent<T>) {
++    if constexpr (HasLogging<typename T::PointeeType>) {
++      std::stringstream stream;
++      stream << *value;
++      return stream.str();
++    }
++  }
++  if constexpr (IsScopedRefPtr<T>) {
++    if constexpr (HasLogging<typename T::element_type>) {
++      std::stringstream stream;
++      stream << *value;
++      return stream.str();
++    }
++  }
++  if constexpr (HasLogging<T>) {
++    std::stringstream stream;
++    stream << value;
++    return stream.str();
++  }
++  return "<unable to print>";
++}
++
++Vector<ComputedStyleBase::DebugDiff>
++ComputedStyleBase::DebugDiffFields(const ComputedStyleBase& o) const {
++  Vector<DebugDiff> diff;
++)CPP";
++  // Match the layout order so the first differing fields are reported consistently.
++  const auto render_group = [&](const auto& render, size_t id) -> void {
++    const auto& group = model.groups[id];
++    for (const auto child : group.children) {
++      render(render, child);
++    }
++    for (const auto field_id : group.fields) {
++      const auto& field = model.fields[field_id];
++      if (field.custom_compare) {
++        continue;
++      }
++      const auto read = StyleFieldRead(model, field);
++      output << "  {\n    const auto& actual = " << read << ";\n    const auto& correct = o." << read << ";\n"
++             << "    if (!(" << StyleEqual(field, "actual", "correct") << ")) {\n"
++             << "      diff.push_back(DebugDiff{DebugField::" << field.name
++             << ", DebugStringForField(correct), DebugStringForField(actual)});\n"
++             << "    }\n  }\n";
++    }
++  };
++  render_group(render_group, 0);
++  output << "  return diff;\n}\n#endif\n\n";
++}
++
++std::string RenderComputedStyleSource(const ComputedStyleModel& model, const fs::path& properties) {
++  std::ostringstream output;
++  output << Preamble("core/style/templates/computed_style_base.cc.tmpl", properties) << R"CPP(
++#include "third_party/blink/renderer/core/style/computed_style.h"
++#include "third_party/blink/renderer/core/style/computed_style_base.h"
++#include "third_party/blink/renderer/core/style/content_data.h"
++
++#include <sstream>
++#include <utility>
++
++namespace blink {
++
++)CPP";
++  const auto& root = model.groups.front();
++  std::vector<std::string> defaults;
++  std::vector<std::string> copied;
++  std::vector<std::string> from_builder;
++  std::vector<std::string> inherited;
++  std::vector<std::string> default_data;
++  std::vector<std::string> inherited_data;
++  for (const auto child : root.children) {
++    const auto& group = model.groups[child];
++    defaults.push_back(group.member + '(' + group.type + "::Create())");
++    copied.push_back(group.member + "(style." + group.member + ')');
++    from_builder.push_back(group.member + "(builder." + group.member + ')');
++    inherited.push_back(group.member + '(' +
++                        (group.inherited ? "parent_style." : "source_for_noninherited.") + group.member + ')');
++  }
++  for (const auto field_id : root.fields) {
++    const auto& field = model.fields[field_id];
++    const auto value = StyleEncode(field, field.default_value);
++    const auto read_from = field.inherited ? "parent_style." : "source_for_noninherited.";
++    const auto source = field.reset_on_new_style ? value :
++        read_from + (field.TracedMember() ? field.name : "data_." + field.name);
++    if (field.TracedMember()) {
++      defaults.push_back(field.name + '(' + value + ')');
++      copied.push_back(field.name + "(style." + field.name + ')');
++      from_builder.push_back(field.name + "(builder." + field.name + ')');
++      inherited.push_back(field.name + '(' + source + ')');
++    } else {
++      default_data.push_back(value);
++      inherited_data.push_back(source);
++    }
++  }
++  defaults.push_back("data_" + StyleRootData(default_data));
++  copied.push_back("data_(style.data_)");
++  from_builder.push_back("data_(builder.data_)");
++
++  output << "ComputedStyleBase::ComputedStyleBase()";
++  RenderStyleInitializerList(output, defaults);
++  output << " {}\n\nComputedStyleBase::ComputedStyleBase(const ComputedStyleBuilderBase& builder)";
++  RenderStyleInitializerList(output, from_builder);
++  output << " {\n";
++  for (const auto id : root.fields) {
++    const auto& field = model.fields[id];
++    if (!field.derives_from.empty()) {
++      output << "  data_." << field.name << " = 0;\n";
++    }
++  }
++  output << R"CPP(}
++
++Vector<std::pair<String, size_t>>
++ComputedStyleBase::FindChangedGroups(const ComputedStyleBase& other_style) const {
++  Vector<std::pair<String, size_t>> output;
++)CPP";
++  const auto changed_group = [&](const auto& emit, size_t group) -> void {
++    for (const auto id : model.groups[group].children) {
++      const auto read = StyleGroupRead(model, id);
++      output << "  if (!base::ValuesEquivalent(" << read << ", other_style." << read << ")) {\n"
++             << "    output.emplace_back(" << CppString(read) << ", sizeof(*" << read << "));\n  }\n";
++      emit(emit, id);
++    }
++  };
++  changed_group(changed_group, 0);
++  output << R"CPP(  return output;
++}
++
++void ComputedStyleBase::Trace(Visitor* visitor) const {
++  static_cast<const ComputedStyle*>(this)->TraceAfterDispatch(visitor);
++}
++
++uint64_t ComputedStyleBase::FieldInvalidationDiff(const ComputedStyle& a, const ComputedStyle& b) {
++  uint64_t diff = 0;
++)CPP";
++  RenderStyleInvalidation(output, model, 0, "  ");
++  output << "  return diff;\n}\n\n";
++  for (const auto* field : StyleFieldsByName(model)) {
++    if (!field->derives_from.empty()) {
++      const auto raw = "data_." + field->name;
++      output << "bool ComputedStyleBase::" << StyleGetter(*field) << "() const {\n"
++             << "  if (!" << raw << ") {\n"
++             << "    " << raw << " = 0b10 | (static_cast<unsigned>(static_cast<const ComputedStyle*>(this)->"
++             << field->derives_from << "()) & 1);\n"
++             << "  }\n  return " << raw << " & 1;\n}\n\n";
++    }
++  }
++  RenderStyleDebugFields(output, model);
++  for (const auto child : root.children) {
++    RenderStyleGroupDefinitions(output, model, child);
++  }
++  output << "ComputedStyleBuilderBase::ComputedStyleBuilderBase(const ComputedStyleBase& style)";
++  RenderStyleInitializerList(output, copied);
++  output << R"CPP( {}
++
++ComputedStyleBuilderBase::ComputedStyleBuilderBase(
++    const ComputedStyleBase& source_for_noninherited, const ComputedStyleBase& parent_style))CPP";
++  RenderStyleInitializerList(output, inherited);
++  output << " {\n"
++         << "  ComputedStyleBase::Data new_data" << StyleRootData(inherited_data) << ";\n"
++         << "  memcpy(&data_, &new_data, sizeof(data_));\n";
++  const auto emit_fields = [&](const auto& visit, size_t id, const auto& emit) -> void {
++    for (const auto child : model.groups[id].children) {
++      visit(visit, child, emit);
++    }
++    for (const auto field_id : model.groups[id].fields) {
++      emit(model.fields[field_id]);
++    }
++  };
++  emit_fields(emit_fields, 0, [&](const auto& field) {
++    if (field.group && field.reset_on_new_style) {
++      const auto value = StyleEncode(field, field.default_value);
++      output << "  if (" << StyleFieldRead(model, field) << " != " << value << ") {\n"
++             << "    " << StyleFieldWrite(model, field) << " = " << value << ";\n  }\n";
++    }
++  });
++  output << R"CPP(}
++
++void ComputedStyleBuilderBase::PropagateIndependentInheritedProperties(const ComputedStyleBase& parent_style) {
++)CPP";
++  emit_fields(emit_fields, 0, [&](const auto& field) {
++    if (field.independent) {
++      const auto suffix = UsesCustomStyleMethod(field, "getter") ? "IsInheritedInternal" : "IsInherited";
++      output << "  if (" << field.method << suffix << "()) {\n"
++             << "    " << StyleSetter(field) << "(parent_style." << StyleGetter(field) << "());\n  }\n";
++    }
++  });
++  output << "}\n\n}  // namespace blink\n";
++  return output.str();
++}
++
++}  // namespace
++
++void GenerateBlinkComputedStyleBase(const fs::path& output_dir,
++                                    const fs::path& properties_path,
++                                    const fs::path& aliases_path,
++                                    const fs::path& extras_path) {
++  const auto properties = ParseBlinkJson5(ReadNormalizedText(properties_path));
++  const auto aliases = ParseBlinkJson5(ReadNormalizedText(aliases_path));
++  const auto extras = ParseBlinkJson5(ReadNormalizedText(extras_path));
++  const auto model = ReadComputedStyleModel(properties, aliases, extras);
++  const auto header = RenderComputedStyleHeader(model, properties_path);
++  const auto source = RenderComputedStyleSource(model, properties_path);
++  WriteGeneratedFile(output_dir / "computed_style_base.h", header);
++  WriteGeneratedFile(output_dir / "computed_style_base.cc", source);
++}
++
+ void GenerateBlinkComputedStyleInitialValues(const fs::path& output, const fs::path& properties_path,
+                                              const fs::path& aliases_path, const fs::path& extra_fields_path) {
+   const auto properties_doc = ParseBlinkJson5(ReadNormalizedText(properties_path));
+@@ -5608,16 +6824,7 @@
+     }
+     const bool keyword = field_template == "keyword" || field_template == "multi_keyword" ||
+                          field_template == "bitset_keyword";
+-    const auto* value = field("default_value");
+-    std::string default_value;
+-    if (value && value->IsString()) {
+-      default_value = AsString(*value, "default_value");
+-    } else if (value && (value->IsNumber() || value->IsBool())) {
+-      rapidjson::StringBuffer buffer;
+-      rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+-      value->Accept(writer);
+-      default_value = buffer.GetString();
+-    }
++    auto default_value = ReadStyleDefaultLiteral(field("default_value"));
+     if (keyword && !default_value.empty()) {
+       default_value = type + "::" + SymbolFor(default_value);
+     }
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -73,6 +73,10 @@
+                                              const std::filesystem::path& properties,
+                                              const std::filesystem::path& aliases,
+                                              const std::filesystem::path& extra_fields);
++void GenerateBlinkComputedStyleBase(const std::filesystem::path& output_dir,
++                                    const std::filesystem::path& properties,
++                                    const std::filesystem::path& aliases,
++                                    const std::filesystem::path& extra_fields);
+ void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& source);
+ void GenerateBlinkCssomTypes(const std::filesystem::path& output_dir,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1629,6 +1629,8 @@
+       qt_filc::GenerateBlinkComputedStyleConstants(argv[2], argv[3], argv[4], argv[5], argv[6]);
+     } else if (command == "blink-computed-style-initial-values" && argc == 6) {
+       qt_filc::GenerateBlinkComputedStyleInitialValues(argv[2], argv[3], argv[4], argv[5]);
++    } else if (command == "blink-computed-style-base" && argc == 6) {
++      qt_filc::GenerateBlinkComputedStyleBase(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-property-names" && argc == 4) {
+       qt_filc::GenerateBlinkCssPropertyNames(argv[2], argv[3]);
+     } else if ((command == "blink-css-property-instances" || command == "blink-css-property-bitsets") && argc == 4) {
+@@ -1766,6 +1768,7 @@
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
++          "blink-computed-style-base, "
+           "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
+           "blink-css-property-classes, blink-css-value-mappings, blink-style-property-shorthand, blink-cssom-types, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -860,17 +860,23 @@
+ }
+ 
+ if (qt_filc_header_generators != "") {
+-  _legacy_style_output_dir = "$blink_core_output_dir/style/legacy"
+-  computed_style_base_generator("make_core_generated_computed_style_base_legacy") {
+-    output_dir = _legacy_style_output_dir
+-  }
+-  copy("make_core_generated_computed_style_base") {
+-    sources = [
+-      "$_legacy_style_output_dir/computed_style_base.cc",
+-      "$_legacy_style_output_dir/computed_style_base.h",
++  action("make_core_generated_computed_style_base") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "css/css_properties.json5",
++      "css/computed_style_field_aliases.json5",
++      "style/computed_style_extra_fields.json5",
++    ]
++    _output_dir = "$blink_core_output_dir/style"
++    outputs = [
++      "$_output_dir/computed_style_base.cc",
++      "$_output_dir/computed_style_base.h",
+     ]
+-    outputs = [ "$blink_core_output_dir/style/{{source_file_part}}" ]
+-    deps = [ ":make_core_generated_computed_style_base_legacy" ]
++    args = [
++      "blink-computed-style-base",
++      rebase_path(_output_dir, root_build_dir),
++    ] + rebase_path(inputs, root_build_dir)
+   }
+   action("make_core_generated_computed_style_constants") {
+     script = qt_filc_header_generators

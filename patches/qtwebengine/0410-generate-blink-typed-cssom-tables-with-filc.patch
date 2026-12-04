@@ -1,0 +1,263 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -5749,6 +5749,180 @@
+   WriteGeneratedFile(output, header.str());
+ }
+ 
++void GenerateBlinkCssomTypes(const fs::path& output_dir, const fs::path& input,
++                            const fs::path& aliases_path) {
++  const auto document = ParseBlinkJson5(ReadNormalizedText(input));
++  const auto alias_document = ParseBlinkJson5(ReadNormalizedText(aliases_path));
++  const auto aliases = ReadStyleFieldAliases(alias_document);
++  auto properties = ReadCssPropertyNames(document);
++  SortCssPropertiesWithAliases(properties);
++  std::map<std::string, const Value*, std::less<>> rows;
++  for (const auto& row : StyleDataRows(document)) {
++    rows.emplace(StringMember(row, "name"), &row);
++  }
++
++  constexpr std::pair<std::string_view, std::string_view> numeric_types[] = {
++      {"Length", "MatchesBaseType(CSSNumericValueType::BaseType::kLength)"},
++      {"Number", "MatchesNumber()"},
++      {"Time", "MatchesBaseType(CSSNumericValueType::BaseType::kTime)"},
++      {"Angle", "MatchesBaseType(CSSNumericValueType::BaseType::kAngle)"},
++      {"Percentage", "MatchesPercentage()"},
++      {"Resolution", "MatchesBaseType(CSSNumericValueType::BaseType::kResolution)"},
++      {"Flex", "MatchesBaseType(CSSNumericValueType::BaseType::kFlex)"},
++  };
++  constexpr std::pair<std::string_view, std::string_view> style_types[] = {
++      {"Image", "kURLImageType"},
++      {"Transform", "kTransformType"},
++      {"Position", "kPositionType"},
++  };
++  const auto type_name = [](const auto& type) { return type.first; };
++
++  std::ostringstream supported_cases;
++  std::ostringstream type_cases;
++  std::ostringstream keyword_cases;
++  for (const auto& property : properties) {
++    if (property.longhand_count || !property.alias_for.empty()) {
++      continue;
++    }
++    const auto& row = *rows.at(property.name);
++    const auto* types = ExpandedStyleField(document, row, aliases, "typedom_types");
++    if (!types || !types->IsArray()) {
++      throw std::invalid_argument("Expected Blink CSS Typed OM types for " + property.name);
++    }
++    if (types->Empty()) {
++      continue;
++    }
++    supported_cases << "    case CSSPropertyID::" << property.symbol << ":\n";
++    std::string test;
++    bool accepts_keywords = false;
++    for (const auto& item : types->GetArray()) {
++      const auto type = AsString(item, "typedom_types");
++      if (type == "Keyword") {
++        accepts_keywords = true;
++        continue;
++      }
++      if (!std::ranges::contains(numeric_types, type, type_name) &&
++          !std::ranges::contains(style_types, type, type_name)) {
++        throw std::invalid_argument("Unsupported Blink CSS Typed OM type " + std::string(type));
++      }
++      if (!test.empty()) {
++        test += " ||\n             ";
++      }
++      test += "IsCSSStyleValue" + std::string(type) + "(value)";
++    }
++    if (!test.empty()) {
++      type_cases << "    case CSSPropertyID::" << property.symbol << ":\n      return " << test << ";\n";
++    }
++    if (!accepts_keywords) {
++      continue;
++    }
++    const auto* keywords = ExpandedStyleField(document, row, aliases, "keywords");
++    if (!keywords || keywords->IsNull() || (keywords->IsArray() && keywords->Empty())) {
++      continue;
++    }
++    if (!keywords->IsArray()) {
++      throw std::invalid_argument("Expected Blink CSS Typed OM keywords for " + property.name);
++    }
++    keyword_cases << "    case CSSPropertyID::" << property.symbol << ":\n      switch (value_id) {\n";
++    for (const auto& keyword : keywords->GetArray()) {
++      const auto name = AsString(keyword, "keywords");
++      keyword_cases << "        case CSSValueID::"
++                    << (name == "-infinity" ? "kNegativeInfinity" : SymbolFor(std::string(name))) << ":\n";
++    }
++    keyword_cases << "          return true;\n        default:\n          return false;\n      }\n";
++  }
++
++  std::ostringstream types;
++  types << Preamble("core/css/templates/cssom_types.cc.tmpl", input, "2016") << R"CPP(
++#include "third_party/blink/renderer/core/css/cssom/cssom_types.h"
++
++#include "base/check_op.h"
++#include "third_party/blink/renderer/core/css/css_property_name.h"
++#include "third_party/blink/renderer/core/css/cssom/css_keyword_value.h"
++#include "third_party/blink/renderer/core/css/cssom/css_numeric_value.h"
++#include "third_party/blink/renderer/core/css/cssom/css_unsupported_style_value.h"
++#include "third_party/blink/renderer/core/css/cssom/cssom_keywords.h"
++
++namespace blink {
++
++)CPP";
++  for (const auto& [type, expression] : numeric_types) {
++    types << "bool CSSOMTypes::IsCSSStyleValue" << type << "(const CSSStyleValue& value) {\n"
++          << "  return value.IsNumericValue() &&\n"
++          << "         static_cast<const CSSNumericValue&>(value).Type()." << expression << ";\n}\n\n";
++  }
++  for (const auto& [type, tag] : style_types) {
++    types << "bool CSSOMTypes::IsCSSStyleValue" << type << "(const CSSStyleValue& value) {\n"
++          << "  return value.GetType() == CSSStyleValue::" << tag << ";\n}\n\n";
++  }
++  types << R"CPP(bool CSSOMTypes::IsPropertySupported(CSSPropertyID id) {
++  switch (id) {
++    case CSSPropertyID::kVariable:
++)CPP" << supported_cases.str() << R"CPP(      return true;
++    default:
++      return false;
++  }
++}
++
++bool CSSOMTypes::PropertyCanTake(CSSPropertyID id,
++                                 const AtomicString& custom_property_name,
++                                 const CSSStyleValue& value) {
++  DCHECK_EQ(id == CSSPropertyID::kVariable, !custom_property_name.IsNull());
++  if (auto* keyword = DynamicTo<CSSKeywordValue>(value)) {
++    return CSSOMKeywords::ValidKeywordForProperty(id, *keyword);
++  }
++  if (auto* unsupported = DynamicTo<CSSUnsupportedStyleValue>(value)) {
++    const auto name = id == CSSPropertyID::kVariable
++                          ? CSSPropertyName(custom_property_name)
++                          : CSSPropertyName(id);
++    return unsupported->IsValidFor(name);
++  }
++  if (value.GetType() == CSSStyleValue::kUnparsedType) {
++    return true;
++  }
++
++  switch (id) {
++    case CSSPropertyID::kVariable:
++      return value.GetType() == CSSStyleValue::kUnparsedType;
++)CPP" << type_cases.str() << R"CPP(    default:
++      return false;
++  }
++}
++
++}  // namespace blink
++)CPP";
++
++  std::ostringstream keywords;
++  keywords << Preamble("core/css/templates/cssom_keywords.cc.tmpl", input, "2016") << R"CPP(
++#include "third_party/blink/renderer/core/css/cssom/cssom_keywords.h"
++
++#include "third_party/blink/renderer/core/css/cssom/css_keyword_value.h"
++#include "third_party/blink/renderer/core/css/properties/css_parsing_utils.h"
++
++namespace blink {
++
++bool CSSOMKeywords::ValidKeywordForProperty(CSSPropertyID id, const CSSKeywordValue& keyword) {
++  const CSSValueID value_id = keyword.KeywordValueID();
++  if (!IsValidCSSValueID(value_id)) {
++    return false;
++  }
++  if (css_parsing_utils::IsCSSWideKeyword(value_id)) {
++    // CSS-wide keywords are not supported for custom properties.
++    return id != CSSPropertyID::kVariable;
++  }
++  switch (id) {
++)CPP" << keyword_cases.str() << R"CPP(    default:
++      return false;
++  }
++}
++
++}  // namespace blink
++)CPP";
++
++  WriteGeneratedFile(output_dir / "cssom_types.cc", types.str());
++  WriteGeneratedFile(output_dir / "cssom_keywords.cc", keywords.str());
++}
++
+ void GenerateBlinkStylePropertyShorthand(const fs::path& output_dir, const fs::path& input) {
+   const auto document = ParseBlinkJson5(ReadNormalizedText(input));
+   auto properties = ReadCssPropertyNames(document);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -75,6 +75,9 @@
+                                              const std::filesystem::path& extra_fields);
+ void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& source);
++void GenerateBlinkCssomTypes(const std::filesystem::path& output_dir,
++                             const std::filesystem::path& source,
++                             const std::filesystem::path& aliases);
+ void GenerateBlinkStylePropertyShorthand(const std::filesystem::path& output_dir,
+                                          const std::filesystem::path& source);
+ void GenerateBlinkCssValueMappings(const std::filesystem::path& output,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1641,6 +1641,8 @@
+       qt_filc::GenerateBlinkCssValueMappings(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-style-property-shorthand" && argc == 4) {
+       qt_filc::GenerateBlinkStylePropertyShorthand(argv[2], argv[3]);
++    } else if (command == "blink-cssom-types" && argc == 5) {
++      qt_filc::GenerateBlinkCssomTypes(argv[2], argv[3], argv[4]);
+     } else if (command == "blink-css-value-keywords" && argc == 4) {
+       qt_filc::GenerateBlinkCssValueKeywords(argv[2], argv[3]);
+     } else if (command == "blink-css-unit-trie" && argc == 4) {
+@@ -1766,7 +1768,7 @@
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+           "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
+-          "blink-css-property-classes, blink-css-value-mappings, blink-style-property-shorthand, "
++          "blink-css-property-classes, blink-css-value-mappings, blink-style-property-shorthand, blink-cssom-types, "
+           "blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1136,16 +1136,35 @@
+   }
+ }
+ 
+-css_properties("make_core_generated_cssom_types") {
+-  script = "../build/scripts/core/css/make_cssom_types.py"
+-  other_inputs = [
+-    "../build/scripts/core/css/templates/cssom_keywords.cc.tmpl",
+-    "../build/scripts/core/css/templates/cssom_types.cc.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/cssom_keywords.cc",
+-    "$blink_core_output_dir/cssom_types.cc",
+-  ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_cssom_types") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "css/css_properties.json5",
++      "css/computed_style_field_aliases.json5",
++    ]
++    outputs = [
++      "$blink_core_output_dir/cssom_keywords.cc",
++      "$blink_core_output_dir/cssom_types.cc",
++    ]
++    args = [
++      "blink-cssom-types",
++      rebase_path(blink_core_output_dir, root_build_dir),
++    ] + rebase_path(inputs, root_build_dir)
++  }
++} else {
++  css_properties("make_core_generated_cssom_types") {
++    script = "../build/scripts/core/css/make_cssom_types.py"
++    other_inputs = [
++      "../build/scripts/core/css/templates/cssom_keywords.cc.tmpl",
++      "../build/scripts/core/css/templates/cssom_types.cc.tmpl",
++    ]
++    outputs = [
++      "$blink_core_output_dir/cssom_keywords.cc",
++      "$blink_core_output_dir/cssom_types.cc",
++    ]
++  }
+ }
+ 
+ if (qt_filc_header_generators != "") {

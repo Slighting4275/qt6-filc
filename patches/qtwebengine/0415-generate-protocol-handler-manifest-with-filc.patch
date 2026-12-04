@@ -1,0 +1,331 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -205,7 +205,15 @@
+       if (Take("enum")) {
+         types.PushBack(ReadEnum(), allocator());
+       } else if (Take("dictionary")) {
+-        types.PushBack(ReadDictionary(), allocator());
++        auto dictionary = ReadDictionary();
++        if (Text(dictionary, "id") == "ManifestKeys") {
++          if (api.HasMember("manifest_keys")) {
++            Error("Repeated legacy extension ManifestKeys dictionary");
++          }
++          api.AddMember("manifest_keys", dictionary["properties"], allocator());
++        } else {
++          types.PushBack(dictionary, allocator());
++        }
+       } else if (Take("callback")) {
+         ReadCallback();
+       } else {
+@@ -396,7 +404,8 @@
+         } while (Take(","));
+         Expect(")");
+         declaration.AddMember("platforms", platforms, allocator());
+-      } else if (attribute == "nodoc" || (is_member && attribute == "nocompile")) {
++      } else if (attribute == "nodoc" || (is_member && attribute == "nocompile") ||
++                 (!is_member && attribute == "generate_error_messages")) {
+         declaration.AddMember(String(attribute), Value(true), allocator());
+       } else {
+         Error("Unsupported legacy extension attribute " + std::string(attribute));
+@@ -614,21 +623,64 @@
+ }
+ 
+ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::string_view input,
+-                     std::string_view destination, std::string_view indent, std::string_view failure) {
++                     std::string_view destination, std::string_view indent, std::string_view failure,
++                     std::string_view error_key = {}) {
++  const bool with_errors = !error_key.empty();
++  const auto expected = [&]() -> std::string_view {
++    if (parameter.kind == ParameterKind::kDictionary) {
++      return "dictionary";
++    }
++    if (parameter.kind == ParameterKind::kArray) {
++      return "list";
++    }
++    if (parameter.getter == "GetInt") {
++      return "integer";
++    }
++    if (parameter.getter == "GetDouble") {
++      return "double";
++    }
++    if (parameter.getter == "GetBool") {
++      return "boolean";
++    }
++    return "string";
++  };
++  const auto error_argument = with_errors ? ", error" : "";
+   source << indent << "if (!" << input << '.' << parameter.check << "()";
+   if (parameter.getter == "GetDouble") {
+     source << " && !" << input << ".is_int()";
+   }
+-  source << ")\n" << indent << "  return " << failure << ";\n";
++  source << ')';
++  if (with_errors) {
++    const auto message = "'" + std::string(error_key) + "': expected " + std::string(expected()) + ", got ";
++    source << " {\n" << indent << "  error = u" << QuoteCString(message)
++           << " + base::ASCIIToUTF16(base::Value::GetTypeName(" << input << ".type()));\n";
++  } else {
++    source << '\n';
++  }
++  source << indent << "  return " << failure << ";\n";
++  if (with_errors) {
++    source << indent << "}\n";
++  }
+   if (parameter.kind == ParameterKind::kEnum) {
+     source << indent << destination << " = Parse" << parameter.type << '(' << input << ".GetString());\n"
+-           << indent << "if (" << destination << " == " << parameter.type << "::kNone)\n"
+-           << indent << "  return " << failure << ";\n";
++           << indent << "if (" << destination << " == " << parameter.type << "::kNone)";
++    if (with_errors) {
++      source << " {\n" << indent << "  error = Get" << parameter.type << "ParseError(" << input << ".GetString());\n";
++    } else {
++      source << '\n';
++    }
++    source << indent << "  return " << failure << ";\n";
++    if (with_errors) {
++      source << indent << "}\n";
++    }
+   } else if (parameter.kind == ParameterKind::kDictionary) {
+-    source << indent << "auto converted = " << parameter.type << "::FromValue(" << input << ");\n"
++    source << indent << "auto converted = " << parameter.type << "::FromValue(" << input << error_argument << ");\n"
+            << indent << "if (!converted)\n" << indent << "  return " << failure << ";\n"
+            << indent << destination << " = std::move(*converted);\n";
+   } else if (!parameter.enum_element.empty()) {
++    if (with_errors) {
++      throw std::invalid_argument("Manifest dictionary enum arrays need indexed diagnostics");
++    }
+     source << indent << parameter.type << " converted;\n"
+            << indent << "converted.reserve(" << input << ".GetList().size());\n"
+            << indent << "for (const auto& element : " << input << ".GetList()) {\n"
+@@ -641,7 +693,7 @@
+   } else if (parameter.kind == ParameterKind::kArray) {
+     source << indent << "if (!json_schema_compiler::util::Populate"
+            << (parameter.optional ? "Optional" : "") << "ArrayFromList(" << input << ".GetList(), "
+-           << destination << "))\n" << indent << "  return " << failure << ";\n";
++           << destination << error_argument << "))\n" << indent << "  return " << failure << ";\n";
+   } else {
+     source << indent << destination << " = " << input << '.' << parameter.getter << "();\n";
+   }
+@@ -670,25 +722,27 @@
+ 
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+-                      const ScalarAliases& aliases) {
++                      const ScalarAliases& aliases, bool with_errors) {
+   const auto type = ClassName(id);
++  const auto error_parameter = with_errors ? ", std::u16string& error" : "";
++  const auto error_argument = with_errors ? ", error" : "";
+   header << "struct " << type << " {\n"
+          << "  " << type << "();\n  ~" << type << "();\n"
+          << "  " << type << "(const " << type << "&) = delete;\n"
+          << "  " << type << "& operator=(const " << type << "&) = delete;\n"
+          << "  " << type << '(' << type << "&&) noexcept;\n"
+          << "  " << type << "& operator=(" << type << "&&) noexcept;\n"
+-         << "  static bool Populate(const base::Value::Dict& value, " << type << "& out);\n"
+-         << "  static bool Populate(const base::Value& value, " << type << "& out);\n"
+-         << "  static std::optional<" << type << "> FromValue(const base::Value::Dict& value);\n"
+-         << "  static std::optional<" << type << "> FromValue(const base::Value& value);\n"
++         << "  static bool Populate(const base::Value::Dict& value, " << type << "& out" << error_parameter << ");\n"
++         << "  static bool Populate(const base::Value& value, " << type << "& out" << error_parameter << ");\n"
++         << "  static std::optional<" << type << "> FromValue(const base::Value::Dict& value" << error_parameter << ");\n"
++         << "  static std::optional<" << type << "> FromValue(const base::Value& value" << error_parameter << ");\n"
+          << "  " << type << " Clone() const;\n"
+          << "  base::Value::Dict ToValue() const;\n\n";
+   source << type << "::" << type << "() = default;\n"
+          << type << "::~" << type << "() = default;\n"
+          << type << "::" << type << '(' << type << "&&) noexcept = default;\n"
+          << type << "& " << type << "::operator=(" << type << "&&) noexcept = default;\n\n"
+-         << "bool " << type << "::Populate(const base::Value::Dict& value, " << type << "& out) {\n"
++         << "bool " << type << "::Populate(const base::Value::Dict& value, " << type << "& out" << error_parameter << ") {\n"
+          << "  " << type << " parsed;\n";
+   std::ostringstream clone;
+   std::ostringstream serialize;
+@@ -704,10 +758,15 @@
+     header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
+     source << "  if (const auto* field = value.Find(" << QuoteCString(key) << ")) {\n"
+            << "    const auto& input = *field;\n";
+-    RenderReadValue(source, member, "input", "parsed." + member.name, "    ", "false");
++    RenderReadValue(source, member, "input", "parsed." + member.name, "    ", "false",
++                    with_errors ? key : std::string_view());
+     source << "  }";
+     if (!member.optional) {
+-      source << " else {\n    return false;\n  }";
++      source << " else {\n";
++      if (with_errors) {
++        source << "    error = u" << QuoteCString("'" + std::string(key) + "' is required") << ";\n";
++      }
++      source << "    return false;\n  }";
+     }
+     source << '\n';
+     const auto field = "this->" + member.name;
+@@ -751,18 +810,26 @@
+   }
+   header << "};\n\n";
+   source << "  out = std::move(parsed);\n  return true;\n}\n\n"
+-         << "bool " << type << "::Populate(const base::Value& value, " << type << "& out) {\n"
+-         << "  return value.is_dict() && Populate(value.GetDict(), out);\n}\n\n"
+-         << "std::optional<" << type << "> " << type << "::FromValue(const base::Value::Dict& value) {\n"
+-         << "  " << type << " result;\n  if (!Populate(value, result))\n    return std::nullopt;\n"
++         << "bool " << type << "::Populate(const base::Value& value, " << type << "& out" << error_parameter << ") {\n";
++  if (with_errors) {
++    source << "  if (!value.is_dict()) {\n"
++           << "    error = u\"expected dictionary, got \" + base::ASCIIToUTF16(base::Value::GetTypeName(value.type()));\n"
++           << "    return false;\n  }\n  return Populate(value.GetDict(), out, error);\n}\n\n";
++  } else {
++    source << "  return value.is_dict() && Populate(value.GetDict(), out);\n}\n\n";
++  }
++  source << "std::optional<" << type << "> " << type << "::FromValue(const base::Value::Dict& value" << error_parameter << ") {\n"
++         << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
++         << "  return result;\n}\n\n"
++         << "std::optional<" << type << "> " << type << "::FromValue(const base::Value& value" << error_parameter << ") {\n"
++         << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+          << "  return result;\n}\n\n"
+-         << "std::optional<" << type << "> " << type << "::FromValue(const base::Value& value) {\n"
+-         << "  if (!value.is_dict())\n    return std::nullopt;\n  return FromValue(value.GetDict());\n}\n\n"
+          << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n";
+ }
+ 
+ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums& enums,
+-                        const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
++                        const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
++                        bool with_errors) {
+   std::set<std::string_view> active;
+   std::set<std::string_view> complete;
+   const auto visit = [&](const auto& recurse, std::string_view id, const Value& properties) -> void {
+@@ -786,7 +853,7 @@
+         }
+       }
+     }
+-    RenderDictionary(header, source, id, properties, enums, dictionaries, aliases);
++    RenderDictionary(header, source, id, properties, enums, dictionaries, aliases, with_errors);
+     active.erase(id);
+     complete.insert(id);
+   };
+@@ -898,7 +965,8 @@
+ }
+ 
+ void RenderManifestKeys(std::ostream& header, std::ostream& source,
+-                        const Value& keys, const Enums& enums) {
++                        const Value& keys, const Enums& enums, const DictionaryTypes& dictionaries,
++                        const ScalarAliases& aliases, bool with_errors) {
+   if (!keys.IsObject()) {
+     throw std::invalid_argument("Expected an extension manifest key object");
+   }
+@@ -920,19 +988,24 @@
+   std::set<std::string> names;
+   for (const auto& member : keys.GetObject()) {
+     const auto literal = Text(member.name);
+-    const auto field = FieldName(literal);
++    const auto parameter = ReadParameter(member.value, literal, enums, dictionaries, aliases);
++    const auto& field = parameter.name;
+     const auto key = "k" + ClassName(field);
+-    const auto reference = enums.find(Text(member.value, "$ref"));
+-    if (reference == enums.end() || !names.insert(field).second) {
++    if (!names.insert(field).second || parameter.kind == ParameterKind::kDictionary ||
++        !parameter.enum_element.empty() || (parameter.array_of_dictionaries && !with_errors)) {
+       throw std::invalid_argument("Unsupported or repeated extension manifest key " + std::string(literal));
+     }
+-    const auto type = ClassName(reference->first);
++    const bool enumeration = parameter.kind == ParameterKind::kEnum;
+     header << "  static constexpr char " << key << "[] = " << QuoteCString(literal) << ";\n"
+-           << "  " << type << ' ' << field << " = " << type << "::kNone;\n";
+-    source << "  if (!ParseEnumFromDictionary(root_dict, " << key << ", &Parse" << type << ", "
+-           << (Flag(member.value, "optional") ? "true" : "false") << ",\n"
+-           << "                               " << type << "::kNone, out." << field
+-           << ", error, error_path_reversed)) {\n"
++           << "  " << parameter.DeclarationType() << ' ' << field
++           << (enumeration ? " = " + parameter.type + "::kNone" : "{}") << ";\n";
++    if (enumeration) {
++      source << "  if (!ParseEnumFromDictionary(root_dict, " << key << ", &Parse" << parameter.type << ", "
++             << (parameter.optional ? "true" : "false") << ", " << parameter.type << "::kNone, out.";
++    } else {
++      source << "  if (!json_schema_compiler::manifest_parse_util::ParseFromDictionary(root_dict, " << key << ", out.";
++    }
++    source << field << ", error, error_path_reversed)) {\n"
+            << "    PopulateFinalError(error, error_path_reversed);\n"
+            << "    return false;\n  }\n";
+   }
+@@ -962,9 +1035,13 @@
+   }
+   const auto& api = schema[0];
+   const auto name = Text(api, "namespace");
++  const bool with_errors = Flag(api, "generate_error_messages");
+   if (Find(api, "compiler_options") || Find(api, "properties")) {
+     throw std::invalid_argument(input.string() + ": unsupported scalar extension namespace");
+   }
++  if (with_errors && (!Array(api, "functions").empty() || !Array(api, "events").empty())) {
++    throw std::invalid_argument(input.string() + ": error generation is supported for manifest dictionaries");
++  }
+   auto namespace_name = std::string(namespace_pattern);
+   constexpr std::string_view marker = "%(namespace)s";
+   const auto position = namespace_name.find(marker);
+@@ -1020,9 +1097,9 @@
+   for (const auto& [id, values] : enums) {
+     RenderEnum(header, source, id, values);
+   }
+-  RenderDictionaries(header, source, enums, dictionaries, aliases);
++  RenderDictionaries(header, source, enums, dictionaries, aliases, with_errors);
+   if (manifest) {
+-    RenderManifestKeys(header, source, *manifest, enums);
++    RenderManifestKeys(header, source, *manifest, enums, dictionaries, aliases, with_errors);
+   }
+   for (const auto& function : Array(api, "functions")) {
+     if (Flag(function, "nocompile")) {
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -64,6 +64,7 @@
+                                        "mojo_private.idl",
+                                        "offscreen.idl",
+                                        "power.idl",
++                                       "protocol_handlers.idl",
+                                        "system_cpu.idl",
+                                        "system_memory.idl",
+                                        "system_network.idl",
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -11,6 +11,7 @@
+ #include "extensions/common/api/incognito.h"
+ #include "extensions/common/api/offscreen.h"
+ #include "extensions/common/api/power.h"
++#include "extensions/common/api/protocol_handlers.h"
+ #include "extensions/common/api/system_cpu.h"
+ #include "extensions/common/api/system_memory.h"
+ #include "extensions/common/api/system_network.h"
+@@ -28,6 +29,7 @@
+ namespace incognito = extensions::api::incognito;
+ namespace offscreen = extensions::api::offscreen;
+ namespace power = extensions::api::power;
++namespace protocol = extensions::api::protocol_handlers;
+ namespace system_cpu = extensions::api::system_cpu;
+ namespace system_memory = extensions::api::system_memory;
+ namespace system_network = extensions::api::system_network;
+@@ -219,4 +221,29 @@
+         std::string_view(extension_options::OnPreferredSizeChanged::kEventName) !=
+             "extensionOptionsInternal.onPreferredSizeChanged")
+         return 24;
++
++    base::Value::Dict handler;
++    handler.Set("protocol", "web+notes");
++    handler.Set("name", "Notes");
++    handler.Set("uriTemplate", "/open?url=%s");
++    base::Value::List handlers;
++    handlers.Append(handler.Clone());
++    base::Value::Dict protocols;
++    protocols.Set(protocol::ManifestKeys::kProtocolHandlers, std::move(handlers));
++    protocol::ManifestKeys parsed_protocols;
++    error.clear();
++    if (!protocol::ManifestKeys::ParseFromDictionary(protocols, parsed_protocols, error) ||
++        !error.empty() || parsed_protocols.protocol_handlers.size() != 1 ||
++        parsed_protocols.protocol_handlers[0].Clone().ToValue() != handler)
++        return 25;
++
++    handler.Remove("uriTemplate");
++    base::Value::List invalid_handlers;
++    invalid_handlers.Append(std::move(handler));
++    protocols.Set(protocol::ManifestKeys::kProtocolHandlers, std::move(invalid_handlers));
++    protocol::ManifestKeys invalid_protocols;
++    if (protocol::ManifestKeys::ParseFromDictionary(protocols, invalid_protocols, error) ||
++        error.find(u"Parsing array failed at index 0: 'uriTemplate' is required") == std::u16string::npos ||
++        error.find(u"protocol_handlers") == std::u16string::npos)
++        return 26;
+ }

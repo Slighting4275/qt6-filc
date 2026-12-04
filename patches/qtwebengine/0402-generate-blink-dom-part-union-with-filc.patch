@@ -1,0 +1,104 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -4422,6 +4422,7 @@
+   std::string cpp_type;
+   std::string trait;
+   std::string include;
++  size_t inheritance_depth = 0;
+ 
+   bool IsObject() const {
+     return kind == ObjectUnionMemberKind::kInterface || kind == ObjectUnionMemberKind::kDictionary;
+@@ -4439,6 +4440,7 @@
+   }
+   std::vector<ObjectUnionMember> members;
+   std::set<ObjectUnionMemberKind> kinds;
++  std::set<std::string> cpp_types;
+   for (const auto& operand : type.operands) {
+     if (operand.nullable || !operand.extended_attributes.empty()) {
+       return {};
+@@ -4459,7 +4461,7 @@
+         const auto& declaration = graph.Get(target.primary);
+         const auto cpp = InterfaceClassName(declaration);
+         members.push_back({ObjectUnionMemberKind::kInterface, member.name, member.name, cpp, cpp,
+-                           BlinkImplementationHeader(graph, target.primary, cpp)});
++                           BlinkImplementationHeader(graph, target.primary, cpp), target.ancestors.size()});
+       } else if (target.kind == web_idl::DefinitionKind::kDictionary) {
+         const auto& group = graph.groups.at(target.primary.group);
+         members.push_back({ObjectUnionMemberKind::kDictionary, member.name, member.name, member.name,
+@@ -4470,12 +4472,12 @@
+     } else {
+       return {};
+     }
+-    if (!kinds.insert(members.back().kind).second) {
++    if (!cpp_types.insert(members.back().cpp_type).second ||
++        (!kinds.insert(members.back().kind).second && members.back().kind != ObjectUnionMemberKind::kInterface)) {
+       return {};
+     }
+   }
+-  if ((!kinds.contains(ObjectUnionMemberKind::kInterface) && !kinds.contains(ObjectUnionMemberKind::kDictionary)) ||
+-      (!kinds.contains(ObjectUnionMemberKind::kNumber) && !kinds.contains(ObjectUnionMemberKind::kString))) {
++  if (!kinds.contains(ObjectUnionMemberKind::kInterface) && !kinds.contains(ObjectUnionMemberKind::kDictionary)) {
+     return {};
+   }
+   std::ranges::sort(members, {}, &ObjectUnionMember::name);
+@@ -4592,6 +4594,7 @@
+          << "#include \"base/notreached.h\"\n"
+          << "#include \"third_party/blink/renderer/bindings/core/v8/native_value_traits_impl.h\"\n"
+          << "#include \"third_party/blink/renderer/bindings/core/v8/to_v8_traits.h\"\n"
++         << "#include \"third_party/blink/renderer/platform/bindings/exception_messages.h\"\n"
+          << "#include \"third_party/blink/renderer/platform/bindings/exception_state.h\"\n"
+          << "#include \"third_party/blink/renderer/platform/bindings/v8_per_isolate_data.h\"\n";
+   for (const auto& member : members) {
+@@ -4612,7 +4615,15 @@
+     source << (member.kind == ObjectUnionMemberKind::kString ? "std::move(converted)" : "converted") << ");\n";
+   };
+   const auto dictionary = find(ObjectUnionMemberKind::kDictionary);
+-  const auto interface = find(ObjectUnionMemberKind::kInterface);
++  std::vector<const ObjectUnionMember*> interfaces;
++  for (const auto& member : members) {
++    if (member.kind == ObjectUnionMemberKind::kInterface) {
++      interfaces.push_back(&member);
++    }
++  }
++  std::ranges::sort(interfaces, std::ranges::greater{}, [](const ObjectUnionMember* member) {
++    return std::tuple{member->inheritance_depth, std::string_view(member->idl_name)};
++  });
+   const auto string_member = find(ObjectUnionMemberKind::kString);
+   const auto number = find(ObjectUnionMemberKind::kNumber);
+   if (dictionary != members.end()) {
+@@ -4620,7 +4631,7 @@
+     emit_conversion(*dictionary, "    ");
+     source << "  }\n";
+   }
+-  if (interface != members.end()) {
++  for (const auto* interface : interfaces) {
+     source << "  if (V8PerIsolateData::From(isolate)->HasInstance(" << interface->cpp_type
+            << "::GetStaticWrapperTypeInfo(), value)) {\n"
+            << "    auto* converted = ToScriptWrappable<" << interface->cpp_type
+@@ -4637,7 +4648,14 @@
+     emit_conversion(*number, "    ");
+     source << "  }\n";
+   }
+-  emit_conversion(string_member != members.end() ? *string_member : *number, "  ");
++  if (string_member != members.end()) {
++    emit_conversion(*string_member, "  ");
++  } else if (number != members.end()) {
++    emit_conversion(*number, "  ");
++  } else {
++    source << "  exception_state.ThrowTypeError(ExceptionMessages::ValueNotOfType(UnionNameInIDL()));\n"
++           << "  return nullptr;\n";
++  }
+   source << "}\n\n"
+          << "v8::Local<v8::Value> " << name << "::ToV8(ScriptState* state) const {\n  switch (content_type_) {\n";
+   for (const auto& member : members) {
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -172,6 +172,8 @@
+     "$bindings_gen_dir/core/v8/v8_timeline_range_offset.h",
+   ]
+   web_idl_object_union_outputs = [
++    "$bindings_gen_dir/core/v8/v8_union_childnodepart_documentpartroot.cc",
++    "$bindings_gen_dir/core/v8/v8_union_childnodepart_documentpartroot.h",
+     "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_double.cc",
+     "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_double.h",
+     "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_string_unrestricteddouble.cc",

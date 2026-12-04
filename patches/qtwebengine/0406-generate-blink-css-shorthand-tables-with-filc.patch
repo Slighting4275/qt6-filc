@@ -1,0 +1,325 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -5720,6 +5720,246 @@
+   WriteGeneratedFile(output, header.str());
+ }
+ 
++void GenerateBlinkStylePropertyShorthand(const fs::path& output_dir, const fs::path& input) {
++  const auto document = ParseBlinkJson5(ReadNormalizedText(input));
++  auto properties = ReadCssPropertyNames(document);
++  SortCssPropertiesWithAliases(properties);
++  std::map<std::string, const CssPropertyName*, std::less<>> by_name;
++  std::map<std::string, const Value*, std::less<>> rows;
++  std::set<std::string_view> has_alternative;
++  for (const auto& property : properties) {
++    by_name.emplace(property.name, &property);
++    if (!property.alternative_of.empty()) {
++      has_alternative.insert(property.alternative_of);
++    }
++  }
++  for (const auto& row : StyleDataRows(document)) {
++    rows.emplace(StringMember(row, "name"), &row);
++  }
++
++  struct Shorthand {
++    const CssPropertyName& property;
++    std::string function;
++    std::string_view ultimate_name;
++    std::vector<const CssPropertyName*> longhands;
++    std::vector<std::string_view> flags;
++    bool known_exposed;
++  };
++  std::vector<Shorthand> shorthands;
++  for (const auto& property : properties) {
++    if (!property.longhand_count) {
++      continue;
++    }
++    auto tokens = NameTokens(property.name);
++    std::string function = Lower(tokens.front());
++    for (auto token = std::next(tokens.begin()); token != tokens.end(); ++token) {
++      token->front() = static_cast<char>(std::toupper(static_cast<unsigned char>(token->front())));
++      function += *token;
++    }
++    function += "Shorthand";
++    const auto* ultimate = &property;
++    std::set<const CssPropertyName*> chain;
++    while (!ultimate->alternative_of.empty()) {
++      if (!chain.insert(ultimate).second) {
++        throw std::invalid_argument("Cyclic Blink CSS shorthand alternative for " + property.name);
++      }
++      ultimate = by_name.at(ultimate->alternative_of);
++    }
++    Shorthand shorthand{property, std::move(function), ultimate->name, {}, {},
++                        !property.IsInternal() && property.runtime_flag.empty() &&
++                            !has_alternative.contains(property.name)};
++    std::set<std::string_view> flags;
++    for (const auto& entry : ParameterValue(document, *rows.at(property.name), "longhands")->GetArray()) {
++      const auto name = AsString(entry, "longhands");
++      const auto& longhand = *by_name.at(std::string(name));
++      if (longhand.longhand_count || !longhand.alias_for.empty()) {
++        throw std::invalid_argument("Invalid Blink CSS shorthand member " + longhand.name);
++      }
++      shorthand.longhands.push_back(&longhand);
++      if (!longhand.runtime_flag.empty()) {
++        if (!IsIdentifier(longhand.runtime_flag)) {
++          throw std::invalid_argument("Invalid Blink CSS longhand runtime flag: " + longhand.runtime_flag);
++        }
++        flags.insert(longhand.runtime_flag);
++      }
++    }
++    if (flags.size() > 4) {
++      throw std::invalid_argument("Too many runtime flags in Blink CSS shorthand " + property.name);
++    }
++    shorthand.flags.assign(flags.begin(), flags.end());
++    shorthands.push_back(std::move(shorthand));
++  }
++  std::map<std::string_view, std::vector<const Shorthand*>> reverse;
++  for (const auto& shorthand : shorthands) {
++    for (const auto* longhand : shorthand.longhands) {
++      reverse[longhand->symbol].push_back(&shorthand);
++    }
++  }
++  for (auto& [longhand, matches] : reverse) {
++    // CSSOM prefers larger shorthands, then unprefixed and -webkit- names.
++    std::ranges::stable_sort(matches, {}, [](const Shorthand* shorthand) {
++      const auto name = shorthand->ultimate_name;
++      const int prefix_order = name.starts_with("-webkit-") ? 1 : static_cast<int>(name.starts_with('-')) * 2;
++      return std::tuple{-static_cast<int>(shorthand->longhands.size()), prefix_order, name};
++    });
++  }
++
++  constexpr std::string_view notice = R"CPP(/*
++ * (C) 1999-2003 Lars Knoll (knoll@kde.org)
++ * Copyright (C) 2004, 2005, 2006, 2008 Apple Inc. All rights reserved.
++ * Copyright (C) 2013 Intel Corporation. All rights reserved.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Library General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Library General Public License for more details.
++ *
++ * You should have received a copy of the GNU Library General Public License
++ * along with this library; see the file COPYING.LIB.  If not, write to
++ * the Free Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
++ * Boston, MA 02110-1301, USA.
++ */
++
++// Generated from Blink CSS property metadata. Do not edit.
++
++)CPP";
++  std::ostringstream header;
++  header << notice << R"CPP(#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_PROPERTY_SHORTHAND_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_PROPERTY_SHORTHAND_H_
++
++#include <limits>
++
++#include "base/check_op.h"
++#include "base/containers/span.h"
++#include "third_party/blink/renderer/core/css/css_property_names.h"
++#include "third_party/blink/renderer/core/css/properties/css_property.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
++
++namespace blink {
++
++class StylePropertyShorthand {
++ public:
++  using Properties = base::span<const CSSProperty* const>;
++
++  constexpr StylePropertyShorthand() : shorthand_id_(CSSPropertyID::kInvalid) {}
++  constexpr StylePropertyShorthand(CSSPropertyID id, Properties properties)
++      : properties_(properties), shorthand_id_(id) {
++    DCHECK_LE(properties.size(), std::numeric_limits<unsigned>::max());
++  }
++
++  const Properties& properties() const { return properties_; }
++  unsigned length() const { return static_cast<unsigned>(properties_.size()); }
++  CSSPropertyID id() const { return shorthand_id_; }
++
++ private:
++  Properties properties_;
++  CSSPropertyID shorthand_id_;
++};
++
++)CPP";
++  std::ostringstream source;
++  source << notice << R"CPP(#include "third_party/blink/renderer/core/style_property_shorthand.h"
++
++#include "third_party/blink/renderer/core/css/properties/longhands.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++namespace blink {
++
++)CPP";
++  for (const auto& shorthand : shorthands) {
++    const auto emit_expansion = [&](unsigned mask) {
++      std::vector<const CssPropertyName*> enabled;
++      for (const auto* longhand : shorthand.longhands) {
++        const auto flag = std::ranges::find(shorthand.flags, longhand->runtime_flag);
++        if (flag == shorthand.flags.end() || (mask & (1U << (flag - shorthand.flags.begin())))) {
++          enabled.push_back(longhand);
++        }
++      }
++      if (enabled.empty()) {
++        source << "  static const StylePropertyShorthand shorthand;\n";
++        return;
++      }
++      source << "  static const CSSProperty* longhands[] = {\n";
++      for (const auto* longhand : enabled) {
++        source << "    &GetCSSProperty" << longhand->symbol.substr(1) << "(),\n";
++      }
++      source << "  };\n  static const StylePropertyShorthand shorthand(CSSPropertyID::"
++             << shorthand.property.symbol << ", longhands);\n";
++    };
++    const unsigned expansion_count = 1U << shorthand.flags.size();
++    for (unsigned mask = 1; mask < expansion_count; ++mask) {
++      source << "static const StylePropertyShorthand* " << shorthand.function << mask << "() {\n";
++      for (size_t index = 0; index < shorthand.flags.size(); ++index) {
++        source << "  if (" << ((mask & (1U << index)) ? "!" : "") << "RuntimeEnabledFeatures::"
++               << shorthand.flags[index] << "Enabled(nullptr))\n    return nullptr;\n";
++      }
++      emit_expansion(mask);
++      source << "  return &shorthand;\n}\n\n";
++    }
++    header << "const StylePropertyShorthand& " << shorthand.function << "();\n";
++    source << "const StylePropertyShorthand& " << shorthand.function << "() {\n";
++    for (unsigned mask = 1; mask < expansion_count; ++mask) {
++      source << "  if (const auto* shorthand = " << shorthand.function << mask << "())\n"
++             << "    return *shorthand;\n";
++    }
++    for (const auto flag : shorthand.flags) {
++      source << "  DCHECK(!RuntimeEnabledFeatures::" << flag << "Enabled(nullptr));\n";
++    }
++    emit_expansion(0);
++    source << "  return shorthand;\n}\n\n";
++  }
++  header << R"CPP(
++const StylePropertyShorthand& transitionShorthandForParsing();
++CORE_EXPORT const StylePropertyShorthand& shorthandForProperty(CSSPropertyID);
++void getMatchingShorthandsForLonghand(CSSPropertyID, Vector<StylePropertyShorthand, 4>*);
++unsigned indexOfShorthandForLonghand(CSSPropertyID, const Vector<StylePropertyShorthand, 4>&);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_STYLE_PROPERTY_SHORTHAND_H_
++)CPP";
++  source << "const StylePropertyShorthand& shorthandForProperty(CSSPropertyID id) {\n"
++         << "  switch (id) {\n";
++  for (const auto& shorthand : shorthands) {
++    source << "    case CSSPropertyID::" << shorthand.property.symbol
++           << ":\n      return " << shorthand.function << "();\n";
++  }
++  source << R"CPP(    default: {
++      static const StylePropertyShorthand empty_shorthand;
++      return empty_shorthand;
++    }
++  }
++}
++
++void getMatchingShorthandsForLonghand(CSSPropertyID id, Vector<StylePropertyShorthand, 4>* result) {
++  DCHECK(result->empty());
++  switch (id) {
++)CPP";
++  for (const auto& [symbol, matches] : reverse) {
++    source << "    case CSSPropertyID::" << symbol << ":\n";
++    for (const auto* shorthand : matches) {
++      const auto exposure = "CSSProperty::Get(CSSPropertyID::" + shorthand->property.symbol + ").IsWebExposed()";
++      if (shorthand->known_exposed) {
++        source << "      DCHECK(" << exposure << ");\n"
++               << "      result->UncheckedAppend(" << shorthand->function << "());\n";
++      } else {
++        source << "      if (" << exposure << ")\n"
++               << "        result->UncheckedAppend(" << shorthand->function << "());\n";
++      }
++    }
++    source << "      break;\n";
++  }
++  source << "    default:\n      break;\n  }\n}\n\n}  // namespace blink\n";
++
++  WriteGeneratedFile(output_dir / "style_property_shorthand.h", header.str());
++  WriteGeneratedFile(output_dir / "style_property_shorthand.cc", source.str());
++}
++
+ void GenerateBlinkCssValueMappings(const fs::path& output, const fs::path& properties_path,
+                                    const fs::path& aliases_path, const fs::path& keywords_path) {
+   const auto properties_doc = ParseBlinkJson5(ReadNormalizedText(properties_path));
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -75,6 +75,8 @@
+                                              const std::filesystem::path& extra_fields);
+ void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& source);
++void GenerateBlinkStylePropertyShorthand(const std::filesystem::path& output_dir,
++                                         const std::filesystem::path& source);
+ void GenerateBlinkCssValueMappings(const std::filesystem::path& output,
+                                    const std::filesystem::path& properties,
+                                    const std::filesystem::path& aliases,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1639,6 +1639,8 @@
+       qt_filc::GenerateBlinkCssPropertyDeclarations(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-value-mappings" && argc == 6) {
+       qt_filc::GenerateBlinkCssValueMappings(argv[2], argv[3], argv[4], argv[5]);
++    } else if (command == "blink-style-property-shorthand" && argc == 4) {
++      qt_filc::GenerateBlinkStylePropertyShorthand(argv[2], argv[3]);
+     } else if (command == "blink-css-value-keywords" && argc == 4) {
+       qt_filc::GenerateBlinkCssValueKeywords(argv[2], argv[3]);
+     } else if (command == "blink-css-unit-trie" && argc == 4) {
+@@ -1764,7 +1766,7 @@
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+           "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
+-          "blink-css-property-classes, blink-css-value-mappings, "
++          "blink-css-property-classes, blink-css-value-mappings, blink-style-property-shorthand, "
+           "blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -1108,16 +1108,32 @@
+   outputs = [ "$blink_core_output_dir/css/media_features.h" ]
+ }
+ 
+-css_properties("make_core_generated_style_property_shorthand") {
+-  script = "../build/scripts/core/css/make_style_shorthands.py"
+-  other_inputs = [
+-    "../build/scripts/core/css/templates/style_property_shorthand.cc.tmpl",
+-    "../build/scripts/core/css/templates/style_property_shorthand.h.tmpl",
+-  ]
+-  outputs = [
+-    "$blink_core_output_dir/style_property_shorthand.cc",
+-    "$blink_core_output_dir/style_property_shorthand.h",
+-  ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_style_property_shorthand") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [ "css/css_properties.json5" ]
++    outputs = [
++      "$blink_core_output_dir/style_property_shorthand.cc",
++      "$blink_core_output_dir/style_property_shorthand.h",
++    ]
++    args = [
++      "blink-style-property-shorthand",
++      rebase_path(blink_core_output_dir, root_build_dir),
++    ] + rebase_path(inputs, root_build_dir)
++  }
++} else {
++  css_properties("make_core_generated_style_property_shorthand") {
++    script = "../build/scripts/core/css/make_style_shorthands.py"
++    other_inputs = [
++      "../build/scripts/core/css/templates/style_property_shorthand.cc.tmpl",
++      "../build/scripts/core/css/templates/style_property_shorthand.h.tmpl",
++    ]
++    outputs = [
++      "$blink_core_output_dir/style_property_shorthand.cc",
++      "$blink_core_output_dir/style_property_shorthand.h",
++    ]
++  }
+ }
+ 
+ css_properties("make_core_generated_cssom_types") {

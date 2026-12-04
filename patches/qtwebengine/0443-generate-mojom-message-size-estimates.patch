@@ -1,0 +1,184 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -125,6 +125,7 @@
+   std::optional<bool> sync;
+   std::optional<bool> no_interrupt;
+   std::optional<bool> unlimited_size;
++  std::optional<bool> estimate_size;
+   std::optional<int32_t> minimum_version;
+   std::optional<MojomEnumAttribute> allowed_context;
+ };
+@@ -1480,7 +1481,8 @@
+       MojomMethod method;
+       DefinitionAttributes enum_attributes;
+       ReadAttributes([&](const std::string& attribute) {
+-        if (attribute == "Sync" || attribute == "NoInterrupt" || attribute == "UnlimitedSize") {
++        if (attribute == "Sync" || attribute == "NoInterrupt" ||
++            attribute == "UnlimitedSize" || attribute == "EstimateSize") {
+           bool value = true;
+           if (Consume("=")) {
+             const auto boolean = Identifier();
+@@ -1493,8 +1495,10 @@
+             method.sync = value;
+           } else if (attribute == "NoInterrupt") {
+             method.no_interrupt = value;
+-          } else {
++          } else if (attribute == "UnlimitedSize") {
+             method.unlimited_size = value;
++          } else {
++            method.estimate_size = value;
+           }
+         } else if (attribute == "MinVersion") {
+           method.minimum_version = ReadMinimumVersion();
+@@ -1509,7 +1513,7 @@
+         }
+       });
+       if (Consume("enum")) {
+-        if (method.sync || method.no_interrupt || method.unlimited_size ||
++        if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
+             method.minimum_version || method.allowed_context) {
+           Error("Unsupported Mojom interface enum attributes");
+         }
+@@ -1528,7 +1532,7 @@
+         Error("Mojom interface enum attributes require an enum");
+       }
+       if (Consume("const")) {
+-        if (method.sync || method.no_interrupt || method.unlimited_size ||
++        if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
+             method.minimum_version || method.allowed_context) {
+           Error("Unsupported Mojom interface constant attributes");
+         }
+@@ -2929,8 +2933,8 @@
+     writer.NoneProperty("response_param_struct");
+   }
+   writer.NoneProperty("result_response");
+-  if (method.sync || method.no_interrupt || method.unlimited_size || method.condition ||
+-      method.minimum_version || method.allowed_context) {
++  if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
++      method.condition || method.minimum_version || method.allowed_context) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (method.sync) {
+@@ -2942,6 +2946,9 @@
+       if (method.unlimited_size) {
+         writer.Property("UnlimitedSize", [&] { writer.Bool(*method.unlimited_size); });
+       }
++      if (method.estimate_size) {
++        writer.Property("EstimateSize", [&] { writer.Bool(*method.estimate_size); });
++      }
+       if (method.minimum_version) {
+         writer.NumberProperty("MinVersion", *method.minimum_version);
+       }
+@@ -5373,9 +5380,11 @@
+ void WriteRequestMessage(std::ostream& source, const MojomMethod& method,
+                          std::string_view interface, std::string_view cpp_namespace,
+                          std::string_view ipc_name, bool sync) {
++  const auto message_id = "static_cast<uint32_t>(messages::" + std::string(interface) +
++                          "::k" + method.name + ')';
++  const bool estimate_size = !sync && method.estimate_size.value_or(false);
+   source << "  using namespace mojo::internal;\n"
+-         << "  mojo::Message message(static_cast<uint32_t>(messages::" << interface << "::k"
+-         << method.name << "), "
++         << "  mojo::Message message(" << message_id << ", "
+          << (method.response ? "mojo::Message::kFlagExpectsResponse" : "0");
+   if (sync) {
+     source << " | mojo::Message::kFlagIsSync";
+@@ -5386,13 +5395,21 @@
+   if (method.unlimited_size.value_or(false)) {
+     source << ", MOJO_CREATE_MESSAGE_FLAG_UNLIMITED_SIZE";
+   }
+-  source << ", 0);\n";
++  if (estimate_size) {
++    source << ", size_estimator_.EstimatePayloadSize(" << message_id << "));\n";
++  } else {
++    source << ", 0);\n";
++  }
+   WriteMethodPayload(source, std::string(interface) + '_' + method.name + "_Params",
+                      cpp_namespace, std::string(ipc_name) + '.' + method.name,
+                      method.parameters);
+   source << "#if defined(ENABLE_IPC_FUZZER)\n"
+          << "  message.set_interface_name(" << interface << "::Name_);\n"
+          << "  message.set_method_name(\"" << method.name << "\");\n#endif\n";
++  if (estimate_size) {
++    source << "  size_estimator_.TrackPayloadSize(" << message_id
++           << ", message.payload_num_bytes());\n";
++  }
+ }
+ 
+ void WriteSyncProxy(std::ostream& source, const MojomMethod& method, const CppMethodContext& context,
+@@ -5470,6 +5487,12 @@
+   source << "  return false;\n}\n";
+ }
+ 
++bool HasEstimatedMessages(const MojomInterface& interface) {
++  return std::ranges::any_of(interface.methods, [](const auto& method) {
++    return method.estimate_size.value_or(false);
++  });
++}
++
+ void WriteInterfaceVariant(std::ostream& header, std::ostream& source,
+                           std::ostream& test_utils, const MojomInterface& definition,
+                           const CppMethodContext& context, std::string_view cpp_namespace,
+@@ -5492,6 +5515,7 @@
+   const bool uninterruptable = std::ranges::any_of(definition.methods, [](const auto& method) {
+     return method.no_interrupt.value_or(false);
+   });
++  const bool estimates_messages = HasEstimatedMessages(definition);
+   const auto prefix = exports.attribute.empty() ? std::string() : exports.attribute + ' ';
+   header << "\nclass " << proxy << ";\n"
+          << "template <typename ImplRefTraits> class " << stub << ";\n"
+@@ -5593,8 +5617,11 @@
+     header << "  void " << method.name << '(' << RequestParameters(method, context)
+            << ") final;\n";
+   }
+-  header << "\n private:\n  [[maybe_unused]] mojo::MessageReceiverWithResponder* receiver_;\n};\n\n"
+-         << "class " << prefix << dispatch << " {\n public:\n"
++  header << "\n private:\n  [[maybe_unused]] mojo::MessageReceiverWithResponder* receiver_;\n";
++  if (estimates_messages) {
++    header << "  mojo::internal::MessageSizeEstimator size_estimator_;\n";
++  }
++  header << "};\n\nclass " << prefix << dispatch << " {\n public:\n"
+          << "  static bool Accept(" << name << "* impl, mojo::Message* message);\n"
+          << "  static bool AcceptWithResponder(" << name << "* impl, mojo::Message* message,\n"
+          << "      std::unique_ptr<mojo::MessageReceiverWithStatus> responder);\n};\n\n"
+@@ -5662,7 +5689,18 @@
+     source << "#endif\n";
+   }
+   source << '\n' << proxy << "::" << proxy << "(mojo::MessageReceiverWithResponder* receiver)\n"
+-         << "    : receiver_(receiver) {}\n";
++         << "    : receiver_(receiver) {";
++  if (estimates_messages) {
++    source << "\n  if (base::FeatureList::IsEnabled(mojo::features::kMojoPredictiveAllocation)) {\n";
++    for (const auto& method : definition.methods) {
++      if (method.estimate_size.value_or(false)) {
++        source << "    size_estimator_.EnablePredictiveAllocation(static_cast<uint32_t>(messages::"
++               << name << "::k" << method.name << "));\n";
++      }
++    }
++    source << "  }\n";
++  }
++  source << "}\n";
+   for (const auto& method : definition.methods) {
+     if (method.sync.value_or(false)) {
+       WriteSyncProxy(source, method, context, name, proxy, cpp_namespace, ipc_name);
+@@ -5916,6 +5954,10 @@
+       header << "#include \"base/token.h\"\n";
+     }
+   }
++  const bool estimates_messages = std::ranges::any_of(module.interfaces, HasEstimatedMessages);
++  if (estimates_messages) {
++    header << "#include \"mojo/public/cpp/bindings/lib/message_size_estimator.h\"\n";
++  }
+   for (const auto& public_header : public_headers) {
+     CheckBindingPath(public_header);
+     header << "#include \"" << public_header << "\"\n";
+@@ -5933,6 +5975,9 @@
+   source << "// Generated from Mojom. Do not edit.\n\n" << include(variant + ".h")
+          << "#include \"mojo/public/cpp/bindings/mojo_buildflags.h\"\n"
+             "#include \"third_party/perfetto/include/perfetto/tracing/traced_value.h\"\n";
++  if (estimates_messages) {
++    source << "#include \"mojo/public/cpp/bindings/features.h\"\n";
++  }
+   for (const auto& trait_header : trait_headers) {
+     CheckBindingPath(trait_header);
+     source << "#include \"" << trait_header << "\"\n";

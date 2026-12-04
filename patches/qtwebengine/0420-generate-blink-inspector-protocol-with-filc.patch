@@ -1,0 +1,314 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen_model.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen_model.h
+@@ -132,9 +132,6 @@
+ inline Value ReadConfig(const rapidjson::Value& input, const std::string& crdtp_directory,
+                         bool use_embedder_types) {
+   auto config = ReadValue(input).Properties();
+-  if (config.contains("imported") && config.at("imported").Truth()) {
+-    throw std::runtime_error("The Fil-C V8 inspector generator requires a single protocol input");
+-  }
+   if (use_embedder_types) {
+     config.insert_or_assign("use_embedder_types", true);
+   }
+@@ -147,21 +144,19 @@
+ 
+ class Protocol {
+  public:
+-  Protocol(Value config, const rapidjson::Value& input) : config_(std::move(config)) {
+-    if (!input.IsObject() || !input.HasMember("domains") || !input["domains"].IsArray() ||
+-        !input.HasMember("version") || !input["version"].IsObject()) {
+-      throw std::runtime_error("Expected an inspector protocol with domains and version");
+-    }
+-    const auto version = ReadValue(input["version"]);
+-    const auto version_text = version.Attribute("major").Text() + '.' + version.Attribute("minor").Text();
+-    for (const auto& domain : input["domains"].GetArray()) {
+-      if (!domain.IsObject() || !domain.HasMember("domain")) {
+-        throw std::runtime_error("Expected an inspector domain name");
++  Protocol(Value config, const rapidjson::Value& input, const rapidjson::Value& imported)
++      : config_(std::move(config)) {
++    const auto import_config = config_.Attribute("imported");
++    if (import_config.Truth() == imported.IsNull()) {
++      throw std::runtime_error("Inspector imported schema and configuration must be provided together");
++    }
++    ReadDomains(input, primary_domains_);
++    if (!imported.IsNull()) {
++      ReadDomains(imported, imported_domains_);
++      const auto namespaces = import_config.Attribute("namespace");
++      for (const auto& part : namespaces.Items()) {
++        imported_namespace_ += part.Text() + "::";
+       }
+-      const auto name = JsonText(domain["domain"]);
+-      auto fields = ReadValue(domain, name).Properties();
+-      fields.emplace("version", version_text);
+-      domains_.emplace_back(std::move(fields));
+     }
+     types_.emplace("number", Primitive("double", false, "0"));
+     types_.emplace("integer", Primitive("int", false, "0"));
+@@ -189,13 +184,18 @@
+ 
+   bool GenerateDomain(std::string_view name) const {
+     const auto options = config_.Attribute("protocol").Attribute("options");
+-    return !options.Truth() || Option(name).Truth();
++    return options.Truth() ? Option(name).Truth() : primary_domains_.contains(name);
+   }
+ 
+   bool ExportDomain(std::string_view name) const {
+     return Option(name).Contains("exported");
+   }
+ 
++  bool ImportDomain(std::string_view name) const {
++    const auto options = config_.Attribute("imported").Attribute("options");
++    return options.Truth() ? Option(name, "imported").Truth() : imported_domains_.contains(name);
++  }
++
+   Value Invoke(std::string_view name, const Value& receiver, std::span<const Argument> args) {
+     const auto arg = [&](size_t index) -> const Value& {
+       if (index >= args.size()) {
+@@ -287,7 +287,13 @@
+       return ExportDomain(arg(0).Text());
+     }
+     if (name == "protocol.is_imported_dependency") {
+-      return GenerateDomain(arg(0).Text());
++      return GenerateDomain(arg(0).Text()) || ImportDomain(arg(0).Text());
++    }
++    if (name == "protocol.is_imported") {
++      const auto options = config_.Attribute("imported").Attribute("options");
++      return options.Truth() ? Includes(Option(arg(0).Text(), "imported").Attribute("imported"),
++                                       arg(1).Text())
++                             : ImportDomain(arg(0).Text());
+     }
+     if (name == "protocol.generate_type") {
+       return used_.contains(arg(0).Text() + '.' + arg(1).Text());
+@@ -306,8 +312,29 @@
+   }
+ 
+  private:
+-  Value Option(std::string_view name) const {
+-    const auto options = config_.Attribute("protocol").Attribute("options");
++  void ReadDomains(const rapidjson::Value& input, std::set<std::string, std::less<>>& names) {
++    if (!input.IsObject() || !input.HasMember("domains") || !input["domains"].IsArray() ||
++        !input.HasMember("version") || !input["version"].IsObject()) {
++      throw std::runtime_error("Expected an inspector protocol with domains and version");
++    }
++    const auto version = ReadValue(input["version"]);
++    const auto version_text = version.Attribute("major").Text() + '.' + version.Attribute("minor").Text();
++    for (const auto& domain : input["domains"].GetArray()) {
++      if (!domain.IsObject() || !domain.HasMember("domain")) {
++        throw std::runtime_error("Expected an inspector domain name");
++      }
++      const auto name = JsonText(domain["domain"]);
++      if (!names.insert(name).second) {
++        throw std::runtime_error("Duplicate inspector domain " + name);
++      }
++      auto fields = ReadValue(domain, name).Properties();
++      fields.emplace("version", version_text);
++      domains_.emplace_back(std::move(fields));
++    }
++  }
++
++  Value Option(std::string_view name, std::string_view group = "protocol") const {
++    const auto options = config_.Attribute(group).Attribute("options");
+     for (const auto& option : options.Items()) {
+       if (option.Attribute("domain").Text() == name) {
+         return option;
+@@ -341,9 +368,11 @@
+     }
+     Value type;
+     if (definition->second.Attribute("type").Text() == "object") {
+-      auto qualified = name;
+-      qualified.replace(qualified.find('.'), 1, "::");
+-      type = OwnedType("protocol::" + qualified);
++      const auto separator = name.find('.');
++      const auto domain = name.substr(0, separator);
++      const auto identifier = name.substr(separator + 1);
++      type = ImportDomain(domain) ? OwnedType(imported_namespace_ + domain + "::API::" + identifier)
++                                  : OwnedType("protocol::" + domain + "::" + identifier);
+     } else {
+       type = ResolveType(definition->second);
+     }
+@@ -417,6 +446,9 @@
+ 
+   Value config_;
+   Value::Array domains_;
++  std::set<std::string, std::less<>> primary_domains_;
++  std::set<std::string, std::less<>> imported_domains_;
++  std::string imported_namespace_;
+   std::map<std::string, Value> definitions_;
+   std::map<std::string, Value> types_;
+   std::set<std::string> active_;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen.h
+@@ -47,7 +47,7 @@
+ }
+ 
+ inline std::map<fs::path, std::string> Render(
+-    const rapidjson::Document& schema, const fs::path& config_file,
++    const rapidjson::Document& schema, const rapidjson::Document& imported, const fs::path& config_file,
+     const fs::path& templates, std::string_view include_directory, const fs::path& output,
+     bool use_embedder_types) {
+   const auto first = include_directory.find_first_not_of('/');
+@@ -56,7 +56,7 @@
+   }
+   Protocol protocol(ReadConfig(ReadJson(config_file),
+                               std::string(include_directory.substr(first)) + "/crdtp",
+-                              use_embedder_types), schema);
++                              use_embedder_types), schema, imported);
+   const auto config = protocol.Config();
+   const Call invoke = [&](std::string_view name, const Value& receiver, std::span<const Argument> args) {
+     return protocol.Invoke(name, receiver, args);
+@@ -83,6 +83,10 @@
+   std::map<fs::path, std::string> files;
+   for (const auto& domain : protocol.Domains()) {
+     const auto name = domain.Attribute("domain").Text();
++    if (protocol.ImportDomain(name)) {
++      files.emplace(base / filename(prefix + name), render("templates/Imported_h.template", domain));
++      continue;
++    }
+     if (!protocol.GenerateDomain(name)) {
+       continue;
+     }
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
+@@ -21,7 +21,8 @@
+                            std::string_view include_directory,
+                            const std::filesystem::path& first_output,
+                            const std::filesystem::path& depfile,
+-                           bool use_embedder_types, std::span<char* const> expected);
++                           bool use_embedder_types, std::span<char* const> expected,
++                           const std::filesystem::path& imported_protocol = {});
+ void ValidateInspectorProtocol(const std::filesystem::path& stamp,
+                                const std::filesystem::path& depfile,
+                                std::span<char* const> inputs);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
+@@ -378,13 +378,22 @@
+                     std::string_view include_directory,
+                     const fs::path& first_output,
+                     const fs::path& depfile,
+-                    bool use_embedder_types, std::span<char* const> expected) {
+-    auto schema = ReadSchema(protocol.lexically_normal());
+-    rapidjson::Document json(rapidjson::kObjectType);
+-    json.AddMember("version", schema.version, allocator_);
+-    json.AddMember("domains", schema.domains, allocator_);
+-    const auto files = inspector_codegen::Render(json, config, templates, include_directory, output,
+-                                                 use_embedder_types);
++                    bool use_embedder_types, std::span<char* const> expected,
++                    const fs::path& imported_protocol) {
++    const auto read_protocol = [this](const fs::path& path) {
++      rapidjson::Document json;
++      if (!path.empty()) {
++        auto schema = ReadSchema(path.lexically_normal());
++        json.SetObject();
++        json.AddMember("version", schema.version, allocator_);
++        json.AddMember("domains", schema.domains, allocator_);
++      }
++      return json;
++    };
++    const auto json = read_protocol(protocol);
++    const auto imported = read_protocol(imported_protocol);
++    const auto files = inspector_codegen::Render(json, imported, config, templates,
++                                                 include_directory, output, use_embedder_types);
+     Require(files.contains(first_output), "Inspector template omitted its first declared output");
+     std::set<fs::path> declared;
+     for (const auto* file : expected) {
+@@ -720,9 +729,10 @@
+                            std::string_view include_directory,
+                            const fs::path& first_output,
+                            const fs::path& depfile,
+-                           bool use_embedder_types, std::span<char* const> expected) {
++                           bool use_embedder_types, std::span<char* const> expected,
++                           const fs::path& imported_protocol) {
+   ProtocolParser().GenerateCode(output, config, protocol, templates, include_directory,
+-                                 first_output, depfile, use_embedder_types, expected);
++                                first_output, depfile, use_embedder_types, expected, imported_protocol);
+ }
+ 
+ void ValidateInspectorProtocol(const fs::path& stamp,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1717,6 +1717,10 @@
+       qt_filc::GenerateInspectorCode(argv[2], argv[3], argv[4], argv[5],
+                                     argv[6], argv[7], argv[8], true,
+                                     std::span(argv + 9, argc - 9));
++    } else if (command == "blink-inspector-codegen" && argc >= 10) {
++      qt_filc::GenerateInspectorCode(argv[2], argv[3], argv[4], argv[5],
++                                    argv[6], argv[7], argv[8], false,
++                                    std::span(argv + 10, argc - 10), argv[9]);
+     } else if (command == "inspector-compat" && argc >= 5) {
+       qt_filc::ValidateInspectorProtocol(argv[2], argv[3],
+                                          std::span(argv + 4, argc - 4));
+@@ -1793,7 +1797,7 @@
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+-          "inspector-protocol, inspector-compat, v8-inspector-codegen, browser-inspector-codegen, "
++          "inspector-protocol, inspector-compat, v8-inspector-codegen, browser-inspector-codegen, blink-inspector-codegen, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, glslang-intrinsics, "
+--- a/src/3rdparty/chromium/third_party/inspector_protocol/inspector_protocol.gni
++++ b/src/3rdparty/chromium/third_party/inspector_protocol/inspector_protocol.gni
+@@ -54,6 +54,7 @@
+     }
+     if (!use_embedder_types) {
+       inputs += [
++        "$inspector_protocol_dir/lib/Protocol_cpp.template",
+         "$inspector_protocol_dir/lib/ValueConversions_cpp.template",
+         "$inspector_protocol_dir/lib/ValueConversions_h.template",
+         "$inspector_protocol_dir/lib/Values_cpp.template",
+@@ -70,24 +71,31 @@
+     depfile = "${invoker.out_dir}/${target_name}.d"
+ 
+     if (_filc_protocol_tool != "" && defined(invoker.filc_protocol_source)) {
+-      assert(use_embedder_types)
++      _has_import = defined(invoker.filc_protocol_import)
++      assert(use_embedder_types != _has_import)
+       not_needed(invoker, [ "config_values", "jinja_dir" ])
+       script = _filc_protocol_tool
+       run_script_directly = true
++      _command = "browser-inspector-codegen"
++      if (_has_import) {
++        _command = "blink-inspector-codegen"
++      }
+       args = [
+-               "browser-inspector-codegen",
+-               rebase_path(invoker.out_dir, root_build_dir),
+-               rebase_path(invoker.config_file, root_build_dir),
+-               rebase_path(invoker.filc_protocol_source, root_build_dir),
+-               rebase_path(inspector_protocol_dir, root_build_dir),
+-               inspector_protocol_dir,
+-               rebase_path(_stampfile, root_build_dir),
+-               rebase_path(depfile, root_build_dir),
+-             ] + rebase_path(outputs, root_build_dir)
+-    } else {
+-      if (defined(invoker.filc_protocol_source)) {
+-        not_needed(invoker, [ "filc_protocol_source" ])
++        _command,
++        rebase_path(invoker.out_dir, root_build_dir),
++        rebase_path(invoker.config_file, root_build_dir),
++        rebase_path(invoker.filc_protocol_source, root_build_dir),
++        rebase_path(inspector_protocol_dir, root_build_dir),
++        inspector_protocol_dir,
++        rebase_path(_stampfile, root_build_dir),
++        rebase_path(depfile, root_build_dir),
++      ]
++      if (_has_import) {
++        args += [ rebase_path(invoker.filc_protocol_import, root_build_dir) ]
+       }
++      args += rebase_path(outputs, root_build_dir)
++    } else {
++      not_needed(invoker, [ "filc_protocol_source", "filc_protocol_import" ])
+       script = "$inspector_protocol_dir/code_generator.py"
+       jinja_dir = "//third_party"
+       if (defined(invoker.jinja_dir)) {
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/inspector/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/inspector/BUILD.gn
+@@ -16,6 +16,8 @@
+   inspector_protocol_dir = _inspector_protocol_dir
+   browser_protocol =
+       "//third_party/blink/public/devtools_protocol/browser_protocol.pdl"
++  filc_protocol_source = browser_protocol
++  filc_protocol_import = v8_inspector_js_protocol
+   out_dir = blink_core_output_dir
+ 
+   config_file = "inspector_protocol_config.json"

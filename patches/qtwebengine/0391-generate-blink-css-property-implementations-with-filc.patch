@@ -1,0 +1,533 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -5405,10 +5405,289 @@
+   WriteGeneratedFile(output, header.str());
+ }
+ 
++namespace {
++
++std::string CssPropertyJsName(const std::string& name) {
++  auto tokens = NameTokens(name);
++  std::string result = Lower(tokens.front());
++  for (auto& token : std::span(tokens).subspan(1)) {
++    token.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(token.front())));
++    result += token;
++  }
++  return result;
++}
++
++std::string StylePropertyGetter(const Value& document, const Value& row) {
++  auto getter = Parameter(document, row, "getter");
++  if (getter.empty()) {
++    getter = StyleMethodName(document, row);
++    const auto type = Parameter(document, row, "type_name");
++    const auto scope = type.rfind("::");
++    if (std::string_view(type).substr(scope == type.npos ? 0 : scope + 2) == getter) {
++      getter.insert(0, "Get");
++    }
++  }
++  return getter;
++}
++
++void RenderBlinkStyleBuilder(std::ostream& output, std::string_view class_name,
++                            const CssPropertyName& property, const Value& document,
++                            const StyleFieldAliases& aliases,
++                            const std::map<std::string, const Value*, std::less<>>& rows) {
++  const auto& row = *rows.at(property.name);
++  const auto flag = [&](const char* key) {
++    const auto* value = ParameterValue(document, row, key);
++    return value && value->IsBool() && value->GetBool();
++  };
++  const auto text = [&](const char* key) { return Parameter(document, row, key); };
++  const auto name = StyleMethodName(document, row);
++  const auto derived = [&](const char* key, std::string fallback) {
++    auto explicit_name = text(key);
++    return explicit_name.empty() ? fallback : explicit_name;
++  };
++  const auto* arguments = ParameterValue(document, row, "style_builder_template_args");
++  const auto argument = [&](const char* key, std::string fallback = {}) {
++    auto value = arguments && arguments->IsObject() ? StringMember(*arguments, key) : std::string();
++    return value.empty() ? fallback : value;
++  };
++  const auto kind = text("style_builder_template");
++  const bool font = flag("font");
++  const auto initial_getter = derived("initial", "Initial" + name);
++  const auto getter = StylePropertyGetter(document, row);
++  const auto setter = (font ? "state.GetFontBuilder()." : "state.StyleBuilder().") +
++                      derived("setter", "Set" + name);
++  const auto input_type = derived("type_name", "E" + name);
++  auto type = input_type;
++  if (const auto* expanded = ExpandedStyleField(document, row, aliases, "type_name");
++      expanded && !expanded->IsNull()) {
++    type = AsString(*expanded, "type_name");
++  }
++  const auto* field = ExpandedStyleField(document, row, aliases, "field_template");
++  const auto field_kind = field && !field->IsNull() ? AsString(*field, "field_template") : std::string_view();
++  if (field_kind == "derived_flag") {
++    type = "unsigned";
++  } else if (field_kind == "monotonic_flag") {
++    type = "bool";
++  }
++  const auto wrapper = text("wrapper_pointer_name");
++  if (!wrapper.empty() && field_kind == "external") {
++    type = wrapper + '<' + type + '>';
++  }
++  constexpr std::string_view primitive_types[] = {
++      "short", "unsigned short", "int", "unsigned int", "unsigned", "float", "LineClampValue",
++  };
++  const auto converter = derived("converter", std::ranges::contains(primitive_types, input_type)
++      ? "CSSPrimitiveValue" : "CSSIdentifierValue");
++  const auto conversion = [&]() {
++    if (converter == "CSSPrimitiveValue") {
++      return setter + "(To<CSSPrimitiveValue>(value).ConvertTo<" + type +
++             ">(state.CssToLengthConversionData()));\n";
++    }
++    if (converter == "CSSIdentifierValue") {
++      return setter + "(To<CSSIdentifierValue>(value).ConvertTo<blink::" + type + ">());\n";
++    }
++    return setter + "(StyleBuilderConverter::" + converter + "(state, value));\n";
++  };
++
++  std::ostringstream initial;
++  std::ostringstream inherit;
++  std::ostringstream value;
++  if (kind.empty()) {
++    initial << "  " << setter << '(' << (font ? "FontBuilder::" : "ComputedStyleInitialValues::")
++            << initial_getter << "());\n";
++    inherit << "  " << setter << '(' << (font ? "state.ParentFontDescription()." : "state.ParentStyle()->")
++            << getter << "());\n";
++    value << "  " << conversion();
++    if (flag("independent")) {
++      const auto set_inherited = "  state.StyleBuilder().Set" + name + "IsInherited";
++      initial << set_inherited << "(false);\n";
++      inherit << set_inherited << "(true);\n";
++      value << set_inherited << "(false);\n";
++    }
++  } else if (kind == "empty") {
++    initial << "  // Intentionally empty.\n";
++    inherit << "  // Intentionally empty.\n";
++    value << "  // Intentionally empty.\n";
++  } else if (kind == "auto") {
++    const auto auto_getter = argument("auto_getter", "HasAuto" + name);
++    const auto set_auto = "state.StyleBuilder()." + argument("auto_setter", "SetHasAuto" + name) + "();\n";
++    initial << "  " << set_auto;
++    inherit << "  if (state.ParentStyle()->" << auto_getter << "())\n    " << set_auto
++            << "  else\n    " << setter << "(state.ParentStyle()->" << getter << "());\n";
++    value << "  auto* identifier_value = DynamicTo<CSSIdentifierValue>(value);\n"
++          << "  if (identifier_value && identifier_value->GetValueID() == CSSValueID::kAuto)\n    "
++          << set_auto << "  else\n    " << conversion();
++  } else if (kind == "border_image" || kind == "mask_box") {
++    const bool mask = kind == "mask_box";
++    const auto modifier = argument("modifier_type");
++    const std::string image_type = mask ? "MaskBoxImage" : "BorderImage";
++    const auto set_image = "  state.StyleBuilder().Set" + image_type + "(image);\n";
++    const auto begin_existing = "  NinePieceImage image(state.StyleBuilder()." + image_type + "());\n";
++    std::string match_condition;
++    std::string initial_image;
++    std::string copy_component = modifier;
++    std::string convert_image;
++    if (modifier == "Outset") {
++      match_condition = "style_building_utils::BorderImageLengthMatchesAllSides(current_image.Outset(), BorderImageLength(0))";
++      initial_image = "  image.SetOutset(0);\n";
++      convert_image = "  image.SetOutset(CSSToStyleMap::MapNinePieceImageQuad(state, value));\n";
++    } else if (modifier == "Repeat") {
++      match_condition = "current_image.HorizontalRule() == kStretchImageRule &&\n"
++                        "      current_image.VerticalRule() == kStretchImageRule";
++      initial_image = "  image.SetHorizontalRule(kStretchImageRule);\n"
++                      "  image.SetVerticalRule(kStretchImageRule);\n";
++      convert_image = "  CSSToStyleMap::MapNinePieceImageRepeat(state, value, image);\n";
++    } else if (modifier == "Slice") {
++      const std::string length = mask ? "Length::Fixed(0)" : "Length::Percent(100)";
++      const std::string fill = mask ? "true" : "false";
++      match_condition = "current_image.Fill() == " + fill + " &&\n"
++                        "      style_building_utils::LengthMatchesAllSides(current_image.ImageSlices(), " + length + ')';
++      initial_image = "  image.SetImageSlices(LengthBox(" + length + ", " + length + ", " + length +
++                      ", " + length + "));\n  image.SetFill(" + fill + ");\n";
++      copy_component = "ImageSlices";
++      convert_image = "  CSSToStyleMap::MapNinePieceImageSlice(state, value, image);\n";
++    } else if (modifier == "Width") {
++      const std::string width = mask ? "Length::Auto()" : "1.0";
++      match_condition = "style_building_utils::BorderImageLengthMatchesAllSides(current_image.BorderSlices(), "
++                        "BorderImageLength(" + width + "))";
++      initial_image = "  image.SetBorderSlices(" + width + ");\n";
++      copy_component = "BorderSlices";
++      convert_image = "  image.SetBorderSlices(CSSToStyleMap::MapNinePieceImageQuad(state, value));\n";
++    } else {
++      throw std::invalid_argument("Unknown Blink border or mask image modifier " + modifier);
++    }
++    initial << "  const NinePieceImage& current_image = state.StyleBuilder()." << image_type << "();\n"
++            << "  if (" << match_condition << ")\n    return;\n"
++            << "  NinePieceImage image(current_image);\n" << initial_image << set_image;
++    inherit << begin_existing << "  image.Copy" << copy_component << "From(state.ParentStyle()->"
++            << image_type << "());\n" << set_image;
++    value << begin_existing << convert_image << set_image;
++  } else if (kind == "animation" || kind == "transition") {
++    const auto attribute = argument("attribute");
++    const std::string collection = kind == "animation" ? "Animations" : "Transitions";
++    const std::string data_type = kind == "animation" ? "CSSAnimationData" : "CSSTransitionData";
++    const auto list = attribute + "List()";
++    const auto access = "state.StyleBuilder().Access" + collection + "()";
++    const auto data = "  " + data_type + "& data = " + access + ";\n";
++    initial << "  if (!state.StyleBuilder()." << collection << "())\n    return;\n" << data
++            << "  data." << list << ".clear();\n  data." << list << ".push_back(" << data_type
++            << "::Initial" << attribute << "());\n";
++    inherit << "  const " << data_type << "* parent_data = state.ParentStyle()->" << collection << "();\n"
++            << "  if (!parent_data)\n    ApplyInitial(state);\n  else\n    " << access << '.' << list
++            << " = parent_data->" << list << ";\n";
++    value << "  const CSSValueList& list = To<CSSValueList>(value);\n" << data
++          << "  data." << list << ".clear();\n  data." << list << ".reserve(list.length());\n"
++          << "  for (const CSSValue* list_value : list) {\n    const auto& item = *list_value;\n"
++          << "    data." << list << ".push_back(CSSToStyleMap::MapAnimation" << attribute
++          << "(state, item));\n  }\n";
++  } else if (kind == "background_layer" || kind == "mask_layer") {
++    const std::string layer = kind == "background_layer" ? "Background" : "Mask";
++    const auto fill = argument("fill_type");
++    const auto fill_getter = argument("fill_type_getter", fill);
++    const auto access = "  FillLayer* curr_child = &state.StyleBuilder().Access" + layer + "Layers();\n";
++    const auto previous = "  FillLayer* prev_child = 0;\n";
++    const auto clear_tail = "  while (curr_child) {\n    curr_child->Clear" + fill +
++                            "();\n    curr_child = curr_child->Next();\n  }\n";
++    initial << access << "  curr_child->Set" << fill << "(FillLayer::InitialFill" << fill
++            << "(EFillLayerType::k" << layer << "));\n"
++            << "  for (curr_child = curr_child->Next(); curr_child; curr_child = curr_child->Next())\n"
++            << "    curr_child->Clear" << fill << "();\n";
++    inherit << access << previous << "  const FillLayer* curr_parent = &state.ParentStyle()->" << layer
++            << "Layers();\n  while (curr_parent && curr_parent->Is" << fill << "Set()) {\n"
++            << "    if (!curr_child)\n      curr_child = prev_child->EnsureNext();\n"
++            << "    curr_child->Set" << fill << "(curr_parent->" << fill_getter << "());\n";
++    if (fill == "PositionX" || fill == "PositionY") {
++      const auto origin = "Background" + fill.substr(fill.size() - 1) + "Origin";
++      inherit << "    if (curr_parent->Is" << origin << "Set())\n"
++              << "      curr_child->Set" << origin << "(curr_parent->" << origin << "());\n";
++    }
++    inherit << "    prev_child = curr_child;\n    curr_child = prev_child->Next();\n"
++            << "    curr_parent = curr_parent->Next();\n  }\n" << clear_tail;
++    value << access << previous << "  const auto* value_list = DynamicTo<CSSValueList>(value);\n"
++          << "  if (value_list && !value.IsImageSetValue()) {\n"
++          << "    for (unsigned int i = 0; i < value_list->length(); i++) {\n"
++          << "      if (!curr_child)\n        curr_child = prev_child->EnsureNext();\n"
++          << "      CSSToStyleMap::MapFill" << fill << "(state, curr_child, value_list->Item(i));\n"
++          << "      prev_child = curr_child;\n      curr_child = curr_child->Next();\n    }\n  } else {\n"
++          << "    CSSToStyleMap::MapFill" << fill << "(state, curr_child, value);\n"
++          << "    curr_child = curr_child->Next();\n  }\n" << clear_tail;
++  } else if (kind == "color" || kind == "visited_color") {
++    const bool visited = kind == "visited_color";
++    const auto main_getter = visited ? StylePropertyGetter(document, *rows.at(property.visited_property_for)) : getter;
++    initial << "  " << setter << '(' << argument("initial_color", "StyleColor::CurrentColor") << "());\n";
++    inherit << "  " << setter << "(state.ParentStyle()->" << main_getter << "());\n";
++    value << "  " << setter << "(StyleBuilderConverter::" << converter << "(state, value, "
++          << (visited ? "true" : "false") << "));\n";
++  } else if (kind == "counter") {
++    const auto action = argument("action");
++    const auto clear = "  state.StyleBuilder().Clear" + action + "Directives();\n";
++    const auto method = action == "Reset" ? "SetResetValue" : action == "Increment" ? "AddIncrementValue" : "SetSetValue";
++    initial << clear;
++    inherit << clear << R"CPP(  const CounterDirectiveMap* parent_map = state.ParentStyle()->GetCounterDirectives();
++  if (!parent_map)
++    return;
++  CounterDirectiveMap& map = state.StyleBuilder().AccessCounterDirectives();
++  DCHECK(!parent_map->empty());
++  typedef CounterDirectiveMap::const_iterator Iterator;
++  Iterator end = parent_map->end();
++  for (Iterator it = parent_map->begin(); it != end; ++it) {
++    CounterDirectives& directives = map.insert(it->key, CounterDirectives()).stored_value->value;
++)CPP" << "    directives.Inherit" << action << "(it->value);\n  }\n";
++    value << clear << R"CPP(  const auto* list = DynamicTo<CSSValueList>(value);
++  if (!list) {
++    DCHECK_EQ(To<CSSIdentifierValue>(value).GetValueID(), CSSValueID::kNone);
++    return;
++  }
++  CounterDirectiveMap& map = state.StyleBuilder().AccessCounterDirectives();
++  for (const CSSValue* item : *list) {
++    const auto& pair = To<CSSValuePair>(*item);
++    AtomicString identifier(To<CSSCustomIdentValue>(pair.First()).Value());
++    int counter_value = To<CSSPrimitiveValue>(pair.Second()).ComputeInteger(state.CssToLengthConversionData());
++    CounterDirectives& directives = map.insert(identifier, CounterDirectives()).stored_value->value;
++)CPP" << "    directives." << method << "(counter_value);\n  }\n  DCHECK(!map.empty());\n";
++  } else {
++    throw std::invalid_argument("Unknown Blink style builder template " + kind + " for " + property.name);
++  }
++
++  const auto* custom = ParameterValue(document, row, "style_builder_custom_functions");
++  const auto has_custom = [&](std::string_view method) {
++    return custom && custom->IsArray() && std::ranges::any_of(custom->GetArray(), [&](const Value& entry) {
++      return AsString(entry, "style_builder_custom_functions") == method;
++    });
++  };
++  if (!has_custom("initial")) {
++    output << "void " << class_name << "::ApplyInitial(StyleResolverState& state) const {\n"
++           << initial.view() << "}\n\n";
++  }
++  if (!has_custom("inherit")) {
++    output << "void " << class_name << "::ApplyInherit(StyleResolverState& state) const {\n";
++    if (flag("affected_by_zoom")) {
++      output << "  if (state.GetDocument().StandardizedBrowserZoomEnabled()) {\n"
++             << "    if (ApplyParentValueIfZoomChanged(state)) {\n      return;\n    }\n  }\n";
++    }
++    output << inherit.view() << "}\n\n";
++  }
++  if (!has_custom("value")) {
++    output << "void " << class_name
++           << "::ApplyValue(StyleResolverState& state, const CSSValue& value, ValueMode) const {\n";
++    const auto anchor = text("anchor_mode");
++    if (!anchor.empty()) {
++      output << "  blink::AnchorScope anchor_scope(\n      blink::AnchorScope::Mode::" << SymbolFor(anchor)
++             << ",\n      state.CssToLengthConversionData().GetAnchorEvaluator());\n";
++    }
++    output << value.view() << "}\n\n";
++  }
++}
++
++}  // namespace
++
+ void GenerateBlinkCssPropertyDeclarations(const fs::path& output_dir, const fs::path& input,
+-                                          const fs::path& methods_path) {
++                                          const fs::path& methods_path, const fs::path& aliases_path) {
+   const auto document = ParseBlinkJson5(ReadNormalizedText(input));
+   const auto methods_doc = ParseBlinkJson5(ReadNormalizedText(methods_path));
++  const bool emit_implementations = !aliases_path.empty();
++  const auto aliases_doc = emit_implementations ? ParseBlinkJson5(ReadNormalizedText(aliases_path)) : rapidjson::Document();
++  const auto aliases = emit_implementations ? ReadStyleFieldAliases(aliases_doc) : StyleFieldAliases();
+   auto properties = ReadCssPropertyNames(document);
+   SortCssPropertiesWithAliases(properties);
+   const auto* definitions = Member(document, "data");
+@@ -5470,18 +5749,42 @@
+       {"kValidForHighlight", "valid_for_highlight"},
+   };
+ 
++  std::vector<std::pair<fs::path, std::string>> outputs;
+   for (const bool shorthand : {false, true}) {
+     const std::string_view space = shorthand ? "css_shorthand" : "css_longhand";
+     const std::string basename = shorthand ? "shorthands" : "longhands";
+     const auto guard = std::string("THIRD_PARTY_BLINK_RENDERER_CORE_CSS_PROPERTIES_CSS_PROPERTIES_") +
+         (shorthand ? "SHORTHANDS_H_" : "LONGHANDS_H_");
+     std::ostringstream header;
++    std::ostringstream source;
+     header << Preamble("core/css/properties/templates/css_properties.h.tmpl", input)
+            << "#ifndef " << guard << "\n#define " << guard << "\n\n"
+            << "#include \"third_party/blink/renderer/core/css/properties/"
+            << (shorthand ? "shorthand.h" : "longhand.h") << "\"\n\n"
+            << "namespace blink {\n\nclass ComputedStyle;\nclass CSSParserContext;\nclass CSSParserLocalContext;\n"
+            << "class CSSValue;\nclass LayoutObject;\nclass Node;\n\nnamespace " << space << " {\n\n";
++    if (emit_implementations) {
++      source << Preamble("core/css/properties/templates/css_properties.cc.tmpl", input)
++             << "#include \"third_party/blink/renderer/core/css/properties/" << basename << ".h\"\n\n"
++             << R"CPP(#include "third_party/blink/renderer/core/css/css_custom_ident_value.h"
++#include "third_party/blink/renderer/core/css/css_identifier_value.h"
++#include "third_party/blink/renderer/core/css/css_identifier_value_mappings.h"
++#include "third_party/blink/renderer/core/css/css_primitive_value.h"
++#include "third_party/blink/renderer/core/css/css_value_list.h"
++#include "third_party/blink/renderer/core/css/css_value_pair.h"
++#include "third_party/blink/renderer/core/css/properties/css_direction_aware_resolver.h"
++#include "third_party/blink/renderer/core/css/properties/style_building_utils.h"
++#include "third_party/blink/renderer/core/css/resolver/font_builder.h"
++#include "third_party/blink/renderer/core/css/resolver/style_builder_converter.h"
++#include "third_party/blink/renderer/core/css/resolver/style_resolver_state.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/core/style/computed_style.h"
++#include "third_party/blink/renderer/core/style/style_svg_resource.h"
++#include "third_party/blink/renderer/platform/runtime_enabled_features.h"
++
++namespace blink {
++)CPP" << "namespace " << space << " {\n\n";
++    }
+     for (const auto& property : properties) {
+       const auto alias = !property.alias_for.empty();
+       const auto& canonical = alias ? *by_name.at(property.alias_for) : property;
+@@ -5505,6 +5808,9 @@
+       const bool surrogate = property.in_logical_group || !property.surrogate_for.empty();
+       const auto* group = ParameterValue(document, row, "logical_property_group");
+       const bool has_group = group && group->IsObject();
++      const bool has_exposure = property.IsInternal() || !canonical.runtime_flag.empty() ||
++                                alternative != alternatives.end();
++      const bool has_style_builder = !alias && property.is_property && !shorthand && !surrogate;
+       header << "// " << property.name << "\nclass CORE_EXPORT " << name << " final : public " << base
+              << " {\n public:\n  constexpr " << name << "() : " << base << '(';
+       if (!alias) {
+@@ -5537,7 +5843,7 @@
+       header << ") {}\n  const char* GetPropertyName() const override;\n"
+              << "  const AtomicString& GetPropertyNameAtomicString() const override;\n"
+              << "  const char* GetJSPropertyName() const override;\n";
+-      if (property.IsInternal() || !canonical.runtime_flag.empty() || alternative != alternatives.end()) {
++      if (has_exposure) {
+         header << "  CSSExposure Exposure(const ExecutionContext*) const override;\n";
+       }
+       if (alternative != alternatives.end()) {
+@@ -5576,7 +5882,7 @@
+             header << "  const CSSProperty& ToLogicalInternal(WritingDirectionMode) const override;\n";
+           }
+         }
+-        if (property.is_property && !shorthand && !surrogate) {
++        if (has_style_builder) {
+           header << "  void ApplyInitial(StyleResolverState&) const override;\n"
+                  << "  void ApplyInherit(StyleResolverState&) const override;\n"
+                  << "  void ApplyValue(StyleResolverState&, const CSSValue&, ValueMode) const override;\n";
+@@ -5586,9 +5892,83 @@
+         }
+       }
+       header << "};\n\n";
++
++      if (!emit_implementations) {
++        continue;
++      }
++      source << "// " << property.name << "\n\n";
++      if (has_exposure) {
++        source << "CSSExposure " << name << "::Exposure(const ExecutionContext* execution_context) const {\n";
++        std::vector<const CssPropertyName*> chain;
++        for (auto next = alternative; next != alternatives.end(); next = alternatives.find(next->second->name)) {
++          if (chain.size() >= properties.size()) {
++            throw std::invalid_argument("Cyclic Blink CSS property alternative for " + property.name);
++          }
++          chain.push_back(next->second);
++        }
++        for (const auto* candidate : chain | std::views::reverse) {
++          const auto& gated = candidate->alias_for.empty() ? *candidate : *by_name.at(candidate->alias_for);
++          if (gated.runtime_flag.empty()) {
++            throw std::invalid_argument("Missing Blink CSS alternative runtime flag for " + candidate->name);
++          }
++          source << "  if (RuntimeEnabledFeatures::" << gated.runtime_flag << "Enabled(execution_context)) {\n"
++                 << "    return CSSExposure::kNone;\n  }\n";
++        }
++        if (!canonical.runtime_flag.empty()) {
++          source << "  if (!RuntimeEnabledFeatures::" << canonical.runtime_flag << "Enabled(execution_context)) {\n"
++                 << "    return CSSExposure::kNone;\n  }\n";
++        }
++        source << "  return CSSExposure::" << (property.IsInternal() ? "kUA" : "kWeb") << ";\n}\n\n";
++      }
++      const auto* exposed = &property;
++      for (size_t depth = 0; !exposed->alternative_of.empty(); ++depth) {
++        if (depth >= properties.size()) {
++          throw std::invalid_argument("Cyclic Blink CSS property alternative for " + property.name);
++        }
++        exposed = by_name.at(exposed->alternative_of);
++      }
++      const auto css_name = QuoteCString(exposed->name);
++      source << "const char* " << name << "::GetPropertyName() const {\n  return " << css_name << ";\n}\n\n"
++             << "const AtomicString& " << name << "::GetPropertyNameAtomicString() const {\n"
++             << "  DEFINE_STATIC_LOCAL(const AtomicString, name, (" << css_name << "));\n  return name;\n}\n\n"
++             << "const char* " << name << "::GetJSPropertyName() const {\n  return "
++             << QuoteCString(CssPropertyJsName(exposed->name)) << ";\n}\n\n";
++      if (alias) {
++        continue;
++      }
++      if (!property.surrogate_for.empty()) {
++        source << "const CSSProperty* " << name << "::SurrogateFor(WritingDirectionMode) const {\n"
++               << "  return &GetCSSProperty" << std::string_view(by_name.at(property.surrogate_for)->symbol).substr(1)
++               << "();\n}\n\n";
++      }
++      if (has_group) {
++        const auto axis = SymbolFor(StringMember(*group, "resolver")).substr(1);
++        const auto group_name = SymbolFor(StringMember(*group, "name")).substr(1);
++        const std::string target = property.in_logical_group ? "Physical" : "Logical";
++        const auto mapping = "CSSDirectionAwareResolver::" + target + group_name + "Mapping()";
++        if (property.in_logical_group) {
++          source << "const CSSProperty* " << name << "::SurrogateFor(WritingDirectionMode direction) const {\n"
++                 << "  return &ToPhysicalInternal(direction);\n}\n\n";
++        }
++        source << "const CSSProperty& " << name << "::To" << target
++               << "Internal(WritingDirectionMode direction) const {\n"
++               << "  return CSSDirectionAwareResolver::Resolve" << axis << "(direction, " << mapping << ");\n}\n\n"
++               << "bool " << name << "::IsInSameLogicalPropertyGroupWithDifferentMappingLogic(CSSPropertyID id) const {\n"
++               << "  return " << mapping << ".Contains(id);\n}\n\n";
++      }
++      if (has_style_builder) {
++        RenderBlinkStyleBuilder(source, name, property, document, aliases, rows);
++      }
+     }
+     header << "}  // namespace " << space << "\n}  // namespace blink\n\n#endif\n";
+-    WriteGeneratedFile(output_dir / (basename + ".h"), header.str());
++    outputs.emplace_back(output_dir / (basename + ".h"), std::move(header).str());
++    if (emit_implementations) {
++      source << "}  // namespace " << space << "\n}  // namespace blink\n";
++      outputs.emplace_back(output_dir / (basename + ".cc"), std::move(source).str());
++    }
++  }
++  for (const auto& [path, text] : outputs) {
++    WriteGeneratedFile(path, text);
+   }
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -58,7 +58,8 @@
+                                     bool bitsets);
+ void GenerateBlinkCssPropertyDeclarations(const std::filesystem::path& output_dir,
+                                           const std::filesystem::path& input,
+-                                          const std::filesystem::path& methods);
++                                          const std::filesystem::path& methods,
++                                          const std::filesystem::path& aliases = {});
+ void GenerateBlinkComputedStyleConstants(const std::filesystem::path& output_dir,
+                                          const std::filesystem::path& properties,
+                                          const std::filesystem::path& aliases,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1631,6 +1631,8 @@
+       qt_filc::GenerateBlinkCssPropertyTables(argv[2], argv[3], command == "blink-css-property-bitsets");
+     } else if (command == "blink-css-property-declarations" && argc == 5) {
+       qt_filc::GenerateBlinkCssPropertyDeclarations(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-css-property-classes" && argc == 6) {
++      qt_filc::GenerateBlinkCssPropertyDeclarations(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-value-mappings" && argc == 6) {
+       qt_filc::GenerateBlinkCssValueMappings(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-value-keywords" && argc == 4) {
+@@ -1758,7 +1760,7 @@
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+           "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
+-          "blink-css-value-mappings, "
++          "blink-css-property-classes, blink-css-value-mappings, "
+           "blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -973,32 +973,23 @@
+ }
+ 
+ if (qt_filc_header_generators != "") {
+-  _css_subclasses_legacy_dir = "$blink_core_output_dir/css/properties/legacy"
+-  blink_css_subclasses_generator("make_core_generated_css_subclasses_legacy") {
+-    output_dir = _css_subclasses_legacy_dir
+-  }
+-  copy("make_core_generated_css_subclasses") {
+-    sources = [
+-      "$_css_subclasses_legacy_dir/longhands.cc",
+-      "$_css_subclasses_legacy_dir/shorthands.cc",
+-    ]
+-    outputs = [ "$blink_core_output_dir/css/properties/{{source_file_part}}" ]
+-    deps = [ ":make_core_generated_css_subclasses_legacy" ]
+-  }
+-  action("make_core_generated_css_property_declarations") {
++  action("make_core_generated_css_subclasses") {
+     script = qt_filc_header_generators
+     run_script_directly = true
+     inputs = [
+       "css/css_properties.json5",
+       "css/properties/css_property_methods.json5",
++      "css/computed_style_field_aliases.json5",
+     ]
+     _output_dir = "$blink_core_output_dir/css/properties"
+     outputs = [
++      "$_output_dir/longhands.cc",
+       "$_output_dir/longhands.h",
++      "$_output_dir/shorthands.cc",
+       "$_output_dir/shorthands.h",
+     ]
+     args = [
+-             "blink-css-property-declarations",
++             "blink-css-property-classes",
+              rebase_path(_output_dir, root_build_dir),
+            ] + rebase_path(inputs, root_build_dir)
+   }
+@@ -1653,10 +1644,7 @@
+   ":make_core_generated_xml_ns_names",
+ ]
+ if (qt_filc_header_generators != "") {
+-  targets_generating_sources += [
+-    ":make_core_generated_computed_style_constants",
+-    ":make_core_generated_css_property_declarations",
+-  ]
++  targets_generating_sources += [ ":make_core_generated_computed_style_constants" ]
+ }
+ 
+ group("all_generators") {

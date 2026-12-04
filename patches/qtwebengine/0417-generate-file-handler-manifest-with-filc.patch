@@ -1,0 +1,185 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -324,6 +324,11 @@
+       value.AddMember("type", "boolean", allocator());
+     } else if (type == "DOMString") {
+       value.AddMember("type", "string", allocator());
++    } else if (type == "object") {
++      value.AddMember("type", "object", allocator());
++      Value additional(rapidjson::kObjectType);
++      additional.AddMember("type", "any", allocator());
++      value.AddMember("additionalProperties", additional, allocator());
+     } else {
+       value.AddMember("$ref", String(type), allocator());
+     }
+@@ -474,6 +479,7 @@
+   ParameterKind kind = ParameterKind::kScalar;
+   std::string enum_element{};
+   bool array_of_dictionaries = false;
++  bool inline_dictionary = false;
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -575,6 +581,14 @@
+   if (auto scalar = ScalarParameter(type, name, optional)) {
+     return std::move(*scalar);
+   }
++  if (type == "object" && !in_array && !Find(param, "properties")) {
++    const auto* additional = Find(param, "additionalProperties");
++    if (additional && additional->IsObject() && Text(*additional, "type") == "any") {
++      auto class_name = ClassName(name);
++      return {std::move(name), std::move(class_name), {}, "is_dict", optional,
++              ParameterKind::kDictionary, {}, false, true};
++    }
++  }
+   if (type == "array" && !in_array) {
+     const auto* items = Find(param, "items");
+     if (!items || !items->IsObject()) {
+@@ -597,6 +611,9 @@
+   std::set<std::string, std::less<>> names;
+   for (const auto& param : Array(function, "parameters")) {
+     auto parameter = ReadParameter(param, Text(param, "name"), enums, dictionaries, aliases);
++    if (parameter.inline_dictionary) {
++      throw std::invalid_argument("Inline extension objects must be declared within a dictionary");
++    }
+     const auto& name = parameter.name;
+     if (!names.insert(name).second) {
+       throw std::invalid_argument("Duplicate extension parameter " + name);
+@@ -720,6 +737,44 @@
+   return variable;
+ }
+ 
++void RenderOpenDictionary(std::ostream& header, std::ostream& source,
++                          std::string_view owner, std::string_view type, bool with_errors) {
++  const auto qualified = std::string(owner) + "::" + std::string(type);
++  const auto error_parameter = with_errors ? ", std::u16string& error" : "";
++  const auto error_argument = with_errors ? ", error" : "";
++  header << "  struct " << type << " {\n"
++         << "    base::Value::Dict additional_properties;\n"
++         << "    static bool Populate(const base::Value::Dict&, " << type << '&' << error_parameter << ");\n"
++         << "    static bool Populate(const base::Value&, " << type << '&' << error_parameter << ");\n"
++         << "    static std::optional<" << type << "> FromValue(const base::Value::Dict&" << error_parameter << ");\n"
++         << "    static std::optional<" << type << "> FromValue(const base::Value&" << error_parameter << ");\n"
++         << "    " << type << " Clone() const;\n"
++         << "    base::Value::Dict ToValue() const;\n"
++         << "  };\n\n";
++  source << "bool " << qualified << "::Populate(const base::Value::Dict& value, " << type << "& out";
++  if (with_errors) {
++    source << ", std::u16string&";
++  }
++  source << ") {\n  out.additional_properties = value.Clone();\n  return true;\n}\n\n"
++         << "bool " << qualified << "::Populate(const base::Value& value, " << type << "& out"
++         << error_parameter << ") {\n";
++  source << "  if (!value.is_dict()) {\n";
++  if (with_errors) {
++    source << "    error = u\"expected dictionary, got \" + base::ASCIIToUTF16(base::Value::GetTypeName(value.type()));\n";
++  }
++  source << "    return false;\n  }\n  return Populate(value.GetDict(), out" << error_argument << ");\n}\n\n";
++  for (const auto value : {"base::Value::Dict", "base::Value"}) {
++    source << "std::optional<" << qualified << "> " << qualified << "::FromValue(const " << value << "& value"
++           << error_parameter << ") {\n"
++           << "  " << type << " out;\n  if (!Populate(value, out" << error_argument << "))\n"
++           << "    return std::nullopt;\n  return out;\n}\n\n";
++  }
++  source << qualified << ' ' << qualified << "::Clone() const {\n"
++         << "  return {additional_properties.Clone()};\n}\n\n"
++         << "base::Value::Dict " << qualified << "::ToValue() const {\n"
++         << "  return additional_properties.Clone();\n}\n\n";
++}
++
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+                       const ScalarAliases& aliases, bool with_errors) {
+@@ -746,6 +801,7 @@
+          << "  " << type << " parsed;\n";
+   std::ostringstream clone;
+   std::ostringstream serialize;
++  std::ostringstream nested;
+   clone << type << ' ' << type << "::Clone() const {\n  " << type << " copy;\n";
+   serialize << "base::Value::Dict " << type << "::ToValue() const {\n  base::Value::Dict value;\n";
+   std::set<std::string> names;
+@@ -755,6 +811,9 @@
+     if (!names.insert(member.name).second) {
+       throw std::invalid_argument("Repeated extension dictionary field " + member.name);
+     }
++    if (member.inline_dictionary) {
++      RenderOpenDictionary(header, nested, type, member.type, with_errors);
++    }
+     header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
+     source << "  if (const auto* field = value.Find(" << QuoteCString(key) << ")) {\n"
+            << "    const auto& input = *field;\n";
+@@ -824,7 +883,8 @@
+          << "std::optional<" << type << "> " << type << "::FromValue(const base::Value& value" << error_parameter << ") {\n"
+          << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+          << "  return result;\n}\n\n"
+-         << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n";
++         << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n"
++         << nested.str();
+ }
+ 
+ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums& enums,
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -58,6 +58,7 @@
+                                        "cec_private.idl",
+                                        "dns.idl",
+                                        "extension_options_internal.idl",
++                                       "file_handlers.idl",
+                                        "i18n.json",
+                                        "idle.json",
+                                        "incognito.json",
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -6,6 +6,7 @@
+ #include "extensions/common/api/cec_private.h"
+ #include "extensions/common/api/dns.h"
+ #include "extensions/common/api/extension_options_internal.h"
++#include "extensions/common/api/file_handlers.h"
+ #include "extensions/common/api/i18n.h"
+ #include "extensions/common/api/idle.h"
+ #include "extensions/common/api/incognito.h"
+@@ -24,6 +25,7 @@
+ namespace cec = extensions::api::cec_private;
+ namespace dns = extensions::api::dns;
+ namespace extension_options = extensions::api::extension_options_internal;
++namespace file_handlers = extensions::api::file_handlers;
+ namespace i18n = extensions::api::i18n;
+ namespace idle = extensions::api::idle;
+ namespace incognito = extensions::api::incognito;
+@@ -246,4 +248,36 @@
+         error.find(u"Parsing array failed at index 0: 'uriTemplate' is required") == std::u16string::npos ||
+         error.find(u"protocol_handlers") == std::u16string::npos)
+         return 26;
++
++    base::Value::List extensions;
++    extensions.Append(".csv");
++    extensions.Append(".txt");
++    base::Value::Dict accept;
++    accept.Set("text/csv", std::move(extensions));
++    base::Value::Dict file_handler;
++    file_handler.Set("accept", accept.Clone());
++    file_handler.Set("action", "/open");
++    file_handler.Set("name", "CSV file");
++    base::Value::List files;
++    files.Append(file_handler.Clone());
++    base::Value::Dict file_manifest;
++    file_manifest.Set(file_handlers::ManifestKeys::kFileHandlers, std::move(files));
++    file_handlers::ManifestKeys parsed_files;
++    error.clear();
++    if (!file_handlers::ManifestKeys::ParseFromDictionary(file_manifest, parsed_files, error) ||
++        !error.empty() || parsed_files.file_handlers.size() != 1)
++        return 27;
++    const auto& parsed_file = parsed_files.file_handlers[0];
++    if (parsed_file.accept.additional_properties != accept ||
++        parsed_file.icons.has_value() || parsed_file.Clone().ToValue() != file_handler)
++        return 28;
++
++    file_handler.Set("accept", "text/csv");
++    base::Value::List invalid_files;
++    invalid_files.Append(std::move(file_handler));
++    file_manifest.Set(file_handlers::ManifestKeys::kFileHandlers, std::move(invalid_files));
++    file_handlers::ManifestKeys invalid_file_manifest;
++    if (file_handlers::ManifestKeys::ParseFromDictionary(file_manifest, invalid_file_manifest, error) ||
++        error.find(u"'accept': expected dictionary") == std::u16string::npos)
++        return 29;
+ }

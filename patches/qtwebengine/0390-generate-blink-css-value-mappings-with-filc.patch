@@ -1,0 +1,497 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -4341,6 +4341,70 @@
+   return std::tuple{property.longhand_count != 0, CssPropertySortKey(property)};
+ }
+ 
++void SortCssPropertiesWithAliases(std::vector<CssPropertyName>& properties) {
++  std::ranges::stable_sort(properties, [](const CssPropertyName& left, const CssPropertyName& right) {
++    if (left.alias_for.empty() != right.alias_for.empty()) {
++      return left.alias_for.empty();
++    }
++    return left.alias_for.empty() && CssPropertyResolvedSortKey(left) < CssPropertyResolvedSortKey(right);
++  });
++}
++
++auto StyleDataRows(const Value& document) {
++  const auto* rows = Member(document, "data");
++  if (!rows || !rows->IsArray()) {
++    throw std::invalid_argument("Expected a Blink computed style input table");
++  }
++  return rows->GetArray();
++}
++
++using StyleFieldAliases = std::map<std::string, const Value*, std::less<>>;
++
++StyleFieldAliases ReadStyleFieldAliases(const Value& document) {
++  StyleFieldAliases aliases;
++  for (const auto& row : StyleDataRows(document)) {
++    if (!aliases.emplace(StringMember(row, "name"), &row).second) {
++      throw std::invalid_argument("Duplicate Blink computed style field alias");
++    }
++  }
++  return aliases;
++}
++
++const Value* ExpandedStyleField(const Value& document, const Value& row,
++                                const StyleFieldAliases& aliases, const char* key) {
++  const auto alias = aliases.find(Parameter(document, row, "field_template"));
++  if (alias != aliases.end()) {
++    if (const auto* value = Member(*alias->second, key)) {
++      return value;
++    }
++  }
++  return ParameterValue(document, row, key);
++}
++
++std::string StyleMethodName(const Value& document, const Value& row) {
++  auto method = Parameter(document, row, "name_for_methods");
++  if (method.empty()) {
++    method = SymbolFor(StringMember(row, "name")).substr(1);
++    for (auto position = method.find("Webkit"); position != method.npos;
++         position = method.find("Webkit", position)) {
++      method.erase(position, std::string_view("Webkit").size());
++    }
++  }
++  return method;
++}
++
++auto ReadStyleKeywordOrder(const Value& document) {
++  std::map<std::string, size_t, std::less<>> order;
++  size_t next_index = 0;
++  for (const auto& row : StyleDataRows(document)) {
++    const auto name = row.IsString() ? std::string(AsString(row, "name")) : StringMember(row, "name");
++    if (!order.emplace(name, next_index++).second) {
++      throw std::invalid_argument("Duplicate Blink CSS keyword " + name);
++    }
++  }
++  return order;
++}
++
+ }  // namespace
+ 
+ void GenerateBlinkCssPropertyNames(const fs::path& output_dir, const fs::path& input) {
+@@ -4645,12 +4709,7 @@
+ 
+ void GenerateBlinkCssPropertyTables(const fs::path& output_dir, const fs::path& input, bool bitsets) {
+   auto properties = ReadCssPropertyNames(ParseBlinkJson5(ReadNormalizedText(input)));
+-  std::ranges::stable_sort(properties, [](const CssPropertyName& left, const CssPropertyName& right) {
+-    if (left.alias_for.empty() != right.alias_for.empty()) {
+-      return left.alias_for.empty();
+-    }
+-    return left.alias_for.empty() && CssPropertyResolvedSortKey(left) < CssPropertyResolvedSortKey(right);
+-  });
++  SortCssPropertiesWithAliases(properties);
+   std::map<std::string_view, const CssPropertyName*, std::less<>> by_name;
+   for (const auto& property : properties) {
+     by_name.emplace(property.name, &property);
+@@ -4842,25 +4901,8 @@
+   const auto aliases_document = ParseBlinkJson5(ReadNormalizedText(aliases_path));
+   const auto extra_fields = ParseBlinkJson5(ReadNormalizedText(extra_fields_path));
+   const auto keywords = ParseBlinkJson5(ReadNormalizedText(keywords_path));
+-  const auto list = [](const Value& document) {
+-    const auto* data = Member(document, "data");
+-    if (!data || !data->IsArray()) {
+-      throw std::invalid_argument("Expected a Blink computed style input table");
+-    }
+-    return data->GetArray();
+-  };
+-  std::map<std::string, const Value*, std::less<>> aliases;
+-  for (const auto& row : list(aliases_document)) {
+-    if (!aliases.emplace(StringMember(row, "name"), &row).second) {
+-      throw std::invalid_argument("Duplicate Blink computed style field alias");
+-    }
+-  }
+-  std::map<std::string, size_t, std::less<>> keyword_order;
+-  size_t next_keyword_index = 0;
+-  for (const auto& row : list(keywords)) {
+-    const auto name = row.IsString() ? std::string(AsString(row, "name")) : StringMember(row, "name");
+-    keyword_order[name] = next_keyword_index++;
+-  }
++  const auto aliases = ReadStyleFieldAliases(aliases_document);
++  const auto keyword_order = ReadStyleKeywordOrder(keywords);
+ 
+   enum class EnumKind { kOrdinary, kMulti, kBitset };
+   struct StyleEnum {
+@@ -4870,15 +4912,8 @@
+   };
+   std::map<std::string, StyleEnum, std::less<>> enums;
+   const auto collect = [&](const Value& row, bool canonical_order) {
+-    const auto field_template = Parameter(properties_document, row, "field_template");
+-    const auto alias = aliases.find(field_template);
+     const auto field = [&](const char* name) {
+-      if (alias != aliases.end()) {
+-        if (const auto* value = Member(*alias->second, name)) {
+-          return value;
+-        }
+-      }
+-      return ParameterValue(properties_document, row, name);
++      return ExpandedStyleField(properties_document, row, aliases, name);
+     };
+     const auto* expanded = field("field_template");
+     if (!expanded || expanded->IsNull()) {
+@@ -4902,15 +4937,7 @@
+       type_name = AsString(*type, "type_name");
+     }
+     if (type_name.empty()) {
+-      auto method = Parameter(properties_document, row, "name_for_methods");
+-      if (method.empty()) {
+-        method = SymbolFor(property).substr(1);
+-        for (size_t position = method.find("Webkit"); position != method.npos;
+-             position = method.find("Webkit", position)) {
+-          method.erase(position, std::string_view("Webkit").size());
+-        }
+-      }
+-      type_name = "E" + method;
++      type_name = "E" + StyleMethodName(properties_document, row);
+     }
+     const auto* values = field("keywords");
+     if (!IsIdentifier(type_name) || !values || !values->IsArray() || values->Empty()) {
+@@ -4947,7 +4974,7 @@
+     }
+   };
+   std::map<std::string, const Value*, std::less<>> by_name;
+-  for (const auto& row : list(properties_document)) {
++  for (const auto& row : StyleDataRows(properties_document)) {
+     by_name.emplace(StringMember(row, "name"), &row);
+   }
+   auto properties = ReadCssPropertyNames(properties_document);
+@@ -4957,7 +4984,7 @@
+       collect(*by_name.at(property.name), true);
+     }
+   }
+-  for (const auto& row : list(extra_fields)) {
++  for (const auto& row : StyleDataRows(extra_fields)) {
+     collect(row, false);
+   }
+ 
+@@ -5050,21 +5077,9 @@
+   const auto properties_doc = ParseBlinkJson5(ReadNormalizedText(properties_path));
+   const auto aliases_doc = ParseBlinkJson5(ReadNormalizedText(aliases_path));
+   const auto extra_fields_doc = ParseBlinkJson5(ReadNormalizedText(extra_fields_path));
+-  const auto data = [](const Value& document) {
+-    const auto* rows = Member(document, "data");
+-    if (!rows || !rows->IsArray()) {
+-      throw std::invalid_argument("Expected a Blink style field table");
+-    }
+-    return rows->GetArray();
+-  };
+-  std::map<std::string, const Value*, std::less<>> aliases;
+-  for (const auto& row : data(aliases_doc)) {
+-    if (!aliases.emplace(StringMember(row, "name"), &row).second) {
+-      throw std::invalid_argument("Duplicate Blink style field alias");
+-    }
+-  }
++  const auto aliases = ReadStyleFieldAliases(aliases_doc);
+   std::map<std::string, const Value*, std::less<>> rows_by_name;
+-  for (const auto& row : data(properties_doc)) {
++  for (const auto& row : StyleDataRows(properties_doc)) {
+     rows_by_name.emplace(StringMember(row, "name"), &row);
+   }
+   auto properties = ReadCssPropertyNames(properties_doc);
+@@ -5076,27 +5091,14 @@
+   std::ostringstream generated;
+   const auto add_field = [&](const Value& row) {
+     const auto name = StringMember(row, "name");
+-    const auto alias = aliases.find(Parameter(properties_doc, row, "field_template"));
+     const auto field = [&](const char* key) {
+-      if (alias != aliases.end()) {
+-        if (const auto* value = Member(*alias->second, key)) {
+-          return value;
+-        }
+-      }
+-      return ParameterValue(properties_doc, row, key);
++      return ExpandedStyleField(properties_doc, row, aliases, key);
+     };
+     const auto text = [&](const char* key) {
+       const auto* value = field(key);
+       return value && !value->IsNull() ? std::string(AsString(*value, key)) : std::string();
+     };
+-    auto method_name = Parameter(properties_doc, row, "name_for_methods");
+-    if (method_name.empty()) {
+-      method_name = SymbolFor(name).substr(1);
+-      for (auto position = method_name.find("Webkit"); position != method_name.npos;
+-           position = method_name.find("Webkit", position)) {
+-        method_name.erase(position, std::string_view("Webkit").size());
+-      }
+-    }
++    const auto method_name = StyleMethodName(properties_doc, row);
+     const auto field_template = text("field_template");
+     auto type = text("type_name");
+     if (type.empty()) {
+@@ -5156,7 +5158,7 @@
+       add_field(*rows_by_name.at(property.name));
+     }
+   }
+-  for (const auto& row : data(extra_fields_doc)) {
++  for (const auto& row : StyleDataRows(extra_fields_doc)) {
+     add_field(row);
+   }
+ 
+@@ -5245,17 +5247,170 @@
+   WriteGeneratedFile(output, header.str());
+ }
+ 
++void GenerateBlinkCssValueMappings(const fs::path& output, const fs::path& properties_path,
++                                   const fs::path& aliases_path, const fs::path& keywords_path) {
++  const auto properties_doc = ParseBlinkJson5(ReadNormalizedText(properties_path));
++  const auto aliases_doc = ParseBlinkJson5(ReadNormalizedText(aliases_path));
++  const auto keywords_doc = ParseBlinkJson5(ReadNormalizedText(keywords_path));
++  const auto aliases = ReadStyleFieldAliases(aliases_doc);
++  const auto keyword_order = ReadStyleKeywordOrder(keywords_doc);
++  auto properties = ReadCssPropertyNames(properties_doc);
++  SortCssPropertiesWithAliases(properties);
++
++  std::map<std::string, const Value*, std::less<>> rows;
++  for (const auto& row : StyleDataRows(properties_doc)) {
++    rows.emplace(StringMember(row, "name"), &row);
++  }
++  struct Keyword {
++    std::string css_symbol;
++    std::string style_symbol;
++    size_t css_index;
++    size_t style_index;
++  };
++  struct Mapping {
++    bool ordinary;
++    std::vector<Keyword> keywords;
++  };
++  std::map<std::string, Mapping, std::less<>> mappings;
++  std::set<std::string> includes;
++  for (const auto& property : properties) {
++    const bool is_alias = !property.alias_for.empty();
++    const auto& row = *rows.at(is_alias ? property.alias_for : property.name);
++    const auto field = [&](const char* key) {
++      return ExpandedStyleField(properties_doc, row, aliases, key);
++    };
++    const auto* expanded = field("field_template");
++    if (!expanded || expanded->IsNull()) {
++      continue;
++    }
++    const auto kind = AsString(*expanded, "field_template");
++    const bool ordinary = kind == "keyword";
++    if (!ordinary && kind != "multi_keyword" && kind != "bitset_keyword") {
++      continue;
++    }
++    const auto* paths = field("include_paths");
++    if (paths && !paths->IsNull() && !paths->IsArray()) {
++      throw std::invalid_argument("Expected a Blink CSS mapping include list");
++    }
++    const bool external = paths && paths->IsArray() && !paths->Empty();
++    if (external) {
++      for (const auto& path : paths->GetArray()) {
++        includes.emplace(AsString(path, "include_paths"));
++      }
++    }
++    const auto* explicit_type = field("type_name");
++    auto type = explicit_type && !explicit_type->IsNull()
++        ? std::string(AsString(*explicit_type, "type_name")) : std::string();
++    if (type.empty()) {
++      type = "E" + StyleMethodName(properties_doc, row);
++    }
++    const auto* keywords = field("keywords");
++    if (!keywords || !keywords->IsArray() || keywords->Empty()) {
++      throw std::invalid_argument("Missing Blink CSS value mapping for " + property.name);
++    }
++    Mapping mapping{ordinary, {}};
++    std::set<std::string> symbols;
++    for (const auto& entry : keywords->GetArray()) {
++      const auto name = AsString(entry, "keyword");
++      const auto index = keyword_order.find(name);
++      auto style_symbol = SymbolFor(std::string(name));
++      if (index == keyword_order.end() || !symbols.insert(style_symbol).second) {
++        throw std::invalid_argument("Invalid Blink CSS mapping keyword " + std::string(name));
++      }
++      auto css_symbol = name == "-infinity" ? "kNegativeInfinity" : style_symbol;
++      mapping.keywords.push_back({std::move(css_symbol), std::move(style_symbol), index->second,
++                                  mapping.keywords.size()});
++    }
++    if (ordinary) {
++      std::ranges::sort(mapping.keywords, {}, &Keyword::css_index);
++      // The original metadata sorts internal longhand enums after copying aliases.
++      if (!external && !is_alias && property.longhand_count == 0) {
++        for (size_t i = 0; i < mapping.keywords.size(); ++i) {
++          mapping.keywords[i].style_index = i;
++        }
++      }
++    }
++    mappings.insert_or_assign(std::move(type), std::move(mapping));
++  }
++
++  std::ostringstream header;
++  header << Preamble("core/css/templates/css_value_id_mappings_generated.h.tmpl", properties_path)
++         << R"CPP(
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_VALUE_ID_MAPPINGS_GENERATED_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_VALUE_ID_MAPPINGS_GENERATED_H_
++
++#include "base/check_op.h"
++#include "base/notreached.h"
++#include "third_party/blink/renderer/core/css_value_keywords.h"
++#include "third_party/blink/renderer/core/style/computed_style_base_constants.h"
++)CPP";
++  for (const auto& include : includes) {
++    header << "#include " << QuoteCString(include) << '\n';
++  }
++  header << "\nnamespace blink::detail {\n\n"
++         << "template <class T>\nT cssValueIDToPlatformEnumGenerated(CSSValueID);\n\n";
++  for (const auto& [type, mapping] : mappings) {
++    const auto& keywords = mapping.keywords;
++    size_t start = 0;
++    size_t length = 0;
++    if (mapping.ordinary) {
++      length = 1;
++      size_t run = 0;
++      for (size_t i = 1; i < keywords.size(); ++i) {
++        if (keywords[i].css_index != keywords[i - 1].css_index + 1 ||
++            keywords[i].style_index != keywords[i - 1].style_index + 1) {
++          run = i;
++        }
++        if (i + 1 - run > length) {
++          start = run;
++          length = i + 1 - run;
++        }
++      }
++    }
++    const bool needs_switch = length != keywords.size();
++    const auto render_body = [&](const std::string& from_type, const std::string& to_type,
++                                 std::string Keyword::* from, std::string Keyword::* to) {
++      if (needs_switch) {
++        header << "  switch (v) {\n";
++        for (size_t i = 0; i < keywords.size(); ++i) {
++          if (i < start || i >= start + length) {
++            header << "    case " << from_type << "::" << keywords[i].*from << ":\n"
++                   << "      return " << to_type << "::" << keywords[i].*to << ";\n";
++          }
++        }
++        header << "    default:\n";
++      }
++      if (mapping.ordinary) {
++        const auto indent = needs_switch ? "      " : "  ";
++        const auto first = from_type + "::" + keywords[start].*from;
++        const auto last = from_type + "::" + keywords[start + length - 1].*from;
++        header << indent << "DCHECK_GE(v, " << first << ");\n"
++               << indent << "DCHECK_LE(v, " << last << ");\n"
++               << indent << "return static_cast<" << to_type << ">(static_cast<int>(v) - static_cast<int>("
++               << first << ") + static_cast<int>(" << to_type << "::" << keywords[start].*to << "));\n";
++      } else {
++        header << "      NOTREACHED();\n";
++      }
++      if (needs_switch) {
++        header << "  }\n";
++      }
++      header << "}\n\n";
++    };
++    header << "template <>\ninline " << type << " cssValueIDToPlatformEnumGenerated(CSSValueID v) {\n";
++    render_body("CSSValueID", type, &Keyword::css_symbol, &Keyword::style_symbol);
++    header << "inline CSSValueID platformEnumToCSSValueIDGenerated(" << type << " v) {\n";
++    render_body(type, "CSSValueID", &Keyword::style_symbol, &Keyword::css_symbol);
++  }
++  header << "}  // namespace blink::detail\n\n#endif\n";
++  WriteGeneratedFile(output, header.str());
++}
++
+ void GenerateBlinkCssPropertyDeclarations(const fs::path& output_dir, const fs::path& input,
+                                           const fs::path& methods_path) {
+   const auto document = ParseBlinkJson5(ReadNormalizedText(input));
+   const auto methods_doc = ParseBlinkJson5(ReadNormalizedText(methods_path));
+   auto properties = ReadCssPropertyNames(document);
+-  std::ranges::stable_sort(properties, [](const CssPropertyName& left, const CssPropertyName& right) {
+-    if (left.alias_for.empty() != right.alias_for.empty()) {
+-      return left.alias_for.empty();
+-    }
+-    return left.alias_for.empty() && CssPropertyResolvedSortKey(left) < CssPropertyResolvedSortKey(right);
+-  });
++  SortCssPropertiesWithAliases(properties);
+   const auto* definitions = Member(document, "data");
+   const auto* method_data = Member(methods_doc, "data");
+   if (!method_data || !method_data->IsArray()) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -70,6 +70,10 @@
+                                              const std::filesystem::path& extra_fields);
+ void GenerateBlinkCssValueKeywords(const std::filesystem::path& output_dir,
+                                    const std::filesystem::path& source);
++void GenerateBlinkCssValueMappings(const std::filesystem::path& output,
++                                   const std::filesystem::path& properties,
++                                   const std::filesystem::path& aliases,
++                                   const std::filesystem::path& keywords);
+ void GenerateBlinkDeprecationInfo(const std::filesystem::path& source,
+                                   const std::filesystem::path& output);
+ void GenerateBlinkFeatureMojom(const std::filesystem::path& source,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1631,6 +1631,8 @@
+       qt_filc::GenerateBlinkCssPropertyTables(argv[2], argv[3], command == "blink-css-property-bitsets");
+     } else if (command == "blink-css-property-declarations" && argc == 5) {
+       qt_filc::GenerateBlinkCssPropertyDeclarations(argv[2], argv[3], argv[4]);
++    } else if (command == "blink-css-value-mappings" && argc == 6) {
++      qt_filc::GenerateBlinkCssValueMappings(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-value-keywords" && argc == 4) {
+       qt_filc::GenerateBlinkCssValueKeywords(argv[2], argv[3]);
+     } else if (command == "blink-css-unit-trie" && argc == 4) {
+@@ -1756,6 +1758,7 @@
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+           "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
++          "blink-css-value-mappings, "
+           "blink-css-unit-trie, blink-html-tag-trie, "
+           "blink-html-attribute-trie, blink-color-data, blink-deprecation-info, "
+           "blink-runtime-feature-mojom, blink-origin-trial-feature-mojom, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/BUILD.gn
+@@ -897,15 +897,30 @@
+   }
+ }
+ 
+-css_properties("make_core_generated_css_value_id_mappings") {
+-  script = "../build/scripts/core/css/make_css_value_id_mappings.py"
+-  in_files = [ "css/css_value_keywords.json5" ]
+-  other_inputs = [
+-    "../build/scripts/core/css/templates/css_value_id_mappings_generated.h.tmpl",
+-    "../build/scripts/keyword_utils.py",
+-    "../build/scripts/make_style_builder.py",
+-  ]
+-  outputs = [ "$blink_core_output_dir/css/css_value_id_mappings_generated.h" ]
++if (qt_filc_header_generators != "") {
++  action("make_core_generated_css_value_id_mappings") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    inputs = [
++      "css/css_properties.json5",
++      "css/computed_style_field_aliases.json5",
++      "css/css_value_keywords.json5",
++    ]
++    outputs = [ "$blink_core_output_dir/css/css_value_id_mappings_generated.h" ]
++    args = [ "blink-css-value-mappings" ] +
++           rebase_path(outputs + inputs, root_build_dir)
++  }
++} else {
++  css_properties("make_core_generated_css_value_id_mappings") {
++    script = "../build/scripts/core/css/make_css_value_id_mappings.py"
++    in_files = [ "css/css_value_keywords.json5" ]
++    other_inputs = [
++      "../build/scripts/core/css/templates/css_value_id_mappings_generated.h.tmpl",
++      "../build/scripts/keyword_utils.py",
++      "../build/scripts/make_style_builder.py",
++    ]
++    outputs = [ "$blink_core_output_dir/css/css_value_id_mappings_generated.h" ]
++  }
+ }
+ 
+ if (qt_filc_header_generators != "") {
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/css/css_value_id_mappings.h
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/css/css_value_id_mappings.h
+@@ -6,9 +6,13 @@
+ #define THIRD_PARTY_BLINK_RENDERER_CORE_CSS_CSS_VALUE_ID_MAPPINGS_H_
+ 
+ #include "base/notreached.h"
++#include "third_party/blink/public/common/css/page_orientation.h"
+ #include "third_party/blink/renderer/core/animation/effect_model.h"
+ #include "third_party/blink/renderer/core/css/css_value_id_mappings_generated.h"
++#include "third_party/blink/renderer/core/css/white_space.h"
+ #include "third_party/blink/renderer/core/style/computed_style_constants.h"
++#include "third_party/blink/renderer/core/style/text_box_edge.h"
++#include "third_party/blink/renderer/platform/fonts/shaping/text_spacing_trim.h"
+ 
+ namespace blink {
+ 

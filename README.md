@@ -290,7 +290,7 @@ Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 a
 
 The opt-in stack-root integration has passed focused Oilpan collection tests. The V8 JavaScript heap still needs root integration. Qt WebView's C++ and Qt Quick libraries and QML plugin built, and a probe verified load-status metadata. Its Linux backend requires a working Qt WebEngine Core and Quick build. [Remaining module work](docs/qt-module-status.md#remaining-module-work)
 
-The full Qt WebEngine Core build through patch `0386` reached 173 failed actions, down from 181 through patch `0381`. Core and PDF compile the HTML, MathML, and SVG name tables, scalar Web IDL unions, and native Service Manager and renderer service bindings. Both profiles pass linked CSS property and computed-style checks, extension API checks, and Address Input lookups. Browser startup and the WebView backend still need end-to-end verification. [WebEngine checkpoint](docs/qt-port-resume.md#webengine)
+The full Qt WebEngine Core build through patch `0429` reported 139 failed actions, down from 165 through patch `0401`. Core and PDF compile the HTML, MathML, and SVG name tables, the DOM and animation Web IDL bindings, the stylesheet and speech observable arrays, and the Service Manager, frame diagnostics, permission, page-state, and storage Mojo bindings. Both profiles compile the generated computed-style base and pass syntax checks for the CSS property and Blink inspector implementations. Linked checks cover CSS keyword conversion, extension APIs and manifest handlers, and Address Input. Browser startup and the WebView backend still need end-to-end verification. [WebEngine checkpoint](docs/qt-port-resume.md#webengine)
 
 ## Vulkan loader
 

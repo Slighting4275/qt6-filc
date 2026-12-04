@@ -55,9 +55,15 @@ void verify(const char *gamepadPath, const char *fixturePath)
     const auto interface = fixture.property(fixtureKinds, "x:sync.test.SyncFixture");
     const auto call = findMethod(fixture, interface, "Run");
     const auto attributes = fixture.property(call, "attributes");
+    const auto unestimated = findMethod(fixture, interface, "Unestimated");
+    const auto unestimatedAttributes = fixture.property(unestimated, "attributes");
+    const auto disabledEstimate = fixture.value(unestimatedAttributes, "EstimateSize");
     require(fixture.value(attributes, "Sync").number == 1 &&
-            fixture.value(attributes, "NoInterrupt").number == 1,
-            "The synchronous method must retain its NoInterrupt attribute");
+            fixture.value(attributes, "NoInterrupt").number == 1 &&
+            fixture.value(attributes, "EstimateSize").number == 1 &&
+            fixture.property(attributes, "RuntimeFeature") == fixture.property(fixtureKinds, "x:sync.test.kSync") &&
+            disabledEstimate.type == Type::Boolean && disabledEstimate.number == 0,
+            "The method metadata must keep the NoInterrupt, EstimateSize, and RuntimeFeature attributes");
 }
 
 } // namespace

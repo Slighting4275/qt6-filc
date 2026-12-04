@@ -1,0 +1,325 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -85,6 +85,25 @@
+     }
+     result += Lower(name[index]);
+   }
++  // Match the reserved identifiers in json_schema_compiler's UnixName.
++  constexpr std::string_view keywords[] = {
++      "alignas", "alignof", "and", "and_eq", "asm", "atomic_cancel", "atomic_commit",
++      "atomic_noexcept", "auto", "bitand", "bitor", "bool", "break", "case", "catch",
++      "char", "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const",
++      "consteval", "constexpr", "constinit", "const_cast", "continue", "co_await",
++      "co_return", "co_yield", "decltype", "default", "delete", "do", "double",
++      "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false",
++      "float", "for", "friend", "goto", "if", "inline", "int", "long", "mutable",
++      "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or",
++      "or_eq", "private", "protected", "public", "reflexpr", "register", "reinterpret_cast",
++      "requires", "return", "short", "signed", "sizeof", "static", "static_assert",
++      "static_cast", "struct", "switch", "synchronized", "template", "this", "thread_local",
++      "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned",
++      "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
++  };
++  if (std::ranges::find(keywords, name) != std::end(keywords)) {
++    result += '_';
++  }
+   return result;
+ }
+ 
+@@ -350,12 +369,20 @@
+     Expect("{");
+     Value properties(rapidjson::kObjectType);
+     while (!Take("}")) {
++      const bool nodoc = Take("[");
++      if (nodoc) {
++        Expect("nodoc");
++        Expect("]");
++      }
+       const auto type = Name();
+       const bool array = TakeArray();
+       const bool optional = Take("?");
+       const auto name = Name();
+       auto parameter = Parameter(type, name, optional, array);
+       parameter.RemoveMember("name");
++      if (nodoc) {
++        parameter.AddMember("nodoc", true, allocator());
++      }
+       if (properties.HasMember(String(name))) {
+         Error("Repeated legacy extension dictionary field");
+       }
+@@ -737,6 +764,30 @@
+   return variable;
+ }
+ 
++void RenderManifestProperty(std::ostream& source, const Parameter& parameter,
++                            const std::string& constant, bool root) {
++  const auto* dictionary = root ? "root_dict" : "dict";
++  source << "  if (!";
++  if (parameter.kind == ParameterKind::kEnum) {
++    source << "ParseEnumFromDictionary(" << dictionary << ", " << constant << ", &Parse"
++           << parameter.type << ", " << (parameter.optional ? "true" : "false")
++           << ", " << parameter.type << "::kNone, ";
++  } else if (!parameter.enum_element.empty()) {
++    source << "ParseEnumArrayFromDictionary(" << dictionary << ", " << constant << ", &Parse"
++           << parameter.enum_element << ", " << parameter.enum_element << "::kNone, ";
++  } else {
++    source << "json_schema_compiler::manifest_parse_util::ParseFromDictionary("
++           << dictionary << ", " << constant << ", ";
++  }
++  source << "out." << parameter.name << ", error, error_path_reversed)) {\n";
++  if (root) {
++    source << "    PopulateFinalError(error, error_path_reversed);\n";
++  } else {
++    source << "    error_path_reversed.push_back(key);\n";
++  }
++  source << "    return false;\n  }\n";
++}
++
+ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+                           std::string_view owner, std::string_view type, bool with_errors) {
+   const auto qualified = std::string(owner) + "::" + std::string(type);
+@@ -777,7 +828,7 @@
+ 
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+-                      const ScalarAliases& aliases, bool with_errors) {
++                      const ScalarAliases& aliases, bool with_errors, bool used_in_manifest) {
+   const auto type = ClassName(id);
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+   const auto error_argument = with_errors ? ", error" : "";
+@@ -802,6 +853,23 @@
+   std::ostringstream clone;
+   std::ostringstream serialize;
+   std::ostringstream nested;
++  std::ostringstream parse_manifest;
++  if (used_in_manifest) {
++    header << "  static bool ParseFromDictionary(const base::Value::Dict& root_dict, std::string_view key,\n"
++           << "                                  " << type << "& out, std::u16string& error,\n"
++           << "                                  std::vector<std::string_view>& error_path_reversed);\n";
++    parse_manifest << "bool " << type << "::ParseFromDictionary(const base::Value::Dict& root_dict,\n"
++                   << "                                  std::string_view key, " << type << "& out,\n"
++                   << "                                  std::u16string& error,\n"
++                   << "                                  std::vector<std::string_view>& error_path_reversed) {\n"
++                   << "  using namespace json_schema_compiler::manifest_parse_util;\n"
++                   << "  const auto* value = FindKeyOfType(root_dict, key, base::Value::Type::DICT,\n"
++                   << "                                    error, error_path_reversed);\n"
++                   << "  if (!value)\n    return false;\n";
++    if (!properties.ObjectEmpty()) {
++      parse_manifest << "  const auto& dict = value->GetDict();\n";
++    }
++  }
+   clone << type << ' ' << type << "::Clone() const {\n  " << type << " copy;\n";
+   serialize << "base::Value::Dict " << type << "::ToValue() const {\n  base::Value::Dict value;\n";
+   std::set<std::string> names;
+@@ -814,6 +882,14 @@
+     if (member.inline_dictionary) {
+       RenderOpenDictionary(header, nested, type, member.type, with_errors);
+     }
++    if (used_in_manifest) {
++      if (member.inline_dictionary || (member.array_of_dictionaries && !with_errors)) {
++        throw std::invalid_argument("Unsupported named manifest dictionary property " + std::string(key));
++      }
++      const auto constant = "k" + ClassName(member.name);
++      header << "  static constexpr char " << constant << "[] = " << QuoteCString(key) << ";\n";
++      RenderManifestProperty(parse_manifest, member, constant, false);
++    }
+     header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
+     source << "  if (const auto* field = value.Find(" << QuoteCString(key) << ")) {\n"
+            << "    const auto& input = *field;\n";
+@@ -885,11 +961,30 @@
+          << "  return result;\n}\n\n"
+          << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n"
+          << nested.str();
++  if (used_in_manifest) {
++    source << parse_manifest.str() << "  return true;\n}\n\n";
++  }
++}
++
++void CollectManifestDictionaries(const Value& properties, const DictionaryTypes& dictionaries,
++                                 std::set<std::string_view>& referenced) {
++  for (const auto& property : properties.GetObject()) {
++    if (const auto* reference = Find(property.value, "$ref")) {
++      const auto type = dictionaries.find(Text(*reference));
++      if (type != dictionaries.end() && referenced.insert(type->first).second) {
++        CollectManifestDictionaries(*type->second, dictionaries, referenced);
++      }
++    }
++  }
+ }
+ 
+ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums& enums,
+                         const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
+-                        bool with_errors) {
++                        bool with_errors, const Value* manifest) {
++  std::set<std::string_view> manifest_dictionaries;
++  if (manifest && manifest->IsObject()) {
++    CollectManifestDictionaries(*manifest, dictionaries, manifest_dictionaries);
++  }
+   std::set<std::string_view> active;
+   std::set<std::string_view> complete;
+   const auto visit = [&](const auto& recurse, std::string_view id, const Value& properties) -> void {
+@@ -913,7 +1008,8 @@
+         }
+       }
+     }
+-    RenderDictionary(header, source, id, properties, enums, dictionaries, aliases, with_errors);
++    RenderDictionary(header, source, id, properties, enums, dictionaries, aliases,
++                     with_errors, manifest_dictionaries.contains(id));
+     active.erase(id);
+     complete.insert(id);
+   };
+@@ -1051,23 +1147,15 @@
+     const auto parameter = ReadParameter(member.value, literal, enums, dictionaries, aliases);
+     const auto& field = parameter.name;
+     const auto key = "k" + ClassName(field);
+-    if (!names.insert(field).second || parameter.kind == ParameterKind::kDictionary ||
+-        !parameter.enum_element.empty() || (parameter.array_of_dictionaries && !with_errors)) {
++    if (!names.insert(field).second || parameter.inline_dictionary ||
++        (parameter.array_of_dictionaries && !with_errors)) {
+       throw std::invalid_argument("Unsupported or repeated extension manifest key " + std::string(literal));
+     }
+     const bool enumeration = parameter.kind == ParameterKind::kEnum;
+     header << "  static constexpr char " << key << "[] = " << QuoteCString(literal) << ";\n"
+            << "  " << parameter.DeclarationType() << ' ' << field
+            << (enumeration ? " = " + parameter.type + "::kNone" : "{}") << ";\n";
+-    if (enumeration) {
+-      source << "  if (!ParseEnumFromDictionary(root_dict, " << key << ", &Parse" << parameter.type << ", "
+-             << (parameter.optional ? "true" : "false") << ", " << parameter.type << "::kNone, out.";
+-    } else {
+-      source << "  if (!json_schema_compiler::manifest_parse_util::ParseFromDictionary(root_dict, " << key << ", out.";
+-    }
+-    source << field << ", error, error_path_reversed)) {\n"
+-           << "    PopulateFinalError(error, error_path_reversed);\n"
+-           << "    return false;\n  }\n";
++    RenderManifestProperty(source, parameter, key, true);
+   }
+   header << "};\n\n";
+   source << "  return true;\n}\n\n";
+@@ -1157,7 +1245,7 @@
+   for (const auto& [id, values] : enums) {
+     RenderEnum(header, source, id, values);
+   }
+-  RenderDictionaries(header, source, enums, dictionaries, aliases, with_errors);
++  RenderDictionaries(header, source, enums, dictionaries, aliases, with_errors, manifest);
+   if (manifest) {
+     RenderManifestKeys(header, source, *manifest, enums, dictionaries, aliases, with_errors);
+   }
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -56,6 +56,7 @@
+   filc_scalar_sources = get_path_info([
+                                        "audio.idl",
+                                        "cec_private.idl",
++                                       "cross_origin_isolation.idl",
+                                        "dns.idl",
+                                        "extension_options_internal.idl",
+                                        "file_handlers.idl",
+@@ -63,9 +64,11 @@
+                                        "idle.json",
+                                        "incognito.json",
+                                        "mojo_private.idl",
++                                       "oauth2.idl",
+                                        "offscreen.idl",
+                                        "power.idl",
+                                        "protocol_handlers.idl",
++                                       "shared_module.idl",
+                                        "system_cpu.idl",
+                                        "system_memory.idl",
+                                        "system_network.idl",
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -4,15 +4,18 @@
+ 
+ #include "extensions/common/api/audio.h"
+ #include "extensions/common/api/cec_private.h"
++#include "extensions/common/api/cross_origin_isolation.h"
+ #include "extensions/common/api/dns.h"
+ #include "extensions/common/api/extension_options_internal.h"
+ #include "extensions/common/api/file_handlers.h"
+ #include "extensions/common/api/i18n.h"
+ #include "extensions/common/api/idle.h"
+ #include "extensions/common/api/incognito.h"
++#include "extensions/common/api/oauth2.h"
+ #include "extensions/common/api/offscreen.h"
+ #include "extensions/common/api/power.h"
+ #include "extensions/common/api/protocol_handlers.h"
++#include "extensions/common/api/shared_module.h"
+ #include "extensions/common/api/system_cpu.h"
+ #include "extensions/common/api/system_memory.h"
+ #include "extensions/common/api/system_network.h"
+@@ -23,15 +26,18 @@
+ 
+ namespace audio = extensions::api::audio;
+ namespace cec = extensions::api::cec_private;
++namespace isolation = extensions::api::cross_origin_isolation;
+ namespace dns = extensions::api::dns;
+ namespace extension_options = extensions::api::extension_options_internal;
+ namespace file_handlers = extensions::api::file_handlers;
+ namespace i18n = extensions::api::i18n;
+ namespace idle = extensions::api::idle;
+ namespace incognito = extensions::api::incognito;
++namespace oauth2 = extensions::api::oauth2;
+ namespace offscreen = extensions::api::offscreen;
+ namespace power = extensions::api::power;
+ namespace protocol = extensions::api::protocol_handlers;
++namespace shared_module = extensions::api::shared_module;
+ namespace system_cpu = extensions::api::system_cpu;
+ namespace system_memory = extensions::api::system_memory;
+ namespace system_network = extensions::api::system_network;
+@@ -280,4 +286,56 @@
+     if (file_handlers::ManifestKeys::ParseFromDictionary(file_manifest, invalid_file_manifest, error) ||
+         error.find(u"'accept': expected dictionary") == std::u16string::npos)
+         return 29;
++
++    base::Value::Dict isolation_manifest;
++    isolation_manifest.Set(isolation::ManifestKeys::kCrossOriginEmbedderPolicy,
++                           base::Value::Dict().Set("value", "require-corp"));
++    isolation::ManifestKeys policies;
++    error.clear();
++    if (!isolation::ManifestKeys::ParseFromDictionary(isolation_manifest, policies, error) ||
++        !error.empty() || !policies.cross_origin_embedder_policy ||
++        policies.cross_origin_embedder_policy->value != "require-corp" || policies.cross_origin_opener_policy)
++        return 30;
++    isolation_manifest.Set(isolation::ManifestKeys::kCrossOriginEmbedderPolicy,
++                           base::Value::Dict().Set("value", 7));
++    isolation::ManifestKeys rejected_policies;
++    if (isolation::ManifestKeys::ParseFromDictionary(isolation_manifest, rejected_policies, error) ||
++        error.find(u"cross_origin_embedder_policy.value") == std::u16string::npos)
++        return 31;
++
++    base::Value::Dict oauth_manifest;
++    base::Value::Dict authorization;
++    authorization.Set("auto_approve", true);
++    authorization.Set("scopes", base::Value::List().Append("profile"));
++    oauth_manifest.Set(oauth2::ManifestKeys::kOauth2, authorization.Clone());
++    oauth2::ManifestKeys oauth;
++    error.clear();
++    if (!oauth2::ManifestKeys::ParseFromDictionary(oauth_manifest, oauth, error) || !error.empty() ||
++        oauth.oauth2.auto_approve != true || oauth.oauth2.client_id ||
++        oauth.oauth2.Clone().ToValue() != authorization)
++        return 32;
++    authorization.Remove("scopes");
++    oauth_manifest.Set(oauth2::ManifestKeys::kOauth2, std::move(authorization));
++    oauth2::ManifestKeys rejected_oauth;
++    if (oauth2::ManifestKeys::ParseFromDictionary(oauth_manifest, rejected_oauth, error) ||
++        error.find(u"oauth2.scopes") == std::u16string::npos)
++        return 33;
++
++    base::Value::Dict module_manifest;
++    module_manifest.Set(shared_module::ManifestKeys::kExport,
++                        base::Value::Dict().Set("allowlist", base::Value::List().Append("example")));
++    shared_module::ManifestKeys module;
++    error.clear();
++    if (!shared_module::ManifestKeys::ParseFromDictionary(module_manifest, module, error) ||
++        !error.empty() || module.import || !module.export_ || !module.export_->allowlist ||
++        module.export_->allowlist->size() != 1 || module.export_->allowlist->front() != "example")
++        return 34;
++    module_manifest.Remove(shared_module::ManifestKeys::kExport);
++    module_manifest.Set(shared_module::ManifestKeys::kImport,
++                        base::Value::List().Append(base::Value::Dict().Set("minimum_version", "1.0")));
++    shared_module::ManifestKeys rejected_module;
++    if (shared_module::ManifestKeys::ParseFromDictionary(module_manifest, rejected_module, error) ||
++        error.find(u"Parsing array failed at index 0: 'id' is required") == std::u16string::npos ||
++        error.find(u"import") == std::u16string::npos)
++        return 35;
+ }

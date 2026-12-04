@@ -1,0 +1,544 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -9510,4 +9510,443 @@
+   }
+ }
+ 
++namespace {
++
++struct ProbeParameter {
++  std::string type;
++  std::string name;
++  std::string default_value;
++  bool keep;
++};
++
++struct ProbeMethod {
++  std::string name;
++  bool scoped;
++  std::vector<ProbeParameter> parameters;
++  std::vector<std::string> agents;
++};
++
++struct ProbeInterface {
++  std::string filename;
++  std::vector<std::string> declarations;
++  std::vector<ProbeMethod> methods;
++};
++
++struct ProbeAgent {
++  std::string class_name;
++  std::string member;
++  std::string include;
++};
++
++std::string TrimProbe(std::string_view text) {
++  const auto first = text.find_first_not_of(" \t\r\n");
++  return first == text.npos ? "" : std::string(text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1));
++}
++
++std::string ProbeClass(const std::string& name) {
++  return SymbolFor(name).substr(1);
++}
++
++ProbeParameter ReadProbeParameter(std::string text) {
++  const bool keep = text.starts_with("[Keep]");
++  if (keep) {
++    text = TrimProbe(std::string_view(text).substr(6));
++  }
++  const auto equal = text.find('=');
++  const auto value = equal == text.npos ? "" : TrimProbe(std::string_view(text).substr(equal + 1));
++  const auto declaration = TrimProbe(std::string_view(text).substr(0, equal));
++  if (declaration.empty() || declaration.starts_with('[')) {
++    throw std::invalid_argument("Unrecognized probe parameter " + text);
++  }
++  const auto tokens = std::ranges::count(declaration, ' ') + 1;
++  const auto minimum = declaration.starts_with("const ") || declaration.starts_with("unsigned long ") ? 2 : 1;
++  if (tokens > minimum) {
++    const auto last_space = declaration.rfind(' ');
++    return {declaration.substr(0, last_space), declaration.substr(last_space + 1), value, keep};
++  }
++  static const std::regex parameter_name(R"((?:const |scoped_refptr<)?(\w+))");
++  std::smatch match;
++  if (!std::regex_search(declaration, match, parameter_name, std::regex_constants::match_continuous)) {
++    throw std::invalid_argument("Expected probe parameter type " + declaration);
++  }
++  return {declaration, "param_" + SnakeName(match[1].str()), value, keep};
++}
++
++ProbeMethod ReadProbeMethod(const std::string& declaration) {
++  static const std::regex signature(R"((?:(void) )?(\w+)\s*\((.*)\)\s*;)");
++  std::smatch match;
++  if (!std::regex_match(declaration, match, signature)) {
++    throw std::invalid_argument("Unrecognized probe declaration " + declaration);
++  }
++  ProbeMethod probe{match[2], !match[1].matched, {}, {}};
++  std::istringstream params(match[3].str());
++  for (std::string param; std::getline(params, param, ',');) {
++    probe.parameters.push_back(ReadProbeParameter(TrimProbe(param)));
++  }
++  if (probe.parameters.empty()) {
++    throw std::invalid_argument("Probe requires a probe sink parameter " + probe.name);
++  }
++  return probe;
++}
++
++std::vector<ProbeInterface> ReadProbeInterfaces(std::string source) {
++  static const std::regex comments(R"(//[^\n]*|/\*[\s\S]*?\*/)");
++  static const std::regex interface(R"(interface\s+(\w+)\s*\{([^{}]*)\})");
++  static const std::regex whitespace(R"([ \t]+)");
++  source = TrimProbe(std::regex_replace(source, comments, ""));
++  std::vector<ProbeInterface> files;
++  while (!source.empty()) {
++    std::smatch match;
++    if (!std::regex_search(source, match, interface, std::regex_constants::match_continuous)) {
++      throw std::invalid_argument("Expected probe interface at " + source.substr(0, 100));
++    }
++    ProbeInterface file{SnakeName(match[1].str()) + "_inl.h", {}, {}};
++    std::istringstream body(match[2].str());
++    std::string continued;
++    for (std::string line; std::getline(body, line);) {
++      line = continued + TrimProbe(std::regex_replace(line, whitespace, " "));
++      if (line.empty()) {
++        continue;
++      }
++      if (line.ends_with(']')) {
++        continued = line + ' ';
++        continue;
++      }
++      continued.clear();
++      if (line.starts_with("class ") || line.starts_with("struct ") || line.starts_with("using ")) {
++        file.declarations.push_back(line);
++      } else {
++        file.methods.push_back(ReadProbeMethod(line));
++      }
++    }
++    if (!continued.empty()) {
++      throw std::invalid_argument("Unfinished instrumentation probe declaration");
++    }
++    std::ranges::sort(file.declarations);
++    files.push_back(std::move(file));
++    source = TrimProbe(match.suffix().str());
++  }
++  std::ranges::sort(files, {}, &ProbeInterface::filename);
++  return files;
++}
++
++std::map<std::string, ProbeAgent> ReadProbeAgents(const Value& config,
++                                                std::vector<ProbeInterface>& files) {
++  std::map<std::string, std::vector<ProbeMethod*>> methods;
++  for (auto& file : files) {
++    std::set<std::string> local;
++    for (auto& method : file.methods) {
++      if (local.insert(method.name).second && methods.contains(method.name)) {
++        throw std::invalid_argument("Probe is declared in multiple interfaces " + method.name);
++      }
++      methods[method.name].push_back(&method);
++    }
++  }
++  const auto* observers = Member(config, "observers");
++  const auto* settings = Member(config, "settings");
++  if (!settings || !settings->IsObject() || !observers || !observers->IsObject()) {
++    throw std::invalid_argument("Probe configuration requires settings and observers");
++  }
++  if (observers->MemberCount() > std::numeric_limits<unsigned>::digits) {
++    throw std::invalid_argument("Too many instrumentation probe agents for the process mask");
++  }
++  std::map<std::string, ProbeAgent> agents;
++  for (const auto& observer : observers->GetObject()) {
++    const std::string name(AsString(observer.name, "observer"));
++    auto agent_class = StringMember(observer.value, "class");
++    if (agent_class.empty()) {
++      agent_class = name;
++    }
++    auto path = StringMember(observer.value, "include_path");
++    if (path.empty()) {
++      path = StringMember(*settings, "include_path");
++    }
++    auto filename = SnakeName(agent_class) + ".h";
++    if (const auto dev_tools = filename.find("dev_tools"); dev_tools != filename.npos) {
++      filename.erase(dev_tools + 3, 1);
++    }
++    if (!agents.emplace(name, ProbeAgent{agent_class, SnakeName(name) + "s_", path + '/' + filename}).second) {
++      throw std::invalid_argument("Duplicate probe observer " + name);
++    }
++    const auto* probes = Member(observer.value, "probes");
++    if (!probes || !probes->IsArray()) {
++      throw std::invalid_argument("Probe observer requires a probe list " + name);
++    }
++    for (const auto& probe : probes->GetArray()) {
++      const std::string probe_name(AsString(probe, "probe"));
++      const auto found = methods.find(probe_name);
++      if (found == methods.end()) {
++        throw std::invalid_argument("Probe is not declared in PIDL " + probe_name);
++      }
++      for (auto* method : found->second) {
++        method->agents.push_back(name);
++      }
++    }
++  }
++  for (auto& [name, overloads] : methods) {
++    for (auto* method : overloads) {
++      if (method->agents.empty()) {
++        throw std::invalid_argument("Unused instrumentation probe " + name);
++      }
++      std::ranges::sort(method->agents);
++      const auto unique = std::ranges::unique(method->agents);
++      method->agents.erase(unique.begin(), unique.end());
++    }
++  }
++  return agents;
++}
++
++std::string ProbeMask(const ProbeMethod& probe, const std::string& sink) {
++  std::string mask;
++  for (const auto& name : probe.agents) {
++    if (!mask.empty()) {
++      mask += " | ";
++    }
++    mask += sink + "::k" + name;
++  }
++  return mask;
++}
++
++std::string ProbeParameters(const ProbeMethod& probe, bool names, bool defaults, bool wrap_references) {
++  std::string declarations;
++  for (const auto& parameter : probe.parameters) {
++    if (!declarations.empty()) {
++      declarations += ", ";
++    }
++    declarations += wrap_references && parameter.type.contains('&')
++                        ? "std::reference_wrapper<std::remove_reference_t<" + parameter.type + ">>"
++                        : parameter.type;
++    if (names) {
++      declarations += ' ' + parameter.name;
++    }
++    if (defaults && !parameter.default_value.empty()) {
++      declarations += " = " + parameter.default_value;
++    }
++  }
++  return declarations;
++}
++
++std::string ProbeInvocation(const ProbeMethod& probe, bool observer) {
++  std::string args;
++  for (size_t index = 0; index < probe.parameters.size(); ++index) {
++    const auto& param = probe.parameters[index];
++    if (observer && index == 0 && !param.keep) {
++      continue;
++    }
++    if (!args.empty()) {
++      args += ", ";
++    }
++    args += param.name;
++  }
++  return args;
++}
++
++constexpr std::string_view kGeneratedProbes =
++    "// Copyright 2017 The Chromium Authors\n"
++    "// Use of this source code is governed by a BSD-style license that can be\n"
++    "// found in the LICENSE file.\n\n";
++
++std::string ProbeGuard(const std::string& filename) {
++  const auto guard = HeaderGuard(filename);
++  return "#ifndef " + guard + "\n#define " + guard + "\n\n";
++}
++
++std::string RenderProbeHeader(const ProbeInterface& file, const Value& settings,
++                              const std::string& sink, const std::string& filename) {
++  std::ostringstream out;
++  const auto visibility = StringMember(settings, "export_symbol");
++  out << kGeneratedProbes << ProbeGuard(filename)
++      << "#include \"third_party/blink/renderer/platform/heap/collection_support/heap_vector.h\"\n";
++  if (const auto* includes = Member(settings, "includes")) {
++    if (!includes->IsArray()) {
++      throw std::invalid_argument("Probe includes must be an array");
++    }
++    for (const auto& include : includes->GetArray()) {
++      out << "#include \"" << AsString(include, "include") << "\"\n";
++    }
++  }
++  out << "\nnamespace blink {\n\n";
++  for (const auto& declaration : file.declarations) {
++    out << declaration << '\n';
++  }
++  out << "\nnamespace probe {\n\n";
++  for (const auto& probe : file.methods) {
++    if (probe.scoped) {
++      out << "class " << visibility << ' ' << probe.name << " : public ProbeBase {\n"
++          << "  STACK_ALLOCATED();\n\n public:\n  explicit " << probe.name << '('
++          << ProbeParameters(probe, false, true, true) << ");\n  ~" << probe.name << "();\n"
++          << "  " << sink << "* probe_sink = nullptr;\n";
++      for (const auto& param : probe.parameters) {
++        out << "  " << param.type << ' ' << param.name << ";\n";
++      }
++      out << "};\n\n";
++    } else {
++      out << visibility << " void " << probe.name << "Impl("
++          << ProbeParameters(probe, false, true, false) << ");\n"
++          << "inline void " << probe.name << '(' << ProbeParameters(probe, true, false, false) << ") {\n"
++          << "  if (!" << sink << "::HasAgentsGlobal(" << ProbeMask(probe, sink) << "))\n"
++          << "    return;\n"
++          << "  " << probe.name << "Impl(" << ProbeInvocation(probe, false) << ");\n}\n\n";
++    }
++  }
++  out << "}  // namespace probe\n}  // namespace blink\n\n#endif  // " << HeaderGuard(filename) << '\n';
++  return out.str();
++}
++
++std::string RenderProbeSink(const std::map<std::string, ProbeAgent>& agents, const Value& settings,
++                            const std::string& sink, const std::string& filename) {
++  std::ostringstream out;
++  out << kGeneratedProbes << ProbeGuard(filename)
++      << "#include <atomic>\n\n"
++      << "#include \"third_party/blink/renderer/core/inspector/agent_registry.h\"\n"
++      << "#include \"" << StringMember(settings, "export_header") << "\"\n"
++      << "#include \"third_party/blink/renderer/platform/heap/garbage_collected.h\"\n\n"
++      << "namespace blink {\n\n";
++  for (const auto& [name, agent] : agents) {
++    out << "class " << agent.class_name << ";\n";
++  }
++  out << "\nclass " << StringMember(settings, "export_symbol") << ' ' << sink
++      << " final : public GarbageCollected<" << sink << "> {\n public:\n  enum AgentType : unsigned {\n";
++  size_t bit = 0;
++  for (const auto& [name, agent] : agents) {
++    out << "    k" << name << " = 1u << " << bit++ << ",\n";
++  }
++  out << "  };\n\n  " << sink << "();\n  ~" << sink << "();\n  " << sink
++      << "(const " << sink << "&) = delete;\n  " << sink << "& operator=(const " << sink
++      << "&) = delete;\n\n  void Trace(Visitor*) const;\n\n";
++  for (const auto& [name, agent] : agents) {
++    out << "  bool Has" << name << "s() const { return !" << agent.member << ".IsEmpty(); }\n"
++        << "  const AgentRegistry<" << agent.class_name << ">& " << agent.class_name << "s() const { return "
++        << agent.member << "; }\n  void Add" << name << '(' << agent.class_name << "* agent);\n"
++        << "  void Remove" << name << '(' << agent.class_name << "* agent);\n\n";
++  }
++  out << "  // Process-wide check for the fast return path.\n"
++      << "  static bool HasAgentsGlobal(unsigned mask) {\n"
++      << "    return s_existingAgents.load(std::memory_order_acquire) & mask;\n  }\n\n private:\n";
++  for (const auto& [name, agent] : agents) {
++    out << "  AgentRegistry<" << agent.class_name << "> " << agent.member << ";\n";
++  }
++  out << "\n  // AgentCountLock guards the number of sinks that have each agent type.\n";
++  for (const auto& [name, agent] : agents) {
++    out << "  static unsigned s_numSinksWith" << name << ";\n";
++  }
++  out << "  static std::atomic<unsigned> s_existingAgents;\n};\n\n"
++      << "}  // namespace blink\n\n#endif  // " << HeaderGuard(filename) << '\n';
++  return out.str();
++}
++
++void RenderProbeDispatch(std::ostream& out, const ProbeMethod& probe,
++                         const std::map<std::string, ProbeAgent>& agents,
++                         const std::string& method, std::string_view args) {
++  out << "  if (!probe_sink)\n    return;\n";
++  for (const auto& name : probe.agents) {
++    const auto& agent = agents.at(name);
++    out << "  if (probe_sink->Has" << name << "s()) {\n"
++        << "    probe_sink->" << agent.class_name << "s().ForEachAgent([&](" << agent.class_name
++        << "* agent) {\n      agent->" << method << '(' << args << ");\n    });\n  }\n";
++  }
++}
++
++std::string RenderProbeSource(const std::vector<ProbeInterface>& files,
++                              const std::map<std::string, ProbeAgent>& agents,
++                              const std::string& sink, const std::string& sink_header,
++                              const fs::path& include_dir) {
++  std::ostringstream out;
++  out << kGeneratedProbes;
++  for (const auto& file : files) {
++    out << "#include \"" << (include_dir / file.filename).generic_string() << "\"\n";
++  }
++  out << "#include \"" << (include_dir / sink_header).generic_string() << "\"\n";
++  for (const auto& [name, agent] : agents) {
++    out << "#include \"" << agent.include << "\"\n";
++  }
++  out << "#include \"base/synchronization/lock.h\"\n\n"
++      << "namespace blink {\nnamespace {\n\n"
++      << "base::Lock& AgentCountLock() {\n"
++      << "  DEFINE_THREAD_SAFE_STATIC_LOCAL(base::Lock, lock, ());\n  return lock;\n}\n\n"
++      << "}  // namespace\n\n"
++      << "std::atomic<unsigned> " << sink << "::s_existingAgents;\n\n"
++      << sink << "::" << sink << "() {}\n\n"
++      << sink << "::~" << sink << "() {\n  base::AutoLock locker(AgentCountLock());\n";
++  for (const auto& [name, agent] : agents) {
++    out << "  if (Has" << name << "s() && --s_numSinksWith" << name << " == 0)\n"
++        << "    s_existingAgents &= ~k" << name << ";\n";
++  }
++  out << "}\n\n";
++  for (const auto& [name, agent] : agents) {
++    out << "unsigned " << sink << "::s_numSinksWith" << name << " = 0;\n\n"
++        << "void " << sink << "::Add" << name << '(' << agent.class_name << "* agent) {\n"
++        << "  bool already_had_agent = Has" << name << "s();\n  " << agent.member << ".AddAgent(agent);\n\n"
++        << "  if (!already_had_agent) {\n    base::AutoLock locker(AgentCountLock());\n"
++        << "    if (++s_numSinksWith" << name << " == 1)\n      s_existingAgents |= k" << name << ";\n  }\n"
++        << "  DCHECK(HasAgentsGlobal(k" << name << "));\n}\n\n"
++        << "void " << sink << "::Remove" << name << '(' << agent.class_name << "* agent) {\n"
++        << "  if (!Has" << name << "s())\n    return;\n\n  " << agent.member << ".RemoveAgent(agent);\n\n"
++        << "  if (!Has" << name << "s()) {\n    base::AutoLock locker(AgentCountLock());\n"
++        << "    if (--s_numSinksWith" << name << " == 0)\n      s_existingAgents &= ~k" << name << ";\n  }\n"
++        << "  if (Has" << name << "s())\n    DCHECK(HasAgentsGlobal(k" << name << "));\n}\n\n";
++  }
++  out << "void " << sink << "::Trace(Visitor* visitor) const {\n";
++  for (const auto& [name, agent] : agents) {
++    out << "  visitor->Trace(" << agent.member << ");\n";
++  }
++  out << "}\n\nnamespace probe {\n\n";
++  for (const auto& file : files) {
++    for (const auto& probe : file.methods) {
++      const auto& receiver = probe.parameters.front().name;
++      if (probe.scoped) {
++        out << probe.name << "::" << probe.name << '(' << ProbeParameters(probe, true, false, true) << ")\n";
++        std::string_view separator = "    : ";
++        for (const auto& param : probe.parameters) {
++          out << separator << param.name << '(' << param.name << ')';
++          separator = ",\n      ";
++        }
++        out << " {\n  if (!" << sink << "::HasAgentsGlobal(" << ProbeMask(probe, sink) << "))\n"
++            << "    return;\n  probe_sink = To" << sink << '(' << receiver << ");\n";
++        RenderProbeDispatch(out, probe, agents, "Will", "*this");
++        out << "}\n\n" << probe.name << "::~" << probe.name << "() {\n";
++        RenderProbeDispatch(out, probe, agents, "Did", "*this");
++      } else {
++        out << "void " << probe.name << "Impl(" << ProbeParameters(probe, true, false, false) << ") {\n"
++            << "  " << sink << "* probe_sink = To" << sink << '(' << receiver << ");\n";
++        RenderProbeDispatch(out, probe, agents, ProbeClass(probe.name), ProbeInvocation(probe, true));
++      }
++      out << "}\n\n";
++    }
++  }
++  out << "}  // namespace probe\n}  // namespace blink\n";
++  return out.str();
++}
++
++}  // namespace
++
++void GenerateBlinkProbes(const fs::path& source, const fs::path& configuration,
++                         const fs::path& output_dir, const fs::path& include_dir) {
++  auto files = ReadProbeInterfaces(ReadNormalizedText(source));
++  const auto config = ParseBlinkJson5(ReadNormalizedText(configuration));
++  const auto agents = ReadProbeAgents(config, files);
++  const auto stem = source.stem().string();
++  const auto singular = stem.ends_with('s') ? stem.substr(0, stem.size() - 1) : stem;
++  const auto sink = ProbeClass(singular) + "Sink";
++  const auto sink_header = singular + "_sink.h";
++  const auto& settings = config["settings"];
++  std::map<fs::path, std::string> generated;
++  generated.emplace(output_dir / (stem + "_impl.cc"),
++                    RenderProbeSource(files, agents, sink, sink_header, include_dir));
++  generated.emplace(output_dir / sink_header,
++                    RenderProbeSink(agents, settings, sink, (include_dir / sink_header).generic_string()));
++  for (const auto& file : files) {
++    if (!generated.emplace(output_dir / file.filename, RenderProbeHeader(
++            file, settings, sink, (include_dir / file.filename).generic_string())).second) {
++      throw std::invalid_argument("Duplicate Blink probe output " + file.filename);
++    }
++  }
++  if (!generated.contains(output_dir / (stem + "_inl.h"))) {
++    throw std::invalid_argument("Probe input does not declare the generated interface " + stem);
++  }
++  for (const auto& [path, content] : generated) {
++    WriteGeneratedFile(path, content);
++  }
++}
++
+ }  // namespace qt_filc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.h
+@@ -136,6 +136,11 @@
+ 
+ enum class BlinkTrieKind { kCssUnit, kHtmlTag, kHtmlAttribute };
+ 
++void GenerateBlinkProbes(const std::filesystem::path& source,
++                         const std::filesystem::path& configuration,
++                         const std::filesystem::path& output_dir,
++                         const std::filesystem::path& include_dir);
++
+ void GenerateBlinkLookupTrie(const std::filesystem::path& output_dir,
+                              const std::filesystem::path& source,
+                              BlinkTrieKind kind);
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1631,6 +1631,8 @@
+       qt_filc::GenerateBlinkComputedStyleInitialValues(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-computed-style-base" && argc == 6) {
+       qt_filc::GenerateBlinkComputedStyleBase(argv[2], argv[3], argv[4], argv[5]);
++    } else if (command == "blink-instrumentation-probes" && argc == 6) {
++      qt_filc::GenerateBlinkProbes(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "blink-css-property-names" && argc == 4) {
+       qt_filc::GenerateBlinkCssPropertyNames(argv[2], argv[3]);
+     } else if ((command == "blink-css-property-instances" || command == "blink-css-property-bitsets") && argc == 4) {
+@@ -1776,7 +1778,7 @@
+           "webrtc-field-trials, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+-          "blink-computed-style-base, "
++          "blink-computed-style-base, blink-instrumentation-probes, "
+           "blink-css-property-names, blink-css-value-keywords, "
+           "blink-css-property-instances, blink-css-property-bitsets, blink-css-property-declarations, "
+           "blink-css-property-classes, blink-css-value-mappings, blink-style-property-shorthand, blink-cssom-types, "
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/probe/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/probe/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//build/nocompile.gni")
+ import("//third_party/blink/renderer/core/core.gni")
+ 
+@@ -13,14 +14,9 @@
+   generated_target_name = target_name + "__generated"
+ 
+   action(generated_target_name) {
+-    script = "../../build/scripts/make_instrumenting_probes.py"
+-
+     inputs = [
+       "${invoker.probe_set}.pidl",
+       "${invoker.probe_set}.json5",
+-      "../../build/scripts/templates/instrumenting_probes_impl.cc.tmpl",
+-      "../../build/scripts/templates/instrumenting_probes_inl.h.tmpl",
+-      "../../build/scripts/templates/probe_sink.h.tmpl",
+     ]
+ 
+     outputs = [
+@@ -29,13 +25,31 @@
+       "${invoker.output}/${invoker.probe_sink}.h",
+     ]
+ 
+-    args = [
+-      rebase_path(inputs[0], root_build_dir),
+-      "--config",
+-      rebase_path("${invoker.probe_set}.json5", root_build_dir),
+-      "--output_dir",
+-      rebase_path(invoker.output, root_build_dir),
+-    ]
++    if (qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [
++        "blink-instrumentation-probes",
++        rebase_path(inputs[0], root_build_dir),
++        rebase_path(inputs[1], root_build_dir),
++        rebase_path(invoker.output, root_build_dir),
++        rebase_path(invoker.output, root_gen_dir),
++      ]
++    } else {
++      script = "../../build/scripts/make_instrumenting_probes.py"
++      inputs += [
++        "../../build/scripts/templates/instrumenting_probes_impl.cc.tmpl",
++        "../../build/scripts/templates/instrumenting_probes_inl.h.tmpl",
++        "../../build/scripts/templates/probe_sink.h.tmpl",
++      ]
++      args = [
++        rebase_path(inputs[0], root_build_dir),
++        "--config",
++        rebase_path(inputs[1], root_build_dir),
++        "--output_dir",
++        rebase_path(invoker.output, root_build_dir),
++      ]
++    }
+   }
+ 
+   source_set("${target_name}__headers") {

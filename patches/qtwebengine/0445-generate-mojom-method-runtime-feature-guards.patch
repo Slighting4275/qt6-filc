@@ -1,0 +1,173 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -115,6 +115,11 @@
+   int32_t rank = 0;
+ };
+ 
++struct MojomRuntimeFeature {
++  std::string name;
++  fs::path module_path;
++};
++
+ struct MojomMethod {
+   std::string name;
+   int32_t ordinal = 0;
+@@ -128,6 +133,7 @@
+   std::optional<bool> estimate_size;
+   std::optional<int32_t> minimum_version;
+   std::optional<MojomEnumAttribute> allowed_context;
++  std::optional<MojomRuntimeFeature> runtime_feature;
+ };
+ 
+ struct MojomInterface {
+@@ -681,6 +687,9 @@
+       ResolveEnumAttribute(module, definition.service_sandbox, "service sandbox");
+       for (auto& method : definition.methods) {
+         ResolveEnumAttribute(module, method.allowed_context, "context");
++        if (method.runtime_feature) {
++          ResolveRuntimeFeature(module, *method.runtime_feature);
++        }
+         for (auto& parameter : method.parameters) {
+           qualify(qualify, parameter.type, definition.name);
+           ResolveStructField(module, definition.stable, parameter, true);
+@@ -1505,6 +1514,9 @@
+         } else if (attribute == "AllowedContext") {
+           Expect("=");
+           method.allowed_context = MojomEnumAttribute{TypeName()};
++        } else if (attribute == "RuntimeFeature") {
++          Expect("=");
++          method.runtime_feature = MojomRuntimeFeature{TypeName(), {}};
+         } else if (attribute == "Native" || attribute == "Stable" ||
+                    attribute == "Extensible" || attribute == "RenamedFrom") {
+           ReadDefinitionAttribute(attribute, enum_attributes);
+@@ -1514,7 +1526,7 @@
+       });
+       if (Consume("enum")) {
+         if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
+-            method.minimum_version || method.allowed_context) {
++            method.minimum_version || method.allowed_context || method.runtime_feature) {
+           Error("Unsupported Mojom interface enum attributes");
+         }
+         enum_attributes.condition = std::move(method.condition);
+@@ -1533,7 +1545,7 @@
+       }
+       if (Consume("const")) {
+         if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
+-            method.minimum_version || method.allowed_context) {
++            method.minimum_version || method.allowed_context || method.runtime_feature) {
+           Error("Unsupported Mojom interface constant attributes");
+         }
+         auto constant = ReadConstant();
+@@ -1885,6 +1897,30 @@
+     }
+   }
+ 
++  void ResolveRuntimeFeature(StructModule& module, MojomRuntimeFeature& reference) const {
++    const auto find_feature = [&](const StructModule& owner, bool allow_bare_name) {
++      for (const auto& feature : owner.features) {
++        const auto qualified_name = owner.namespace_name + '.' + feature.name;
++        if (reference.name == qualified_name || (allow_bare_name && reference.name == feature.name)) {
++          reference.name = qualified_name;
++          reference.module_path = owner.path;
++          return true;
++        }
++      }
++      return false;
++    };
++    if (find_feature(module, true)) {
++      return;
++    }
++    for (const auto* dependency : module.imports) {
++      if (find_feature(*dependency, false)) {
++        module.referenced_imports.insert("x:" + reference.name);
++        return;
++      }
++    }
++    Error("Unknown Mojom runtime feature " + reference.name);
++  }
++
+   void ResolveEnumConstant(StructModule& module, MojomEnumConstant& constant) const {
+     const auto kind = ResolveScalarKind(module, false, constant.type);
+     if (!kind.spec.starts_with("x:")) {
+@@ -2934,7 +2970,7 @@
+   }
+   writer.NoneProperty("result_response");
+   if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
+-      method.condition || method.minimum_version || method.allowed_context) {
++      method.condition || method.minimum_version || method.allowed_context || method.runtime_feature) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (method.sync) {
+@@ -2955,6 +2991,9 @@
+       if (method.allowed_context) {
+         writer.ReferenceProperty("AllowedContext", values.at(method.allowed_context->value));
+       }
++      if (method.runtime_feature) {
++        writer.ReferenceProperty("RuntimeFeature", kinds.at("x:" + method.runtime_feature->name));
++      }
+       WriteCondition(writer, method.condition);
+     });
+   } else {
+@@ -5383,6 +5422,10 @@
+   const auto message_id = "static_cast<uint32_t>(messages::" + std::string(interface) +
+                           "::k" + method.name + ')';
+   const bool estimate_size = !sync && method.estimate_size.value_or(false);
++  if (method.runtime_feature) {
++    source << "  CHECK(base::FeatureList::IsEnabled(::"
++           << CppNamespace(method.runtime_feature->name) << "));\n";
++  }
+   source << "  using namespace mojo::internal;\n"
+          << "  mojo::Message message(" << message_id << ", "
+          << (method.response ? "mojo::Message::kFlagExpectsResponse" : "0");
+@@ -5723,12 +5766,25 @@
+   WriteStubAccept(source, definition, context, true);
+   const auto validation_table = "k" + name + "Validators";
+   if (!definition.methods.empty()) {
++    for (const auto& method : definition.methods) {
++      if (method.runtime_feature) {
++        source << "\nstatic bool ValidateWithRuntimeFeature_" << name << '_' << method.name
++               << "(const void* data, mojo::internal::ValidationContext* context) {\n"
++               << "  return base::FeatureList::IsEnabled(::"
++               << CppNamespace(method.runtime_feature->name) << ") &&\n"
++               << "      internal::" << name << '_' << method.name
++               << "_Params_Data::Validate(data, context);\n}\n";
++      }
++    }
+     source << "\nstatic const std::pair<uint32_t, mojo::internal::GenericValidationInfo> "
+            << validation_table << "[]{\n";
+     for (const auto& method : definition.methods) {
+       const auto parameter_base = "internal::" + name + '_' + method.name;
++      const auto request_validator = method.runtime_feature
++          ? "ValidateWithRuntimeFeature_" + name + '_' + method.name
++          : parameter_base + "_Params_Data::Validate";
+       source << "      {static_cast<uint32_t>(messages::" << name << "::k" << method.name
+-             << "), {&" << parameter_base << "_Params_Data::Validate, "
++             << "), {&" << request_validator << ", "
+              << (method.response ? "&" + parameter_base + "_ResponseParams_Data::Validate" : "nullptr")
+              << "}},\n";
+     }
+@@ -5978,6 +6034,24 @@
+   if (estimates_messages) {
+     source << "#include \"mojo/public/cpp/bindings/features.h\"\n";
+   }
++  std::set<fs::path> runtime_feature_modules;
++  for (const auto& interface : module.interfaces) {
++    for (const auto& method : interface.methods) {
++      if (method.runtime_feature) {
++        runtime_feature_modules.insert(method.runtime_feature->module_path);
++      }
++    }
++  }
++  if (!runtime_feature_modules.empty()) {
++    source << "#include \"base/check.h\"\n#include \"base/feature_list.h\"\n";
++    for (const auto& feature_module : runtime_feature_modules) {
++      if (feature_module != module.path) {
++        const auto feature_path = feature_module.generic_string();
++        CheckBindingPath(feature_path);
++        source << "#include \"" << feature_path << "-features.h\"\n";
++      }
++    }
++  }
+   for (const auto& trait_header : trait_headers) {
+     CheckBindingPath(trait_header);
+     source << "#include \"" << trait_header << "\"\n";

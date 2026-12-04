@@ -1,0 +1,379 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -49,11 +49,6 @@
+   std::string cpp;
+ };
+ 
+-struct MojomConstant {
+-  std::string name;
+-  MojomLiteral literal;
+-};
+-
+ struct MojomType {
+   struct Kind {
+     std::string spec;
+@@ -68,6 +63,17 @@
+   Kind resolved;
+ };
+ 
++struct MojomEnumConstant {
++  MojomType type;
++  std::string value;
++};
++
++struct MojomConstant {
++  std::string name;
++  MojomLiteral literal;
++  std::optional<MojomEnumConstant> enumeration = std::nullopt;
++};
++
+ struct StructField {
+   std::string name;
+   MojomType type;
+@@ -132,6 +138,7 @@
+   std::optional<std::string> uuid;
+   std::optional<MojomEnumAttribute> require_context;
+   std::optional<MojomEnumAttribute> service_sandbox;
++  std::optional<std::string> sandbox_constant;
+ };
+ 
+ struct EndpointKind {
+@@ -567,7 +574,7 @@
+             attributes.require_context || attributes.service_sandbox) {
+           Error("Unsupported Mojom constant attributes");
+         }
+-        auto constant = ReadConstant();
++        auto constant = ReadConstant(true);
+         if (Enabled(attributes.condition)) {
+           if (!names.insert(constant.name).second) {
+             Error("Duplicate Mojom definition " + constant.name);
+@@ -633,6 +640,11 @@
+   }
+ 
+   void ResolveStructFields(StructModule& module, bool for_module = true) const {
++    for (auto& constant : module.constants) {
++      if (constant.enumeration) {
++        ResolveEnumConstant(module, *constant.enumeration);
++      }
++    }
+     const auto qualify = [&](auto&& self, MojomType& type, std::string_view owner) -> void {
+       for (auto& element : type.parameters) {
+         self(self, element, owner);
+@@ -662,6 +674,9 @@
+     }
+     for (auto& definition : module.interfaces) {
+       ResolveEnumAttribute(module, definition.require_context, "context");
++      if (definition.service_sandbox) {
++        definition.sandbox_constant = ResolveNamedSandbox(module, *definition.service_sandbox);
++      }
+       ResolveEnumAttribute(module, definition.service_sandbox, "service sandbox");
+       for (auto& method : definition.methods) {
+         ResolveEnumAttribute(module, method.allowed_context, "context");
+@@ -912,17 +927,17 @@
+     return {spec, cpp_type, text, single_precision ? text + 'f' : text};
+   }
+ 
+-  MojomLiteral ReadLiteral(std::string_view type) {
++  std::optional<MojomLiteral> ReadPrimitiveLiteral(std::string_view type) {
+     if (type == "string") {
+       const auto literal = ReadStringLiteral();
+-      return {"s", "char", literal, literal};
++      return MojomLiteral{"s", "char", literal, literal};
+     }
+     if (type == "bool") {
+       if (Consume("true")) {
+-        return {"b", "bool", "true", "true"};
++        return MojomLiteral{"b", "bool", "true", "true"};
+       }
+       Expect("false");
+-      return {"b", "bool", "false", "false"};
++      return MojomLiteral{"b", "bool", "false", "false"};
+     }
+     if (type == "float" || type == "double") {
+       return ReadFloatingLiteral(type == "float");
+@@ -942,7 +957,7 @@
+     };
+     const auto kind = std::ranges::find(integers, type, &IntegralKind::name);
+     if (kind == std::end(integers)) {
+-      Error("Unsupported Mojom literal type " + std::string(type));
++      return std::nullopt;
+     }
+     auto token = ReadIntegerToken();
+     const auto max = std::numeric_limits<uint64_t>::max() >> (64 - kind->value_bits);
+@@ -957,16 +972,33 @@
+       cpp = token.negative && token.magnitude == max + 1
+           ? "(-9223372036854775807LL - 1)" : cpp + "LL";
+     }
+-    return {kind->spec, kind->cpp_type, std::move(token.text), std::move(cpp)};
++    return MojomLiteral{kind->spec, kind->cpp_type, std::move(token.text), std::move(cpp)};
++  }
++
++  MojomLiteral ReadLiteral(std::string_view type) {
++    auto literal = ReadPrimitiveLiteral(type);
++    if (!literal) {
++      Error("Unsupported Mojom literal type " + std::string(type));
++    }
++    return std::move(*literal);
+   }
+ 
+-  MojomConstant ReadConstant() {
+-    const auto type = Identifier();
++  MojomConstant ReadConstant(bool allow_enum = false) {
++    auto type = allow_enum ? TypeName() : Identifier();
+     auto name = Identifier();
+     Expect("=");
+-    auto literal = ReadLiteral(type);
++    if (auto literal = ReadPrimitiveLiteral(type)) {
++      Expect(";");
++      return {std::move(name), std::move(*literal)};
++    }
++    if (!allow_enum) {
++      Error("Unsupported Mojom literal type " + type);
++    }
++    auto value = TypeName();
+     Expect(";");
+-    return {std::move(name), std::move(literal)};
++    MojomType enum_type;
++    enum_type.name = std::move(type);
++    return {std::move(name), {}, MojomEnumConstant{std::move(enum_type), std::move(value)}};
+   }
+ 
+   std::string Uuid() {
+@@ -1849,6 +1881,60 @@
+     }
+   }
+ 
++  void ResolveEnumConstant(StructModule& module, MojomEnumConstant& constant) const {
++    const auto kind = ResolveScalarKind(module, false, constant.type);
++    if (!kind.spec.starts_with("x:")) {
++      Error("Expected a named Mojom enum constant type: " + constant.type.name);
++    }
++    const auto enum_name = kind.spec.substr(2);
++    const auto separator = constant.value.rfind('.');
++    if (separator != std::string::npos) {
++      const auto qualifier = constant.value.substr(0, separator);
++      if (enum_name != qualifier && !enum_name.ends_with('.' + qualifier)) {
++        Error("Mojom enum constant uses a value of a different type: " + constant.value);
++      }
++    }
++    const auto member = constant.value.substr(separator == std::string::npos ? 0 : separator + 1);
++    const auto expected = enum_name + '.' + member;
++    std::optional<MojomEnumAttribute> value{MojomEnumAttribute{expected}};
++    ResolveEnumAttribute(module, value, "constant");
++    if (value->value != expected) {
++      Error("Mojom enum constant uses a value of a different type: " + constant.value);
++    }
++    constant.type.resolved = {kind.spec, std::string(kind.cpp_type), kind.size};
++    constant.value = std::move(value->value);
++  }
++
++  std::optional<std::string> ResolveNamedSandbox(const StructModule& module,
++                                                 MojomEnumAttribute& sandbox) const {
++    const auto find = [&](const StructModule& owner, bool allow_bare_name) -> const MojomConstant* {
++      std::string_view name = sandbox.value;
++      const auto prefix = owner.namespace_name + '.';
++      if (name.starts_with(prefix)) {
++        name.remove_prefix(prefix.size());
++      } else if (!allow_bare_name) {
++        return nullptr;
++      }
++      return FindConstant(owner.constants, name);
++    };
++    const auto use_constant = [&](const StructModule& owner, const MojomConstant& constant) {
++      if (!constant.enumeration) {
++        Error("Expected a Mojom enum constant for the service sandbox: " + sandbox.value);
++      }
++      sandbox.value = constant.enumeration->value;
++      return owner.namespace_name + '.' + constant.name;
++    };
++    if (const auto* constant = find(module, true)) {
++      return use_constant(module, *constant);
++    }
++    for (const auto* dependency : module.imports) {
++      if (const auto* constant = find(*dependency, false)) {
++        return use_constant(*dependency, *constant);
++      }
++    }
++    return std::nullopt;
++  }
++
+   void ResolveEnumAttribute(const StructModule& module,
+                             std::optional<MojomEnumAttribute>& attribute,
+                             std::string_view purpose) const {
+@@ -2873,6 +2959,7 @@
+ void WriteInterface(ModuleWriter& writer, ModuleWriter::Reference module,
+                     const MojomInterface& definition, const std::string& spec,
+                     const KindReferences& kinds, const KindReferences& values,
++                    const KindReferences& named_constants,
+                     std::span<const ModuleWriter::Reference> constants,
+                     std::span<const ModuleWriter::Reference> enums) {
+   const auto interface_kind = kinds.at(spec);
+@@ -2900,8 +2987,12 @@
+     WriteMemberConstants(writer, constants);
+     const auto required = definition.require_context
+         ? std::optional{values.at(definition.require_context->value)} : std::nullopt;
+-    const auto sandbox = definition.service_sandbox
+-        ? std::optional{values.at(definition.service_sandbox->value)} : std::nullopt;
++    std::optional<ModuleWriter::Reference> sandbox;
++    if (definition.sandbox_constant) {
++      sandbox = named_constants.at(*definition.sandbox_constant);
++    } else if (definition.service_sandbox) {
++      sandbox = values.at(definition.service_sandbox->value);
++    }
+     WriteRecordAttributes(writer, definition.stable, definition.condition,
+                           false, std::nullopt, definition.uuid, required, false, sandbox);
+   });
+@@ -2913,6 +3004,7 @@
+   ModuleWriter::Reference module;
+   KindReferences definitions;
+   KindReferences values;
++  KindReferences constants;
+   KindReferences shared_definitions;
+   KindReferences enum_parents;
+ };
+@@ -2926,7 +3018,7 @@
+   }
+   const auto module_reference = writer.New("Module");
+   auto& references = written.emplace(&module,
+-      StructModuleReferences{module_reference, {}, {}, {}, {}}).first->second;
++      StructModuleReferences{module_reference, {}, {}, {}, {}, {}}).first->second;
+   writer.EmptyDict();
+   writer.TextProperty("path", module.path.generic_string());
+   writer.TextProperty("mojom_namespace", module.namespace_name);
+@@ -3069,6 +3161,13 @@
+     ModuleWriter::Reference definition;
+     std::optional<ModuleWriter::Reference> parent;
+   };
++  KindReferences imported_values;
++  KindReferences named_constants;
++  for (const auto* import : module.imports) {
++    const auto& imported = written.at(import);
++    imported_values.insert(imported.values.begin(), imported.values.end());
++    named_constants.insert(imported.constants.begin(), imported.constants.end());
++  }
+   std::vector<ConstantReference> constants;
+   const auto write_constant = [&](const MojomConstant& constant, const std::string& scope,
+                                    std::optional<ModuleWriter::Reference> parent) {
+@@ -3077,8 +3176,15 @@
+     writer.EmptyDict();
+     writer.TextProperty("mojom_name", constant.name);
+     writer.NoneProperty("name");
+-    writer.ReferenceProperty("kind", kinds.at(std::string(constant.literal.spec)));
+-    writer.TextProperty("value", constant.literal.text);
++    if (const auto& enumeration = constant.enumeration) {
++      const auto local = references.values.find(enumeration->value);
++      writer.ReferenceProperty("kind", kinds.at(enumeration->type.resolved.spec));
++      writer.ReferenceProperty("value", local != references.values.end()
++          ? local->second : imported_values.at(enumeration->value));
++    } else {
++      writer.ReferenceProperty("kind", kinds.at(std::string(constant.literal.spec)));
++      writer.TextProperty("value", constant.literal.text);
++    }
+     if (parent) {
+       writer.ReferenceProperty("parent_kind", *parent);
+     } else {
+@@ -3087,15 +3193,6 @@
+     writer.Build();
+     return reference;
+   };
+-  if (!module.constants.empty()) {
+-    writer.Property("constants", [&] {
+-      writer.EmptyList();
+-      for (const auto& constant : module.constants) {
+-        write_constant(constant, module.namespace_name, std::nullopt);
+-        writer.Append();
+-      }
+-    });
+-  }
+   if (!module.features.empty()) {
+     writer.Property("features", [&] {
+       writer.EmptyList();
+@@ -3135,11 +3232,6 @@
+       }
+     });
+   }
+-  KindReferences imported_values;
+-  for (const auto* import : module.imports) {
+-    const auto& values = written.at(import).values;
+-    imported_values.insert(values.begin(), values.end());
+-  }
+   std::map<std::string, std::vector<ModuleWriter::Reference>> member_constants;
+   const auto write_nested_constants = [&](const auto& records) {
+     for (const auto& definition : records) {
+@@ -3158,6 +3250,7 @@
+   };
+   write_nested_constants(module.structs);
+   write_nested_constants(module.interfaces);
++  std::vector<ModuleWriter::Reference> top_level_constants;
+   writer.Property("values", [&] {
+     WriteValues(writer, module.namespace_name, module.enums, module_reference, enums,
+                 &references.values, imported_values);
+@@ -3165,6 +3258,12 @@
+       WriteEnumValues(writer, module.namespace_name, module.nested_enums[index], nested_enums[index],
+                       module_reference, &references.values);
+     }
++    for (const auto& constant : module.constants) {
++      const auto reference = write_constant(constant, module.namespace_name, std::nullopt);
++      references.constants.emplace(module.namespace_name + '.' + constant.name, reference);
++      top_level_constants.push_back(reference);
++      writer.Pop();
++    }
+     for (const auto& constant : constants) {
+       writer.Property(constant.key, [&] {
+         references.values.emplace(constant.key, writer.New("ConstantValue"));
+@@ -3181,7 +3280,17 @@
+       });
+     }
+   });
++  if (!top_level_constants.empty()) {
++    writer.Property("constants", [&] {
++      writer.EmptyList();
++      for (const auto reference : top_level_constants) {
++        writer.ObjectReference(reference);
++        writer.Append();
++      }
++    });
++  }
+   imported_values.insert(references.values.begin(), references.values.end());
++  named_constants.insert(references.constants.begin(), references.constants.end());
+   const auto enums_for = [&](std::string_view owner) {
+     std::vector<ModuleWriter::Reference> members;
+     for (size_t index = 0; index < module.nested_enums.size(); ++index) {
+@@ -3196,7 +3305,7 @@
+       writer.EmptyList();
+       for (const auto& definition : module.interfaces) {
+         const auto spec = StructSpec(module, definition.name);
+-        WriteInterface(writer, module_reference, definition, spec, kinds, imported_values,
++      WriteInterface(writer, module_reference, definition, spec, kinds, imported_values, named_constants,
+                        member_constants[spec], enums_for(definition.name));
+         writer.Append();
+       }
+@@ -5693,8 +5802,10 @@
+     forward << "class " << interface.name << ";\n";
+   }
+   for (const auto& constant : module.constants) {
+-    forward << "inline constexpr " << constant.literal.cpp_type << ' ' << constant.name
+-            << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
++    if (!constant.enumeration) {
++      forward << "inline constexpr " << constant.literal.cpp_type << ' ' << constant.name
++              << (constant.literal.spec == "s" ? "[]" : "") << " = " << constant.literal.cpp << ";\n";
++    }
+   }
+   for (const auto& structure : module.structs) {
+     if (structure.native_only) {
+@@ -5845,6 +5956,15 @@
+   test_utils << include(variant + ".h");
+   source << "\nnamespace " << cpp_namespace << " {\n";
+   header << "\nnamespace " << cpp_namespace << " {\n";
++  for (const auto& constant : module.constants) {
++    if (const auto& enumeration = constant.enumeration) {
++      const auto& kind = enumeration->type.resolved;
++      const auto cpp_type = CppNamedType(kind.spec, kind.cpp_type, {});
++      const auto member = enumeration->value.substr(enumeration->value.rfind('.') + 1);
++      header << "inline constexpr " << cpp_type << ' ' << constant.name
++             << " = " << cpp_type << "::" << member << ";\n";
++    }
++  }
+   const CppMethodContext context{module, typemap, blink};
+   if (!module.interfaces.empty()) {
+     test_utils << "\nnamespace " << cpp_namespace << " {\n";

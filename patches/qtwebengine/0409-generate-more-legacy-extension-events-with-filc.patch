@@ -1,0 +1,212 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -188,8 +188,9 @@
+   }
+ 
+   rapidjson::Document Parse() {
+-    Expect("namespace");
+     Value api(rapidjson::kObjectType);
++    ReadAttributes(api, false);
++    Expect("namespace");
+     auto name = std::string(Name());
+     while (Take(".")) {
+       name += '.';
+@@ -199,6 +200,7 @@
+     Expect("{");
+     Value types(rapidjson::kArrayType);
+     Value functions(rapidjson::kArrayType);
++    Value events(rapidjson::kArrayType);
+     while (!Take("}")) {
+       if (Take("enum")) {
+         types.PushBack(ReadEnum(), allocator());
+@@ -208,10 +210,15 @@
+         ReadCallback();
+       } else {
+         Expect("interface");
+-        Expect("Functions");
++        const auto interface = Name();
++        if (interface != "Functions" && interface != "Events") {
++          Error("Expected Functions or Events in legacy extension IDL");
++        }
+         Expect("{");
++        const bool is_event = interface == "Events";
++        auto& members = is_event ? events : functions;
+         while (!Take("}")) {
+-          functions.PushBack(ReadFunction(), allocator());
++          members.PushBack(ReadFunction(is_event), allocator());
+         }
+         Expect(";");
+       }
+@@ -222,6 +229,7 @@
+     }
+     api.AddMember("types", types, allocator());
+     api.AddMember("functions", functions, allocator());
++    api.AddMember("events", events, allocator());
+     document_.SetArray().PushBack(api, allocator());
+     return std::move(document_);
+   }
+@@ -366,11 +374,16 @@
+     }
+   }
+ 
+-  Value ReadFunction() {
+-    Value function(rapidjson::kObjectType);
+-    if (Take("[")) {
+-      if (!Take("nodoc")) {
+-        Expect("platforms");
++  void ReadAttributes(Value& declaration, bool is_member) {
++    if (!Take("[")) {
++      return;
++    }
++    do {
++      const auto attribute = Name();
++      if (declaration.HasMember(String(attribute))) {
++        Error("Repeated legacy extension attribute " + std::string(attribute));
++      }
++      if (attribute == "platforms") {
+         Expect("=");
+         Expect("(");
+         Value platforms(rapidjson::kArrayType);
+@@ -382,12 +395,24 @@
+           Advance();
+         } while (Take(","));
+         Expect(")");
+-        function.AddMember("platforms", platforms, allocator());
++        declaration.AddMember("platforms", platforms, allocator());
++      } else if (attribute == "nodoc" || (is_member && attribute == "nocompile")) {
++        declaration.AddMember(String(attribute), Value(true), allocator());
++      } else {
++        Error("Unsupported legacy extension attribute " + std::string(attribute));
+       }
+-      Expect("]");
+-    }
++    } while (Take(","));
++    Expect("]");
++  }
++
++  Value ReadFunction(bool is_event) {
++    Value function(rapidjson::kObjectType);
++    ReadAttributes(function, true);
+     Expect("static");
+-    Expect("void");
++    const auto return_type = Name();
++    if (return_type != "void" && !Flag(function, "nocompile")) {
++      Error("Expected a void legacy extension function or event");
++    }
+     function.AddMember("name", String(Name()), allocator());
+     Expect("(");
+     Value parameters(rapidjson::kArrayType);
+@@ -398,8 +423,8 @@
+         const bool array = TakeArray();
+         const auto name = Name();
+         if (const auto callback = callbacks_.find(type); callback != callbacks_.end()) {
+-          if (array) {
+-            Error("Legacy extension callbacks cannot be arrays");
++          if (array || is_event) {
++            Error("Legacy extension callbacks cannot be arrays or event arguments");
+           }
+           Value returns_async(rapidjson::kObjectType);
+           returns_async.AddMember("name", String(name), allocator());
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -54,15 +54,20 @@
+ generated_types("generated_api_types") {
+   sources = extensions_api_schema_files + extensions_types_only_schema_files
+   filc_scalar_sources = get_path_info([
++                                       "audio.idl",
++                                       "cec_private.idl",
+                                        "dns.idl",
++                                       "extension_options_internal.idl",
+                                        "i18n.json",
+                                        "idle.json",
+                                        "incognito.json",
++                                       "mojo_private.idl",
+                                        "offscreen.idl",
+                                        "power.idl",
+                                        "system_cpu.idl",
+                                        "system_memory.idl",
+                                        "system_network.idl",
++                                       "system_storage.idl",
+                                      ],
+                                      "abspath")
+   filc_scalar_smoke_sources = [ "qt_filc_scalar_schema_smoke.cc" ]
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -2,7 +2,10 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/common/api/audio.h"
++#include "extensions/common/api/cec_private.h"
+ #include "extensions/common/api/dns.h"
++#include "extensions/common/api/extension_options_internal.h"
+ #include "extensions/common/api/i18n.h"
+ #include "extensions/common/api/idle.h"
+ #include "extensions/common/api/incognito.h"
+@@ -11,11 +14,15 @@
+ #include "extensions/common/api/system_cpu.h"
+ #include "extensions/common/api/system_memory.h"
+ #include "extensions/common/api/system_network.h"
++#include "extensions/common/api/system_storage.h"
+ 
+ #include <string_view>
+ #include <type_traits>
+ 
++namespace audio = extensions::api::audio;
++namespace cec = extensions::api::cec_private;
+ namespace dns = extensions::api::dns;
++namespace extension_options = extensions::api::extension_options_internal;
+ namespace i18n = extensions::api::i18n;
+ namespace idle = extensions::api::idle;
+ namespace incognito = extensions::api::incognito;
+@@ -24,6 +31,7 @@
+ namespace system_cpu = extensions::api::system_cpu;
+ namespace system_memory = extensions::api::system_memory;
+ namespace system_network = extensions::api::system_network;
++namespace system_storage = extensions::api::system_storage;
+ 
+ static_assert(idle::IdleState::kNone == static_cast<idle::IdleState>(0));
+ static_assert(idle::IdleState::kMaxValue == idle::IdleState::kLocked);
+@@ -173,4 +181,42 @@
+     const auto parsed_interface = system_network::NetworkInterface::FromValue(interface_result[0].GetList()[0]);
+     if (!parsed_interface || parsed_interface->address != "192.0.2.10" || parsed_interface->prefix_length != 24)
+         return 20;
++
++    audio::MuteChangedEvent mute;
++    mute.stream_type = audio::StreamType::kInput;
++    mute.is_muted = true;
++    const auto mute_event = audio::OnMuteChanged::Create(mute);
++    if (mute_event.size() != 1 || mute_event[0].GetDict() != mute.ToValue() ||
++        std::string_view(audio::OnMuteChanged::kEventName) != "audio.onMuteChanged")
++        return 21;
++
++    const auto powers = cec::QueryDisplayCecPowerState::Results::Create(
++        {cec::DisplayCecPowerState::kAdapterNotConfigured, cec::DisplayCecPowerState::kTransitioningToOn});
++    if (powers.size() != 1 || powers[0].GetList().size() != 2 ||
++        powers[0].GetList()[0].GetString() != "adapterNotConfigured" ||
++        powers[0].GetList()[1].GetString() != "transitioningToOn" ||
++        !cec::SendStandBy::Results::Create().empty())
++        return 22;
++
++    system_storage::StorageUnitInfo storage;
++    storage.id = "test-device";
++    storage.name = "USB";
++    storage.type = system_storage::StorageUnitType::kRemovable;
++    storage.capacity = 1048576;
++    const auto attached = system_storage::OnAttached::Create(storage);
++    const auto detached = system_storage::OnDetached::Create(storage.id);
++    if (attached.size() != 1 || attached[0].GetDict() != storage.ToValue() ||
++        detached.size() != 1 || detached[0].GetString() != storage.id ||
++        std::string_view(system_storage::OnDetached::kEventName) != "system.storage.onDetached")
++        return 23;
++
++    extension_options::PreferredSizeChangedOptions size;
++    size.width = 600;
++    size.height = 375.5;
++    const auto preferred = extension_options::OnPreferredSizeChanged::Create(size);
++    if (!extension_options::OnClose::Create().empty() || preferred.size() != 1 ||
++        preferred[0].GetDict() != size.ToValue() ||
++        std::string_view(extension_options::OnPreferredSizeChanged::kEventName) !=
++            "extensionOptionsInternal.onPreferredSizeChanged")
++        return 24;
+ }

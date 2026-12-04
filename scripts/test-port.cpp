@@ -5692,6 +5692,145 @@ Args mojomBindingsCompiler(const TestRun &test, const fs::path &chromium, const 
     return compile;
 }
 
+void browserInspectorCodegen(const TestRun &test, const fs::path &chromium,
+                             const fs::path &gn, const fs::path &flags)
+{
+    const fs::path directory = "gen/content/browser/devtools";
+    const auto source = directory / "protocol/audits.cc";
+    const auto browser = directory / "protocol/browser.cc";
+    const auto background = directory / "protocol/background_service.cc";
+    execute({"ninja", "-C", gn, "-j2", source, browser, background});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+    require(action.size() > 10 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "browser-inspector-codegen" && action[2] == directory && action[7] == source,
+            "Expected the native Content browser inspector action");
+
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    compile[1] = "-std=c++20";
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DCONTENT_IMPLEMENTATION=1",
+                                  gn / source, gn / browser, gn / background});
+    execute(compile);
+    require(readFile(gn / directory / "protocol/browser.h").contains("GetVersion("),
+            "The browser backend must expose the title-case GetVersion method");
+
+    const auto replayDir = test.out / "devtools";
+    const auto firstOutput = replayDir / source.lexically_relative(directory);
+    const auto depfile = replayDir / "protocol_sources.d";
+    Args replay{action[0], action[1], replayDir, action[3], action[4], action[5], action[6],
+                firstOutput, depfile};
+    for (size_t index = 9; index < action.size(); ++index) {
+        const auto relative = fs::path(action[index]).lexically_relative(directory);
+        require(!relative.empty() && *relative.begin() == "protocol", "Unexpected GN output path");
+        replay.push_back(replayDir / relative);
+    }
+    execute(replay, gn);
+    for (size_t index = 9; index < replay.size(); ++index) {
+        require(readFile(replay[index]) == readFile(gn / action[index]),
+                "Replaying the native action changed " + action[index]);
+    }
+    require(std::distance(fs::directory_iterator(replayDir / "protocol"), fs::directory_iterator{}) ==
+            std::ssize(replay) - 9, "The generator wrote files outside the GN output inventory");
+    const auto timestamp = fs::last_write_time(firstOutput);
+    const auto dependencies = readFile(depfile);
+    replay.back() = replayDir / "protocol/missing_schema.h";
+    const auto rejected = test.capture(replay, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("omitted declared output") &&
+            fs::last_write_time(firstOutput) == timestamp && readFile(depfile) == dependencies,
+            "Reject an invalid output inventory before changing the files or depfile");
+    std::cout << "Content browser inspector bindings and GN output inventory passed\n";
+}
+
+void blinkInspectorCodegen(const TestRun &test, const fs::path &chromium,
+                           const fs::path &gn, const fs::path &flags)
+{
+    const fs::path directory = "gen/third_party/blink/renderer/core/inspector/protocol";
+    const auto first = directory / "accessibility.cc";
+    execute({"ninja", "-C", gn, "-j2", first, "gen/v8/include/inspector/Runtime.h"});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", first}, gn));
+    require(action.size() > 10 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "blink-inspector-codegen" && action[7] == first &&
+            action[9].ends_with("v8/include/js_protocol.pdl"),
+            "Expected the native Blink inspector action with the imported V8 schema");
+    Args replay(action.begin(), action.begin() + 10);
+    const auto replayDirectory = test.out / "blink-inspector";
+    const auto replayDepfile = replayDirectory / "protocol_sources.d";
+    replay[2] = replayDirectory;
+    replay[7] = replayDirectory / "inspector/protocol/accessibility.cc";
+    replay[8] = replayDepfile;
+    execute(replay, gn);
+    const auto depfile = readFile(replayDepfile);
+    require(depfile.contains("browser_protocol.pdl") && depfile.contains("v8/include/js_protocol.pdl"),
+            "The inspector action must track both input protocols");
+    require(readFile(gn / directory / "runtime.h").contains("Runtime::API::RemoteObject") &&
+            readFile(gn / directory / "network.h").contains("Runtime::API::StackTrace") &&
+            readFile(gn / directory / "page.h").contains("Debugger::API::SearchMatch"),
+            "Blink must use the V8 inspector's original exported object types");
+
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen", flags / "gen/v8/include"});
+    compile[1] = "-std=c++20";
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DBLINK_CORE_IMPLEMENTATION=1", "-DINSIDE_BLINK=1",
+                                  "-I" + (chromium / "v8/include").string(),
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  gn / first, gn / directory / "network.cc", gn / directory / "page.cc",
+                                  gn / directory / "protocol.cc"});
+    execute(compile);
+    std::cout << "Blink inspector sources compiled with the imported V8 protocol types\n";
+}
+
+void blinkProbeGeneration(const TestRun &test, const fs::path &chromium,
+                          const fs::path &gn, const fs::path &flags)
+{
+    const fs::path directory = "gen/third_party/blink/renderer/core";
+    const auto header = directory / "core_probes_inl.h";
+    const auto source = directory / "core_probes_impl.cc";
+    const auto sink = directory / "core_probe_sink.h";
+    execute({"ninja", "-C", gn, "-j2", header, source, sink});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+    require(action.size() == 6 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "blink-instrumentation-probes" && action[4] == directory,
+            "Expected the native Blink probe generator");
+    const auto declarations = readFile(gn / header);
+    const auto implementation = readFile(gn / source);
+    require(declarations.contains("ApplyAcceptLanguageOverrideImpl(ExecutionContext*") &&
+            declarations.contains("ApplyAcceptLanguageOverrideImpl(CoreProbeSink*") &&
+            declarations.contains("v8::MaybeLocal<v8::Value> = v8::MaybeLocal<v8::Value>()") &&
+            implementation.contains("agent->DidClearDocumentOfWindowObject(param_local_frame);") &&
+            implementation.contains("agent->ApplyAcceptLanguageOverride(accept_language);") &&
+            implementation.contains("agent->Will(*this);") && implementation.contains("agent->Did(*this);") &&
+            implementation.contains("--s_numSinksWithAdTracker == 0"),
+            "Expected overloads, references, default arguments, and scoped and immediate observer dispatch");
+
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen", flags / "gen/v8/include"});
+    compile[1] = "-std=c++20";
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-x", "c++", "-DBLINK_CORE_IMPLEMENTATION=1", "-DINSIDE_BLINK=1",
+                                  "-I" + (chromium / "v8/include").string(), gn / sink});
+    execute(compile);
+
+    const auto replay = test.out / "fixtures";
+    const auto pidl = test.out / "mini_probes.pidl";
+    const auto config = test.out / "mini_probes.json5";
+    const auto output = replay / "mini_probes_inl.h";
+    writeFile(pidl, "interface MiniProbes {\n  Touch(const String& value);\n}\n");
+    writeFile(config, R"({settings: {export_header: 'export.h', export_symbol: 'EXPORT', include_path: 'agent'},
+                        observers: {SampleAgent: {probes: ['Touch']}}})");
+    const Args generate{action[0], action[1], pidl, config, replay, "renderer/probe"};
+    execute(generate, gn);
+    const auto original = readFile(output);
+    const auto timestamp = fs::last_write_time(output);
+    require(original.contains("std::reference_wrapper<std::remove_reference_t<const String&>>"),
+            "Scoped probe references must preserve Blink's borrowing contract");
+    writeFile(config, "{settings: {}, observers: {SampleAgent: {probes: ['Unknown']}}}");
+    const auto rejected = test.capture(generate, gn, true);
+    require(rejected.status != 0 && rejected.text.contains("not declared in PIDL") &&
+            original == readFile(output) && fs::last_write_time(output) == timestamp,
+            "An unknown observer probe must preserve existing generated outputs");
+    std::cout << "Blink instrumentation probe generation and sink declarations passed\n";
+}
+
 void mojomUrlBindings(const TestRun &test, const fs::path &gn, const fs::path &flags)
 {
     const fs::path stem = "gen/url/mojom/url.mojom";
@@ -5984,16 +6123,20 @@ void mojomSyncMetadata(const TestRun &test, const fs::path &gn, const fs::path &
     writeFile(inputs, schema.string() + '\n');
     const Args generate{command[0], "parse-struct-mojom", "--input-root", test.out,
                         "--output-root", output, "--mojom-file-list", inputs};
-    const std::string prefix = "module sync.test; interface SyncFixture {";
-    writeFile(schema, prefix + "[Sync, NoInterrupt] Run() => (bool accepted); };");
+    const std::string prefix = "module sync.test; "
+                               "feature kSync { const string name = \"Sync\"; const bool default_state = true; }; "
+                               "interface SyncFixture {";
+    writeFile(schema, prefix + "[Sync, NoInterrupt, EstimateSize, RuntimeFeature=kSync] Run() => (bool accepted);"
+                               "[EstimateSize=false] Unestimated(); };");
     execute(generate, gn);
     const auto initial = readFile(generated);
     for (const std::string_view invalid : {"[Sync] Run(); };",
-                                           "[NoInterrupt] Run() => (); };"}) {
+                                           "[NoInterrupt] Run() => (); };",
+                                           "[RuntimeFeature=kMissing] Run(); };"}) {
         writeFile(schema, prefix + std::string(invalid));
         require(test.capture(generate, gn, true).status != 0 &&
                 readFile(generated) == initial,
-                "Invalid synchronous method declarations must preserve the existing module");
+                "Invalid method declarations must preserve the existing module");
     }
 
     const auto executable = test.out / "verify-sync-metadata";
@@ -6022,15 +6165,23 @@ void mojomSyncProxies(const TestRun &test, const fs::path &gn, const fs::path &f
              stem + "-shared.cc", stem + "-shared-message-ids.h"});
 
     const auto schema = test.out / "sync.mojom";
+    const auto features = test.out / "features.mojom";
     const auto inputs = test.out / "sync.rsp";
     const auto generated = test.out / "gen";
+    writeFile(features, R"MOJOM(module qt_filc_features.test;
+        feature kExchange { const string name = "Exchange"; const bool default_state = false; };
+    )MOJOM");
     writeFile(schema, R"MOJOM(module qt_filc_sync.test;
+        import "features.mojom";
         interface SyncPort {
-          [Sync, NoInterrupt] Exchange(uint32 key) => (string text, bool accepted);
+          [Sync, NoInterrupt, EstimateSize, RuntimeFeature=qt_filc_features.test.kExchange]
+          Exchange(uint32 key) => (string text, bool accepted);
           [Sync] Flush() => ();
+          [EstimateSize, UnlimitedSize] Submit(array<uint8> frame);
+          [EstimateSize=false] Unestimated();
         };
     )MOJOM");
-    writeFile(inputs, schema.string() + '\n');
+    writeFile(inputs, schema.string() + '\n' + features.string() + '\n');
     for (auto mode : {"generate-shared-struct-mojom", "generate-struct-message-ids",
                       "generate-variant-struct-mojom"}) {
         execute({command[0], mode, "--input-root", test.out, "--output-root", generated,
@@ -6046,6 +6197,28 @@ void mojomSyncProxies(const TestRun &test, const fs::path &gn, const fs::path &f
             source.contains("*out_text_ = std::move(decoded_text);") &&
             source.contains("base::debug::Alias(&hash);"),
             "Synchronous proxies must preserve the request flags, validation, and decoded reply");
+    for (const auto *suffix : {".cc", "-blink.cc"}) {
+        const auto generatedSource = readFile(generated / ("sync.mojom" + std::string(suffix)));
+        const auto syncBegin = generatedSource.find("bool SyncPortProxy::Exchange");
+        const auto asyncBegin = generatedSource.find("void SyncPortProxy::Exchange");
+        require(syncBegin != std::string::npos && asyncBegin != std::string::npos && syncBegin < asyncBegin,
+                "Expected both synchronous and asynchronous Exchange proxies");
+        const std::string_view syncRequest(generatedSource.data() + syncBegin, asyncBegin - syncBegin);
+        require(generatedSource.contains("base::FeatureList::IsEnabled(mojo::features::kMojoPredictiveAllocation)") &&
+                generatedSource.contains("EnablePredictiveAllocation(static_cast<uint32_t>(messages::SyncPort::kSubmit))") &&
+                generatedSource.contains("MOJO_CREATE_MESSAGE_FLAG_UNLIMITED_SIZE, size_estimator_.EstimatePayloadSize(") &&
+                generatedSource.contains("TrackPayloadSize(static_cast<uint32_t>(messages::SyncPort::kSubmit),") &&
+                generatedSource.contains("EstimatePayloadSize(static_cast<uint32_t>(messages::SyncPort::kExchange))") &&
+                !generatedSource.contains("EstimatePayloadSize(static_cast<uint32_t>(messages::SyncPort::kUnestimated))") &&
+                !syncRequest.contains("size_estimator_"),
+                "Predictive allocation must follow EstimateSize and apply to asynchronous proxies");
+        constexpr std::string_view check = "CHECK(base::FeatureList::IsEnabled(::qt_filc_features::test::kExchange));";
+        require(generatedSource.contains("#include \"features.mojom-features.h\"") &&
+                syncRequest.contains(check) && generatedSource.find(check, asyncBegin) != std::string::npos &&
+                generatedSource.contains("return base::FeatureList::IsEnabled(::qt_filc_features::test::kExchange) &&") &&
+                generatedSource.contains("{&ValidateWithRuntimeFeature_SyncPort_Exchange, &internal::"),
+                "A runtime-gated method must check the feature on send and in the request validator");
+    }
 
     auto compile = mojomBindingsCompiler(test, chromium, flags, {generated, gn / "gen"});
     std::erase(compile, "-Wl,--gc-sections");
@@ -6580,7 +6753,130 @@ void mojomNestedEnums(const TestRun &test, const fs::path &gn, const fs::path &f
     require(rejected.status != 0 && rejected.text.contains("Invalid Mojom enum default") &&
             readFile(stem + "-module") == valid,
             "An unknown nested enum default must fail before replacing the module");
+
+    const std::string published = R"MOJOM(module media_session.mojom;
+        [Stable, Extensible] enum AudioFocusType { kGain, kAmbient };
+        [Stable] struct MediaSessionInfo {
+            [Stable, Extensible] enum SessionState { kActive, kSuspended };
+            SessionState state;
+        };
+        [Stable] interface MediaSession {
+            [Stable, Extensible] enum SuspendType { kSystem, kUI };
+            Suspend@0(SuspendType reason);
+        };
+    )MOJOM";
+    writeFile(schema, published);
+    execute(generate);
+    const auto publishedModule = readFile(stem + "-module");
+    for (const auto *declaration : {"enum AudioFocusType", "struct MediaSessionInfo", "interface MediaSession"}) {
+        writeFile(schema, replace(published, declaration, std::string(declaration) + "New"));
+        const auto missingDefault = test.capture(generate, {}, true);
+        require(missingDefault.status != 0 && missingDefault.text.contains("must have a Default field") &&
+                readFile(stem + "-module") == publishedModule,
+                "Only the published, fully qualified extensible enum may omit its default");
+    }
+
+    writeFile(schema, R"MOJOM(module example.mojom;
+        struct Color {
+            [Native] enum Primary;
+            Primary primary;
+        };
+    )MOJOM");
+    execute(generate);
+    generate[1] = "generate-shared-struct-mojom";
+    execute(generate);
+    require(readFile(stem + "-data-view.h").contains("using Color_Primary = ::mojo::NativeEnum;"),
+            "A struct-scoped native enum must use the existing IPC enum representation");
+
+    const std::string conditional = R"MOJOM(module example.mojom;
+        [EnableIf=configured] const int32 kSelected = 1;
+        [EnableIfNot=configured] const int32 kSelected = 2;
+        struct Record { int32 value = kSelected; };
+    )MOJOM";
+    writeFile(schema, conditional);
+    generate[1] = "parse-struct-mojom";
+    auto configured = generate;
+    configured.insert(configured.end(), {"--enable-feature", "configured"});
+    const auto checkSelected = [&](Args arguments, std::string_view expected) {
+        execute(arguments);
+        arguments[1] = "generate-variant-struct-mojom";
+        execute(arguments);
+        require(readFile(stem + "-forward.h").contains(expected),
+                "The emitted constant must match the enabled Mojom feature");
+    };
+    checkSelected(configured, "kSelected = 1;");
+    checkSelected(generate, "kSelected = 2;");
+    const auto previousModule = readFile(stem + "-module");
+    writeFile(schema, replace(conditional, "EnableIfNot", "EnableIf"));
+    const auto duplicate = test.capture(configured, {}, true);
+    require(duplicate.status != 0 && duplicate.text.contains("Duplicate Mojom definition kSelected") &&
+            readFile(stem + "-module") == previousModule,
+            "Multiple active constants must be rejected before replacing the module");
     std::cout << "Nested Mojo enums, enum defaults, and Integrity Policy bindings passed\n";
+}
+
+void mojomEnumConstants(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const auto command = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s",
+             "gen/services/network/public/mojom/integrity_policy.mojom-shared.cc"}, gn));
+    require(command.size() >= 4 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+            command[1] == "generate-shared-struct-mojom" && command[2] == "--input-root",
+            "Expected the Fil-C Mojo generator");
+    const auto chromium = (gn / command[3]).lexically_normal();
+    const auto input = test.out / "schema";
+    fs::create_directories(input);
+    const auto policy = input / "policy.mojom";
+    const auto service = input / "service.mojom";
+    const auto response = test.out / "inputs.rsp";
+    writeFile(policy, "module example.policy; enum Policy { kFirst, kSecond };\n"
+                      "enum OtherPolicy { kFirst };\n");
+    const std::string serviceSource = R"MOJOM(module example.service;
+        import "policy.mojom";
+        enum Local { kValue };
+        const Local kLocal = Local.kValue;
+        [EnableIf=configured] const example.policy.Policy kSelected = example.policy.Policy.kFirst;
+        [EnableIfNot=configured] const example.policy.Policy kSelected = example.policy.Policy.kSecond;
+        [ServiceSandbox=kSelected] interface Service { Ping(); };
+    )MOJOM";
+    writeFile(service, serviceSource);
+    writeFile(response, service.string() + '\n' + policy.string() + '\n');
+    const auto compileVariant = [&](std::string_view output, std::string_view expected, bool configured) {
+        const auto generated = test.out / output;
+        Args action{command[0], "parse-struct-mojom", "--input-root", input,
+                    "--output-root", generated, "--mojom-file-list", response};
+        if (configured) {
+            action.insert(action.end(), {"--enable-feature", "configured"});
+        }
+        execute(action);
+        action[1] = "generate-shared-struct-mojom";
+        execute(action);
+        action[1] = "generate-variant-struct-mojom";
+        execute(action);
+        action.insert(action.end(), {"--variant", "blink"});
+        execute(action);
+        const auto executable = generated / "verify-enum-constants";
+        auto compile = mojomBindingsCompiler(test, chromium, flags, {generated, gn / "gen"});
+        compile.insert(compile.end(), {"-DBLINK_MOJO_IMPL=1", "-DOFFICIAL_BUILD",
+                                       "-DEXPECTED_POLICY=" + std::string(expected),
+                                       test.root / "tests/webengine/mojom-enum-constants.cpp",
+                                       "-o", executable});
+        execute(compile);
+        execute({executable, generated / "service.mojom-module", std::string(expected)});
+    };
+    compileVariant("configured", "kFirst", true);
+    compileVariant("default", "kSecond", false);
+    const auto generated = test.out / "configured";
+    const auto module = generated / "service.mojom-module";
+    const auto original = readFile(module);
+    writeFile(service, replace(serviceSource, "Policy.kFirst", "OtherPolicy.kFirst"));
+    const auto rejected = test.capture({command[0], "parse-struct-mojom", "--input-root", input,
+                                        "--output-root", generated, "--mojom-file-list", response,
+                                        "--enable-feature", "configured"}, {}, true);
+    require(rejected.status != 0 && rejected.text.contains("a value of a different type") &&
+            readFile(module) == original,
+            "A mismatched enum value must leave the previous module intact");
+    std::cout << "Mojom enum constants and the selected service sandbox passed\n";
 }
 
 void mojomContextRestrictions(const TestRun &test, const fs::path &gn, const fs::path &flags)
@@ -6818,10 +7114,12 @@ void blinkDocumentMojomEnums(const TestRun &test, const fs::path &gn, const fs::
                                "frame/sudden_termination_disabler_type",
                                "frame/tree_scope_type", "frame/triggering_event_info",
                                "frame/user_activation_notification_type", "frame/user_activation_update_types",
-                               "input/focus_type", "input/scroll_direction", "messaging/delegated_capability",
+                               "input/focus_type", "input/gesture_event", "input/input_event", "input/scroll_direction",
+                               "messaging/delegated_capability",
                                "navigation/navigation_initiator_activation_and_ad_status",
                                "navigation/was_activated_option", "page/page_visibility_state",
                                "permissions/permission_status", "permissions_policy/document_policy_feature",
+                               "permissions_policy/policy_disposition",
                                "scroll/scrollbar_mode", "security_context/insecure_request_policy"}) {
         const auto stem = prefix + schema + ".mojom";
         for (const auto *suffix : {".cc", "-blink.cc", "-shared.cc"}) {
@@ -7306,6 +7604,7 @@ void mojomTypemappedVariants(const TestRun &test, const fs::path &gn, const fs::
                             const MojomVariantCheck &check)
 {
     const auto output = ("gen" / check.schema).string() + "-blink.cc";
+    execute({"ninja", "-C", gn, "-j2", output});
     const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
     require(command.size() >= 4 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
             (command[1] == "generate-variant-struct-mojom" ||
@@ -7824,6 +8123,141 @@ void mojomWindowSupport(const TestRun &test, const fs::path &gn, const fs::path 
                             .includes = {"third_party/icu/source/common"}});
 }
 
+void mojomQtBrowserInterfaces(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "qtwebengine/browser/qtwebchannel.mojom",
+                            .fixture = "tests/webengine/mojom-qt-browser-interfaces.cpp",
+                            .includes = {"third_party/icu/source/common"},
+                            .typemap_required = false});
+}
+
+void mojomVariationsAndBufferId(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "services/video_capture/public/mojom/constants.mojom",
+                            .typemap_required = false});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "components/variations/variations.mojom",
+                            .fixture = "tests/webengine/mojom-variations-and-buffer-id.cpp",
+                            .includes = {"third_party/icu/source/common"},
+                            .typemap_required = false});
+}
+
+void mojomPermissionsAndPageState(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const std::vector<fs::path> includes{"third_party/icu/source/common"};
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/permissions/permission.mojom",
+                            .includes = includes});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/page_state/page_state.mojom",
+                            .fixture = "tests/webengine/mojom-blink-permissions-and-page-state.cpp",
+                            .includes = includes});
+}
+
+void mojomFrameDiagnostics(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/back_forward_cache_not_restored_reasons.mojom",
+                            .includes = {"third_party/icu/source/common"},
+                            .traits = {"third_party/blink/common/frame/frame_ad_evidence_mojom_traits.cc"}});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/frame/back_forward_cache_controller.mojom",
+                            .fixture = "tests/webengine/mojom-blink-frame-diagnostics.cpp",
+                            .includes = {"third_party/icu/source/common"}});
+}
+
+void mojomNavigationReports(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/reporting/reporting.mojom",
+                            .fixture = "tests/webengine/mojom-blink-navigation-reports.cpp",
+                            .includes = {"third_party/icu/source/common"},
+                            .defines = {"INSIDE_BLINK=1"}});
+}
+
+void mojomWidgetInputDependencies(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const std::vector<fs::path> includes{"third_party/icu/source/common", "third_party/skia",
+                                        "third_party/skia/modules/skcms"};
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "ui/events/mojom/event.mojom",
+                            .includes = includes,
+                            .traits = {"ui/events/mojom/event_mojom_traits.cc"},
+                            .defines = {"INSIDE_BLINK=1", "USE_AURA=1", "USE_OZONE=1"},
+                            .typemap_required = false});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/input/stylus_writing_gesture.mojom",
+                            .includes = includes,
+                            .defines = {"INSIDE_BLINK=1"},
+                            .typemap_required = false});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "third_party/blink/public/mojom/input/input_handler.mojom",
+                            .fixture = "tests/webengine/mojom-widget-input-dependencies.cpp",
+                            .includes = includes,
+                            .traits = {"third_party/blink/common/input/web_coalesced_input_event_mojom_traits.cc"},
+                            .defines = {"INSIDE_BLINK=1", "USE_AURA=1", "USE_OZONE=1"}});
+}
+
+void mojomMediaAndViz(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "components/discardable_memory/public/mojom/discardable_shared_memory_manager.mojom"});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "components/viz/service/debugger/mojom/viz_debugger.mojom"});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "services/viz/privileged/mojom/compositing/features.mojom",
+                            .typemap_required = false});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "media/midi/midi_service.mojom",
+                            .fixture = "tests/webengine/mojom-media-and-viz.cpp",
+                            .includes = {"third_party/icu/source/common"}});
+}
+
+void mojomVizFrameTypes(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "services/viz/public/mojom/compositing/thread.mojom",
+                            .fixture = "tests/webengine/mojom-viz-frame-types.cpp",
+                            .includes = {"third_party/icu/source/common", "third_party/skia",
+                                         "third_party/skia/modules/skcms"},
+                            .traits = {"services/viz/public/cpp/compositing/begin_frame_args_mojom_traits.cc",
+                                       "services/viz/public/cpp/compositing/frame_timing_details_mojom_traits.cc",
+                                       "services/viz/public/cpp/compositing/resource_id_mojom_traits.cc",
+                                       "services/viz/public/cpp/compositing/thread_mojom_traits.cc",
+                                       "services/viz/public/cpp/hit_test/hit_test_region_list_mojom_traits.cc"},
+                            .defines = {"INSIDE_BLINK=1", "USE_AURA=1", "USE_OZONE=1"}});
+}
+
+void mojomAudioData(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "media/mojo/mojom/audio_data.mojom",
+                            .fixture = "tests/webengine/mojom-audio-data.cpp",
+                            .typemap_required = false});
+}
+
+void mojomStorageEventMetadata(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const std::vector<fs::path> includes{
+        "third_party/boringssl/src/include", "third_party/icu/source/common",
+    };
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "ui/events/mojom/event_latency_metadata.mojom",
+                            .includes = includes,
+                            .traits = {"ui/events/mojom/event_latency_metadata_mojom_traits.cc"}});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "components/os_crypt/async/common/encryptor.mojom",
+                            .includes = includes,
+                            .traits = {"components/os_crypt/async/common/encryptor_mojom_traits.cc"}});
+    mojomTypemappedVariants(test, gn, flags,
+                           {.schema = "components/services/storage/public/mojom/filesystem/directory.mojom",
+                            .fixture = "tests/webengine/mojom-storage-event-metadata.cpp",
+                            .includes = includes,
+                            .traits = {"components/services/storage/public/cpp/filesystem/strict_relative_path_mojom_traits.cc"}});
+}
+
 void mojomUiFrameSupport(const TestRun &test, const fs::path &gn, const fs::path &flags)
 {
     const std::vector<fs::path> includes{
@@ -7982,16 +8416,21 @@ void extensionScalarSchemas(const TestRun &test, const fs::path &gn)
 {
     const std::string executable = "generated_api_types_native_scalar_schema_smoke";
     execute({"ninja", "-C", gn, "-j2", executable});
-    for (const auto *source : {"dns", "i18n", "idle", "incognito", "offscreen", "power",
-                               "system_cpu", "system_memory", "system_network"}) {
+    for (const auto *source : {"audio", "cec_private", "clipboard", "cross_origin_isolation", "dns", "extension_options_internal",
+                               "file_handlers", "i18n", "idle", "incognito", "mojo_private", "oauth2", "offscreen",
+                               "power", "protocol_handlers", "shared_module", "system_cpu", "system_memory",
+                               "system_network", "system_storage", "web_accessible_resources",
+                               "web_accessible_resources_mv2"}) {
         const auto output = fs::path("gen/extensions/common/api") / (std::string(source) + ".cc");
         const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
         require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
                 command[1] == "scalar-extension-schema",
                 "The extension C++ APIs must use the native GN schema compiler");
     }
+    require(!readFile(gn / "gen/extensions/common/api/mojo_private.h").contains("RequireAsync"),
+            "The legacy nocompile operation must remain outside the C++ bindings");
     execute({gn / executable});
-    std::cout << "DNS, i18n, Idle, incognito, Offscreen, Power, and the system extension schemas passed the linked C++ checks\n";
+    std::cout << "Native extension functions, events, and manifest bindings passed the linked C++ checks\n";
 }
 
 void extensionFeatures(const TestRun &test, const fs::path &chromium, const fs::path &gn,
@@ -8217,7 +8656,9 @@ void blinkComputedStyleInitialValues(const TestRun &test, const fs::path &chromi
     const fs::path core = "gen/third_party/blink/renderer/core";
     const auto header = core / "style/computed_style_initial_values.h";
     execute({"ninja", "-C", gn, "-j2", header, core / "style/computed_style_base_constants.h",
-             core / "css/css_property_names.h", core / "css/properties/css_property_instances.h"});
+             core / "css/css_value_id_mappings_generated.h", core / "css_value_keywords.h",
+             core / "css/css_property_names.h", core / "css/properties/css_property_instances.h",
+             "gen/third_party/blink/renderer/bindings/core/v8/v8_observable_array_css_style_sheet.h"});
     const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", header}, gn));
     require(action.size() == 6 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
             action[1] == "blink-computed-style-initial-values", "Expected the native Blink initial value action");
@@ -8236,6 +8677,217 @@ void blinkComputedStyleInitialValues(const TestRun &test, const fs::path &chromi
                                   "-I" + (chromium / "v8/include").string(), gn / header});
     execute(compile);
     std::cout << "Blink computed-style initial values passed C++ compilation\n";
+}
+
+void blinkComputedStyleBase(const TestRun &test, const fs::path &chromium,
+                            const fs::path &gn, const fs::path &flags)
+{
+    const fs::path core = "gen/third_party/blink/renderer/core";
+    const auto source = core / "style/computed_style_base.cc";
+    const auto header = core / "style/computed_style_base.h";
+    execute({"ninja", "-C", gn, "-j2", source, header, core / "style/computed_style_base_constants.h",
+             core / "style/computed_style_initial_values.h", core / "css/css_value_id_mappings_generated.h",
+             core / "css/css_property_names.h", core / "css_value_keywords.h",
+             "gen/third_party/blink/renderer/bindings/core/v8/v8_observable_array_css_style_sheet.h"});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+    require(action.size() == 6 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "blink-computed-style-base", "Expected the native Blink computed-style layout action");
+    const auto layout = readFile(gn / header);
+    const auto code = readFile(gn / source);
+    require(layout.contains("unsigned display_ : 6;") && layout.contains("visitor->Trace(font_);") &&
+            layout.contains("Access(Access(") && code.contains("parent_style.inherited_data_") &&
+            code.contains("source_for_noninherited.misc_data_") &&
+            code.contains("is_stacking_context_without_containment_ = 0b10") &&
+            code.contains("diff |= kLayout;") && code.contains("MemberCopy(other."),
+            "Expected the original bit fields, copy-on-write groups, inherited defaults, tracing, and invalidation");
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/boringssl/src/include").string(),
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(), gn / source});
+    auto debug = compile;
+    compile.insert(compile.end(), {"-c", "-o", test.out / "computed_style_base.o"});
+    execute(compile);
+    debug.insert(debug.end(), {"-DDCHECK_ALWAYS_ON=1", "-fsyntax-only"});
+    execute(debug);
+    std::cout << "Blink computed-style storage, copy-on-write, and debug code passed C++ compilation\n";
+}
+
+void blinkCssPropertyClasses(const TestRun &test, const fs::path &gn)
+{
+    const fs::path properties = "gen/third_party/blink/renderer/core/css/properties";
+    const auto longhands = properties / "longhands.h";
+    const auto shorthands = properties / "shorthands.h";
+    const auto longhand_source = properties / "longhands.cc";
+    const auto shorthand_source = properties / "shorthands.cc";
+    execute({"ninja", "-C", gn, "-j2", longhands, shorthands, longhand_source, shorthand_source});
+    for (const auto &file : {longhands, shorthands, longhand_source, shorthand_source}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", file}, gn));
+        require(action.size() == 6 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == "blink-css-property-classes", "Expected native Blink CSS classes");
+    }
+    const auto longhand_header = readFile(gn / longhands);
+    const auto shorthand_header = readFile(gn / shorthands);
+    const auto block = [](std::string_view source, const std::string &name, std::string_view end) {
+        const auto begin = source.find(name);
+        require(begin != source.npos, "Missing Blink CSS property code for " + name);
+        const auto finish = source.find(end, begin);
+        require(finish != source.npos, "Unterminated Blink CSS property code for " + name);
+        return source.substr(begin, finish - begin);
+    };
+    const auto visited = block(longhand_header, "class CORE_EXPORT InternalVisitedColor final", "\n};");
+    const auto logical = block(longhand_header, "class CORE_EXPORT MarginInlineStart final", "\n};");
+    const auto alternative = block(longhand_header, "class CORE_EXPORT WebkitLineClamp final", "\n};");
+    require(block(longhand_header, "class CORE_EXPORT Color final", "\n};").contains("kValidForVisited") &&
+            visited.contains("kVisited |") && visited.contains("kInternal,") &&
+            logical.contains("kInLogicalPropertyGroup") && logical.contains("SurrogateFor(") &&
+            logical.contains("ToPhysicalInternal(") && alternative.contains("Exposure(") &&
+            alternative.contains("return CSSPropertyID::kAlternativeWebkitLineClamp;") &&
+            block(shorthand_header, "class CORE_EXPORT WebkitBorderRadius final", "\n};")
+                .contains("public CSSUnresolvedProperty"),
+            "Expected original visited flags, logical mapping methods, runtime exposure, and shorthand alias");
+    const auto longhand_code = readFile(gn / longhand_source);
+    const auto shorthand_code = readFile(gn / shorthand_source);
+    for (const auto &[method, expression] : {
+             std::pair{"MarginInlineStart::ToPhysicalInternal", "CSSDirectionAwareResolver::PhysicalMarginMapping()"},
+             std::pair{"WebkitLineClamp::Exposure", "CSSLineClampEnabled(execution_context)"},
+             std::pair{"InternalVisitedBackgroundColor::ApplyValue", "ConvertStyleColor(state, value, true)"},
+             std::pair{"InternalVisitedBackgroundColor::ApplyInherit", "state.ParentStyle()->BackgroundColor()"},
+             std::pair{"AnimationDuration::ApplyValue", "CSSToStyleMap::MapAnimationDuration(state, item)"},
+             std::pair{"BackgroundPositionX::ApplyInherit", "curr_child->SetBackgroundXOrigin"},
+             std::pair{"WebkitMaskBoxImageSlice::ApplyInitial", "image.SetFill(true)"},
+             std::pair{"CounterReset::ApplyValue", "directives.SetResetValue(counter_value)"},
+             std::pair{"void Width::ApplyValue", "blink::AnchorScope::Mode::kWidth"},
+         }) {
+        require(block(longhand_code, method, "\n}\n").contains(expression),
+                "Expected original Blink CSS implementation for " + std::string(method));
+    }
+    require(block(shorthand_code, "AlternativeWebkitLineClamp::GetPropertyName()", "\n}\n")
+                .contains("return \"-webkit-line-clamp\";") &&
+            block(shorthand_code, "WebkitBorderRadius::GetJSPropertyName()", "\n}\n")
+                .contains("return \"webkitBorderRadius\";"), "Expected Blink CSS alternative and alias spellings");
+    std::cout << "Blink CSS longhand and shorthand class generation passed\n";
+}
+
+void blinkCssValueMappings(const TestRun &test, const fs::path &chromium,
+                           const fs::path &gn, const fs::path &flags)
+{
+    const fs::path core = "gen/third_party/blink/renderer/core";
+    const auto header = core / "css/css_value_id_mappings_generated.h";
+    execute({"ninja", "-C", gn, "-j2", header, core / "css_value_keywords.h",
+             core / "style/computed_style_base_constants.h"});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", header}, gn));
+    require(action.size() == 6 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "blink-css-value-mappings", "Expected the native Blink CSS mapping action");
+    const auto probe = test.out / "blink-css-value-mappings";
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    compile.insert(compile.end(), {"-DOFFICIAL_BUILD=1", "-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(),
+                                  test.root / "tests/webengine/blink-css-value-mappings.cpp", "-o", probe});
+    execute(compile);
+    execute({probe});
+    std::cout << "Blink CSS value conversion, external enums, and flags passed\n";
+}
+
+void blinkStylePropertyShorthand(const TestRun &test, const fs::path &chromium,
+                                 const fs::path &gn, const fs::path &flags)
+{
+    const fs::path core = "gen/third_party/blink/renderer/core";
+    const auto source = core / "style_property_shorthand.cc";
+    const auto header = core / "style_property_shorthand.h";
+    const fs::path focus = "gen/third_party/blink/renderer/bindings/core/v8/v8_focus_options.cc";
+    execute({"ninja", "-C", gn, "-j2", source, header, core / "css/css_property_names.h",
+             core / "css/properties/longhands.h", core / "css/properties/css_property_instances.h",
+             "gen/third_party/blink/renderer/platform/runtime_enabled_features.h", focus});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+    require(action.size() == 4 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "blink-style-property-shorthand", "Expected the native Blink CSS shorthand action");
+    auto focus_header = focus;
+    focus_header.replace_extension(".h");
+    require(readFile(gn / focus_header).contains("member_prevent_scroll_{false}") &&
+            readFile(gn / focus).contains("GetDictionaryMemberFromV8Object<IDLBoolean, false>"),
+            "Expected the optional FocusOptions flag and its false default");
+    const auto code = readFile(gn / source);
+    const auto section = [&](std::string_view start, std::string_view end) -> std::string_view {
+        const auto begin = code.find(start);
+        require(begin != code.npos, "Missing CSS shorthand section " + std::string(start));
+        const auto finish = code.find(end, begin + start.size());
+        require(finish != code.npos, "Unterminated CSS shorthand section " + std::string(start));
+        return std::string_view(code).substr(begin, finish - begin);
+    };
+    const auto order = [](std::string_view body, std::string_view first, std::string_view second) {
+        const auto first_index = body.find(first);
+        return first_index < body.find(second) && body.contains(second);
+    };
+    const auto radius = section("const StylePropertyShorthand& borderRadiusShorthand()", "\n}\n");
+    require(order(radius, "GetCSSPropertyBorderTopLeftRadius", "GetCSSPropertyBorderTopRightRadius") &&
+            order(radius, "GetCSSPropertyBorderTopRightRadius", "GetCSSPropertyBorderBottomRightRadius") &&
+            order(radius, "GetCSSPropertyBorderBottomRightRadius", "GetCSSPropertyBorderBottomLeftRadius"),
+            "Expected the source order of all four border-radius longhands");
+    const auto gap_enabled = section("static const StylePropertyShorthand* ruleShorthand1()", "\n}\n");
+    const auto gap_default = section("const StylePropertyShorthand& ruleShorthand()", "\n}\n");
+    require(gap_enabled.contains("!RuntimeEnabledFeatures::CSSGapDecorationEnabled(nullptr)") &&
+            gap_enabled.contains("GetCSSPropertyRowRuleWidth") &&
+            gap_default.contains("ruleShorthand1()") && !gap_default.contains("GetCSSPropertyRowRuleWidth"),
+            "Expected runtime-dependent row-rule expansion");
+    const auto width_case = section("case CSSPropertyID::kBorderTopWidth:", "break;");
+    const auto clamp_case = section("case CSSPropertyID::kMaxLines:", "break;");
+    require(order(width_case, "borderShorthand()", "borderWidthShorthand()") &&
+            order(width_case, "borderWidthShorthand()", "borderTopShorthand()") &&
+            order(clamp_case, "lineClampShorthand()", "alternativeWebkitLineClampShorthand()") &&
+            clamp_case.contains("CSSPropertyID::kAlternativeWebkitLineClamp).IsWebExposed()"),
+            "Expected preferred shorthand ordering and exposure checks in the reverse lookup");
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/boringssl/src/include").string(),
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(), gn / source, gn / focus,
+                                  chromium / "third_party/blink/renderer/core/css/style_property_shorthand_custom.cc"});
+    execute(compile);
+    std::cout << "Blink CSS shorthand expansions, exposure, and reverse lookup passed\n";
+}
+
+void blinkCssomTypes(const TestRun &test, const fs::path &chromium,
+                    const fs::path &gn, const fs::path &flags)
+{
+    const fs::path core = "gen/third_party/blink/renderer/core";
+    const auto types = core / "cssom_types.cc";
+    const auto keywords = core / "cssom_keywords.cc";
+    execute({"ninja", "-C", gn, "-j2", types, keywords, core / "css/css_property_names.h",
+             core / "css_value_keywords.h", "gen/third_party/blink/renderer/bindings/core/v8/v8_typedefs.h"});
+    for (const auto &file : {types, keywords}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", file}, gn));
+        require(action.size() == 5 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == "blink-cssom-types", "Expected the native Typed CSSOM action");
+    }
+    const auto type_code = readFile(gn / types);
+    const auto keyword_code = readFile(gn / keywords);
+    require(type_code.contains("case CSSPropertyID::kWidth:\n      return IsCSSStyleValueLength(value) ||\n"
+                               "             IsCSSStyleValuePercentage(value);") &&
+            type_code.contains("return unsupported->IsValidFor(name);") &&
+            keyword_code.contains("case CSSPropertyID::kWidth:\n      switch (value_id) {\n"
+                                  "        case CSSValueID::kAuto:\n        case CSSValueID::kFitContent:") &&
+            keyword_code.contains("return id != CSSPropertyID::kVariable;"),
+            "Expected original type predicates, fallback ownership checks, and keyword filtering");
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/boringssl/src/include").string(),
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(), gn / types, gn / keywords});
+    execute(compile);
+    std::cout << "Blink Typed CSSOM type and keyword tables passed C++ compilation\n";
 }
 
 void blinkCssValueKeywords(const TestRun &test, const fs::path &chromium,
@@ -8379,6 +9031,137 @@ void blinkScalarUnions(const TestRun &test, const fs::path &chromium,
                                   gn / hidden, gn / number_or_string});
     execute(compile);
     std::cout << "Blink scalar union conversion sources passed C++ compilation\n";
+}
+
+void blinkObservableArrays(const TestRun &test, const fs::path &chromium,
+                           const fs::path &gn, const fs::path &flags)
+{
+    const fs::path directory = "gen/third_party/blink/renderer/bindings";
+    const auto stylesheet = directory / "core/v8/v8_observable_array_css_style_sheet.cc";
+    const auto phrases = directory / "modules/v8/v8_observable_array_speech_recognition_phrase.cc";
+    execute({"ninja", "-C", gn, "-j2", stylesheet, phrases});
+    for (const auto &source : {stylesheet, phrases}) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+        require(command.size() >= 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == "blink-web-idl-observable-arrays", "Expected native Blink observable arrays");
+        const auto code = readFile(gn / source);
+        for (const auto *trap : {"DefineProperty", "DeleteProperty", "Get", "GetOwnPropertyDescriptor",
+                                  "Has", "OwnKeys", "PreventExtensions", "Set"}) {
+            require(code.contains("Handler::Trap" + std::string(trap) + ")"),
+                    "Missing Blink observable array proxy trap " + std::string(trap));
+        }
+        require(code.contains("Handler::PerformAttributeSet(script_state, *this, value)") &&
+                code.contains("FindV8Template(world, template_key)") &&
+                code.contains("AddV8Template(world, template_key, constructor_template)"),
+                "Expected the original attribute setter and world-specific proxy template cache");
+    }
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-DBLINK_MODULES_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(),
+                                  test.root / "tests/webengine/blink-web-idl-observable-arrays.cpp",
+                                  gn / stylesheet, gn / phrases});
+    execute(compile);
+    std::cout << "Blink observable-array declarations and proxy implementations passed C++ compilation\n";
+}
+
+void blinkDomPartUnion(const TestRun &test, const fs::path &chromium,
+                       const fs::path &gn, const fs::path &flags)
+{
+    const fs::path directory = "gen/third_party/blink/renderer/bindings/core/v8";
+    const auto source = directory / "v8_union_childnodepart_documentpartroot.cc";
+    const auto node = directory / "v8_union_node_string_trustedscript.cc";
+    const auto node_or_string = directory / "v8_union_node_string.cc";
+    const auto init = directory / "v8_part_init.cc";
+    execute({"ninja", "-C", gn, "-j2", source, node, node_or_string, init});
+    for (const auto &output : {source, node, node_or_string, init}) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
+        require(command.size() >= 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == (output == init ? "blink-web-idl-dictionaries" : "blink-web-idl-object-unions"),
+                "Expected native Blink DOM part dictionaries and object unions");
+    }
+    const auto code = readFile(gn / source);
+    const auto child = code.find("ChildNodePart::GetStaticWrapperTypeInfo()");
+    const auto document = code.find("DocumentPartRoot::GetStaticWrapperTypeInfo()");
+    require(child < document && document != code.npos && code.contains("ThrowTypeError(") &&
+            code.contains("visitor->Trace(member_child_node_part_)") &&
+            code.contains("visitor->Trace(member_document_part_root_)"),
+            "Expected derived-interface dispatch, rejection of other values, and two traced DOM part types");
+    const auto node_code = readFile(gn / node);
+    const auto node_check = node_code.find("Node::GetStaticWrapperTypeInfo()");
+    const auto script_check = node_code.find("TrustedScript::GetStaticWrapperTypeInfo()");
+    const auto string_fallback = node_code.find("NativeValueTraits<IDLString>::NativeValue");
+    require(node_check < string_fallback && script_check < string_fallback &&
+            string_fallback != node_code.npos && node_code.contains("visitor->Trace(member_node_)") &&
+            node_code.contains("visitor->Trace(member_trusted_script_)"),
+            "Expected both wrapper checks before DOMString conversion and tracing for both interfaces");
+    const auto init_code = readFile(gn / init);
+    require(init_code.contains("GetDictionaryMemberFromV8Object<IDLArray<IDLString>, false>") &&
+            init_code.contains("has_metadata_, member_metadata_"),
+            "Expected the optional FrozenArray conversion to preserve the member's presence");
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(),
+                                  test.root / "tests/webengine/blink-dom-part-union.cpp", gn / source, gn / node,
+                                  gn / node_or_string, gn / init});
+    execute(compile);
+    std::cout << "Blink DOM part dictionary and node unions passed C++ compilation\n";
+}
+
+void blinkAnimationUnions(const TestRun &test, const fs::path &chromium,
+                           const fs::path &gn, const fs::path &flags)
+{
+    const fs::path directory = "gen/third_party/blink/renderer/bindings/core/v8";
+    const auto dictionary = directory / "v8_timeline_range_offset.cc";
+    const auto trigger = directory / "v8_animation_trigger_options.cc";
+    const auto css_number = directory / "v8_union_cssnumericvalue_double.cc";
+    const auto duration = directory / "v8_union_cssnumericvalue_string_unrestricteddouble.cc";
+    const auto offset = directory / "v8_union_string_timelinerangeoffset.cc";
+    const auto keyframe = directory / "v8_union_double_string_timelinerangeoffset.cc";
+    execute({"ninja", "-C", gn, "-j2", dictionary, trigger, css_number, duration, offset, keyframe});
+    for (const auto &source : {dictionary, trigger, css_number, duration, offset, keyframe}) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+        require(command.size() >= 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == (source == dictionary || source == trigger
+                    ? "blink-web-idl-dictionaries" : "blink-web-idl-object-unions"),
+                "Expected a native Blink animation dictionary or union action");
+    }
+    const auto numeric = readFile(gn / css_number);
+    const auto range = readFile(gn / keyframe);
+    const auto trigger_code = readFile(gn / trigger);
+    require(numeric.find("CSSNumericValue::GetStaticWrapperTypeInfo()") < numeric.find("NativeValueTraits<IDLDouble>") &&
+            numeric.contains("visitor->Trace(member_css_numeric_value_)") &&
+            range.find("IsNullOrUndefined()") < range.find("IsObject()") &&
+            range.find("IsObject()") < range.find("IsNumber()") &&
+            range.find("IsNumber()") < range.find("NativeValueTraits<IDLString>") &&
+            range.contains("visitor->Trace(member_timeline_range_offset_)"),
+            "Expected Web IDL interface, dictionary, and scalar conversion order and traced object members");
+    require(trigger_code.contains("member_range_start_(MakeGarbageCollected<V8UnionStringOrTimelineRangeOffset>"
+                                  "(String::FromUTF8(std::string_view(\"normal\", 6))))") &&
+            trigger_code.contains("member_exit_range_end_(MakeGarbageCollected<V8UnionStringOrTimelineRangeOffset>"
+                                  "(String::FromUTF8(std::string_view(\"auto\", 4))))") &&
+            trigger_code.contains("visitor->Trace(member_exit_range_end_)") &&
+            trigger_code.contains("GetDictionaryMemberFromV8Object<V8UnionStringOrTimelineRangeOffset, false>"),
+            "Expected the original union defaults and conversion for animation trigger options");
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DINSIDE_BLINK=1", "-DBLINK_CORE_IMPLEMENTATION=1",
+                                  "-I" + (chromium / "third_party/icu/source/common").string(),
+                                  "-I" + (chromium / "third_party/skia").string(),
+                                  "-I" + (chromium / "third_party/skia/modules/skcms").string(),
+                                  "-I" + (chromium / "v8/include").string(),
+                                  test.root / "tests/webengine/blink-animation-web-idl-unions.cpp",
+                                  gn / dictionary, gn / trigger, gn / css_number, gn / duration, gn / offset, gn / keyframe});
+    execute(compile);
+    std::cout << "Blink Web IDL animation dictionaries and unions passed C++ compilation\n";
 }
 
 void blinkSanitizerConfigs(const TestRun &test, const fs::path &gn)
@@ -11239,6 +12022,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-runtime-features GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-web-origin-trials GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-nested-enums GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-enum-constants GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-context-restrictions GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-mapped-fields GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-imported-records GN_DIR FLAGS_GN_DIR\n"
@@ -11283,6 +12067,19 @@ constexpr auto usage =
     "       build/qt-filc-test mojom-blob-interfaces GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-blink-fetch GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-window-support GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-qt-browser-interfaces GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-variations-and-buffer-id GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-permissions-and-page-state GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-media-and-viz GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-viz-frame-types GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-audio-data GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-frame-diagnostics GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-navigation-reports GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-widget-input-dependencies GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test browser-inspector-codegen CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-inspector-codegen CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-instrumentation-probes CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test mojom-storage-event-metadata GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-ui-frame-support GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-gpu-shared-images GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-file-system-transfer-tokens GN_DIR FLAGS_GN_DIR\n"
@@ -11295,11 +12092,19 @@ constexpr auto usage =
     "       build/qt-filc-test blink-css-property-names CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-computed-style-constants CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-css-property-tables CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-css-property-classes GN_DIR\n"
+    "       build/qt-filc-test blink-css-value-mappings CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-style-property-shorthand CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-cssom-types CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-computed-style-initial-values CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-computed-style-base CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-qualified-names CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-element-factories CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-element-type-helpers GN_DIR\n"
     "       build/qt-filc-test blink-scalar-unions CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-observable-arrays CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-dom-part-union CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test blink-animation-unions CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test blink-sanitizer-configs GN_DIR\n"
     "       build/qt-filc-test search-engine-tables CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-fenced-frame GN_DIR FLAGS_GN_DIR\n"
@@ -11614,6 +12419,8 @@ int main(int argc, char *argv[])
             blinkWebOriginTrials(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-nested-enums") {
             mojomNestedEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-enum-constants") {
+            mojomEnumConstants(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-context-restrictions") {
             mojomContextRestrictions(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-mapped-fields") {
@@ -11725,6 +12532,26 @@ int main(int argc, char *argv[])
             mojomBlinkFetch(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-window-support") {
             mojomWindowSupport(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-qt-browser-interfaces") {
+            mojomQtBrowserInterfaces(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-variations-and-buffer-id") {
+            mojomVariationsAndBufferId(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-permissions-and-page-state") {
+            mojomPermissionsAndPageState(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-media-and-viz") {
+            mojomMediaAndViz(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-viz-frame-types") {
+            mojomVizFrameTypes(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-audio-data") {
+            mojomAudioData(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-frame-diagnostics") {
+            mojomFrameDiagnostics(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-navigation-reports") {
+            mojomNavigationReports(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-widget-input-dependencies") {
+            mojomWidgetInputDependencies(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-storage-event-metadata") {
+            mojomStorageEventMetadata(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-ui-frame-support") {
             mojomUiFrameSupport(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-gpu-shared-images") {
@@ -11753,9 +12580,32 @@ int main(int argc, char *argv[])
         } else if (argc == 5 && command == "blink-css-property-tables") {
             blinkCssPropertyTables(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                                    fs::absolute(arguments[4]));
+        } else if (argc == 3 && command == "blink-css-property-classes") {
+            blinkCssPropertyClasses(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 5 && command == "blink-css-value-mappings") {
+            blinkCssValueMappings(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                  fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-style-property-shorthand") {
+            blinkStylePropertyShorthand(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                       fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-cssom-types") {
+            blinkCssomTypes(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                            fs::absolute(arguments[4]));
         } else if (argc == 5 && command == "blink-computed-style-initial-values") {
             blinkComputedStyleInitialValues(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                                             fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-computed-style-base") {
+            blinkComputedStyleBase(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                   fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "browser-inspector-codegen") {
+            browserInspectorCodegen(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                   fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-inspector-codegen") {
+            blinkInspectorCodegen(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                  fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-instrumentation-probes") {
+            blinkProbeGeneration(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                 fs::absolute(arguments[4]));
         } else if (argc == 5 && command == "blink-qualified-names") {
             blinkQualifiedNames(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                                 fs::absolute(arguments[4]));
@@ -11767,6 +12617,15 @@ int main(int argc, char *argv[])
         } else if (argc == 5 && command == "blink-scalar-unions") {
             blinkScalarUnions(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-observable-arrays") {
+            blinkObservableArrays(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                  fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-dom-part-union") {
+            blinkDomPartUnion(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                              fs::absolute(arguments[4]));
+        } else if (argc == 5 && command == "blink-animation-unions") {
+            blinkAnimationUnions(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                  fs::absolute(arguments[4]));
         } else if (argc == 3 && command == "blink-sanitizer-configs") {
             blinkSanitizerConfigs(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 5 && command == "search-engine-tables") {

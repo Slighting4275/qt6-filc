@@ -1,0 +1,363 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen_model.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen_model.h
+@@ -9,6 +9,7 @@
+ 
+ #include <algorithm>
+ #include <map>
++#include <regex>
+ #include <set>
+ #include <span>
+ #include <stdexcept>
+@@ -77,6 +78,19 @@
+   return text;
+ }
+ 
++inline std::string InspectorSnakeCase(std::string text) {
++  static const std::regex acronym("([A-Z]{2,})([A-Z][a-z])");
++  static const std::regex word("([a-z0-9])([A-Z])");
++  text = std::regex_replace(text, acronym, "$1_$2");
++  text = std::regex_replace(text, word, "$1_$2");
++  for (auto& c : text) {
++    if (c >= 'A' && c <= 'Z') {
++      c = static_cast<char>(c - 'A' + 'a');
++    }
++  }
++  return text;
++}
++
+ inline std::string DashToCamelCase(std::string_view text) {
+   std::string result;
+   if (text.starts_with('-')) {
+@@ -115,13 +129,14 @@
+       {"to_pass_type", "std::move(%s)"}, {"to_raw_type", "%s.get()"}, {"to_rvalue", "std::move(%s)"}};
+ }
+ 
+-inline Value ReadConfig(const rapidjson::Value& input, const std::string& crdtp_directory) {
++inline Value ReadConfig(const rapidjson::Value& input, const std::string& crdtp_directory,
++                        bool use_embedder_types) {
+   auto config = ReadValue(input).Properties();
+   if (config.contains("imported") && config.at("imported").Truth()) {
+     throw std::runtime_error("The Fil-C V8 inspector generator requires a single protocol input");
+   }
+-  if (config.contains("use_snake_file_names") && config.at("use_snake_file_names").Truth()) {
+-    throw std::runtime_error("The Fil-C V8 inspector generator requires the V8 file naming rules");
++  if (use_embedder_types) {
++    config.insert_or_assign("use_embedder_types", true);
+   }
+   auto crdtp = config["crdtp"].Properties();
+   crdtp.try_emplace("namespace", "crdtp");
+@@ -244,6 +259,9 @@
+         }
+         header += arg(1).Text() + ".h";
+       }
++      if (config_.Attribute("use_snake_file_names").Truth()) {
++        header = InspectorSnakeCase(std::move(header));
++      }
+       return header.starts_with('<') || header.starts_with('"') ? header : '"' + header + '"';
+     }
+     if (name == "protocol.resolve_type") {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_codegen.h
+@@ -48,13 +48,15 @@
+ 
+ inline std::map<fs::path, std::string> Render(
+     const rapidjson::Document& schema, const fs::path& config_file,
+-    const fs::path& templates, std::string_view include_directory, const fs::path& output) {
++    const fs::path& templates, std::string_view include_directory, const fs::path& output,
++    bool use_embedder_types) {
+   const auto first = include_directory.find_first_not_of('/');
+   if (first == include_directory.npos) {
+     throw std::runtime_error("Expected inspector include directory");
+   }
+   Protocol protocol(ReadConfig(ReadJson(config_file),
+-                              std::string(include_directory.substr(first)) + "/crdtp"), schema);
++                              std::string(include_directory.substr(first)) + "/crdtp",
++                              use_embedder_types), schema);
+   const auto config = protocol.Config();
+   const Call invoke = [&](std::string_view name, const Value& receiver, std::span<const Argument> args) {
+     return protocol.Invoke(name, receiver, args);
+@@ -71,16 +73,23 @@
+   const auto exports = output / config.Attribute("exported").Attribute("output").Text();
+   const auto library = output / config.Attribute("lib").Attribute("output").Text();
+   const auto prefix = config.Attribute("protocol").Attribute("file_name_prefix").Text();
++  const bool snake_names = config.Attribute("use_snake_file_names").Truth();
++  const auto filename = [snake_names](std::string name, bool implementation = false) {
++    if (snake_names) {
++      name = InspectorSnakeCase(std::move(name));
++    }
++    return name + (implementation ? (snake_names ? ".cc" : ".cpp") : ".h");
++  };
+   std::map<fs::path, std::string> files;
+   for (const auto& domain : protocol.Domains()) {
+     const auto name = domain.Attribute("domain").Text();
+     if (!protocol.GenerateDomain(name)) {
+       continue;
+     }
+-    files.emplace(base / (prefix + name + ".h"), render("templates/TypeBuilder_h.template", domain));
+-    files.emplace(base / (prefix + name + ".cpp"), render("templates/TypeBuilder_cpp.template", domain));
++    files.emplace(base / filename(prefix + name), render("templates/TypeBuilder_h.template", domain));
++    files.emplace(base / filename(prefix + name, true), render("templates/TypeBuilder_cpp.template", domain));
+     if (protocol.ExportDomain(name)) {
+-      files.emplace(exports / (prefix + name + ".h"), render("templates/Exported_h.template", domain));
++      files.emplace(exports / filename(prefix + name), render("templates/Exported_h.template", domain));
+     }
+   }
+   const auto amalgamate = [&](std::initializer_list<const char*> paths) {
+@@ -94,13 +103,13 @@
+     return result;
+   };
+   const auto forward = render("lib/Forward_h.template");
+-  files.emplace(library / "Forward.h", forward);
++  files.emplace(library / filename("Forward"), forward);
+   if (config.Attribute("use_embedder_types").Truth()) {
+-    files.emplace(library / "Protocol.h", forward);
++    files.emplace(library / filename("Protocol"), forward);
+   } else {
+-    files.emplace(library / "Protocol.h", amalgamate(
++    files.emplace(library / filename("Protocol"), amalgamate(
+         {"Values_h.template", "Object_h.template", "ValueConversions_h.template"}));
+-    files.emplace(library / "Protocol.cpp", amalgamate(
++    files.emplace(library / filename("Protocol", true), amalgamate(
+         {"Protocol_cpp.template", "Values_cpp.template", "Object_cpp.template", "ValueConversions_cpp.template"}));
+   }
+   return files;
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.h
+@@ -14,13 +14,14 @@
+ void GenerateInspectorProtocol(const std::filesystem::path& output,
+                                const std::filesystem::path& depfile,
+                                std::span<char* const> inputs);
+-void GenerateV8InspectorCode(const std::filesystem::path& output,
+-                             const std::filesystem::path& config,
+-                             const std::filesystem::path& protocol,
+-                             const std::filesystem::path& templates,
+-                             std::string_view include_directory,
+-                             const std::filesystem::path& first_output,
+-                             const std::filesystem::path& depfile);
++void GenerateInspectorCode(const std::filesystem::path& output,
++                           const std::filesystem::path& config,
++                           const std::filesystem::path& protocol,
++                           const std::filesystem::path& templates,
++                           std::string_view include_directory,
++                           const std::filesystem::path& first_output,
++                           const std::filesystem::path& depfile,
++                           bool use_embedder_types, std::span<char* const> expected);
+ void ValidateInspectorProtocol(const std::filesystem::path& stamp,
+                                const std::filesystem::path& depfile,
+                                std::span<char* const> inputs);
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_inspector_protocol.cc
+@@ -371,22 +371,34 @@
+                        std::string(buffer.GetString(), buffer.GetSize()));
+   }
+ 
+-  void GenerateV8Code(const fs::path& output,
+-                      const fs::path& config,
+-                      const fs::path& protocol,
+-                      const fs::path& templates,
+-                      std::string_view include_directory,
+-                      const fs::path& first_output,
+-                      const fs::path& depfile) {
++  void GenerateCode(const fs::path& output,
++                    const fs::path& config,
++                    const fs::path& protocol,
++                    const fs::path& templates,
++                    std::string_view include_directory,
++                    const fs::path& first_output,
++                    const fs::path& depfile,
++                    bool use_embedder_types, std::span<char* const> expected) {
+     auto schema = ReadSchema(protocol.lexically_normal());
+     rapidjson::Document json(rapidjson::kObjectType);
+     json.AddMember("version", schema.version, allocator_);
+     json.AddMember("domains", schema.domains, allocator_);
+-    const auto files = inspector_codegen::Render(json, config, templates, include_directory, output);
+-    Require(files.contains(first_output), "V8 inspector template omitted its first declared output");
++    const auto files = inspector_codegen::Render(json, config, templates, include_directory, output,
++                                                 use_embedder_types);
++    Require(files.contains(first_output), "Inspector template omitted its first declared output");
++    std::set<fs::path> declared;
++    for (const auto* file : expected) {
++      Require(files.contains(file), "Inspector template omitted declared output " + std::string(file));
++      Require(declared.emplace(file).second, "Duplicate inspector output " + std::string(file));
++    }
++    Require(declared.empty() || declared.contains(first_output),
++            "Inspector output list omits its first output");
+     WriteDependencies(first_output, depfile);
+     for (const auto& [path, contents] : files) {
+-      WriteGeneratedFile(path.lexically_normal(), contents);
++      // The shared browser schema contains domains that GN enables per build.
++      if (declared.empty() || declared.contains(path)) {
++        WriteGeneratedFile(path.lexically_normal(), contents);
++      }
+     }
+   }
+ 
+@@ -701,15 +713,16 @@
+   ProtocolParser().Generate(output, depfile, inputs);
+ }
+ 
+-void GenerateV8InspectorCode(const fs::path& output,
+-                             const fs::path& config,
+-                             const fs::path& protocol,
+-                             const fs::path& templates,
+-                             std::string_view include_directory,
+-                             const fs::path& first_output,
+-                             const fs::path& depfile) {
+-  ProtocolParser().GenerateV8Code(output, config, protocol, templates, include_directory,
+-                                   first_output, depfile);
++void GenerateInspectorCode(const fs::path& output,
++                           const fs::path& config,
++                           const fs::path& protocol,
++                           const fs::path& templates,
++                           std::string_view include_directory,
++                           const fs::path& first_output,
++                           const fs::path& depfile,
++                           bool use_embedder_types, std::span<char* const> expected) {
++  ProtocolParser().GenerateCode(output, config, protocol, templates, include_directory,
++                                 first_output, depfile, use_embedder_types, expected);
+ }
+ 
+ void ValidateInspectorProtocol(const fs::path& stamp,
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1711,8 +1711,12 @@
+       qt_filc::GenerateInspectorProtocol(argv[2], argv[3],
+                                          std::span(argv + 4, argc - 4));
+     } else if (command == "v8-inspector-codegen" && argc == 9) {
+-      qt_filc::GenerateV8InspectorCode(argv[2], argv[3], argv[4], argv[5],
+-                                      argv[6], argv[7], argv[8]);
++      qt_filc::GenerateInspectorCode(argv[2], argv[3], argv[4], argv[5],
++                                    argv[6], argv[7], argv[8], false, {});
++    } else if (command == "browser-inspector-codegen" && argc >= 9) {
++      qt_filc::GenerateInspectorCode(argv[2], argv[3], argv[4], argv[5],
++                                    argv[6], argv[7], argv[8], true,
++                                    std::span(argv + 9, argc - 9));
+     } else if (command == "inspector-compat" && argc >= 5) {
+       qt_filc::ValidateInspectorProtocol(argv[2], argv[3],
+                                          std::span(argv + 4, argc - 4));
+@@ -1789,7 +1793,7 @@
+           "permissions-policy-features, "
+           "permissions-policy-public-names, "
+           "devtools-check-grd, devtools-check-readmes, "
+-          "inspector-protocol, inspector-compat, "
++          "inspector-protocol, inspector-compat, v8-inspector-codegen, browser-inspector-codegen, "
+           "gpu-workarounds, gpu-control-lists, gpu-control-lists-testing, "
+           "dafsa, spirv-language-header, spirv-core-tables, spirv-build-version, "
+           "spirv-generator-registry, glslang-build-info, glslang-intrinsics, "
+--- a/src/3rdparty/chromium/third_party/inspector_protocol/inspector_protocol.gni
++++ b/src/3rdparty/chromium/third_party/inspector_protocol/inspector_protocol.gni
+@@ -28,6 +28,8 @@
+ #
+ #   jinja_dir (optional)
+ #       Custom path to jinja (defaults to "//third_party").
++#   filc_protocol_source (optional)
++#       Concatenated protocol input for a native embedder-types build.
+ template("inspector_protocol_generate") {
+   assert(defined(invoker.config_file))
+   assert(defined(invoker.out_dir))
+@@ -37,14 +39,7 @@
+   use_embedder_types =
+       defined(invoker.use_embedder_types) && invoker.use_embedder_types
+ 
+-  if (defined(invoker.jinja_dir)) {
+-    jinja_dir = invoker.jinja_dir
+-  } else {
+-    jinja_dir = "//third_party"
+-  }
+   action(target_name) {
+-    script = "$inspector_protocol_dir/code_generator.py"
+-
+     inputs = [
+       invoker.config_file,
+       "$inspector_protocol_dir/lib/Forward_h.template",
+@@ -74,33 +69,58 @@
+     _stampfile = outputs[0]
+     depfile = "${invoker.out_dir}/${target_name}.d"
+ 
+-    args = [
+-      "--jinja_dir",
+-      rebase_path(jinja_dir, root_build_dir),
+-      "--output_base",
+-      rebase_path(invoker.out_dir, root_build_dir),
+-      "--config",
+-      rebase_path(invoker.config_file, root_build_dir),
+-      "--inspector_protocol_dir",
+-      "$inspector_protocol_dir",
+-      "--depfile",
+-      rebase_path(depfile, root_build_dir),
+-      "--stamp",
+-      rebase_path(_stampfile, root_build_dir),
+-    ]
+-    if (use_embedder_types) {
+-      args += [
+-        "--config_value",
+-        "use_embedder_types=true",
++    if (_filc_protocol_tool != "" && defined(invoker.filc_protocol_source)) {
++      assert(use_embedder_types)
++      not_needed(invoker, [ "config_values", "jinja_dir" ])
++      script = _filc_protocol_tool
++      run_script_directly = true
++      args = [
++               "browser-inspector-codegen",
++               rebase_path(invoker.out_dir, root_build_dir),
++               rebase_path(invoker.config_file, root_build_dir),
++               rebase_path(invoker.filc_protocol_source, root_build_dir),
++               rebase_path(inspector_protocol_dir, root_build_dir),
++               inspector_protocol_dir,
++               rebase_path(_stampfile, root_build_dir),
++               rebase_path(depfile, root_build_dir),
++             ] + rebase_path(outputs, root_build_dir)
++    } else {
++      if (defined(invoker.filc_protocol_source)) {
++        not_needed(invoker, [ "filc_protocol_source" ])
++      }
++      script = "$inspector_protocol_dir/code_generator.py"
++      jinja_dir = "//third_party"
++      if (defined(invoker.jinja_dir)) {
++        jinja_dir = invoker.jinja_dir
++      }
++      args = [
++        "--jinja_dir",
++        rebase_path(jinja_dir, root_build_dir),
++        "--output_base",
++        rebase_path(invoker.out_dir, root_build_dir),
++        "--config",
++        rebase_path(invoker.config_file, root_build_dir),
++        "--inspector_protocol_dir",
++        "$inspector_protocol_dir",
++        "--depfile",
++        rebase_path(depfile, root_build_dir),
++        "--stamp",
++        rebase_path(_stampfile, root_build_dir),
+       ]
+-    }
+-    if (defined(invoker.config_values)) {
+-      foreach(value, invoker.config_values) {
++      if (use_embedder_types) {
+         args += [
+           "--config_value",
+-          value,
++          "use_embedder_types=true",
+         ]
+       }
++      if (defined(invoker.config_values)) {
++        foreach(value, invoker.config_values) {
++          args += [
++            "--config_value",
++            value,
++          ]
++        }
++      }
+     }
+ 
+     forward_variables_from(invoker,
+--- a/src/3rdparty/chromium/content/browser/devtools/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/devtools/BUILD.gn
+@@ -81,6 +81,7 @@
+   inspector_protocol_dir = "//third_party/inspector_protocol"
+   out_dir = target_gen_dir
+   config_file = "protocol_config.json"
++  filc_protocol_source = _concatenated_protocol_path
+   protocol_path = rebase_path(_concatenated_protocol_path, root_build_dir)
+   config_values = [ "protocol.path=$protocol_path" ]
+   use_embedder_types = true

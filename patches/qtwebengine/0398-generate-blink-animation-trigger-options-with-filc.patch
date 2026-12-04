@@ -1,0 +1,191 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_blink_names.cc
+@@ -3862,6 +3862,7 @@
+   std::string enum_header;
+   std::string initializer;
+   bool required;
++  bool initialize_in_constructor = false;
+ 
+   bool HasPresenceFlag() const { return !required && initializer.empty(); }
+   std::string Value() const { return gc_class.empty() ? field : field + ".Get()"; }
+@@ -3891,6 +3892,16 @@
+   return std::string(source.substr(0, source.rfind('/') + 1)) + SnakeName(class_name) + ".h";
+ }
+ 
++struct ObjectUnionBinding {
++  std::string class_name;
++  std::string stem;
++  bool accepts_string;
++};
++
++std::optional<ObjectUnionBinding> BindObjectUnion(const web_idl::DefinitionGraph& graph,
++                                                 web_idl::Fragment fragment,
++                                                 const web_idl::ResolvedType& type);
++
+ DictionaryMemberBinding BindDictionaryMember(const web_idl::DefinitionGraph& graph, web_idl::Member member) {
+   const auto& declaration = graph.Get(member);
+   const auto type = web_idl::ResolveType(graph, member.fragment, declaration);
+@@ -3905,6 +3916,8 @@
+   }
+   DictionaryMemberBinding result{name, SymbolFor(name).substr(1), "member_" + SnakeName(name) + '_',
+                                  {}, {}, {}, {}, {}, {}, {}, !type.optional};
++  const auto object_union = type.kind == web_idl::TypeKind::kUnion
++      ? BindObjectUnion(graph, member.fragment, type) : std::nullopt;
+   if (type.kind == web_idl::TypeKind::kPrimitive && !type.nullable && type.name == "boolean") {
+     result.storage_type = result.api_type = "bool";
+     result.native_type = "IDLBoolean";
+@@ -3927,12 +3940,19 @@
+     result.storage_type = "Member<" + result.gc_class + '>';
+     result.api_type = result.gc_class + '*';
+     result.native_type = type.nullable ? "IDLNullable<" + result.gc_class + '>' : result.gc_class;
++  } else if (object_union) {
++    result.gc_class = object_union->class_name;
++    result.include = object_union->stem + ".h";
++    result.storage_type = "Member<" + result.gc_class + '>';
++    result.api_type = result.gc_class + '*';
++    result.native_type = result.gc_class;
+   } else {
+     throw std::invalid_argument("Unsupported Blink dictionary member type for " +
+                                 graph.Location(member.fragment) + " " + name);
+   }
+   if (const auto* default_value = declaration.FindChild("Default")) {
+     const auto* value = default_value->GetProperty("VALUE");
++    const auto* value_type = default_value->GetProperty("TYPE");
+     if (value && result.native_type == "IDLBoolean" && std::holds_alternative<bool>(*value)) {
+       result.initializer = std::get<bool>(*value) ? "true" : "false";
+     } else if (value && (result.native_type == "IDLLong" || is_unsigned_long) &&
+@@ -3955,6 +3975,13 @@
+     } else if (type.nullable && !result.gc_class.empty() && value &&
+                std::holds_alternative<std::string>(*value) && std::get<std::string>(*value) == "NULL") {
+       result.initializer = "nullptr";
++    } else if (object_union && object_union->accepts_string && value && value_type &&
++               std::get<std::string>(*value_type) == "DOMString") {
++      const auto& literal = std::get<std::string>(*value);
++      result.initializer = "MakeGarbageCollected<" + result.gc_class +
++          ">(String::FromUTF8(std::string_view(" + CppString(literal) + ", " +
++          std::to_string(literal.size()) + ")))";
++      result.initialize_in_constructor = true;
+     }
+     if (result.initializer.empty()) {
+       throw std::invalid_argument("Unsupported Blink dictionary default for " + name);
+@@ -4094,7 +4121,7 @@
+     header << "  " << member.storage_type << ' ' << member.field << '{';
+     if (member.initializer.empty() && !member.enum_header.empty()) {
+       header << "static_cast<" << member.native_type << "::Enum>(0)";
+-    } else {
++    } else if (!member.initialize_in_constructor) {
+       header << member.initializer;
+     }
+     header << "};\n";
+@@ -4123,12 +4150,24 @@
+   for (const auto& member : members) {
+     source << "  " << CppString(member.name) << ",\n";
+   }
+-  source << "};\n\n}  // namespace\n\n"
+-         << name << "::" << name << "() = default;\n"
++  const auto emit_member_initializers = [&](bool has_base_initializer) {
++    bool has_initializer = has_base_initializer;
++    for (const auto& member : members) {
++      if (member.initialize_in_constructor) {
++        source << (has_initializer ? ", " : " : ") << member.field << '(' << member.initializer << ')';
++        has_initializer = true;
++      }
++    }
++    return has_initializer;
++  };
++  source << "};\n\n}  // namespace\n\n" << name << "::" << name << "()";
++  const bool initializes_members = emit_member_initializers(false);
++  source << (initializes_members ? " {}\n" : " = default;\n")
+          << name << "::" << name << "(v8::Isolate* isolate)";
+   if (derived) {
+     source << " : " << base << "(isolate)";
+   }
++  emit_member_initializers(derived);
+   source << " {}\n\n"
+          << name << "* " << name << "::Create(v8::Isolate* isolate, v8::Local<v8::Value> value,\n"
+          << "                         ExceptionState& exception_state) {\n"
+@@ -4443,18 +4482,39 @@
+   return members;
+ }
+ 
+-BindingOutput RenderObjectUnion(std::span<const ObjectUnionMember> members, const std::string& include,
+-                               const BindingComponent& component) {
+-  std::string name = "V8Union";
+-  std::string separator;
++ObjectUnionBinding DescribeObjectUnion(std::span<const ObjectUnionMember> members,
++                                       const std::string& component) {
++  ObjectUnionBinding binding{"V8Union", "third_party/blink/renderer/bindings/" + component +
++                                           "/v8/v8_union", false};
++  std::string_view separator;
++  for (const auto& member : members) {
++    binding.class_name += separator;
++    binding.class_name += member.name;
++    binding.stem += '_' + Lower(member.name);
++    binding.accepts_string |= member.kind == ObjectUnionMemberKind::kString;
++    separator = "Or";
++  }
++  return binding;
++}
++
++std::optional<ObjectUnionBinding> BindObjectUnion(const web_idl::DefinitionGraph& graph,
++                                                 web_idl::Fragment fragment,
++                                                 const web_idl::ResolvedType& type) {
++  const auto members = ReadObjectUnionMembers(graph, type);
++  if (members.empty()) {
++    return std::nullopt;
++  }
++  return DescribeObjectUnion(members, graph.groups.at(fragment.group).component);
++}
++
++BindingOutput RenderObjectUnion(std::span<const ObjectUnionMember> members, const std::string& name,
++                               const std::string& include, const BindingComponent& component) {
+   std::set<std::string> idl_names;
+   for (const auto& member : members) {
+-    name += separator + member.name;
+-    separator = "Or";
+     idl_names.insert(member.idl_name);
+   }
+   std::string union_idl = "(";
+-  separator.clear();
++  std::string separator;
+   for (const auto& idl_name : idl_names) {
+     union_idl += separator + idl_name;
+     separator = " or ";
+@@ -4601,13 +4661,11 @@
+     const auto members = ReadObjectUnionMembers(request.graph, type);
+     if (!members.empty()) {
+       const auto& group = request.graph.groups.at(fragment.group);
+-      auto stem = "third_party/blink/renderer/bindings/" + group.component + "/v8/v8_union";
+-      for (const auto& member : members) {
+-        stem += '_' + Lower(member.name);
+-      }
+-      const auto header = stem + ".h";
++      const auto binding = DescribeObjectUnion(members, group.component);
++      const auto header = binding.stem + ".h";
+       if (request.expected.contains(header) && !outputs.contains(header)) {
+-        AddBindingFiles(outputs, stem, RenderObjectUnion(members, header, ComponentFor(group.component)));
++        AddBindingFiles(outputs, binding.stem,
++            RenderObjectUnion(members, binding.class_name, header, ComponentFor(group.component)));
+       }
+     }
+   }
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -164,6 +164,8 @@
+ 
+ if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
+   web_idl_selected_dictionary_outputs = [
++    "$bindings_gen_dir/core/v8/v8_animation_trigger_options.cc",
++    "$bindings_gen_dir/core/v8/v8_animation_trigger_options.h",
+     "$bindings_gen_dir/core/v8/v8_image_bitmap_options.cc",
+     "$bindings_gen_dir/core/v8/v8_image_bitmap_options.h",
+     "$bindings_gen_dir/core/v8/v8_timeline_range_offset.cc",
+@@ -224,7 +226,7 @@
+     script = qt_filc_header_generators
+     run_script_directly = true
+     inputs = []
+-    deps = [ ":generate_web_idl_image_bitmap_options" ]
++    deps = []
+     foreach(idl_group, web_idl_group_names) {
+       inputs += get_target_outputs(":web_idl_in_$idl_group")
+       deps += [ ":web_idl_in_$idl_group" ]
