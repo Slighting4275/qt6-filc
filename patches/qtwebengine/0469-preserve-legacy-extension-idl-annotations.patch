@@ -1,0 +1,226 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -327,14 +327,64 @@
+     return type;
+   }
+ 
+-  Value Parameter(std::string_view type, std::string_view name, bool optional, bool array = false) {
++  struct ParameterAttributes {
++    bool nodoc = false;
++    std::string_view deprecated;
++    std::string_view instance_of;
++  };
++
++  std::string_view StringAttribute(std::string_view attribute) {
++    Expect("=");
++    if (token_.kind != web_idl::TokenKind::kString || token_.text.empty()) {
++      Error("Expected a string for legacy extension attribute " + std::string(attribute));
++    }
++    const auto text = token_.text;
++    Advance();
++    return text;
++  }
++
++  ParameterAttributes ReadParameterAttributes() {
++    ParameterAttributes attributes;
++    if (!Take("[")) {
++      return attributes;
++    }
++    do {
++      const auto name = Name();
++      if (name == "nodoc" && !attributes.nodoc) {
++        attributes.nodoc = true;
++      } else if (name == "deprecated" && attributes.deprecated.empty()) {
++        attributes.deprecated = StringAttribute(name);
++      } else if (name == "instanceOf" && attributes.instance_of.empty()) {
++        Expect("=");
++        attributes.instance_of = Name();
++      } else {
++        Error("Unsupported or repeated legacy extension parameter attribute " + std::string(name));
++      }
++    } while (Take(","));
++    Expect("]");
++    return attributes;
++  }
++
++  Value Parameter(std::string_view type, std::string_view name, bool optional, bool array,
++                  const ParameterAttributes& attributes) {
++    if (!attributes.instance_of.empty() && type != "object") {
++      Error("instanceOf requires an object legacy extension parameter");
++    }
+     Value value(rapidjson::kObjectType);
+     value.AddMember("name", String(name), allocator());
++    if (attributes.nodoc) {
++      value.AddMember("nodoc", true, allocator());
++    }
++    if (!attributes.deprecated.empty()) {
++      value.AddMember("deprecated", String(attributes.deprecated), allocator());
++    }
+     if (optional) {
+       value.AddMember("optional", true, allocator());
+     }
+     if (array) {
+-      auto item = Parameter(type, name, false);
++      ParameterAttributes item_attributes;
++      item_attributes.instance_of = attributes.instance_of;
++      auto item = Parameter(type, name, false, false, item_attributes);
+       item.RemoveMember("name");
+       value.AddMember("type", "array", allocator());
+       value.AddMember("items", item, allocator());
+@@ -349,11 +399,16 @@
+     } else if (type == "ArrayBuffer") {
+       value.AddMember("type", "binary", allocator());
+       value.AddMember("isInstanceOf", "ArrayBuffer", allocator());
+-    } else if (type == "object") {
++    } else if (type == "object" || type == "FileEntry") {
+       value.AddMember("type", "object", allocator());
+       Value additional(rapidjson::kObjectType);
+       additional.AddMember("type", "any", allocator());
+       value.AddMember("additionalProperties", additional, allocator());
++      if (type == "FileEntry") {
++        value.AddMember("isInstanceOf", "FileEntry", allocator());
++      } else if (!attributes.instance_of.empty()) {
++        value.AddMember("isInstanceOf", String(attributes.instance_of), allocator());
++      }
+     } else {
+       value.AddMember("$ref", String(type), allocator());
+     }
+@@ -375,20 +430,13 @@
+     Expect("{");
+     Value properties(rapidjson::kObjectType);
+     while (!Take("}")) {
+-      const bool nodoc = Take("[");
+-      if (nodoc) {
+-        Expect("nodoc");
+-        Expect("]");
+-      }
++      const auto attributes = ReadParameterAttributes();
+       const auto type = Name();
+       const bool array = TakeArray();
+       const bool optional = Take("?");
+       const auto name = Name();
+-      auto parameter = Parameter(type, name, optional, array);
++      auto parameter = Parameter(type, name, optional, array, attributes);
+       parameter.RemoveMember("name");
+-      if (nodoc) {
+-        parameter.AddMember("nodoc", true, allocator());
+-      }
+       if (properties.HasMember(String(name))) {
+         Error("Repeated legacy extension dictionary field");
+       }
+@@ -408,22 +456,11 @@
+     Value parameters(rapidjson::kArrayType);
+     if (!Take(")")) {
+       do {
+-        std::string_view instance_of;
+-        if (Take("[")) {
+-          Expect("instanceOf");
+-          Expect("=");
+-          instance_of = Name();
+-          Expect("]");
+-        }
++        const auto attributes = ReadParameterAttributes();
++        const bool optional = Take("optional");
+         const auto type = Name();
+         const bool array = TakeArray();
+-        auto parameter = Parameter(type, Name(), false, array);
+-        if (!instance_of.empty()) {
+-          if (array || type != "object") {
+-            Error("instanceOf requires an object extension callback argument");
+-          }
+-          parameter.AddMember("isInstanceOf", String(instance_of), allocator());
+-        }
++        auto parameter = Parameter(type, Name(), optional, array, attributes);
+         parameters.PushBack(parameter, allocator());
+       } while (Take(","));
+       Expect(")");
+@@ -459,13 +496,8 @@
+       } else if (attribute == "nodoc" || (is_member && attribute == "nocompile") ||
+                  (!is_member && attribute == "generate_error_messages")) {
+         declaration.AddMember(String(attribute), Value(true), allocator());
+-      } else if (is_member && attribute == "doesNotSupportPromises") {
+-        Expect("=");
+-        if (token_.kind != web_idl::TokenKind::kString || token_.text.empty()) {
+-          Error("Expected a reason for a callback that does not support promises");
+-        }
+-        declaration.AddMember(String(attribute), String(token_.text), allocator());
+-        Advance();
++      } else if (attribute == "deprecated" || (is_member && attribute == "doesNotSupportPromises")) {
++        declaration.AddMember(String(attribute), String(StringAttribute(attribute)), allocator());
+       } else if (!is_member && attribute == "implemented_in") {
+         Expect("=");
+         if (token_.kind != web_idl::TokenKind::kString || declaration.HasMember("compiler_options")) {
+@@ -494,13 +526,15 @@
+     Value parameters(rapidjson::kArrayType);
+     if (!Take(")")) {
+       do {
++        const auto attributes = ReadParameterAttributes();
+         const bool optional = Take("optional");
+         const auto type = Name();
+         const bool array = TakeArray();
+         const auto name = Name();
+         if (const auto callback = callbacks_.find(type); callback != callbacks_.end()) {
+-          if (array || is_event) {
+-            Error("Legacy extension callbacks cannot be arrays or event arguments");
++          if (array || is_event || attributes.nodoc || !attributes.deprecated.empty() ||
++              !attributes.instance_of.empty()) {
++            Error("Unsupported legacy extension callback declaration");
+           }
+           Value returns_async(rapidjson::kObjectType);
+           returns_async.AddMember("name", String(name), allocator());
+@@ -509,7 +543,7 @@
+           function.AddMember("returns_async", returns_async, allocator());
+           break;
+         }
+-        parameters.PushBack(Parameter(type, name, optional, array), allocator());
++        parameters.PushBack(Parameter(type, name, optional, array, attributes), allocator());
+       } while (Take(","));
+       Expect(")");
+     }
+@@ -524,11 +558,11 @@
+       function["returns_async"].AddMember("does_not_support_promises", reason, allocator());
+       function.RemoveMember("doesNotSupportPromises");
+     }
+-    if (return_type != "void" && !Flag(function, "nocompile")) {
+-      if (!synchronous_callback) {
+-        Error("Expected a void legacy extension function or event");
++    if (return_type != "void") {
++      if (is_event || (function.HasMember("returns_async") && !synchronous_callback)) {
++        Error("A legacy extension event or promise function cannot have a synchronous return");
+       }
+-      function.AddMember("returns", Parameter(return_type, function_name, false), allocator());
++      function.AddMember("returns", Parameter(return_type, function_name, false, false, {}), allocator());
+     }
+     return function;
+   }
+@@ -1741,8 +1775,8 @@
+     }
+     const auto* results = Find(function, "returns_async");
+     const auto* no_promises = results ? Find(*results, "does_not_support_promises") : nullptr;
+-    if (Find(function, "returns") && (!no_promises || Text(*no_promises).empty())) {
+-      throw std::invalid_argument("Synchronous extension results are unsupported in " + section);
++    if (Find(function, "returns") && results && (!no_promises || Text(*no_promises).empty())) {
++      throw std::invalid_argument("A promise extension function cannot have a synchronous return in " + section);
+     }
+     header << "namespace " << section << " {\n";
+     source << "namespace " << section << " {\n";
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -88,13 +88,17 @@
+                                           "app_current_window_internal.idl",
+                                           "app_view_guest_internal.json",
+                                           "guest_view_internal.json",
++                                          "hid.idl",
+                                           "mime_handler_private.idl",
+                                           "mime_handler_view_guest_internal.json",
++                                          "networking_private.idl",
+                                           "serial.idl",
+                                           "socket.idl",
+                                           "sockets_tcp.idl",
+                                           "sockets_tcp_server.idl",
+                                           "sockets_udp.idl",
++                                          "system_display.idl",
++                                          "usb.idl",
+                                           "virtual_keyboard_private.json",
+                                         ],
+                                         "abspath")

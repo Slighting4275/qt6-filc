@@ -1,0 +1,562 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -635,6 +635,7 @@
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/angle/third_party/rapidjson/src/include")
+             if(filc_devtools_type_declarations)
+                 target_sources(${filc_generator_target} PRIVATE
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.cc"
+                     "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.cc"
+                     "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc"
+                     "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc"
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -38,6 +38,7 @@
+ 
+ #include "base/md5.h"
+ #include "toolchain/qt_filc_about_credits.h"
++#include "toolchain/qt_filc_about_tracing.h"
+ #include "toolchain/qt_filc_autofill_patterns.h"
+ #include "toolchain/qt_filc_blink_names.h"
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
+@@ -1600,6 +1601,12 @@
+ #else
+       throw std::invalid_argument("WebUI minification requires the Fil-C TypeScript generator");
+ #endif
++    } else if (command == "about-tracing" && argc == 5) {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++      qt_filc::GenerateAboutTracing(argv[2], argv[3], argv[4]);
++#else
++      throw std::invalid_argument("The trace viewer requires the Fil-C TypeScript grammar");
++#endif
+     } else if (command == "blink-make-names" && argc >= 5) {
+       qt_filc::GenerateBlinkNames(argv[2], argv[3],
+                                   std::span(argv + 4, argc - 4));
+@@ -1814,6 +1821,7 @@
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, webui-ts-library, webui-module-bundle, webui-minify, "
++          "about-tracing, "
+           "grit-preprocess, blink-make-names, "
+           "blink-qualified-attribute-names, blink-element-factory, blink-element-type-helpers, "
+           "blink-event-factory, json-struct-table, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.h b/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.h
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.h
+@@ -0,0 +1,18 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_ABOUT_TRACING_H_
++#define BUILD_TOOLCHAIN_QT_FILC_ABOUT_TRACING_H_
++
++#include <filesystem>
++
++namespace qt_filc {
++
++void GenerateAboutTracing(const std::filesystem::path& source,
++                          const std::filesystem::path& output,
++                          const std::filesystem::path& depfile);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_ABOUT_TRACING_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.cc
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_about_tracing.cc
+@@ -0,0 +1,420 @@
++// Copyright 2014, 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_about_tracing.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <filesystem>
++#include <iterator>
++#include <map>
++#include <optional>
++#include <regex>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "toolchain/qt_filc_devtools_typescript.h"
++#include "toolchain/qt_filc_read_text.h"
++#include "toolchain/qt_filc_stylesheets.h"
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++
++bool Space(char c) {
++  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
++}
++
++char Lower(char c) {
++  return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
++}
++
++bool NameCharacter(char c) {
++  const auto lower = Lower(c);
++  return (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') ||
++         c == '-' || c == '_' || c == ':';
++}
++
++std::string Lowercase(std::string_view value) {
++  std::string result;
++  result.reserve(value.size());
++  std::ranges::transform(value, std::back_inserter(result), Lower);
++  return result;
++}
++
++struct Tag {
++  enum class Kind { kOpen, kClose, kComment, kDoctype };
++  size_t start;
++  size_t end;
++  Kind kind;
++  std::string name;
++  std::map<std::string, std::string_view, std::less<>> attributes;
++
++  std::string_view Attribute(std::string_view key) const {
++    const auto value = attributes.find(key);
++    return value == attributes.end() ? std::string_view{} : value->second;
++  }
++};
++
++std::optional<Tag> NextTag(std::string_view html, size_t offset) {
++  for (;;) {
++    const auto start = html.find('<', offset);
++    if (start == html.npos || start + 1 == html.size()) {
++      return std::nullopt;
++    }
++    offset = start + 1;
++    if (html.substr(start, 4) == "<!--") {
++      const auto end = html.find("-->", start + 4);
++      if (end == html.npos) {
++        throw std::runtime_error("Unterminated HTML comment");
++      }
++      return Tag{start, end + 3, Tag::Kind::kComment, {}, {}};
++    }
++    if (Lowercase(html.substr(offset, 8)) == "!doctype") {
++      const auto end = html.find('>', offset + 8);
++      if (end == html.npos) {
++        throw std::runtime_error("Unterminated HTML doctype");
++      }
++      return Tag{start, end + 1, Tag::Kind::kDoctype, {}, {}};
++    }
++    const bool closing = html[offset] == '/';
++    size_t cursor = offset + static_cast<size_t>(closing);
++    const auto name_start = cursor;
++    while (cursor < html.size() && NameCharacter(html[cursor])) {
++      ++cursor;
++    }
++    if (cursor == name_start) {
++      continue;
++    }
++    Tag tag{start, 0, closing ? Tag::Kind::kClose : Tag::Kind::kOpen,
++            Lowercase(html.substr(name_start, cursor - name_start)), {}};
++    const auto skip_space = [&] {
++      while (cursor < html.size() && Space(html[cursor])) {
++        ++cursor;
++      }
++    };
++    while (cursor < html.size()) {
++      skip_space();
++      if (cursor == html.size()) {
++        break;
++      }
++      if (html[cursor] == '>') {
++        tag.end = cursor + 1;
++        return tag;
++      }
++      if (html[cursor] == '/' && cursor + 1 < html.size() && html[cursor + 1] == '>') {
++        tag.end = cursor + 2;
++        return tag;
++      }
++      const auto begin = cursor;
++      while (cursor < html.size() && !Space(html[cursor]) && html[cursor] != '>' &&
++             html[cursor] != '/' && html[cursor] != '=') {
++        ++cursor;
++      }
++      if (cursor == begin) {
++        throw std::runtime_error("Invalid HTML attribute in <" + tag.name + '>');
++      }
++      const auto key = Lowercase(html.substr(begin, cursor - begin));
++      skip_space();
++      std::string_view value;
++      if (cursor < html.size() && html[cursor] == '=') {
++        ++cursor;
++        skip_space();
++        if (cursor < html.size() && (html[cursor] == '"' || html[cursor] == '\'')) {
++          const auto end = html.find(html[cursor], cursor + 1);
++          if (end == html.npos) {
++            throw std::runtime_error("Unterminated HTML attribute " + key);
++          }
++          value = html.substr(cursor + 1, end - cursor - 1);
++          cursor = end + 1;
++        } else {
++          const auto value_start = cursor;
++          while (cursor < html.size() && !Space(html[cursor]) && html[cursor] != '>') {
++            ++cursor;
++          }
++          value = html.substr(value_start, cursor - value_start);
++        }
++      }
++      tag.attributes.try_emplace(key, value);
++    }
++    throw std::runtime_error("Unterminated HTML tag <" + tag.name + '>');
++  }
++}
++
++Tag RawEnd(std::string_view html, const Tag& start) {
++  size_t cursor = start.end;
++  while ((cursor = html.find("</", cursor)) != html.npos) {
++    const auto next = cursor + 2;
++    const auto name = html.substr(next, start.name.size());
++    const auto following = next + name.size();
++    if (Lowercase(name) == start.name && following < html.size() &&
++        (Space(html[following]) || html[following] == '>')) {
++      return *NextTag(html, cursor);
++    }
++    cursor = next;
++  }
++  throw std::runtime_error("Unterminated <" + start.name + "> in trace viewer module");
++}
++
++bool IsWithin(const fs::path& path, const fs::path& root) {
++  const auto relative = path.lexically_relative(root);
++  return !relative.empty() && *relative.begin() != "..";
++}
++
++std::string Base64(std::string_view data) {
++  static constexpr char alphabet[] =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++  std::string result;
++  result.reserve((data.size() + 2) / 3 * 4);
++  for (size_t offset = 0; offset < data.size(); offset += 3) {
++    const auto count = std::min<size_t>(3, data.size() - offset);
++    uint32_t bits = static_cast<unsigned char>(data[offset]) << 16;
++    if (count >= 2) {
++      bits |= static_cast<unsigned char>(data[offset + 1]) << 8;
++    }
++    if (count == 3) {
++      bits |= static_cast<unsigned char>(data[offset + 2]);
++    }
++    result += alphabet[(bits >> 18) & 63];
++    result += alphabet[(bits >> 12) & 63];
++    result += count >= 2 ? alphabet[(bits >> 6) & 63] : '=';
++    result += count == 3 ? alphabet[bits & 63] : '=';
++  }
++  return result;
++}
++
++void AppendDepfilePath(std::string& record, const fs::path& file) {
++  for (const char c : file.generic_string()) {
++    if (c == '\r' || c == '\n' || c == '\t') {
++      throw std::runtime_error("Invalid whitespace in the trace viewer depfile");
++    }
++    if (c == '$') {
++      record += '$';
++    } else if (c == ' ' || c == '#' || c == ':' || c == '\\') {
++      record += '\\';
++    }
++    record += c;
++  }
++}
++
++class TraceViewer {
++ public:
++  explicit TraceViewer(const fs::path& source)
++      : source_(fs::weakly_canonical(source)) {
++    constexpr std::string_view roots[] = {
++        "tracing", "third_party/polymer", "tracing/third_party",
++        "tracing/tracing/mre", "tracing/third_party/jszip",
++        "tracing/third_party/pako", "tracing/third_party/jpeg-js",
++        "tracing/third_party/gl-matrix/dist", "tracing/third_party/mannwhitneyu",
++        "tracing/third_party/d3", "tracing/third_party/chai",
++        "tracing/third_party/mocha", "tracing/third_party/oboe",
++    };
++    for (const auto root : roots) {
++      roots_.push_back(source_ / root);
++    }
++  }
++
++  void Write(const fs::path& output, const fs::path& depfile) {
++    const auto entry = Resolve(source_ / "tracing",
++        "/tracing/ui/extras/about_tracing/about_tracing.html");
++    Emit(entry);
++
++    const auto script = output / "about_tracing.js";
++    const auto html = output / "about_tracing.html";
++    const auto compact_script = MinifyWebUiJavaScript(script, script_);
++    const std::string page =
++        "<!DOCTYPE html>\n<html>\n<head i18n-values=\"dir:textdirection;\">\n"
++        "<meta http-equiv=\"Content-Type\" content=\"text/html;charset=utf-8\">\n"
++        // The original Catapult standalone viewer's origin trial metadata.
++        "<meta http-equiv=\"origin-trial\" content=\"AnYuQDtUf6OrWCmR9Okd67JhWVTbmnRedvPi1TEvAxac8+1p6o9q08FoDO6oCbLD0xEqev+SkZFiIhFSzlY9HgUAAABxeyJvcmlnaW4iOiJodHRwczovL2dvb2dsZXVzZXJjb250ZW50LmNvbTo0NDMiLCJmZWF0dXJlIjoiV2ViQ29tcG9uZW50c1YwIiwiZXhwaXJ5IjoxNjA0NjE0NTM4LCJpc1N1YmRvbWFpbiI6dHJ1ZX0=\">\n"
++        "<meta http-equiv=\"origin-trial\" content=\"AkFXw3wHnOs/XXYqFXpc3diDLrRFd9PTgGs/gs43haZmngI/u1g8L4bDnSKLZkB6fecjmjTwcAMQFCpWMAoHSQEAAAB8eyJvcmlnaW4iOiJodHRwczovL2Nocm9taXVtLWJ1aWxkLXN0YXRzLmFwcHNwb3QuY29tOjQ0MyIsImZlYXR1cmUiOiJXZWJDb21wb25lbnRzVjAiLCJleHBpcnkiOjE2MTIyMjM5OTksImlzU3ViZG9tYWluIjp0cnVlfQ==\">\n"
++        "<meta http-equiv=\"origin-trial\" content=\"AtQY4wpX9+nj+Vn27cTgygzIPbtB2WoAoMQR5jK9mCm/H2gRIDH6MmGVAaziv9XnYTDKjhBnQYtecbTiIHCQiAIAAACEeyJvcmlnaW4iOiJodHRwczovL2Nocm9taXVtLWJ1aWxkLXN0YXRzLXN0YWdpbmcuYXBwc3BvdC5jb206NDQzIiwiZmVhdHVyZSI6IldlYkNvbXBvbmVudHNWMCIsImV4cGlyeSI6MTYxMjIyMzk5OSwiaXNTdWJkb21haW4iOnRydWV9\">\n"
++        "<title>chrome://tracing</title>\n" + html_ +
++        "\n<script src=\"tracing.js\"></script>\n</head>\n<body></body>\n</html>\n";
++    std::string dependencies;
++    AppendDepfilePath(dependencies, script);
++    dependencies += ':';
++    for (const auto& file : inputs_) {
++      dependencies += ' ';
++      AppendDepfilePath(dependencies, file);
++    }
++    dependencies += '\n';
++    WriteGeneratedFile(script,
++        "// Copyright 2015 The Chromium Authors\n"
++        "// Use of this source code is governed by a BSD-style license that can be\n"
++        "// found in the LICENSE file.\n"
++        "// Generated from pinned Chromium trace viewer modules.\n" + compact_script);
++    WriteGeneratedFile(html, page);
++    WriteGeneratedFile(depfile, dependencies);
++  }
++
++ private:
++  fs::path Resolve(const fs::path& referring_file, std::string_view href) const {
++    if (href.empty() || href.starts_with("//") || href.contains(':') ||
++        href.contains('\\') || href.contains('#') || href.contains('?')) {
++      throw std::runtime_error("Unsupported trace viewer resource " + std::string(href));
++    }
++    std::vector<fs::path> paths;
++    if (href.starts_with('/')) {
++      for (const auto& root : roots_) {
++        paths.push_back(root / href.substr(1));
++      }
++    } else {
++      paths.push_back(referring_file.parent_path() / href);
++    }
++    for (const auto& path : paths) {
++      const auto canonical = fs::weakly_canonical(path);
++      if (IsWithin(canonical, source_) && fs::is_regular_file(canonical)) {
++        return canonical;
++      }
++    }
++    throw std::runtime_error(referring_file.string() + " cannot resolve " + std::string(href));
++  }
++
++  std::string Read(const fs::path& file) {
++    inputs_.insert(file);
++    return ReadNormalizedText(file);
++  }
++
++  std::string InlineImages(const fs::path& source, const std::string& css) {
++    static const std::regex url(R"CSS(url\((["']?)([^"'()]*)\1\))CSS");
++    std::string result;
++    size_t offset = 0;
++    for (auto match = std::sregex_iterator(css.begin(), css.end(), url);
++         match != std::sregex_iterator(); ++match) {
++      const auto start = static_cast<size_t>(match->position());
++      result.append(css, offset, start - offset);
++      const auto asset = Resolve(source, (*match)[2].str());
++      const auto ext = asset.extension().string();
++      const auto mime = ext == ".svg" ? "svg+xml" : ext.substr(1);
++      auto [known, inserted] = images_.try_emplace(asset);
++      if (inserted) {
++        inputs_.insert(asset);
++        known->second = "url(data:image/" + mime + ";base64," + Base64(ReadBinaryFile(asset)) + ')';
++      }
++      result += known->second;
++      offset = start + match->length();
++    }
++    result.append(css, offset);
++    return result;
++  }
++
++  void AppendScript(std::string body) {
++    for (auto at = body.find("</script>"); at != body.npos;
++         at = body.find("</script>", at + 1)) {
++      body.insert(at + 1, "\\");
++    }
++    script_ += body;
++    script_ += '\n';
++  }
++
++  void Emit(const fs::path& path) {
++    if (visited_.contains(path)) {
++      return;
++    }
++    if (!active_.insert(path).second) {
++      throw std::runtime_error("Circular trace viewer import " + path.string());
++    }
++    const auto text = Read(path);
++    const auto relative = path.lexically_relative(source_).generic_string();
++    const bool polymer = relative.starts_with("third_party/polymer/components/") ||
++                         relative.starts_with("tracing/third_party/components/");
++    struct Element {
++      Tag start;
++      std::optional<Tag> end;
++    };
++    std::vector<Element> elements;
++    std::string markup;
++    size_t cursor = 0;
++    try {
++      while (auto tag = NextTag(text, cursor)) {
++        std::optional<Tag> end;
++        if (tag->kind == Tag::Kind::kOpen && (tag->name == "script" || tag->name == "style")) {
++          end = RawEnd(text, *tag);
++        }
++        if (!polymer && tag->kind == Tag::Kind::kOpen && tag->name == "link" &&
++            tag->Attribute("rel") == "import") {
++          const auto dependency = Resolve(path, tag->Attribute("href"));
++          if (dependency.extension() != ".html") {
++            throw std::runtime_error("HTML import needs an HTML module");
++          }
++          Emit(dependency);
++        }
++        cursor = end ? end->end : tag->end;
++        elements.push_back({std::move(*tag), std::move(end)});
++      }
++      cursor = 0;
++      for (const auto& [tag, end] : elements) {
++        markup.append(text, cursor, tag.start - cursor);
++        cursor = end ? end->end : tag.end;
++        if (tag.kind == Tag::Kind::kComment || tag.kind == Tag::Kind::kDoctype ||
++            tag.name == "html" || tag.name == "head" || tag.name == "body") {
++          continue;
++        }
++        if (tag.kind == Tag::Kind::kOpen && tag.name == "link") {
++          const auto rel = tag.Attribute("rel");
++          if (rel == "import") {
++            continue;
++          }
++          if (rel == "stylesheet") {
++            const auto sheet = Resolve(path, tag.Attribute("href"));
++            if (styles_.insert(sheet).second) {
++              markup += "<style>\n" + CompactCss(InlineImages(sheet, Read(sheet))) +
++                        "\n</style>";
++            }
++            continue;
++          }
++        }
++        if (end) {
++          auto body = text.substr(tag.end, end->start - tag.end);
++          if (tag.name == "script") {
++            if (const auto src = tag.Attribute("src"); !src.empty()) {
++              body = Read(Resolve(path, src));
++            }
++            AppendScript(std::move(body));
++          } else {
++            markup += "<style>" + InlineImages(path, body) + "</style>";
++          }
++          continue;
++        }
++        markup.append(text, tag.start, tag.end - tag.start);
++      }
++    } catch (const std::exception& error) {
++      throw std::runtime_error(path.string() + ": " + error.what());
++    }
++    markup.append(text, cursor, text.npos);
++    html_ += markup;
++    html_ += '\n';
++    active_.erase(path);
++    visited_.insert(path);
++  }
++
++  fs::path source_;
++  std::vector<fs::path> roots_;
++  std::set<fs::path> visited_;
++  std::set<fs::path> active_;
++  std::set<fs::path> styles_;
++  std::set<fs::path> inputs_;
++  std::map<fs::path, std::string> images_;
++  std::string script_;
++  std::string html_;
++};
++
++}  // namespace
++
++void GenerateAboutTracing(const fs::path& source, const fs::path& output,
++                          const fs::path& depfile) {
++  TraceViewer(source).Write(output, depfile);
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/third_party/catapult/tracing/BUILD.gn b/src/3rdparty/chromium/third_party/catapult/tracing/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/catapult/tracing/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/catapult/tracing/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("trace_viewer.gni")
+ 
+ # TODO: ideally this would go into the target_gen_dir, but this requires some
+@@ -9,17 +10,26 @@
+ output_resource_dir = "$root_gen_dir/content/browser/tracing"
+ 
+ action("generate_about_tracing") {
+-  script = "bin/generate_about_tracing_contents"
+-
+-  inputs = tracing_files + tracing_python_files
++  inputs = tracing_files
+   outputs = [
+     "$output_resource_dir/about_tracing.js",
+     "$output_resource_dir/about_tracing.html",
+   ]
+ 
+-  args = [
+-    "--outdir", rebase_path(output_resource_dir, root_build_dir),
+-  ]
++  if (qt_filc_devtools_type_declarations && qt_filc_header_generators != "") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    depfile = "$output_resource_dir/about_tracing.d"
++    args = [ "about-tracing" ] +
++           rebase_path([ "..", output_resource_dir, depfile ], root_build_dir)
++  } else {
++    script = "bin/generate_about_tracing_contents"
++    inputs += tracing_python_files
++    args = [
++      "--outdir",
++      rebase_path(output_resource_dir, root_build_dir),
++    ]
++  }
+ }
+ 
+ # This could likely be refined & narrowed s.t. the interface targets below
+diff --git a/src/3rdparty/chromium/content/browser/tracing/BUILD.gn b/src/3rdparty/chromium/content/browser/tracing/BUILD.gn
+--- a/src/3rdparty/chromium/content/browser/tracing/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/tracing/BUILD.gn
+@@ -24,6 +24,7 @@
+ 
+ grit("resources") {
+   source = tracing_grd
++  filc_binary_data_pack = true
+ 
+   # Required because the .grd is generated.
+   enable_input_discovery_for_gn_analyze = false
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -755,9 +755,10 @@
+ BinaryPackResource ReadPackInclude(xmlNode* node,
+                                    const fs::path& source_dir,
+                                    const BinaryPackOptions& options) {
+-  if (Tag(node) != "include" || Attribute(node, "type") != "BINDATA" ||
++  const auto type = Attribute(node, "type");
++  if (Tag(node) != "include" || (type != "BINDATA" && type != "chrome_html") ||
+       xmlFirstElementChild(node)) {
+-    throw std::runtime_error("Expected a GRIT BINDATA include");
++    throw std::runtime_error("Expected a GRIT BINDATA or chrome_html include");
+   }
+   CheckAttributes(node, {"name", "file", "type", "compress", "use_base_dir", "preprocess",
+                          "flattenhtml", "resource_path"});

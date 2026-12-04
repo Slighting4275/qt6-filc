@@ -1,0 +1,275 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index 7afbbe8..b47c323 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -981,7 +981,12 @@ struct EnumType {
+   EnumValues values;
+ };
+ using Enums = std::map<std::string, EnumType, std::less<>>;
+-using DictionaryTypes = std::map<std::string, const Value*, std::less<>>;
++struct DictionaryType {
++  std::string cpp_name;
++  const Value* properties;
++  bool imported = false;
++};
++using DictionaryTypes = std::map<std::string, DictionaryType, std::less<>>;
+ 
+ enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue };
+ 
+@@ -1111,8 +1116,9 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+       return {std::move(name), enumeration->second.cpp_name, "GetString", "is_string", optional,
+               ParameterKind::kEnum};
+     }
+-    if (dictionaries.contains(target)) {
+-      return {std::move(name), ClassName(target), {}, "is_dict", optional, ParameterKind::kDictionary};
++    if (const auto dictionary = dictionaries.find(target); dictionary != dictionaries.end()) {
++      return {std::move(name), dictionary->second.cpp_name, {}, "is_dict", optional,
++              ParameterKind::kDictionary};
+     }
+     if (const auto alias = aliases.find(target); alias != aliases.end()) {
+       auto scalar = alias->second;
+@@ -1152,7 +1158,8 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+     }
+     return ArrayParameter(item, std::move(name), optional);
+   }
+-  throw std::invalid_argument("Unsupported extension schema parameter " + std::string(type));
++  throw std::invalid_argument("Unsupported extension schema parameter " +
++                              std::string(type) + " " + name);
+ }
+ 
+ std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums,
+@@ -1184,7 +1191,7 @@ DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const
+         additional && additional->IsObject() && Text(*additional, "type") == "any";
+     const bool closed = properties && properties->IsObject() && !additional;
+     if (!Identifier(id) || enums.contains(id) || aliases.contains(id) || (!open && !closed) ||
+-        !records.emplace(id, open ? nullptr : properties).second) {
++        !records.emplace(id, DictionaryType{ClassName(id), open ? nullptr : properties}).second) {
+       throw std::invalid_argument("Unsupported or repeated extension dictionary " + std::string(id));
+     }
+   }
+@@ -1435,13 +1442,11 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+       continue;
+     }
+     const auto key = Text(property.name);
+-    const auto member = ReadParameter(property.value, key, enums, dictionaries, aliases);
++    const auto member = ReadParameter(property.value, key, enums, dictionaries, aliases,
++                                      false, true);
+     if (!names.insert(member.name).second) {
+       throw std::invalid_argument("Repeated extension dictionary field " + member.name);
+     }
+-    if (member.inline_dictionary) {
+-      RenderOpenDictionary(header, nested, qualified, member.type, with_errors);
+-    }
+     if (used_in_manifest) {
+       if (member.inline_dictionary || (member.array_of_dictionaries && !with_errors)) {
+         throw std::invalid_argument("Unsupported named manifest dictionary property " + std::string(key));
+@@ -1450,6 +1455,12 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+       header << "  static constexpr char " << constant << "[] = " << QuoteCString(key) << ";\n";
+       RenderManifestProperty(parse_manifest, member, constant, false);
+     }
++    if (member.inline_properties) {
++      RenderDictionary(header, nested, member.type, *member.inline_properties,
++                       enums, dictionaries, aliases, with_errors, false, qualified);
++    } else if (member.inline_dictionary) {
++      RenderOpenDictionary(header, nested, qualified, member.type, with_errors);
++    }
+     header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
+     source << "  if (const auto* field = value.Find(" << QuoteCString(key) << ")) {\n"
+            << "    const auto& input = *field;\n";
+@@ -1531,11 +1542,12 @@ void CollectManifestDictionaries(const Value& properties, const DictionaryTypes&
+   for (const auto& property : properties.GetObject()) {
+     if (const auto* reference = Find(property.value, "$ref")) {
+       const auto type = dictionaries.find(Text(*reference));
+-      if (type != dictionaries.end() && referenced.insert(type->first).second) {
+-        if (!type->second) {
++      if (type != dictionaries.end() && !type->second.imported &&
++          referenced.insert(type->first).second) {
++        if (!type->second.properties) {
+           throw std::invalid_argument("An open extension dictionary cannot be a named manifest key");
+         }
+-        CollectManifestDictionaries(*type->second, dictionaries, referenced);
++        CollectManifestDictionaries(*type->second.properties, dictionaries, referenced);
+       }
+     }
+   }
+@@ -1563,30 +1575,37 @@ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums&
+       complete.insert(id);
+       return;
+     }
+-    for (const auto& property : properties->GetObject()) {
+-      if (Flag(property.value, "nocompile")) {
+-        continue;
++    const auto visit_members = [&](const auto& visit_children, const Value& member) -> void {
++      if (Flag(member, "nocompile")) {
++        return;
+       }
+-      const auto* reference = Find(property.value, "$ref");
+-      if (!reference) {
+-        if (const auto* items = Find(property.value, "items"); items && items->IsObject()) {
+-          reference = Find(*items, "$ref");
++      if (const auto* reference = Find(member, "$ref")) {
++        const auto dependency = dictionaries.find(Text(*reference));
++        if (dependency != dictionaries.end() && !dependency->second.imported) {
++          recurse(recurse, dependency->first, dependency->second.properties);
+         }
+       }
+-      if (reference) {
+-        const auto dependency = dictionaries.find(Text(*reference));
+-        if (dependency != dictionaries.end()) {
+-          recurse(recurse, dependency->first, dependency->second);
++      if (const auto* items = Find(member, "items"); items && items->IsObject()) {
++        visit_children(visit_children, *items);
++      }
++      if (const auto* nested = Find(member, "properties"); nested && nested->IsObject()) {
++        for (const auto& property : nested->GetObject()) {
++          visit_children(visit_children, property.value);
+         }
+       }
++    };
++    for (const auto& property : properties->GetObject()) {
++      visit_members(visit_members, property.value);
+     }
+     RenderDictionary(header, source, id, *properties, enums, dictionaries, aliases,
+                      with_errors, manifest_dictionaries.contains(id));
+     active.erase(id);
+     complete.insert(id);
+   };
+-  for (const auto& [id, properties] : dictionaries) {
+-    visit(visit, id, properties);
++  for (const auto& [id, dictionary] : dictionaries) {
++    if (!dictionary.imported) {
++      visit(visit, id, dictionary.properties);
++    }
+   }
+ }
+ 
+@@ -1876,9 +1895,10 @@ void CollectQualifiedReferences(const Value& value, std::set<std::string_view>&
+   }
+ }
+ 
+-std::set<std::string> ImportExtensionEnums(const Value& api, std::span<char* const> imports,
++std::set<std::string> ImportExtensionTypes(const Value& api, std::span<char* const> imports,
+                                            std::string_view namespace_pattern,
+-                                           const fs::path& relative, Enums& enums) {
++                                           const fs::path& relative, Enums& enums,
++                                           DictionaryTypes& dictionaries) {
+   std::set<std::string> headers;
+   if (imports.empty()) {
+     return headers;
+@@ -1897,19 +1917,29 @@ std::set<std::string> ImportExtensionEnums(const Value& api, std::span<char* con
+       if (std::ranges::none_of(references, [&](const auto reference) { return reference.starts_with(prefix); })) {
+         continue;
+       }
+-      auto imported_enums = ReadEnums(imported_api, ReadScalarAliases(imported_api));
++      const auto aliases = ReadScalarAliases(imported_api);
++      auto imported_enums = ReadEnums(imported_api, aliases);
++      auto imported_dictionaries = ReadDictionaries(imported_api, imported_enums, aliases);
+       const auto cpp_namespace = "::" + ExtensionCppNamespace(namespace_pattern, name) + "::";
+-      for (auto& [id, enumeration] : imported_enums) {
+-        const auto qualified = prefix + id;
+-        if (!references.contains(qualified)) {
+-          continue;
+-        }
+-        enumeration.cpp_name = cpp_namespace + enumeration.cpp_name;
+-        if (!enums.emplace(qualified, std::move(enumeration)).second) {
+-          throw std::invalid_argument("Repeated imported extension enum " + qualified);
++      const auto import_types = [&](auto& from, auto& to) {
++        for (auto& [id, type] : from) {
++          const auto qualified = prefix + id;
++          if (!references.contains(qualified)) {
++            continue;
++          }
++          type.cpp_name = cpp_namespace + type.cpp_name;
++          if (!to.emplace(qualified, std::move(type)).second) {
++            throw std::invalid_argument("Repeated imported extension type " + qualified);
++          }
++          headers.insert((relative / (path.stem().string() + ".h")).generic_string());
+         }
+-        headers.insert((relative / (path.stem().string() + ".h")).generic_string());
++      };
++      for (auto& [id, dictionary] : imported_dictionaries) {
++        dictionary.properties = nullptr;
++        dictionary.imported = true;
+       }
++      import_types(imported_enums, enums);
++      import_types(imported_dictionaries, dictionaries);
+     }
+   }
+   return headers;
+@@ -2015,8 +2045,9 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+   guard += '_';
+   const auto aliases = ReadScalarAliases(api);
+   auto enums = ReadEnums(api, aliases);
+-  const auto dictionaries = ReadDictionaries(api, enums, aliases);
+-  const auto external_headers = ImportExtensionEnums(api, imports, namespace_pattern, relative, enums);
++  auto dictionaries = ReadDictionaries(api, enums, aliases);
++  const auto external_headers =
++      ImportExtensionTypes(api, imports, namespace_pattern, relative, enums, dictionaries);
+   std::ostringstream header;
+   std::ostringstream source;
+   header << "// Generated by the Qt Fil-C extension schema compiler.\n"
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 8413142..31070b0 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -108,6 +108,7 @@ generated_types("generated_api_types") {
+                                           "usb.idl",
+                                           "virtual_keyboard.idl",
+                                           "virtual_keyboard_private.json",
++                                          "web_view_internal.json",
+                                         ],
+                                         "abspath")
+   }
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index d05095e..5cb5f85 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -33,6 +33,7 @@
+ #include "extensions/common/api/app_runtime.h"
+ #include "extensions/common/api/serial.h"
+ #include "extensions/common/api/socket.h"
++#include "extensions/common/api/web_view_internal.h"
+ #endif
+ 
+ #include <string_view>
+@@ -535,4 +536,40 @@ int main()
+         content_manifest.content_scripts[0].run_at != extension_types::RunAt::kDocumentEnd ||
+         content_manifest.content_scripts[0].ToValue() != content)
+         return 60;
++
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++    namespace web_view = extensions::api::web_view_internal;
++    using ExecuteParams = web_view::ExecuteScript::Params;
++    static_assert(std::is_same_v<decltype(ExecuteParams::details), extension_types::InjectDetails>);
++    auto injection_args = base::Value::List()
++            .Append(7)
++            .Append("https://example.test/")
++            .Append(base::Value::Dict().Set("file", "fixture.js").Set("runAt", "document_end"));
++    const auto injection = ExecuteParams::Create(injection_args);
++    if (!injection || injection->instance_id != 7 || injection->details.file != "fixture.js" ||
++        injection->details.run_at != extension_types::RunAt::kDocumentEnd)
++        return 61;
++    injection_args[2].GetDict().Set("runAt", "unknown");
++    if (ExecuteParams::Create(injection_args))
++        return 62;
++
++    namespace find_result = web_view::Find::Results;
++    find_result::Results result;
++    result.number_of_matches = 4;
++    result.active_match_ordinal = 2;
++    result.selection_rect.left = 10;
++    result.selection_rect.top = 20;
++    result.selection_rect.width = 30;
++    result.selection_rect.height = 40;
++    result.canceled = true;
++    const auto expected_result = base::Value::Dict()
++            .Set("numberOfMatches", 4)
++            .Set("activeMatchOrdinal", 2)
++            .Set("selectionRect", base::Value::Dict().Set("left", 10).Set("top", 20)
++                    .Set("width", 30).Set("height", 40))
++            .Set("canceled", true);
++    const auto values = find_result::Create(result);
++    if (values.size() != 1 || !values[0].is_dict() || values[0].GetDict() != expected_result)
++        return 63;
++#endif
+ }

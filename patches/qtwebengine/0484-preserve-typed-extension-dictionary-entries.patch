@@ -1,0 +1,229 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index b47c323..2b9ff53 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -1001,6 +1001,7 @@ struct Parameter {
+   bool array_of_dictionaries = false;
+   bool inline_dictionary = false;
+   const Value* inline_properties = nullptr;
++  const Value* inline_additional = nullptr;
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -1136,10 +1137,12 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+   if (type == "object" && !in_array) {
+     const auto* properties = Find(param, "properties");
+     const auto* additional = Find(param, "additionalProperties");
+-    if (!properties && additional && additional->IsObject() && Text(*additional, "type") == "any") {
++    if (!properties && additional && additional->IsObject()) {
++      const auto* additional_type = Find(*additional, "type");
+       auto class_name = ClassName(name);
+       return {std::move(name), std::move(class_name), {}, "is_dict", optional,
+-              ParameterKind::kDictionary, {}, false, true};
++              ParameterKind::kDictionary, {}, false, true, nullptr,
++              additional_type && Text(*additional_type) == "any" ? nullptr : additional};
+     }
+     if (allow_inline_parameters && properties && properties->IsObject() && !additional) {
+       auto class_name = ClassName(name);
+@@ -1350,13 +1353,15 @@ void RenderManifestProperty(std::ostream& source, const Parameter& parameter,
+ }
+ 
+ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+-                          std::string_view owner, std::string_view type, bool with_errors) {
++                          std::string_view owner, std::string_view type, bool with_errors,
++                          const Parameter* element = nullptr) {
+   const auto qualified = owner.empty() ? std::string(type)
+                                        : std::string(owner) + "::" + std::string(type);
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+   const auto error_argument = with_errors ? ", error" : "";
++  const auto entries = element ? "std::map<std::string, " + element->type + '>' : "base::Value::Dict";
+   header << "  struct " << type << " {\n"
+-         << "    base::Value::Dict additional_properties;\n"
++         << "    " << entries << " additional_properties;\n"
+          << "    static bool Populate(const base::Value::Dict&, " << type << '&' << error_parameter << ");\n"
+          << "    static bool Populate(const base::Value&, " << type << '&' << error_parameter << ");\n"
+          << "    static std::optional<" << type << "> FromValue(const base::Value::Dict&" << error_parameter << ");\n"
+@@ -1366,9 +1371,22 @@ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+          << "  };\n\n";
+   source << "bool " << qualified << "::Populate(const base::Value::Dict& value, " << type << "& out";
+   if (with_errors) {
+-    source << ", std::u16string&";
++    source << ", std::u16string&" << (element ? " error" : "");
++  }
++  source << ") {\n";
++  if (element) {
++    source << "  " << entries << " parsed;\n"
++           << "  for (auto [key, item] : value) {\n"
++           << "    " << element->type << " entry{};\n";
++    RenderReadValue(source, *element, "item", "entry", "    ", "false",
++                    with_errors ? "additional property" : "");
++    source << "    parsed.emplace(key, std::move(entry));\n"
++           << "  }\n"
++           << "  out.additional_properties = std::move(parsed);\n";
++  } else {
++    source << "  out.additional_properties = value.Clone();\n";
+   }
+-  source << ") {\n  out.additional_properties = value.Clone();\n  return true;\n}\n\n"
++  source << "  return true;\n}\n\n"
+          << "bool " << qualified << "::Populate(const base::Value& value, " << type << "& out"
+          << error_parameter << ") {\n";
+   source << "  if (!value.is_dict()) {\n";
+@@ -1382,16 +1400,56 @@ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+            << "  " << type << " out;\n  if (!Populate(value, out" << error_argument << "))\n"
+            << "    return std::nullopt;\n  return out;\n}\n\n";
+   }
+-  source << qualified << ' ' << qualified << "::Clone() const {\n"
+-         << "  return {additional_properties.Clone()};\n}\n\n"
+-         << "base::Value::Dict " << qualified << "::ToValue() const {\n"
+-         << "  return additional_properties.Clone();\n}\n\n";
++  source << qualified << ' ' << qualified << "::Clone() const {\n";
++  if (element && (element->kind == ParameterKind::kDictionary || element->kind == ParameterKind::kValue)) {
++    source << "  " << type << " copy;\n"
++           << "  for (const auto& [key, item] : additional_properties)\n"
++           << "    copy.additional_properties.emplace(key, item.Clone());\n"
++           << "  return copy;\n";
++  } else {
++    source << "  return {additional_properties" << (element ? "" : ".Clone()") << "};\n";
++  }
++  source << "}\n\nbase::Value::Dict " << qualified << "::ToValue() const {\n";
++  if (element) {
++    source << "  base::Value::Dict value;\n"
++           << "  for (const auto& [key, item] : additional_properties)\n"
++           << "    value.Set(key, " << RenderValueExpression(*element, "item") << ");\n"
++           << "  return value;\n";
++  } else {
++    source << "  return additional_properties.Clone();\n";
++  }
++  source << "}\n\n";
++}
++
++void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
++                      const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
++                      const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
++                      std::string_view owner = {});
++
++void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
++                            std::string_view owner, const Enums& enums,
++                            const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
++                            bool with_errors = false) {
++  if (parameter.inline_properties) {
++    RenderDictionary(header, source, parameter.type, *parameter.inline_properties,
++                     enums, dictionaries, aliases, with_errors, false, owner);
++  } else if (parameter.inline_dictionary) {
++    std::optional<Parameter> element;
++    if (parameter.inline_additional) {
++      element = ReadParameter(*parameter.inline_additional, "entry", enums, dictionaries, aliases);
++      if (element->optional || element->inline_dictionary || element->array_of_dictionaries) {
++        throw std::invalid_argument("Unsupported dictionary entry type for " + parameter.name);
++      }
++    }
++    RenderOpenDictionary(header, source, owner, parameter.type, with_errors,
++                         element ? &*element : nullptr);
++  }
+ }
+ 
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+                       const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
+-                      std::string_view owner = {}) {
++                      std::string_view owner) {
+   const auto type = ClassName(id);
+   const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+@@ -1455,12 +1513,7 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+       header << "  static constexpr char " << constant << "[] = " << QuoteCString(key) << ";\n";
+       RenderManifestProperty(parse_manifest, member, constant, false);
+     }
+-    if (member.inline_properties) {
+-      RenderDictionary(header, nested, member.type, *member.inline_properties,
+-                       enums, dictionaries, aliases, with_errors, false, qualified);
+-    } else if (member.inline_dictionary) {
+-      RenderOpenDictionary(header, nested, qualified, member.type, with_errors);
+-    }
++    RenderInlineParameter(header, nested, member, qualified, enums, dictionaries, aliases, with_errors);
+     header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
+     source << "  if (const auto* field = value.Find(" << QuoteCString(key) << ")) {\n"
+            << "    const auto& input = *field;\n";
+@@ -1588,6 +1641,9 @@ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums&
+       if (const auto* items = Find(member, "items"); items && items->IsObject()) {
+         visit_children(visit_children, *items);
+       }
++      if (const auto* additional = Find(member, "additionalProperties"); additional && additional->IsObject()) {
++        visit_children(visit_children, *additional);
++      }
+       if (const auto* nested = Find(member, "properties"); nested && nested->IsObject()) {
+         for (const auto& property : nested->GetObject()) {
+           visit_children(visit_children, property.value);
+@@ -1643,17 +1699,6 @@ void RenderEnum(std::ostream& header, std::ostream& source, const std::string& i
+          << "}\n\n";
+ }
+ 
+-void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
+-                            std::string_view owner, const Enums& enums,
+-                            const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
+-  if (parameter.inline_properties) {
+-    RenderDictionary(header, source, parameter.type, *parameter.inline_properties,
+-                     enums, dictionaries, aliases, false, false, owner);
+-  } else if (parameter.inline_dictionary) {
+-    RenderOpenDictionary(header, source, owner, parameter.type, false);
+-  }
+-}
+-
+ void RenderNamespaceConstants(std::ostream& header, std::ostream& source, const Value& properties) {
+   if (!properties.IsObject()) {
+     throw std::invalid_argument("Invalid extension namespace properties");
+@@ -2052,7 +2097,7 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+   std::ostringstream source;
+   header << "// Generated by the Qt Fil-C extension schema compiler.\n"
+          << "#ifndef " << guard << "\n#define " << guard << "\n\n"
+-         << "#include <cstdint>\n#include <optional>\n#include <string>\n#include <string_view>\n#include <vector>\n"
++         << "#include <cstdint>\n#include <map>\n#include <optional>\n#include <string>\n#include <string_view>\n#include <vector>\n"
+          << "#include \"base/values.h\"\n";
+   for (const auto& external : external_headers) {
+     header << "#include " << QuoteCString(external) << '\n';
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 31070b0..6eaf7de 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -72,6 +72,7 @@ generated_types("generated_api_types") {
+                                        "idle.json",
+                                        "incognito.json",
+                                        "management.json",
++                                       "metrics_private.json",
+                                        "mojo_private.idl",
+                                        "oauth2.idl",
+                                        "offscreen.idl",
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index 5cb5f85..a6e3ff8 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -15,6 +15,7 @@
+ #include "extensions/common/api/i18n.h"
+ #include "extensions/common/api/idle.h"
+ #include "extensions/common/api/incognito.h"
++#include "extensions/common/api/metrics_private.h"
+ #include "extensions/common/api/oauth2.h"
+ #include "extensions/common/api/offscreen.h"
+ #include "extensions/common/api/power.h"
+@@ -572,4 +573,21 @@ int main()
+     if (values.size() != 1 || !values[0].is_dict() || values[0].GetDict() != expected_result)
+         return 63;
+ #endif
++
++    namespace variation = extensions::api::metrics_private::GetVariationParams::Results;
++    static_assert(std::is_same_v<decltype(variation::Params::additional_properties),
++                                 std::map<std::string, std::string>>);
++    const auto parameters = base::Value::Dict().Set("group", "enabled").Set("label", "fixture");
++    auto variation_params = variation::Params::FromValue(parameters);
++    if (!variation_params || variation_params->additional_properties.at("group") != "enabled")
++        return 64;
++    const auto variation_copy = variation_params->Clone();
++    if (variation::Params::Populate(base::Value::Dict().Set("first", "valid").Set("second", 2),
++                                   *variation_params) ||
++        variation_params->ToValue() != parameters)
++        return 65;
++    variation_params->additional_properties["label"] = "updated";
++    const auto variation_response = variation::Create(variation_copy);
++    if (variation_response.size() != 1 || variation_response[0].GetDict() != parameters)
++        return 66;
+ }

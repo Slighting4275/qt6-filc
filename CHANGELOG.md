@@ -2,6 +2,18 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-04
+
+### Paused checkpoint through WebEngine patch `0525`
+
+- Ported more Mojo and extension schema generators to Fil-C C++, including Viz, Storage, IndexedDB, WebUI, and Qt's Tabs and desktop-capture APIs. Focused checks in Core and PDF covered typed IPC, preserved message IDs, and extension argument validation.
+- Built Dawn's generated C and C++ headers, procedure dispatch, and wire implementation in Core and PDF. Linked checks covered reference counts, typed callbacks, wire commands, and rejection of truncated payloads.
+- Ported and packaged more Chromium WebUI and DevTools resources, including Lit, the trace recorder, Autofill, Console Insights, Recorder, Timeline, and the Inspector Overlay. Both profiles produced matching DevTools frontend packs with 2,508 path mappings.
+- Added native generation for classic and Lite Mojo bindings, Trusted Types event handler names, and browser and renderer resources. Both profiles built the extension renderer pack. Focused browser fixtures checked packed Mojo request and response data in system Chromium.
+- Added TypeScript auto-accessor lowering and native checks for shared WebUI inputs. Both profiles linked the updated host tool, and the focused lint replay passed all 34 shared TypeScript inputs. The new browser regression and the PDF shared-resource check are pending.
+- Added Fil-C patch `0023` for Linux x86-64 signal context capture. An isolated runtime passed 40 regression runs across two optimization levels, covering immediate and asynchronous signal delivery. Crashpad's direct context capture still needs integration.
+- Verified fresh WebEngine preparation through `0525` and cleared the shared scratch directory. The Linux inventory remains at 41 of 43 runtime repositories with smoke coverage. WebEngine browser startup, the Qt WebView backend, and the native QV4 JIT remain open. [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-03
 
 - Generated the annotation and context-menu Mojo bindings in Core and PDF. Both profiles compile Chromium's original link-to-text and context-menu traits and check the typed form-control fields.
@@ -243,7 +255,7 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## Commit history
 
-The following index covers all 194 commits from the initial import through `bd5f245`, ordered by author date and repository history within each date.
+The following index covers all 197 commits from the initial import through `9c6b0b6`, ordered by author date and repository history within each date.
 
 <details>
 <summary>2026-11-29</summary>
@@ -460,5 +472,14 @@ The following index covers all 194 commits from the initial import through `bd5f
 - `c848a86` Generate Blink document policy features with Fil-C
 - `a59690e` Verify the Qt Quick Effect Maker editor with Fil-C
 - `bd5f245` Checkpoint the Qt to Fil-C port
+- `8c0d140` Document the Qt to Fil-C port history
+
+</details>
+
+<details>
+<summary>2026-12-03 and 2026-12-04</summary>
+
+- `6478ff6` Save Qt to Fil-C port checkpoint through patch 0389
+- `9c6b0b6` Save Qt to Fil-C port checkpoint through patch 0446
 
 </details>

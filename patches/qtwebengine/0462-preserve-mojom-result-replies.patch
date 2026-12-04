@@ -1,0 +1,353 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -135,6 +135,7 @@
+   std::optional<std::string> renamed_from = std::nullopt;
+   std::optional<std::string> uuid = std::nullopt;
+   bool extensible = false;
++  std::string result_owner = {};
+ };
+ 
+ struct MojomEnumAttribute {
+@@ -161,6 +162,7 @@
+   std::optional<int32_t> minimum_version;
+   std::optional<MojomEnumAttribute> allowed_context;
+   std::optional<MojomRuntimeFeature> runtime_feature;
++  std::optional<std::string> result_union = std::nullopt;
+ };
+ 
+ struct MojomInterface {
+@@ -581,6 +583,7 @@
+     module.namespace_name = ParseNamespace();
+     std::set<fs::path> imports;
+     std::set<std::string> names;
++    std::vector<MojomUnion> method_results;
+     SkipWhitespace();
+     bool has_definition = false;
+     while (cursor_ < source_.size()) {
+@@ -633,13 +636,21 @@
+         }
+       } else if (for_module && Consume("interface")) {
+         std::vector<MojomEnum> nested_enums;
+-        auto definition = ParseInterface(std::move(attributes), module.namespace_name, nested_enums);
++        std::vector<MojomUnion> results;
++        auto definition = ParseInterface(std::move(attributes), module.namespace_name, nested_enums,
++                                         results);
+         if (Enabled(definition.condition)) {
+           if (!names.insert(definition.name).second) {
+             Error("Duplicate Mojom definition " + definition.name);
+           }
+           module.interfaces.push_back(std::move(definition));
+           std::ranges::move(nested_enums, std::back_inserter(module.nested_enums));
++          for (const auto& result : results) {
++            if (!names.insert(result.name).second) {
++              Error("Duplicate Mojom result union " + result.name);
++            }
++          }
++          std::ranges::move(results, std::back_inserter(method_results));
+         }
+       } else if (for_module && Consume("feature")) {
+         auto feature = ParseFeature(std::move(attributes));
+@@ -670,6 +681,7 @@
+     if (!for_module) {
+       ResolveStructFields(module, false);
+     }
++    std::ranges::move(method_results, std::back_inserter(module.unions));
+     return module;
+   }
+ 
+@@ -697,6 +709,9 @@
+     }
+     for (auto& definition : module.unions) {
+       for (auto& field : definition.fields) {
++        if (!definition.result_owner.empty()) {
++          qualify(qualify, field.type, definition.result_owner);
++        }
+         ResolveStructField(module, definition.stable, field, true);
+         constexpr std::string_view integral_specs[]{
+             "b", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"};
+@@ -1521,7 +1536,8 @@
+   }
+ 
+   MojomInterface ParseInterface(DefinitionAttributes attributes, std::string_view namespace_name,
+-                                std::vector<MojomEnum>& nested_enums) {
++                                std::vector<MojomEnum>& nested_enums,
++                                std::vector<MojomUnion>& method_results) {
+     if (attributes.native || attributes.extensible || attributes.custom_serializer ||
+         attributes.renamed_from) {
+       Error("Unsupported Mojom interface attributes");
+@@ -1611,8 +1627,20 @@
+         method.explicit_ordinal = ReadUnsignedDecimal("Mojom method ordinal").second;
+       }
+       method.parameters = ReadParameters();
++      std::optional<MojomUnion> result_union;
+       if (Consume("=>")) {
+-        method.response = ReadParameters();
++        if (Consume("result")) {
++          result_union = ReadMethodResult(definition.name, method.name);
++          method.result_union = result_union->name;
++          StructField response;
++          response.name = "result";
++          response.type.name = result_union->name;
++          response.explicit_ordinal = 0;
++          method.response.emplace();
++          method.response->push_back(std::move(response));
++        } else {
++          method.response = ReadParameters();
++        }
+       }
+       Expect(";");
+       if (Enabled(definition.condition) && Enabled(method.condition)) {
+@@ -1628,6 +1656,9 @@
+         if (definition.stable && !method.explicit_ordinal) {
+           Error("A stable Mojom interface requires explicit method ordinals");
+         }
++        if (result_union) {
++          method_results.push_back(std::move(*result_union));
++        }
+         definition.methods.push_back(std::move(method));
+       }
+     }
+@@ -1636,6 +1667,26 @@
+     return definition;
+   }
+ 
++  MojomUnion ReadMethodResult(std::string_view interface_name, std::string_view method_name) {
++    MojomUnion result;
++    result.name = std::string(interface_name) + '_' + std::string(method_name) +
++                  "_ResponseParam_Result";
++    result.result_owner = interface_name;
++    Expect("<");
++    StructField success;
++    success.name = "success";
++    success.type = ReadFieldType();
++    Expect(",");
++    StructField failure;
++    failure.name = "failure";
++    failure.ordinal = 1;
++    failure.type = ReadFieldType();
++    Expect(">");
++    result.fields.push_back(std::move(success));
++    result.fields.push_back(std::move(failure));
++    return result;
++  }
++
+   template <typename Member>
+   void AssignOrdinals(std::vector<Member>& members, bool contiguous) const {
+     std::set<uint32_t> ordinals;
+@@ -3012,11 +3063,19 @@
+   writer.Build();
+ }
+ 
++const MojomUnion& MethodResult(const StructModule& module, const MojomMethod& method) {
++  const auto result = std::ranges::find(module.unions, method.result_union.value(), &MojomUnion::name);
++  if (result == module.unions.end()) {
++    throw std::logic_error("Missing Mojom result union for " + method.name);
++  }
++  return *result;
++}
++
+ void WriteMethod(ModuleWriter& writer, ModuleWriter::Reference module,
+                  ModuleWriter::Reference interface_kind, const MojomInterface& interface,
+-                 const MojomMethod& method, const KindReferences& kinds,
++                 const MojomMethod& method, const StructModule& owner, const KindReferences& kinds,
+                  const KindReferences& values) {
+-  writer.New("Method");
++  const auto method_reference = writer.New("Method");
+   writer.EmptyDict();
+   writer.ReferenceProperty("interface", interface_kind);
+   writer.TextProperty("mojom_name", method.name);
+@@ -3052,7 +3111,19 @@
+     writer.NoneProperty("response_parameters");
+     writer.NoneProperty("response_param_struct");
+   }
+-  writer.NoneProperty("result_response");
++  if (method.result_union) {
++    const auto& result = MethodResult(owner, method);
++    writer.Property("result_response", [&] {
++      writer.New("Result");
++      writer.EmptyDict();
++      writer.ReferenceProperty("method", method_reference);
++      writer.ReferenceProperty("success_kind", kinds.at(result.fields.front().spec));
++      writer.ReferenceProperty("failure_kind", kinds.at(result.fields.back().spec));
++      writer.Build();
++    });
++  } else {
++    writer.NoneProperty("result_response");
++  }
+   if (method.sync || method.no_interrupt || method.unlimited_size || method.estimate_size ||
+       method.condition || method.minimum_version || method.allowed_context || method.runtime_feature) {
+     writer.Property("attributes", [&] {
+@@ -3088,6 +3159,7 @@
+ 
+ void WriteInterface(ModuleWriter& writer, ModuleWriter::Reference module,
+                     const MojomInterface& definition, const std::string& spec,
++                    const StructModule& owner,
+                     const KindReferences& kinds, const KindReferences& values,
+                     const KindReferences& named_constants,
+                     std::span<const ModuleWriter::Reference> constants,
+@@ -3103,7 +3175,7 @@
+     writer.Property("methods", [&] {
+       writer.EmptyList();
+       for (const auto& method : definition.methods) {
+-        WriteMethod(writer, module, interface_kind, definition, method, kinds, values);
++        WriteMethod(writer, module, interface_kind, definition, method, owner, kinds, values);
+         writer.Append();
+       }
+     });
+@@ -3435,7 +3507,7 @@
+       writer.EmptyList();
+       for (const auto& definition : module.interfaces) {
+         const auto spec = StructSpec(module, definition.name);
+-      WriteInterface(writer, module_reference, definition, spec, kinds, imported_values, named_constants,
++      WriteInterface(writer, module_reference, definition, spec, module, kinds, imported_values, named_constants,
+                        member_constants[spec], enums_for(definition.name));
+         writer.Append();
+       }
+@@ -5321,6 +5393,18 @@
+   return result;
+ }
+ 
++std::string CppResultType(const MojomMethod& method, const CppMethodContext& context) {
++  const auto& result = MethodResult(context.module, method);
++  return "base::expected<" + DescribeMethodParameter(result.fields.front(), context).type + ", " +
++         DescribeMethodParameter(result.fields.back(), context).type + '>';
++}
++
++std::string SyncResponseType(const MojomMethod& method, const StructField& field,
++                             const CppMethodContext& context) {
++  return method.result_union ? CppResultType(method, context)
++                             : DescribeMethodParameter(field, context).type;
++}
++
+ std::string SyncMethodParameters(const MojomMethod& method, const CppMethodContext& context,
+                                  bool names = true) {
+   auto result = MethodParameters(method.parameters, context, names);
+@@ -5328,7 +5412,7 @@
+     if (!result.empty()) {
+       result += ", ";
+     }
+-    result += DescribeMethodParameter(field, context).type + '*';
++    result += SyncResponseType(method, field, context) + '*';
+     if (names) {
+       result += " out_" + field.name;
+     }
+@@ -5424,6 +5508,13 @@
+   }
+ }
+ 
++std::string DecodeResult(std::string_view result_type) {
++  const auto type = std::string(result_type);
++  return "decoded_result->is_success()\n"
++         "        ? " + type + "{base::ok(std::move(decoded_result->get_success()))}\n"
++         "        : " + type + "{base::unexpected(std::move(decoded_result->get_failure()))}";
++}
++
+ void WriteSyncResponseHandler(std::ostream& source, const MojomMethod& method,
+                               const CppMethodContext& context, std::string_view interface) {
+   const auto name = std::string(interface) + '_' + method.name;
+@@ -5431,7 +5522,7 @@
+   source << "\nclass " << handler << " final : public mojo::MessageReceiver {\n public:\n"
+          << "  explicit " << handler << "(bool* result";
+   for (const auto& field : *method.response) {
+-    source << ", " << DescribeMethodParameter(field, context).type
++    source << ", " << SyncResponseType(method, field, context)
+            << "* out_" << field.name;
+   }
+   source << ")\n      : result_(result)";
+@@ -5443,12 +5534,18 @@
+          << "    DCHECK(message->is_serialized());\n";
+   WriteMethodArguments(source, name + "_ResponseParams", interface, method.ordinal,
+                        *method.response, context, true);
+-  for (const auto& field : *method.response) {
+-    source << "    *out_" << field.name << "_ = std::move(decoded_" << field.name << ");\n";
++  if (method.result_union) {
++    source << "    if (!decoded_result)\n      return false;\n"
++           << "    *out_result_ = "
++           << DecodeResult(std::string(interface) + "::" + method.name + "Result") << ";\n";
++  } else {
++    for (const auto& field : *method.response) {
++      source << "    *out_" << field.name << "_ = std::move(decoded_" << field.name << ");\n";
++    }
+   }
+   source << "    *result_ = true;\n    return true;\n  }\n\n private:\n  bool* result_;\n";
+   for (const auto& field : *method.response) {
+-    source << "  " << DescribeMethodParameter(field, context).type << "* out_"
++    source << "  " << SyncResponseType(method, field, context) << "* out_"
+            << field.name << "_;\n";
+   }
+   source << "};\n";
+@@ -5459,6 +5556,7 @@
+                            std::string_view cpp_namespace) {
+   const auto name = std::string(interface) + '_' + method.name;
+   const auto callback = std::string(interface) + "::" + method.name + "Callback";
++  const auto result_type = std::string(interface) + "::" + method.name + "Result";
+   const auto params = name + "_ResponseParams";
+   const auto forward = name + "_ForwardToCallback";
+   const auto proxy = name + "_ProxyToResponder";
+@@ -5472,8 +5570,13 @@
+          << "    DCHECK(message->is_serialized());\n";
+   WriteMethodArguments(source, params, interface, method.ordinal, *method.response,
+                        context, true);
++  if (method.result_union) {
++    source << "    if (!decoded_result)\n      return false;\n";
++  }
++  const auto callback_arguments = method.result_union
++      ? DecodeResult(result_type) : ForwardMethodParameters(*method.response, context, "decoded_");
+   source << "    if (callback_)\n      std::move(callback_).Run("
+-         << ForwardMethodParameters(*method.response, context, "decoded_") << ");\n"
++         << callback_arguments << ");\n"
+          << "    return true;\n  }\n\n private:\n  " << callback << " callback_;\n};\n"
+          << "\nclass " << proxy << " final : public mojo::internal::ProxyToResponder {\n public:\n"
+          << "  static " << callback << " CreateCallback(\n"
+@@ -5491,7 +5594,14 @@
+          << "      std::unique_ptr<mojo::MessageReceiverWithStatus> responder)\n"
+          << "      : mojo::internal::ProxyToResponder(message, std::move(responder)) {}\n"
+          << "#if DCHECK_IS_ON()\n  static void OnIsConnectedComplete(bool) {}\n#endif\n"
+-         << "  void Run(" << MethodParameters(*method.response, context) << ") {\n";
++         << "  void Run(" << (method.result_union ? result_type + " result"
++                                                 : MethodParameters(*method.response, context))
++         << ") {\n";
++  if (method.result_union) {
++    source << "    auto param_result = result.has_value()\n"
++           << "        ? " << *method.result_union << "::NewSuccess(std::move(result.value()))\n"
++           << "        : " << *method.result_union << "::NewFailure(std::move(result.error()));\n";
++  }
+   const auto symbol = std::string(cpp_namespace) + "::" + std::string(interface) + "::" + method.name;
+   WriteMethodTrace(source, "Send reply " + symbol, "async_response_parameters", *method.response);
+   source << "  using namespace mojo::internal;\n"
+@@ -5727,9 +5837,18 @@
+              << SyncMethodParameters(method, context) << ");\n";
+     }
+     if (method.response) {
+-      header << "  using " << method.name << "Callback = base::OnceCallback<void("
+-             << MethodParameters(*method.response, context, false) << ")>;\n"
+-             << "  using " << method.name << "MojoCallback = " << method.name << "Callback;\n";
++      const auto wire_parameters = MethodParameters(*method.response, context, false);
++      if (method.result_union) {
++        header << "  using " << method.name << "Result = " << CppResultType(method, context) << ";\n"
++               << "  using " << method.name << "Callback = base::OnceCallback<void("
++               << method.name << "Result)>;\n"
++               << "  using " << method.name << "MojoCallback = base::OnceCallback<void("
++               << wire_parameters << ")>;\n";
++      } else {
++        header << "  using " << method.name << "Callback = base::OnceCallback<void("
++               << wire_parameters << ")>;\n"
++               << "  using " << method.name << "MojoCallback = " << method.name << "Callback;\n";
++      }
+       WriteResponseHandlers(source, method, context, name, cpp_namespace);
+     }
+     header << "  virtual void " << method.name << '(' << RequestParameters(method, context)
+@@ -6117,6 +6236,13 @@
+               "#include \"base/functional/callback.h\"\n"
+               "#include \"mojo/public/cpp/bindings/raw_ptr_impl_ref_traits.h\"\n";
+     if (std::ranges::any_of(module.interfaces, [](const auto& interface) {
++          return std::ranges::any_of(interface.methods, [](const auto& method) {
++            return method.result_union.has_value();
++          });
++        })) {
++      header << "#include \"base/types/expected.h\"\n";
++    }
++    if (std::ranges::any_of(module.interfaces, [](const auto& interface) {
+           return interface.uuid.has_value();
+         })) {
+       header << "#include \"base/token.h\"\n";

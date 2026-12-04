@@ -1,0 +1,149 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -47,8 +47,31 @@
+   std::string_view cpp_type;
+   std::string text;
+   std::string cpp;
++  bool builtin = false;
+ };
+ 
++std::optional<MojomLiteral> FindFloatingBuiltin(std::string_view type, std::string_view name) {
++  if (type != "float" && type != "double") {
++    return std::nullopt;
++  }
++  const auto prefix = std::string(type) + '.';
++  if (!name.starts_with(prefix)) {
++    return std::nullopt;
++  }
++  const auto constant = name.substr(prefix.size());
++  if (constant != "INFINITY" && constant != "NEGATIVE_INFINITY" && constant != "NAN") {
++    return std::nullopt;
++  }
++  const std::string_view cpp_type = type == "float" ? "float" : "double";
++  auto expression = "std::numeric_limits<" + std::string(cpp_type) + ">::";
++  expression += constant == "NAN" ? "quiet_NaN()" : "infinity()";
++  if (constant == "NEGATIVE_INFINITY") {
++    expression.insert(0, "-");
++  }
++  return MojomLiteral{type == "float" ? "f" : "d", cpp_type, std::string(name),
++                      std::move(expression), true};
++}
++
+ struct MojomType {
+   struct Kind {
+     std::string spec;
+@@ -903,6 +926,13 @@
+     const auto source = source_.substr(start);
+     const std::string_view spec = single_precision ? "f" : "d";
+     const std::string_view cpp_type = single_precision ? "float" : "double";
++    if (sign.empty() && !source.empty() && IsIdentifierStart(source.front())) {
++      const auto name = TypeName();
++      if (auto builtin = FindFloatingBuiltin(cpp_type, name)) {
++        return std::move(*builtin);
++      }
++      Error("Invalid Mojom " + std::string(cpp_type) + " constant " + name);
++    }
+     if (source.starts_with("0x") || source.starts_with("0X")) {
+       const auto token = ReadIntegerToken();
+       const auto text = sign + token.text;
+@@ -1827,6 +1857,10 @@
+                               std::span<const MojomConstant> scope,
+                               StructField& field) const {
+     const auto name = std::string_view(*field.constant_default);
++    if (auto builtin = FindFloatingBuiltin(field.type.name, name)) {
++      field.default_value = std::move(*builtin);
++      return;
++    }
+     const auto find_in_module = [&](const StructModule& owner,
+                                     std::string_view reference) -> const MojomConstant* {
+       const auto prefix = owner.namespace_name + '.';
+@@ -2668,6 +2702,20 @@
+   return version;
+ }
+ 
++void WriteLiteralProperty(ModuleWriter& writer, std::string_view property,
++                          const MojomLiteral& literal) {
++  if (!literal.builtin) {
++    writer.TextProperty(property, literal.text);
++    return;
++  }
++  writer.Property(property, [&] {
++    writer.New("BuiltinValue");
++    writer.EmptyDict();
++    writer.TextProperty("value", literal.text);
++    writer.Build();
++  });
++}
++
+ ModuleWriter::Reference WriteRecordField(ModuleWriter& writer, const StructField& field,
+                                          std::string_view type, const KindReferences& kinds,
+                                          const KindReferences& values);
+@@ -2795,7 +2843,7 @@
+     writer.NumberProperty("ordinal", field.ordinal);
+   }
+   if (field.default_value) {
+-    writer.TextProperty("default", field.default_value->text);
++    WriteLiteralProperty(writer, "default", *field.default_value);
+   } else if (field.enum_default) {
+     writer.ReferenceProperty("default", values.at(*field.enum_default));
+   } else {
+@@ -3265,7 +3313,7 @@
+           ? local->second : imported_values.at(enumeration->value));
+     } else {
+       writer.ReferenceProperty("kind", kinds.at(std::string(constant.literal.spec)));
+-      writer.TextProperty("value", constant.literal.text);
++      WriteLiteralProperty(writer, "value", constant.literal);
+     }
+     if (parent) {
+       writer.ReferenceProperty("parent_kind", *parent);
+@@ -5896,6 +5944,14 @@
+     return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
+   };
+   std::ostringstream forward;
++  const auto has_builtin_constants = [](const auto& constants) {
++    return std::ranges::any_of(constants, [](const auto& constant) {
++      return constant.literal.builtin;
++    });
++  };
++  if (has_builtin_constants(module.constants)) {
++    forward << "#include <limits>\n";
++  }
+   if (!module.constants.empty() || !module.enums.empty()) {
+     forward << "#include <stdint.h>\n";
+   }
+@@ -5974,6 +6030,13 @@
+             "#include \"mojo/public/cpp/bindings/equals_traits.h\"\n"
+             "#include \"mojo/public/cpp/bindings/lib/send_validation_serialization.h\"\n"
+             "#include \"mojo/public/cpp/bindings/struct_ptr.h\"\n";
++  const auto has_builtin_members = [&](const auto& definition) {
++    return has_builtin_constants(definition.constants);
++  };
++  if (std::ranges::any_of(module.structs, has_builtin_members) ||
++      std::ranges::any_of(module.interfaces, has_builtin_members)) {
++    header << "#include <limits>\n";
++  }
+   if (!module.unions.empty()) {
+     header << "#include <variant>\n"
+               "#include \"base/check.h\"\n"
+@@ -6080,6 +6143,9 @@
+   source << "// Generated from Mojom. Do not edit.\n\n" << include(variant + ".h")
+          << "#include \"mojo/public/cpp/bindings/mojo_buildflags.h\"\n"
+             "#include \"third_party/perfetto/include/perfetto/tracing/traced_value.h\"\n";
++  if (has_field([](const auto& field) { return field.default_value && field.default_value->builtin; })) {
++    source << "#include <limits>\n";
++  }
+   if (estimates_messages) {
+     source << "#include \"mojo/public/cpp/bindings/features.h\"\n";
+   }
+--- a/src/3rdparty/chromium/services/device/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/device/public/mojom/BUILD.gn
+@@ -42,6 +42,9 @@
+ }
+ 
+ mojom("mojom") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [
+     "battery_monitor.mojom",

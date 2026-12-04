@@ -1,0 +1,390 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -479,7 +479,7 @@
+       }
+     }
+   }
+-  if (IsTypeAnnotation(kind) || kind == "type_parameters" ||
++  if (IsTypeAnnotation(kind) || kind == "type_parameters" || kind == "decorator" ||
+       kind == "type_arguments" || kind == "type_alias_declaration" ||
+       kind == "interface_declaration" || kind == "implements_clause" ||
+       kind == "abstract_method_signature" || kind == "method_signature" ||
+@@ -1326,12 +1326,27 @@
+   }
+   std::string type = "{\n";
+   std::set<std::string_view> keys;
++  std::string_view spread;
++  std::string overrides;
+   for (uint32_t i = 0; i < ts_node_named_child_count(object); ++i) {
+     const auto member = ts_node_named_child(object, i);
+     if (Kind(member) == "comment") {
+       continue;
+     }
+     const auto member_kind = Kind(member);
++    if (member_kind == "spread_element" && spread.empty() && keys.empty()) {
++      auto operand = ts_node_named_child(member, 0);
++      auto qualifier = operand;
++      while (Kind(qualifier) == "member_expression" && !HasToken(qualifier, "optional_chain") &&
++             Kind(Field(qualifier, "property")) == "property_identifier") {
++        qualifier = Field(qualifier, "object");
++      }
++      if (Kind(qualifier) != "identifier" || ts_node_named_child_count(member) != 1) {
++        Unsupported(path, member);
++      }
++      spread = NodeText(source, operand);
++      continue;
++    }
+     const bool shorthand = member_kind == "shorthand_property_identifier";
+     const bool method = member_kind == "method_definition";
+     const auto key = shorthand ? member : Field(member, method ? "name" : "key");
+@@ -1358,6 +1373,15 @@
+         ts_node_is_null(value) || !keys.insert(name).second) {
+       Unsupported(path, member);
+     }
++    if (!spread.empty()) {
++      if (computed) {
++        Unsupported(path, member);
++      }
++      if (!overrides.empty()) {
++        overrides += " | ";
++      }
++      overrides += key_kind == "string" ? std::string(name) : "\"" + std::string(name) + '"';
++    }
+     auto inferred_type = ConstructedType(source, value);
+     if (inferred_type.empty()) {
+       inferred_type = BoundCallType(source, value);
+@@ -1482,7 +1506,13 @@
+     type += ";\n";
+   }
+   type += '}';
+-  return type;
++  if (spread.empty()) {
++    return type;
++  }
++  if (overrides.empty()) {
++    return "typeof " + std::string(spread);
++  }
++  return "Omit<typeof " + std::string(spread) + ", " + overrides + "> & " + type;
+ }
+ 
+ std::string ImportedQualifiedName(
+@@ -1999,7 +2029,18 @@
+     if (Kind(member_name) != "property_identifier" && !iterator) {
+       Unsupported(path, member);
+     }
+-    const auto start = ts_node_start_byte(member);
++    auto start = ts_node_start_byte(member);
++    for (uint32_t j = 0; j < ts_node_named_child_count(member); ++j) {
++      const auto child = ts_node_named_child(member, j);
++      if (Kind(child) == "decorator") {
++        start = ts_node_end_byte(child);
++        while (start < ts_node_start_byte(member_name) &&
++               (source[start] == ' ' || source[start] == '\t' || source[start] == '\n' ||
++                source[start] == '\r')) {
++          ++start;
++        }
++      }
++    }
+     declarations += "  ";
+     if (kind == "method_signature") {
+       declarations += NodeText(source, member);
+@@ -2277,7 +2318,8 @@
+     }
+     type += "; ";
+   }
+-  return type + '}';
++  type += '}';
++  return type;
+ }
+ 
+ bool HasValueReturn(TSNode statement) {
+@@ -2449,7 +2491,9 @@
+ void RenderErasedSource(std::string_view source,
+                         std::vector<SourceEdit>& edits,
+                         DevToolsTypeScriptOutput& output) {
+-  std::ranges::sort(edits, {}, &SourceEdit::begin);
++  std::ranges::stable_sort(edits, {}, [](const auto& edit) {
++    return std::pair(edit.begin, edit.end);
++  });
+   Position original;
+   Position previous_segment;
+   int64_t column = 0;
+@@ -2532,6 +2576,161 @@
+   advance(source.size(), true);
+ }
+ 
++std::string ReadLegacyDecorators(const fs::path& path,
++                                 std::string_view source,
++                                 TSNode declaration,
++                                 const ConstEnums& enums) {
++  std::string decorators;
++  for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++    const auto node = ts_node_named_child(declaration, i);
++    if (Kind(node) != "decorator") {
++      continue;
++    }
++    const auto expression = ts_node_named_child(node, 0);
++    if (ts_node_named_child_count(node) != 1 || ts_node_is_null(expression)) {
++      Unsupported(path, node);
++    }
++    std::vector<SourceEdit> edits;
++    CollectScriptEdits(path, source, expression, enums, edits);
++    const auto offset = ts_node_start_byte(expression);
++    for (auto& edit : edits) {
++      edit.begin -= offset;
++      edit.end -= offset;
++    }
++    DevToolsTypeScriptOutput output;
++    RenderErasedSource(NodeText(source, expression), edits, output);
++    if (!decorators.empty()) {
++      decorators += ", ";
++    }
++    decorators += output.script;
++  }
++  return decorators;
++}
++
++bool DecorateClass(const fs::path& path, std::string_view source,
++                   TSNode statement, TSNode declaration,
++                   const ConstEnums& enums, std::string_view helper,
++                   std::vector<SourceEdit>& edits) {
++  const auto name = NodeText(source, Field(declaration, "name"));
++  const auto body = Field(declaration, "body");
++  std::string suffix;
++  for (const bool static_member : {false, true}) {
++    for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++      const auto member = ts_node_named_child(body, i);
++      if (HasToken(member, "static") != static_member) {
++        continue;
++      }
++      const auto decorators = ReadLegacyDecorators(path, source, member, enums);
++      if (decorators.empty()) {
++        continue;
++      }
++      const auto key = Field(member, "name");
++      const auto kind = Kind(member);
++      if ((kind != "public_field_definition" && kind != "method_definition") ||
++          Kind(key) != "property_identifier") {
++        Unsupported(path, member);
++      }
++      suffix += '\n';
++      suffix += helper;
++      suffix += "([" + decorators + "], ";
++      suffix += name;
++      if (!static_member) {
++        suffix += ".prototype";
++      }
++      suffix += ", \"";
++      suffix += NodeText(source, key);
++      suffix += kind == "method_definition" ? "\", null);" : "\", void 0);";
++    }
++  }
++  auto decorators = ReadLegacyDecorators(path, source, declaration, enums);
++  if (!ts_node_eq(statement, declaration)) {
++    const auto exported = ReadLegacyDecorators(path, source, statement, enums);
++    if (!exported.empty()) {
++      decorators = decorators.empty() ? exported : exported + ", " + decorators;
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++      const auto child = ts_node_named_child(statement, i);
++      if (Kind(child) == "decorator") {
++        edits.push_back(RemoveNode(child));
++      }
++    }
++  }
++  if (!decorators.empty()) {
++    suffix += '\n';
++    suffix += name;
++    suffix += " = ";
++    suffix += helper;
++    suffix += "([" + decorators + "], ";
++    suffix += name;
++    suffix += ");";
++  }
++  if (suffix.empty()) {
++    return false;
++  }
++  if (name.empty()) {
++    Unsupported(path, declaration);
++  }
++  const auto end = ts_node_end_byte(statement);
++  edits.push_back({end, end, std::move(suffix)});
++  return true;
++}
++
++std::string LegacyDecorationHelper(std::string_view name) {
++  return "\nfunction " + std::string(name) + R"JS((decorators, target, key, descriptor) {
++  const count = arguments.length;
++  let result = count < 3 ? target : descriptor;
++  if (count === 4 && descriptor === null) {
++    result = Object.getOwnPropertyDescriptor(target, key);
++  }
++  if (typeof Reflect === "object" && typeof Reflect.decorate === "function") {
++    result = Reflect.decorate(decorators, target, key, result);
++  } else {
++    for (let index = decorators.length - 1; index >= 0; --index) {
++      const decorator = decorators[index];
++      if (decorator) {
++        result = (count < 3 ? decorator(result)
++            : count > 3 ? decorator(target, key, result)
++            : decorator(target, key)) || result;
++      }
++    }
++  }
++  if (count > 3 && result) {
++    Object.defineProperty(target, key, result);
++  }
++  return result;
++}
++)JS";
++}
++
++void VerifyLegacyDecoratorPlacement(const fs::path& path, TSNode node) {
++  if (Kind(node) == "decorator") {
++    const auto member = ts_node_parent(node);
++    auto declaration = member;
++    if (Kind(member) == "public_field_definition" || Kind(member) == "method_definition") {
++      const auto body = ts_node_parent(member);
++      if (Kind(body) != "class_body") {
++        Unsupported(path, node);
++      }
++      declaration = ts_node_parent(body);
++    }
++    if (IsClassDeclaration(Kind(declaration))) {
++      const auto owner = ts_node_parent(declaration);
++      if (Kind(owner) == "program" ||
++          (Kind(owner) == "export_statement" && Kind(ts_node_parent(owner)) == "program")) {
++        return;
++      }
++    } else if (Kind(member) == "export_statement" &&
++               Kind(ts_node_parent(member)) == "program" &&
++               IsClassDeclaration(Kind(Field(member, "declaration")))) {
++      return;
++    }
++    Unsupported(path, node);
++  }
++  for (uint32_t index = 0; index < ts_node_named_child_count(node); ++index) {
++    VerifyLegacyDecoratorPlacement(path, ts_node_named_child(node, index));
++  }
++}
++
+ TSNode ModuleClause(const fs::path& path,
+                     TSNode statement,
+                     std::string_view clause_kind,
+@@ -5013,6 +5212,9 @@
+   std::map<std::string_view, TSNode> local_declarations;
+   std::vector<std::string_view> exported_bases;
+   if (annotated) {
++    if (source.contains('@')) {
++      VerifyLegacyDecoratorPlacement(path, root);
++    }
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       auto declaration = ts_node_named_child(root, i);
+       if (Kind(declaration) == "import_statement") {
+@@ -5051,6 +5253,22 @@
+     for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+       const auto statement = ts_node_named_child(root, i);
+       const auto declaration = Field(statement, "declaration");
++      if (Kind(statement) == "ambient_declaration" && HasToken(statement, "global")) {
++        const auto collect_classes = [&](auto&& self, TSNode node) -> void {
++          if (Kind(node) == "type_identifier") {
++            const auto name = NodeText(source, node);
++            const auto local = local_declarations.find(name);
++            if (local != local_declarations.end() && IsClassDeclaration(Kind(local->second)) &&
++                required_local_declarations.insert(name).second) {
++              exported_bases.push_back(ClassBaseName(source, local->second));
++            }
++          }
++          for (uint32_t j = 0; j < ts_node_named_child_count(node); ++j) {
++            self(self, ts_node_named_child(node, j));
++          }
++        };
++        collect_classes(collect_classes, statement);
++      }
+       if (Kind(statement) == "export_statement" &&
+           Kind(declaration) == "lexical_declaration") {
+         if (HasToken(declaration, "const")) {
+@@ -5115,6 +5333,11 @@
+     }
+   }
+   std::vector<SourceEdit> edits;
++  std::string decoration_helper = "__qtFilcDecorate";
++  while (source.contains(decoration_helper)) {
++    decoration_helper += '_';
++  }
++  bool decorated = false;
+   std::string_view overload;
+   bool module = false;
+   bool runtime = false;
+@@ -5223,6 +5446,8 @@
+                                value_bindings, result.declarations);
+       }
+       CollectScriptEdits(path, source, declaration, enums, edits);
++      decorated |= DecorateClass(path, source, statement, declaration, enums,
++                                  decoration_helper, edits);
+       runtime = true;
+     } else if (annotated && exported &&
+                declaration_kind == "function_signature") {
+@@ -5256,6 +5481,28 @@
+       if (kind == "lexical_declaration" && HasToken(statement, "const")) {
+         for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
+           const auto variable = ts_node_named_child(statement, j);
++          const auto pattern = Field(variable, "name");
++          const auto value = Field(variable, "value");
++          const auto source_namespace = NodeText(source, value);
++          if (Kind(pattern) == "object_pattern" && Kind(value) == "identifier" &&
++              namespaces.contains(source_namespace)) {
++            for (uint32_t k = 0; k < ts_node_named_child_count(pattern); ++k) {
++              const auto member = ts_node_named_child(pattern, k);
++              if (Kind(member) != "shorthand_property_identifier_pattern") {
++                continue;
++              }
++              const auto alias = NodeText(source, member);
++              if (std::ranges::contains(exported_bases, alias)) {
++                result.declarations += "declare const ";
++                result.declarations += alias;
++                result.declarations += ": typeof ";
++                result.declarations += source_namespace;
++                result.declarations += '.';
++                result.declarations += alias;
++                result.declarations += ";\n";
++              }
++            }
++          }
+           if (Kind(variable) == "variable_declarator" &&
+               required_local_declarations.contains(NodeText(source, Field(variable, "name")))) {
+             AppendConstantDeclaration(path, source, variable, namespaces, result.declarations);
+@@ -5277,6 +5524,9 @@
+     result.declarations = source;
+     result.script = module ? "export {};\n" : "";
+   } else if (runtime) {
++    if (decorated) {
++      edits.push_back({source.size(), source.size(), LegacyDecorationHelper(decoration_helper)});
++    }
+     RenderErasedSource(source, edits, result);
+   } else {
+     result.script = module ? "export {};\n" : "";
+diff --git a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/suggestion_input/BUILD.gn b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/suggestion_input/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/suggestion_input/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/front_end/ui/components/suggestion_input/BUILD.gn
+@@ -12,6 +12,7 @@
+ }
+ 
+ devtools_module("suggestion_input") {
++  native_annotated_functions = true
+   sources = [ "SuggestionInput.ts" ]
+ 
+   deps = [
+@@ -23,6 +24,11 @@
+ 
+ devtools_entrypoint("bundle") {
+   entrypoint = "suggestion_input.ts"
++  native_module_entrypoint = true
++  native_unbundled_targets = [
++    ":suggestion_input",
++    ":css_files",
++  ]
+ 
+   deps = [
+     ":css_files",

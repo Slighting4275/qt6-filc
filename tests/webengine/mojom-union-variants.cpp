@@ -21,6 +21,12 @@ static_assert(static_cast<uint32_t>(ordinary::Choice::Tag::kLabel) == 3);
 static_assert(static_cast<uint32_t>(ordinary::Choice::Tag::kNumber) == 7);
 static_assert(std::is_same_v<ordinary::ChoicePtr, mojo::StructPtr<ordinary::Choice>>);
 static_assert(std::is_same_v<ordinary::CounterPtr, mojo::InlinedStructPtr<ordinary::Counter>>);
+static_assert(std::is_same_v<ordinary::Delivery::FetchResult, base::expected<ordinary::ChoicePtr, int32_t>>);
+static_assert(std::is_same_v<ordinary::Delivery::FetchCallback,
+                             base::OnceCallback<void(ordinary::Delivery::FetchResult)>>);
+static_assert(std::is_same_v<ordinary::Delivery::FetchMojoCallback,
+                             base::OnceCallback<void(ordinary::Delivery_Fetch_ResponseParam_ResultPtr)>>);
+static_assert(std::is_same_v<ordinary::Delivery::FetchSyncResult, base::expected<bool, uint32_t>>);
 
 #if BLINK_MOJO_IMPL
 namespace blink = example::mojom::blink;
@@ -28,6 +34,7 @@ static_assert(std::is_same_v<decltype(blink::Choice::NewLabel(std::declval<::bli
                              blink::ChoicePtr>);
 static_assert(std::is_same_v<decltype(blink::Choice::NewOptions(std::declval<blink::OptionsPtr>())),
                              blink::ChoicePtr>);
+static_assert(std::is_same_v<blink::Delivery::FetchResult, base::expected<blink::ChoicePtr, int32_t>>);
 #endif
 
 bool checkUnion()

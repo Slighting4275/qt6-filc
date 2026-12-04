@@ -1,0 +1,338 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -23,6 +23,7 @@
+ #include "qt_filc_c_string.h"
+ #include "qt_filc_read_text.h"
+ #include "qt_filc_web_idl_lexer.h"
++#include "qt_filc_web_idl_parser.h"
+ #include "qt_filc_write_generated_file.h"
+ 
+ #ifndef __FILC__
+@@ -539,6 +540,257 @@
+   std::map<std::string_view, Value, std::less<>> callbacks_;
+ };
+ 
++class WebIdlExtensionSchema {
++ public:
++  WebIdlExtensionSchema(std::string_view source, const fs::path& file) : filename_(file.string()) {
++    for (auto rest = source;;) {
++      const auto end = rest.find('\n');
++      lines_.push_back(rest.substr(0, end));
++      if (end == rest.npos) {
++        break;
++      }
++      rest.remove_prefix(end + 1);
++    }
++  }
++
++  rapidjson::Document Read(const web_idl::AstNode& file) {
++    const auto& browser = NamedChild(file, "Interface", "Browser");
++    const auto exposed = std::ranges::count(browser.children, std::string_view("Attribute"),
++                                           &Node::node_class);
++    if (exposed != 1) {
++      Error("Browser must expose exactly one extension interface");
++    }
++    const auto& attribute = Child(browser, "Attribute");
++    const auto& api = NamedChild(file, "Interface", TypeKind(Child(attribute, "Type")).Name());
++    Value schema(rapidjson::kObjectType);
++    schema.AddMember("namespace", String(attribute.Name()), Allocator());
++    Value types(rapidjson::kArrayType);
++    for (const auto& definition : file.children) {
++      if (definition.node_class == "Dictionary") {
++        types.PushBack(ReadDictionary(definition), Allocator());
++      }
++    }
++    Value functions(rapidjson::kArrayType);
++    Value events(rapidjson::kArrayType);
++    for (const auto& member : api.children) {
++      if (member.node_class == "Operation") {
++        functions.PushBack(ReadOperation(member), Allocator());
++      } else if (member.node_class == "Attribute") {
++        events.PushBack(ReadEvent(file, member), Allocator());
++      }
++    }
++    if (const auto* attributes = api.FindChild("ExtAttributes")) {
++      for (const auto& entry : attributes->children) {
++        if (entry.Name() == "nodoc") {
++          schema.AddMember("nodoc", true, Allocator());
++        } else if (entry.Name() == "platforms") {
++          const auto* names = std::get_if<std::vector<std::string>>(entry.GetProperty("VALUE"));
++          if (!names || names->empty()) {
++            Error("Expected an extension platform list");
++          }
++          Value platforms(rapidjson::kArrayType);
++          for (const auto& name : *names) {
++            platforms.PushBack(String(name), Allocator());
++          }
++          schema.AddMember("platforms", platforms, Allocator());
++        } else {
++          Error("Unsupported extension interface attribute " + std::string(entry.Name()));
++        }
++      }
++    }
++    schema.AddMember("types", types, Allocator());
++    schema.AddMember("functions", functions, Allocator());
++    schema.AddMember("events", events, Allocator());
++    document_.SetArray().PushBack(schema, Allocator());
++    return std::move(document_);
++  }
++
++ private:
++  using Node = web_idl::AstNode;
++
++  [[noreturn]] void Error(const std::string& message) const {
++    throw std::invalid_argument(filename_ + ": " + message);
++  }
++
++  rapidjson::Document::AllocatorType& Allocator() { return document_.GetAllocator(); }
++
++  Value String(std::string_view text) {
++    return Value(text.data(), static_cast<rapidjson::SizeType>(text.size()), Allocator());
++  }
++
++  const Node& Child(const Node& node, std::string_view kind) const {
++    if (const auto* child = node.FindChild(kind)) {
++      return *child;
++    }
++    Error("Missing " + std::string(kind) + " in extension declaration " + std::string(node.Name()));
++  }
++
++  const Node& NamedChild(const Node& node, std::string_view kind, std::string_view name) const {
++    const auto child = std::ranges::find_if(node.children, [&](const auto& entry) {
++      return entry.node_class == kind && entry.Name() == name;
++    });
++    if (child == node.children.end()) {
++      Error("Missing extension " + std::string(kind) + ' ' + std::string(name));
++    }
++    return *child;
++  }
++
++  const Node& TypeKind(const Node& type) const {
++    if (type.children.size() != 1) {
++      Error("Expected one Web IDL type in extension schema");
++    }
++    return type.children.front();
++  }
++
++  static bool Marked(const Node& node, std::string_view key) {
++    const auto* flag = std::get_if<bool>(node.GetProperty(key));
++    return flag && *flag;
++  }
++
++  Value ReadType(const Node& type) {
++    const auto& detail = TypeKind(type);
++    const auto name = detail.Name();
++    Value result(rapidjson::kObjectType);
++    if (detail.node_class == "Typeref") {
++      result.AddMember("$ref", String(name), Allocator());
++    } else if (detail.node_class == "Sequence") {
++      result.AddMember("type", "array", Allocator());
++      auto item = ReadType(Child(detail, "Type"));
++      result.AddMember("items", item, Allocator());
++    } else {
++      constexpr std::pair<std::string_view, std::string_view> types[]{
++          {"boolean", "boolean"}, {"double", "number"}, {"long", "integer"}, {"DOMString", "string"}};
++      const auto mapping = std::ranges::find_if(types, [name](const auto& item) {
++        return item.first == name;
++      });
++      if (mapping == std::end(types)) {
++        Error("Unsupported Web IDL extension type " + std::string(name));
++      }
++      result.AddMember("type", String(mapping->second), Allocator());
++    }
++    return result;
++  }
++
++  std::string_view PromiseValueName(const Node& promise, const Node* attributes) const {
++    auto line = promise.line;
++    if (attributes && attributes->line > 0) {
++      line = std::min(line, attributes->line);
++    }
++    constexpr std::string_view key = "|PromiseValue|:";
++    constexpr std::string_view whitespace = " \t\r";
++    while (line > 1) {
++      const auto comment = lines_.at(line - 2);
++      const auto start = comment.find_first_not_of(whitespace);
++      if (start == comment.npos || !comment.substr(start).starts_with("//")) {
++        break;
++      }
++      if (const auto marker = comment.find(key, start + 2); marker != comment.npos) {
++        auto value = comment.substr(marker + key.size());
++        const auto first = value.find_first_not_of(whitespace);
++        if (first != value.npos) {
++          value.remove_prefix(first);
++          const auto name = value.substr(0, value.find_first_of(": \t\r"));
++          if (Identifier(name)) {
++            return name;
++          }
++        }
++        break;
++      }
++      --line;
++    }
++    Error("Missing PromiseValue name for an extension operation");
++  }
++
++  Value ReadArguments(const Node& operation) {
++    Value parameters(rapidjson::kArrayType);
++    for (const auto& argument : Child(operation, "Arguments").children) {
++      auto parameter = ReadType(Child(argument, "Type"));
++      parameter.AddMember("name", String(argument.Name()), Allocator());
++      if (Marked(argument, "OPTIONAL")) {
++        parameter.AddMember("optional", true, Allocator());
++      }
++      parameters.PushBack(parameter, Allocator());
++    }
++    return parameters;
++  }
++
++  Value ReadDictionary(const Node& definition) {
++    Value type(rapidjson::kObjectType);
++    type.AddMember("id", String(definition.Name()), Allocator());
++    type.AddMember("type", "object", Allocator());
++    Value fields(rapidjson::kObjectType);
++    for (const auto& field : definition.children) {
++      if (field.node_class == "Key") {
++        const auto& field_type = Child(field, "Type");
++        auto property = ReadType(field_type);
++        if (Marked(field_type, "NULLABLE")) {
++          property.AddMember("optional", true, Allocator());
++        }
++        fields.AddMember(String(field.Name()), property, Allocator());
++      }
++    }
++    type.AddMember("properties", fields, Allocator());
++    return type;
++  }
++
++  Value ReadOperation(const Node& operation) {
++    Value function(rapidjson::kObjectType);
++    function.AddMember("name", String(operation.Name()), Allocator());
++    function.AddMember("type", "function", Allocator());
++    auto arguments = ReadArguments(operation);
++    function.AddMember("parameters", arguments, Allocator());
++    const auto& return_type = Child(operation, "Type");
++    const auto& detail = TypeKind(return_type);
++    if (detail.node_class == "Promise") {
++      const auto* attributes = operation.FindChild("ExtAttributes");
++      Value callback(rapidjson::kObjectType);
++      callback.AddMember("name", "callback", Allocator());
++      if (!attributes || std::ranges::none_of(attributes->children, [](const auto& attribute) {
++            return attribute.Name() == "requiredCallback";
++          })) {
++        callback.AddMember("optional", true, Allocator());
++      }
++      Value results(rapidjson::kArrayType);
++      const auto& value_type = Child(detail, "Type");
++      if (TypeKind(value_type).node_class != "Undefined") {
++        auto value = ReadType(value_type);
++        value.AddMember("name", String(PromiseValueName(detail, attributes)), Allocator());
++        if (Marked(value_type, "NULLABLE")) {
++          value.AddMember("optional", true, Allocator());
++        }
++        results.PushBack(value, Allocator());
++      }
++      callback.AddMember("parameters", results, Allocator());
++      function.AddMember("returns_async", callback, Allocator());
++    } else if (detail.node_class != "Undefined") {
++      auto result = ReadType(return_type);
++      result.AddMember("name", String(operation.Name()), Allocator());
++      function.AddMember("returns", result, Allocator());
++    }
++    return function;
++  }
++
++  Value ReadEvent(const Node& file, const Node& attribute) {
++    const auto& interface = NamedChild(file, "Interface", TypeKind(Child(attribute, "Type")).Name());
++    NamedChild(interface, "Inherit", "ExtensionEvent");
++    NamedChild(interface, "Operation", "removeListener");
++    NamedChild(interface, "Operation", "hasListener");
++    const auto& listener = NamedChild(interface, "Operation", "addListener");
++    const auto& argument = Child(Child(listener, "Arguments"), "Argument");
++    const auto& callback = NamedChild(file, "Callback", TypeKind(Child(argument, "Type")).Name());
++    Value event(rapidjson::kObjectType);
++    event.AddMember("name", String(attribute.Name()), Allocator());
++    event.AddMember("type", "function", Allocator());
++    auto arguments = ReadArguments(callback);
++    event.AddMember("parameters", arguments, Allocator());
++    return event;
++  }
++
++  std::string filename_;
++  std::vector<std::string_view> lines_;
++  rapidjson::Document document_;
++};
++
+ using EnumValues = std::vector<std::pair<std::string, std::string>>;
+ using Enums = std::map<std::string, EnumValues, std::less<>>;
+ using DictionaryTypes = std::map<std::string, const Value*, std::less<>>;
+@@ -1265,6 +1517,8 @@
+   rapidjson::Document schema;
+   if (input.extension() == ".idl") {
+     schema = LegacyIdlParser(contents, input).Parse();
++  } else if (input.extension() == ".webidl") {
++    schema = WebIdlExtensionSchema(contents, input).Read(web_idl::Parse(contents, input.string()));
+   } else {
+     schema.Parse<rapidjson::kParseCommentsFlag | rapidjson::kParseValidateEncodingFlag>(
+         contents.data(), contents.size());
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -57,6 +57,7 @@
+ generated_types("generated_api_types") {
+   sources = extensions_api_schema_files + extensions_types_only_schema_files
+   filc_scalar_sources = get_path_info([
++                                       "alarms.webidl",
+                                        "audio.idl",
+                                        "cec_private.idl",
+                                        "clipboard.idl",
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "extensions/common/api/alarms.h"
+ #include "extensions/common/api/audio.h"
+ #include "extensions/common/api/cec_private.h"
+ #include "extensions/common/api/clipboard.h"
+@@ -33,6 +34,7 @@
+ #include <type_traits>
+ 
+ namespace audio = extensions::api::audio;
++namespace alarms = extensions::api::alarms;
+ namespace cec = extensions::api::cec_private;
+ namespace clipboard = extensions::api::clipboard;
+ namespace isolation = extensions::api::cross_origin_isolation;
+@@ -423,4 +425,32 @@
+     if (serial::Send::Params::Create(send_arguments))
+         return 44;
+ #endif
++
++    base::Value::List alarm_arguments;
++    alarm_arguments.Append(base::Value());
++    alarm_arguments.Append(base::Value::Dict().Set("delayInMinutes", 1).Set("periodInMinutes", 2.5));
++    const auto alarm_request = alarms::Create::Params::Create(alarm_arguments);
++    if (!alarm_request || alarm_request->name || alarm_request->alarm_info.when ||
++        alarm_request->alarm_info.delay_in_minutes != 1.0 ||
++        alarm_request->alarm_info.period_in_minutes != 2.5 ||
++        !alarms::Create::Results::Create().empty())
++        return 45;
++    alarm_arguments[1] = base::Value(base::Value::Dict().Set("delayInMinutes", "1.5"));
++    if (alarms::Create::Params::Create(alarm_arguments))
++        return 46;
++
++    alarms::Alarm alarm;
++    alarm.name = "test";
++    alarm.scheduled_time = 750;
++    auto alarm_event = alarms::OnAlarm::Create(alarm);
++    if (std::string_view(alarms::OnAlarm::kEventName) != "alarms.onAlarm" || alarm_event.size() != 1 ||
++        !alarm_event[0].is_dict() || alarm_event[0].GetDict().Find("periodInMinutes") ||
++        alarm_event[0].GetDict().FindDouble("scheduledTime") != 750)
++        return 47;
++    std::vector<alarms::Alarm> alarms_result;
++    alarms_result.push_back(std::move(alarm));
++    const auto all_alarms = alarms::GetAll::Results::Create(alarms_result);
++    if (all_alarms.size() != 1 || !all_alarms[0].is_list() ||
++        all_alarms[0].GetList() != alarm_event)
++        return 48;
+ }

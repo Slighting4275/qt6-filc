@@ -1,0 +1,1490 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h
+new file mode 100644
+index 0000000..1ca8d3d
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h
+@@ -0,0 +1,1408 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Copyright 2017, 2021, 2023 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice,
++//    this list of conditions and the following disclaimer.
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_CPP_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_CPP_H_
++
++#include <array>
++#include <functional>
++
++#include "qt_filc_dawn_headers.h"
++
++namespace qt_filc::dawn_cpp {
++
++using dawn_headers::Declarations;
++using dawn_headers::EnumConstant;
++using dawn_headers::Flag;
++using dawn_headers::MacroName;
++using dawn_procs::Camel;
++using dawn_procs::Find;
++using dawn_procs::Module;
++using dawn_procs::ReadArray;
++using dawn_procs::Text;
++using rapidjson::Value;
++
++inline std::string CppEnum(std::string_view name) {
++  auto result = Camel(name);
++  if (result.front() >= '0' && result.front() <= '9') {
++    result.insert(result.begin(), 'e');
++  }
++  return result;
++}
++
++inline std::string CppType(const Module& module, std::string_view name,
++                           std::string_view annotation = "value") {
++  auto type = module.CType(name, annotation);
++  if (Text(module.Declaration(name), "category") != "native" || name == "bool") {
++    const auto prefix = type.find("WGPU");
++    if (prefix == type.npos) {
++      throw std::logic_error("Missing WebGPU prefix for Dawn type " + std::string(name));
++    }
++    type.erase(prefix, 4);
++  }
++  return type;
++}
++
++inline void WriteLayoutAssertions(std::ostream& out, std::string_view cpp, std::string_view c) {
++  out << "static_assert(sizeof(" << cpp << ") == sizeof(" << c << "));\n"
++      << "static_assert(alignof(" << cpp << ") == alignof(" << c << "));\n";
++}
++
++inline void WriteConstants(std::ostream& out, const Module& module) {
++  for (const auto& [name, constant] : Declarations(module, "constant")) {
++    out << "static constexpr " << CppType(module, Text(*constant, "type")) << " k" << Camel(name) << " = ";
++    if (const auto* expression = Find(*constant, "cpp_value")) {
++      const auto value = Text(*expression);
++      if (value.empty() || value.find_first_of("\r\n;{}#") != value.npos) {
++        throw std::invalid_argument("Invalid Dawn C++ constant " + std::string(name));
++      }
++      out << value;
++    } else {
++      out << MacroName(name);
++    }
++    out << ";\n";
++  }
++  out << '\n';
++}
++
++inline void WriteEnumDefinitions(std::ostream& out, const Module& module) {
++  for (const auto category : {"enum", "bitmask"}) {
++    const auto base_type = category == std::string_view("enum") ? "uint32_t" : "uint64_t";
++    for (const auto& [name, type] : Declarations(module, category)) {
++      if (name == "optional bool") {
++        continue;
++      }
++      const auto cpp = CppType(module, name);
++      out << "enum class " << cpp << " : " << base_type << " {\n";
++      ReadArray(*type, "values", [&](const Value& value) {
++        if (module.Includes(value)) {
++          const auto literal = Text(value, "name");
++          out << "    " << CppEnum(literal) << " = " << EnumConstant(name, literal) << ",\n";
++        }
++      });
++      out << "};\n";
++      WriteLayoutAssertions(out, cpp, module.CType(name));
++      out << '\n';
++    }
++  }
++}
++
++inline void WriteBitmaskTraits(std::ostream& out, const Module& module) {
++  for (const auto& [name, type] : Declarations(module, "bitmask")) {
++    out << "template <>\n"
++        << "struct IsWGPUBitmask<" << CppType(module, name) << "> {\n"
++        << "    static constexpr bool enable = true;\n"
++        << "};\n\n";
++  }
++}
++
++inline void WriteScalarWrappers(std::ostream& out, const Module& module) {
++  for (const auto& [name, type] : Declarations(module, "function pointer")) {
++    out << "using " << CppType(module, name) << " = " << module.CType(name) << ";\n";
++  }
++  out << R"CPP(
++class Bool {
++  public:
++    constexpr Bool() = default;
++    constexpr Bool(bool value) : value_(static_cast<WGPUBool>(value)) {}
++    Bool(WGPUBool value) : value_(value) {}
++
++    constexpr operator bool() const { return static_cast<bool>(value_); }
++
++  private:
++    WGPUBool value_ = WGPU_FALSE;
++};
++
++class OptionalBool {
++  public:
++    constexpr OptionalBool() = default;
++    constexpr OptionalBool(bool value) : value_(static_cast<WGPUOptionalBool>(value)) {}
++    constexpr OptionalBool(std::optional<bool> value)
++        : value_(value ? static_cast<WGPUOptionalBool>(*value) : WGPUOptionalBool_Undefined) {}
++    constexpr OptionalBool(WGPUOptionalBool value) : value_(value) {}
++
++)CPP";
++  const auto& boolean = module.Declaration("optional bool");
++  ReadArray(boolean, "values", [&](const Value& value) {
++    if (module.Includes(value)) {
++      out << "    static const OptionalBool " << CppEnum(Text(value, "name")) << ";\n";
++    }
++  });
++  out << R"CPP(
++    OptionalBool& operator=(const bool& value) {
++        value_ = static_cast<WGPUOptionalBool>(value);
++        return *this;
++    }
++    OptionalBool& operator=(const std::optional<bool>& value) {
++        value_ = value ? static_cast<WGPUOptionalBool>(*value) : WGPUOptionalBool_Undefined;
++        return *this;
++    }
++    OptionalBool& operator=(const WGPUOptionalBool& value) {
++        value_ = value;
++        return *this;
++    }
++
++    operator WGPUOptionalBool() const { return value_; }
++    operator std::optional<bool>() const {
++        if (value_ == WGPUOptionalBool_Undefined) {
++            return std::nullopt;
++        }
++        return static_cast<bool>(value_);
++    }
++
++    friend bool operator==(const OptionalBool& left, const OptionalBool& right) {
++        return left.value_ == right.value_;
++    }
++    friend bool operator!=(const OptionalBool& left, const OptionalBool& right) {
++        return left.value_ != right.value_;
++    }
++
++  private:
++    friend struct std::hash<OptionalBool>;
++    WGPUOptionalBool value_ = WGPUOptionalBool_Undefined;
++};
++
++)CPP";
++  ReadArray(boolean, "values", [&](const Value& value) {
++    if (module.Includes(value)) {
++      const auto name = Text(value, "name");
++      out << "inline const OptionalBool OptionalBool::" << CppEnum(name)
++          << '(' << EnumConstant("optional bool", name) << ");\n";
++    }
++  });
++  out << R"CPP(
++struct ConvertibleStatus {
++    constexpr ConvertibleStatus(Status value) : status(value) {}
++    constexpr operator bool() const { return status == Status::Success; }
++    constexpr operator Status() const { return status; }
++    Status status;
++};
++
++)CPP";
++}
++
++inline void WriteObjectBase(std::ostream& out) {
++  out << R"CPP(template <typename Derived, typename CType>
++class ObjectBase {
++  public:
++    ObjectBase() = default;
++    ObjectBase(CType handle) : mHandle(handle) {
++        if (mHandle) {
++            Derived::WGPUAddRef(mHandle);
++        }
++    }
++    ~ObjectBase() {
++        if (mHandle) {
++            Derived::WGPURelease(mHandle);
++        }
++    }
++
++    ObjectBase(const ObjectBase& other) : ObjectBase(other.Get()) {}
++    Derived& operator=(const ObjectBase& other) {
++        if (&other != this) {
++            if (mHandle) {
++                Derived::WGPURelease(mHandle);
++            }
++            mHandle = other.mHandle;
++            if (mHandle) {
++                Derived::WGPUAddRef(mHandle);
++            }
++        }
++        return static_cast<Derived&>(*this);
++    }
++
++    ObjectBase(ObjectBase&& other) {
++        mHandle = std::exchange(other.mHandle, nullptr);
++    }
++    Derived& operator=(ObjectBase&& other) {
++        if (&other != this) {
++            if (mHandle) {
++                Derived::WGPURelease(mHandle);
++            }
++            mHandle = std::exchange(other.mHandle, nullptr);
++        }
++        return static_cast<Derived&>(*this);
++    }
++
++    ObjectBase(std::nullptr_t) {}
++    Derived& operator=(std::nullptr_t) {
++        if (mHandle) {
++            Derived::WGPURelease(mHandle);
++            mHandle = nullptr;
++        }
++        return static_cast<Derived&>(*this);
++    }
++
++    bool operator==(std::nullptr_t) const { return mHandle == nullptr; }
++    bool operator!=(std::nullptr_t) const { return mHandle != nullptr; }
++    explicit operator bool() const { return mHandle != nullptr; }
++    CType Get() const { return mHandle; }
++    CType MoveToCHandle() { return std::exchange(mHandle, nullptr); }
++    static Derived Acquire(CType handle) {
++        Derived result;
++        result.mHandle = handle;
++        return result;
++    }
++
++  protected:
++    CType mHandle = nullptr;
++};
++
++)CPP";
++}
++
++inline void WriteStringView(std::ostream& out) {
++  out << R"CPP(namespace detail {
++struct StringViewAdapter;
++}  // namespace detail
++
++struct StringView {
++    const char* data = nullptr;
++    size_t length = WGPU_STRLEN;
++
++    constexpr StringView() noexcept = default;
++    constexpr StringView(const std::string_view& text) noexcept : data(text.data()), length(text.length()) {}
++    constexpr StringView(const char* text) : data(text) {}
++    constexpr StringView(WGPUStringView text) : data(text.data), length(text.length) {}
++    constexpr StringView(const char* text, size_t count) : data(text), length(count) {}
++    constexpr StringView(std::nullptr_t) {}
++    constexpr StringView(std::nullopt_t) {}
++
++    bool IsUndefined() const { return data == nullptr && length == wgpu::kStrlen; }
++
++    operator std::string_view() const {
++        if (length == wgpu::kStrlen) {
++            return IsUndefined() ? std::string_view() : std::string_view(data);
++        }
++        return {data, length};
++    }
++
++    template <typename View, typename = std::enable_if_t<std::is_constructible_v<View, const char*, size_t>>>
++    explicit operator View() const {
++        if (length == wgpu::kStrlen) {
++            if (IsUndefined()) {
++                return {};
++            }
++            return {data};
++        }
++        return {data, length};
++    }
++
++    StringView(const detail::StringViewAdapter&);
++};
++
++namespace detail {
++constexpr size_t ConstexprMax(size_t left, size_t right) {
++    return left > right ? left : right;
++}
++
++template <typename T>
++static T& AsNonConstReference(const T& value) {
++    return const_cast<T&>(value);
++}
++
++struct StringViewAdapter {
++    WGPUStringView sv;
++    char* nullTerminated = nullptr;
++
++    StringViewAdapter(WGPUStringView value) : sv(value) {}
++    ~StringViewAdapter() { delete[] nullTerminated; }
++    operator WGPUStringView() { return sv; }
++    operator StringView() { return {sv.data, sv.length}; }
++    operator const char*() {
++        assert(sv.length != WGPU_STRLEN);
++        assert(nullTerminated == nullptr);
++        nullTerminated = new char[sv.length + 1];
++        for (size_t index = 0; index < sv.length; ++index) {
++            nullTerminated[index] = sv.data[index];
++        }
++        nullTerminated[sv.length] = 0;
++        return nullTerminated;
++    }
++};
++}  // namespace detail
++
++inline StringView::StringView(const detail::StringViewAdapter& text)
++    : data(text.sv.data), length(text.sv.length) {}
++
++)CPP";
++}
++
++inline void WriteHashes(std::ostream& out) {
++  out << R"CPP(namespace std {
++
++template <>
++struct hash<wgpu::Bool> {
++    size_t operator()(const wgpu::Bool& value) const { return hash<bool>()(value); }
++};
++
++template <>
++struct hash<wgpu::OptionalBool> {
++    size_t operator()(const wgpu::OptionalBool& value) const { return hash<WGPUOptionalBool>()(value.value_); }
++};
++
++}  // namespace std
++)CPP";
++}
++
++inline void WriteChains(std::ostream& out) {
++  out << R"CPP(#ifdef __EMSCRIPTEN__
++#error "Do not include this header. Emscripten already provides headers needed for WebGPU."
++#endif
++
++#ifndef WEBGPU_CPP_CHAINED_STRUCT_H_
++#define WEBGPU_CPP_CHAINED_STRUCT_H_
++
++#include <cstddef>
++#include <cstdint>
++
++namespace wgpu {
++
++enum class SType : uint32_t;
++
++struct ChainedStruct {
++    const ChainedStruct* nextInChain = nullptr;
++    SType sType = SType(0u);
++};
++
++struct ChainedStructOut {
++    ChainedStructOut* nextInChain = nullptr;
++    SType sType = SType(0u);
++};
++
++}  // namespace wgpu
++
++#endif  // WEBGPU_CPP_CHAINED_STRUCT_H_
++)CPP";
++}
++
++inline void WritePrintPreamble(std::ostream& out) {
++  out << R"CPP(#ifndef WEBGPU_CPP_PRINT_H_
++#define WEBGPU_CPP_PRINT_H_
++
++#include "webgpu/webgpu_cpp.h"
++
++#include <iomanip>
++#include <ios>
++#include <ostream>
++#include <type_traits>
++
++namespace wgpu {
++
++)CPP";
++}
++
++inline void WriteEnumFormatter(std::ostream& out, const Module& module,
++                               std::string_view name, const Value& declaration) {
++  const auto cpp = CppType(module, name);
++  out << "template <typename CharT, typename Traits>\n"
++      << "std::basic_ostream<CharT, Traits>& operator<<(std::basic_ostream<CharT, Traits>& stream, "
++      << cpp << " value) {\n"
++      << "    switch (value) {\n";
++  ReadArray(declaration, "values", [&](const Value& value) {
++    if (!module.Includes(value)) {
++      return;
++    }
++    bool deprecated = false;
++    ReadArray(value, "tags", [&](const Value& tag) { deprecated |= Text(tag) == "deprecated"; });
++    if (deprecated && Flag(value, "enum_value_conflict")) {
++      return;
++    }
++    const auto member = cpp + "::" + CppEnum(Text(value, "name"));
++    out << "        case " << member << ":\n"
++        << "            stream << \"" << member << "\";\n"
++        << "            break;\n";
++  });
++  out << "        default:\n"
++      << "            stream << \"" << cpp << "::\" << std::showbase << std::hex << std::setfill('0')\n"
++      << "                   << std::setw(4) << static_cast<std::underlying_type_t<" << cpp << ">>(value);\n"
++      << "    }\n"
++      << "    return stream;\n"
++      << "}\n\n";
++}
++
++inline void WriteBitmaskFormatter(std::ostream& out, const Module& module,
++                                   std::string_view name, const Value& declaration) {
++  const auto cpp = CppType(module, name);
++  std::vector<std::string> zero;
++  std::vector<std::string> bits;
++  ReadArray(declaration, "values", [&](const Value& value) {
++    if (!module.Includes(value)) {
++      return;
++    }
++    const auto* number = Find(value, "value");
++    if (!number || !number->IsUint64()) {
++      throw std::invalid_argument("Expected a Dawn bitmask value");
++    }
++    auto& constants = number->GetUint64() == 0 ? zero : bits;
++    constants.push_back(CppEnum(Text(value, "name")));
++  });
++  out << "template <typename CharT, typename Traits>\n"
++      << "std::basic_ostream<CharT, Traits>& operator<<(std::basic_ostream<CharT, Traits>& stream, "
++      << cpp << " value) {\n"
++      << "    stream << \"" << cpp << "::\";\n"
++      << "    if (!static_cast<bool>(value)) {\n";
++  if (zero.empty()) {
++    out << "        stream << std::showbase << std::hex << std::setfill('0') << std::setw(4) << 0;\n";
++  } else {
++    for (const auto& name : zero) {
++      out << "        stream << \"" << name << "\";\n";
++    }
++  }
++  out << "        return stream;\n"
++      << "    }\n"
++      << "    const bool multiple = !HasZeroOrOneBits(value);\n"
++      << "    if (multiple) {\n"
++      << "        stream << '(';\n"
++      << "    }\n"
++      << "    bool first = true;\n";
++  for (const auto& bit : bits) {
++    const auto constant = cpp + "::" + bit;
++    out << "    if (value & " << constant << ") {\n"
++        << "        if (!first) {\n"
++        << "            stream << '|';\n"
++        << "        }\n"
++        << "        first = false;\n"
++        << "        stream << \"" << bit << "\";\n"
++        << "        value &= ~" << constant << ";\n"
++        << "    }\n";
++  }
++  out << "    if (static_cast<bool>(value)) {\n"
++      << "        if (!first) {\n"
++      << "            stream << '|';\n"
++      << "        }\n"
++      << "        stream << std::showbase << std::hex << std::setfill('0') << std::setw(4)\n"
++      << "               << static_cast<std::underlying_type_t<" << cpp << ">>(value);\n"
++      << "    }\n"
++      << "    if (multiple) {\n"
++      << "        stream << ')';\n"
++      << "    }\n"
++      << "    return stream;\n"
++      << "}\n\n";
++}
++
++inline void WritePrint(std::ostream& out, const Module& module) {
++  WritePrintPreamble(out);
++  for (const auto& [name, type] : Declarations(module, "enum")) {
++    if (name != "optional bool") {
++      WriteEnumFormatter(out, module, name, *type);
++    }
++  }
++  for (const auto& [name, type] : Declarations(module, "bitmask")) {
++    WriteBitmaskFormatter(out, module, name, *type);
++  }
++  out << R"CPP(template <typename CharT, typename Traits>
++std::basic_ostream<CharT, Traits>& operator<<(std::basic_ostream<CharT, Traits>& stream, StringView value) {
++    stream << std::string_view(value);
++    return stream;
++}
++
++}  // namespace wgpu
++
++#endif // WEBGPU_CPP_PRINT_H_
++)CPP";
++}
++
++inline std::vector<const Value*> Members(const Module& module, const Value& type, const char* collection) {
++  std::vector<const Value*> result;
++  ReadArray(type, collection, [&](const Value& member) {
++    if (module.Includes(member)) {
++      result.push_back(&member);
++    }
++  });
++  return result;
++}
++
++inline std::string CTypeFunction(std::string_view owner, std::string_view name, bool wire) {
++  std::string result = wire ? "wgpuDawnWireClient" : "wgpu";
++  if (!owner.empty()) {
++    result += Camel(owner);
++  }
++  result += Camel(name);
++  return result;
++}
++
++inline bool HasFreeMembers(const Module& module, std::string_view owner) {
++  const auto suffix = Camel(owner) + "FreeMembers";
++  return std::ranges::any_of(module.procs, [&](const auto& proc) { return proc.suffix == suffix; });
++}
++
++inline bool ChainOutput(const Value& declaration) {
++  for (const auto* key : {"chained", "extensible"}) {
++    const auto* value = Find(declaration, key);
++    if (value && value->IsString() && Text(*value) == "out") {
++      return true;
++    }
++  }
++  return Flag(declaration, "out");
++}
++
++inline std::string CppDefault(const Module& module, const Value& member, bool field, bool force = false) {
++  if (Flag(member, "no_default")) {
++    return {};
++  }
++  const auto name = Text(member, "type");
++  const auto& type = module.Declaration(name);
++  const auto category = Text(type, "category");
++  const auto annotation = Text(member, "annotation", "value");
++  const auto* initial = Find(member, "default");
++  const auto initial_name = initial && initial->IsString() ? Text(*initial) : std::string_view();
++  const bool optional = Flag(member, "optional");
++  if ((annotation != "value" && (field || optional || initial_name == "nullptr")) ||
++      (category == "object" && (field || optional))) {
++    return "nullptr";
++  }
++  if (category == "enum") {
++    bool undefined = false;
++    if (field) {
++      ReadArray(type, "values", [&](const Value& value) {
++        undefined |= module.Includes(value) && Text(value, "name") == "undefined";
++      });
++    }
++    if (undefined || initial) {
++      return CppType(module, name) + "::" + CppEnum(undefined ? "undefined" : initial_name);
++    }
++    return field ? "{}" : "";
++  }
++  if (category == "bitmask" && (field || optional)) {
++    return CppType(module, name) + "::" + CppEnum(initial ? initial_name : "none");
++  }
++  if (initial) {
++    if (category == "native") {
++      const auto constant = module.declarations().find(initial_name);
++      if (constant != module.declarations().end() && Text(*constant->second, "category") == "constant") {
++        return "k" + Camel(initial_name);
++      }
++    }
++    return dawn_headers::Literal(*initial);
++  }
++  if (force || (category == "structure" && annotation == "value" && field)) {
++    return "{}";
++  }
++  return {};
++}
++
++inline std::string LayoutEntryDefault(const Value& member) {
++  const auto name = Text(member, "name");
++  if (name == "buffer") {
++    return "{nullptr, BufferBindingType::BindingNotUsed, false, 0}";
++  }
++  if (name == "sampler") {
++    return "{nullptr, SamplerBindingType::BindingNotUsed}";
++  }
++  if (name == "texture") {
++    return "{nullptr, TextureSampleType::BindingNotUsed, TextureViewDimension::e2D, false}";
++  }
++  if (name == "storage texture") {
++    return "{nullptr, StorageTextureAccess::BindingNotUsed, TextureFormat::Undefined, TextureViewDimension::e2D}";
++  }
++  return {};
++}
++
++inline std::string_view Category(const Module& module, std::string_view name) {
++  return Text(module.Declaration(name), "category");
++}
++
++inline std::vector<const Value*> MethodArguments(const Module& module, const Value& method) {
++  return Members(module, method, "args");
++}
++
++inline const Value* CallbackArgument(const Module& module, const Value& method) {
++  for (const auto* argument : MethodArguments(module, method)) {
++    if (Category(module, Text(*argument, "type")) == "callback info") {
++      return argument;
++    }
++  }
++  return nullptr;
++}
++
++inline std::string CppArgument(const Module& module, const Value& argument, bool defaulted,
++                              bool object_reference) {
++  const auto name = Text(argument, "type");
++  const auto annotation = Text(argument, "annotation", "value");
++  auto declaration = CppType(module, name, annotation);
++  if (object_reference && annotation == "value" && Category(module, name) == "object") {
++    declaration += " const&";
++  }
++  declaration += ' ' + Camel(Text(argument, "name"), false);
++  if (defaulted) {
++    if (const auto value = CppDefault(module, argument, false); !value.empty()) {
++      declaration += " = " + value;
++    }
++  }
++  return declaration;
++}
++
++inline std::string ToCArgument(const Module& module, const Value& argument) {
++  const auto name = Text(argument, "type");
++  const auto annotation = Text(argument, "annotation", "value");
++  const auto category = Category(module, name);
++  const auto variable = Camel(Text(argument, "name"), false);
++  if (annotation != "value") {
++    const auto cpp = CppType(module, name, annotation);
++    const auto c = module.CType(name, annotation);
++    return cpp == c ? variable : "reinterpret_cast<" + c + ">(" + variable + ')';
++  }
++  if (category == "object") {
++    return variable + ".Get()";
++  }
++  if (category == "enum" || category == "bitmask") {
++    return "static_cast<" + module.CType(name) + ">(" + variable + ')';
++  }
++  if (category == "structure") {
++    if (name == "string view") {
++      return "WGPUStringView{" + variable + ".data, " + variable + ".length}";
++    }
++    return "static_cast<" + module.CType(name) + " const&>(" + variable + ')';
++  }
++  if (category == "function pointer" || category == "native") {
++    return variable;
++  }
++  throw std::invalid_argument("Unsupported Dawn C++ argument type " + std::string(name));
++}
++
++inline std::string FromCValue(const Module& module, std::string_view name,
++                            std::string_view annotation, const std::string& variable) {
++  const auto& declaration = module.Declaration(name);
++  const auto category = Text(declaration, "category");
++  if (category == "native") {
++    return variable;
++  }
++  auto type = CppType(module, name, annotation);
++  if (annotation != "value" || category == "function pointer") {
++    return "reinterpret_cast<" + type + ">(" + variable + ')';
++  }
++  if (category == "object") {
++    return type + "::Acquire(" + variable + ')';
++  }
++  if (category == "structure") {
++    type += '{';
++    std::string_view separator;
++    for (const auto* member : Members(module, declaration, "members")) {
++      type += separator;
++      type += FromCValue(module, Text(*member, "type"), Text(*member, "annotation", "value"),
++                         variable + '.' + Camel(Text(*member, "name"), false));
++      separator = ", ";
++    }
++    return type + '}';
++  }
++  return "static_cast<" + type + ">(" + variable + ')';
++}
++
++inline std::pair<std::string_view, std::string_view> MethodReturn(const Value& method) {
++  if (const auto* result = Find(method, "returns")) {
++    if (result->IsString()) {
++      return {Text(*result), "value"};
++    }
++    return {Text(*result, "type"), Text(*result, "annotation", "value")};
++  }
++  return {"void", "value"};
++}
++
++inline void WriteRegularMethod(std::ostream& out, const Module& module, std::string_view owner,
++                             std::string_view name, const Value& method, bool declaration,
++                             bool wire) {
++  const auto [result, annotation] = MethodReturn(method);
++  const auto result_type = !owner.empty() && result == "status" && annotation == "value"
++      ? "ConvertibleStatus" : CppType(module, result, annotation);
++  const auto arguments = MethodArguments(module, method);
++  out << (declaration ? "    inline " : owner.empty() ? "static inline " : "inline ")
++      << result_type << ' ';
++  if (!declaration && !owner.empty()) {
++    out << CppType(module, owner) << "::";
++  }
++  out << Camel(name) << '(';
++  std::string_view separator;
++  for (const auto* argument : arguments) {
++    out << separator << CppArgument(module, *argument, declaration || owner.empty(), !owner.empty());
++    separator = ", ";
++  }
++  out << ')' << (owner.empty() ? "" : " const");
++  if (declaration) {
++    out << ";\n";
++    return;
++  }
++  out << " {\n";
++  for (const auto* argument : arguments) {
++    const auto type = Text(*argument, "type");
++    if (!owner.empty() && Text(*argument, "annotation", "value") == "*" && HasFreeMembers(module, type)) {
++      out << "    *" << Camel(Text(*argument, "name"), false) << " = " << CppType(module, type) << "();\n";
++    }
++  }
++  out << "    " << (result == "void" ? "" : "auto result = ") << CTypeFunction(owner, name, wire) << '(';
++  separator = {};
++  if (!owner.empty()) {
++    out << "Get()";
++    separator = ", ";
++  }
++  for (const auto* argument : arguments) {
++    out << separator << ToCArgument(module, *argument);
++    separator = ", ";
++  }
++  out << ");\n";
++  if (result != "void") {
++    out << "    return " << FromCValue(module, result, annotation, "result") << ";\n";
++  }
++  out << "}\n\n";
++}
++
++inline std::string CallbackArguments(const Module& module, const Value& callback, bool legacy_string) {
++  std::string types;
++  std::string_view separator;
++  for (const auto* argument : MethodArguments(module, callback)) {
++    const auto type = Text(*argument, "type");
++    types += separator;
++    types += legacy_string && type == "string view" ? "const char*"
++        : CppType(module, type, Text(*argument, "annotation", "value"));
++    separator = ", ";
++  }
++  return types;
++}
++
++inline void WriteCallbackAliases(std::ostream& out, const Module& module) {
++  out << R"CPP(namespace detail {
++template <typename... Args>
++struct CallbackType;
++template <typename... Args>
++struct CallbackType<std::tuple<Args...>> {
++    using Type = std::function<void(Args...)>;
++};
++template <typename... Args>
++struct CallbackType<std::tuple<Args...>, void> {
++    using Type = void(Args...);
++};
++template <typename... Args, typename Userdata>
++struct CallbackType<std::tuple<Args...>, Userdata> {
++    using Type = void(Args..., Userdata);
++};
++template <typename Arguments, typename... Userdata>
++using Callback = typename CallbackType<Arguments, Userdata...>::Type;
++}  // namespace detail
++
++)CPP";
++  for (const auto& [name, callback] : Declarations(module, "callback function")) {
++    auto arguments = CallbackArguments(module, *callback, false);
++    if (name == "device lost callback") {
++      arguments = "const Device&, DeviceLostReason, StringView";
++    } else if (name == "uncaptured error callback") {
++      arguments = "const Device&, ErrorType, StringView";
++    }
++    out << "template <typename... Userdata>\nusing " << CppType(module, name)
++        << " = detail::Callback<std::tuple<" << arguments << ">, Userdata...>;\n";
++  }
++  out << '\n';
++}
++
++inline void WriteCallbackCall(std::ostream& out, const Module& module, const Value& callback,
++                            std::string_view callee, bool userdata, bool adapter) {
++  out << "        " << callee << '(';
++  std::string_view separator;
++  for (const auto* argument : MethodArguments(module, callback)) {
++    const auto name = Text(*argument, "type");
++    const auto annotation = Text(*argument, "annotation", "value");
++    const auto variable = Camel(Text(*argument, "name"), false);
++    out << separator;
++    if (adapter && name == "string view") {
++      out << "detail::StringViewAdapter{" << variable << '}';
++    } else {
++      out << FromCValue(module, name, annotation, variable);
++    }
++    separator = ", ";
++  }
++  if (userdata) {
++    out << separator << "static_cast<Userdata>(userdataParam)";
++  }
++  out << ");\n";
++}
++
++inline void WriteCallbackMethod(std::ostream& out, const Module& module, std::string_view owner,
++                              const Value& method, const Value& callback_argument,
++                              bool declaration, bool wire, bool userdata) {
++  const auto info_name = Text(callback_argument, "type");
++  const auto info_members = Members(module, module.Declaration(info_name), "members");
++  const auto callback_member = std::ranges::find_if(info_members, [](const Value* member) {
++    return Text(*member, "name") == "callback";
++  });
++  if (callback_member == info_members.end()) {
++    throw std::invalid_argument("Missing Dawn callback in " + std::string(info_name));
++  }
++  const auto callback_name = Text(**callback_member, "type");
++  const auto& callback = module.Declaration(callback_name);
++  const bool mode = std::ranges::any_of(info_members, [](const Value* member) {
++    return Text(*member, "name") == "mode";
++  });
++  const auto callback_type = CppType(module, callback_name);
++  const auto legacy = "detail::Callback<std::tuple<" + CallbackArguments(module, callback, true) + '>';
++  const auto method_name = Text(method, "name");
++  const auto [result, annotation] = MethodReturn(method);
++  out << (declaration ? "    " : "") << "template <typename Callback";
++  if (userdata) {
++    out << ", typename Userdata";
++  }
++  out << ", typename Typed" << (declaration ? " = " + callback_type + (userdata ? "<Userdata>" : "<>") : "")
++      << ", typename Legacy" << (declaration ? " = " + legacy + (userdata ? ", Userdata>" : ">") : "")
++      << ", typename";
++  if (declaration) {
++    out << " = std::enable_if_t<std::is_convertible_v<Callback, Typed" << (userdata ? "*" : "")
++        << "> || std::is_convertible_v<Callback, Legacy" << (userdata ? "*" : "") << ">>";
++  }
++  out << ">\n" << (declaration ? "    " : "") << CppType(module, result, annotation) << ' ';
++  if (!declaration) {
++    out << CppType(module, owner) << "::";
++  }
++  out << Camel(method_name) << '(';
++  const auto arguments = MethodArguments(module, method);
++  for (const auto* argument : arguments) {
++    if (argument != &callback_argument) {
++      out << CppArgument(module, *argument, false, true) << ", ";
++    }
++  }
++  if (mode) {
++    out << "CallbackMode callbackMode, ";
++  }
++  out << "Callback callback" << (userdata ? ", Userdata userdata" : "") << ") const";
++  if (declaration) {
++    out << ";\n";
++    return;
++  }
++
++  out << " {\n    " << module.CType(info_name) << " info{};\n";
++  if (mode) {
++    out << "    info.mode = static_cast<WGPUCallbackMode>(callbackMode);\n";
++  }
++  if (!userdata) {
++    out << "    using Pointer = " << callback_type << "<void>*;\n";
++  }
++  out << "    info.callback = [](";
++  for (const auto* argument : MethodArguments(module, callback)) {
++    out << module.CType(Text(*argument, "type"), Text(*argument, "annotation", "value"))
++        << ' ' << Camel(Text(*argument, "name"), false) << ", ";
++  }
++  out << "void* callbackParam, void*" << (userdata ? " userdataParam" : "") << ") {\n";
++  if (userdata) {
++    out << "      if constexpr (std::is_convertible_v<Callback, Typed*>) {\n";
++    WriteCallbackCall(out, module, callback, "(*reinterpret_cast<Typed*>(callbackParam))", true, false);
++    out << "      } else {\n";
++    WriteCallbackCall(out, module, callback, "(*reinterpret_cast<Legacy*>(callbackParam))", true, true);
++    out << "      }\n";
++  } else {
++    out << "      if constexpr (std::is_convertible_v<Callback, Pointer>) {\n";
++    WriteCallbackCall(out, module, callback, "(*reinterpret_cast<Pointer>(callbackParam))", false, false);
++    out << "      } else {\n"
++        << "        std::unique_ptr<Callback> callable(reinterpret_cast<Callback*>(callbackParam));\n";
++    WriteCallbackCall(out, module, callback, "(*callable)", false, true);
++    out << "      }\n";
++  }
++  out << "    };\n";
++  if (userdata) {
++    out << "    info.userdata1 = reinterpret_cast<void*>(+callback);\n"
++        << "    info.userdata2 = reinterpret_cast<void*>(userdata);\n";
++  } else {
++    out << "    if constexpr (std::is_convertible_v<Callback, Pointer>) {\n"
++        << "        info.userdata1 = reinterpret_cast<void*>(+callback);\n"
++        << "    } else {\n"
++        << "        info.userdata1 = new Callback(std::move(callback));\n"
++        << "    }\n";
++  }
++  out << "    " << (result == "void" ? "" : "auto result = ") << CTypeFunction(owner, method_name, wire) << "(Get(), ";
++  for (const auto* argument : arguments) {
++    if (argument != &callback_argument) {
++      out << ToCArgument(module, *argument) << ", ";
++    }
++  }
++  out << "info);\n";
++  if (result != "void") {
++    out << "    return " << FromCValue(module, result, annotation, "result") << ";\n";
++  }
++  out << "}\n\n";
++}
++
++inline void WriteObjectDeclarations(std::ostream& out, const Module& module, bool wire) {
++  for (const auto& [name, declaration] : Declarations(module, "object")) {
++    const auto cpp = CppType(module, name);
++    const auto c = module.CType(name);
++    out << "class " << cpp << " : public ObjectBase<" << cpp << ", " << c << "> {\n"
++        << "  public:\n    using ObjectBase::ObjectBase;\n    using ObjectBase::operator=;\n";
++    for (const auto* method : Members(module, *declaration, "methods")) {
++      if (const auto* callback = CallbackArgument(module, *method)) {
++        WriteCallbackMethod(out, module, name, *method, *callback, true, wire, true);
++        WriteCallbackMethod(out, module, name, *method, *callback, true, wire, false);
++      } else {
++        WriteRegularMethod(out, module, name, Text(*method, "name"), *method, true, wire);
++      }
++    }
++    if (name == "instance") {
++      out << "    inline WaitStatus WaitAny(Future future, uint64_t timeout) const;\n";
++    }
++    out << "  private:\n    friend ObjectBase;\n";
++    for (const auto ref : {"add ref", "release"}) {
++      out << "    static void WGPU" << Camel(ref) << '(' << c << " handle) { "
++          << CTypeFunction(name, ref, wire) << "(handle); }\n";
++    }
++    out << "};\n";
++    WriteLayoutAssertions(out, cpp, c);
++    out << '\n';
++  }
++}
++
++inline void WriteObjectDefinitions(std::ostream& out, const Module& module, bool wire) {
++  for (const auto& [name, declaration] : Declarations(module, "object")) {
++    for (const auto* method : Members(module, *declaration, "methods")) {
++      if (const auto* callback = CallbackArgument(module, *method)) {
++        WriteCallbackMethod(out, module, name, *method, *callback, false, wire, true);
++        WriteCallbackMethod(out, module, name, *method, *callback, false, wire, false);
++      } else {
++        WriteRegularMethod(out, module, name, Text(*method, "name"), *method, false, wire);
++      }
++    }
++    if (name == "instance") {
++      out << "inline WaitStatus Instance::WaitAny(Future future, uint64_t timeout) const {\n"
++          << "    FutureWaitInfo info{future};\n    return WaitAny(1, &info, timeout);\n}\n\n";
++    }
++  }
++}
++
++inline void WriteMember(std::ostream& out, const Module& module, const Value& member, bool read_only,
++                        bool first_chained, std::string_view chain, std::string_view initializer) {
++  const auto type = CppType(module, Text(member, "type"), Text(member, "annotation", "value"));
++  if (first_chained) {
++    out << "    static constexpr size_t kFirstMemberAlignment = detail::ConstexprMax(alignof("
++        << chain << "), alignof(" << type << "));\n"
++        << "    alignas(kFirstMemberAlignment) ";
++  } else {
++    out << "    ";
++  }
++  out << type << (read_only ? " const " : " ") << Camel(Text(member, "name"), false);
++  if (!initializer.empty()) {
++    out << " = " << initializer;
++  }
++  out << ";\n";
++}
++
++inline void WriteDeviceDescriptor(std::ostream& out, const Module& module) {
++  const auto members = Members(module, module.Declaration("device descriptor"), "members");
++  const auto is_callback = [&](const Value& member) {
++    return Category(module, Text(member, "type")) == "callback info";
++  };
++  out << R"CPP(namespace detail {
++template <typename CStatus, typename Status, typename Info, typename Pointer, typename Userdata>
++void SetDeviceCallback(Info& info, Pointer callback, Userdata userdata) {
++    assert(info.callback == nullptr);
++    info.callback = [](const WGPUDevice* device, CStatus status, WGPUStringView message,
++                       void* callbackParam, void* userdataParam) {
++        auto borrowed = Device::Acquire(*device);
++        (*reinterpret_cast<Pointer>(callbackParam))(borrowed, static_cast<Status>(status),
++                                                      StringView(message), static_cast<Userdata>(userdataParam));
++        borrowed.MoveToCHandle();
++    };
++    info.userdata1 = reinterpret_cast<void*>(callback);
++    info.userdata2 = reinterpret_cast<void*>(userdata);
++}
++
++template <typename CStatus, typename Status, typename Info, typename Pointer>
++void SetDeviceCallback(Info& info, Pointer callback) {
++    assert(info.callback == nullptr);
++    info.callback = [](const WGPUDevice* device, CStatus status, WGPUStringView message,
++                       void* callbackParam, void*) {
++        auto borrowed = Device::Acquire(*device);
++        (*reinterpret_cast<Pointer>(callbackParam))(borrowed, static_cast<Status>(status), StringView(message));
++        borrowed.MoveToCHandle();
++    };
++    info.userdata1 = reinterpret_cast<void*>(callback);
++    info.userdata2 = nullptr;
++}
++
++struct DeviceDescriptor {
++    const ChainedStruct* nextInChain = nullptr;
++)CPP";
++  for (const auto* member : members) {
++    const auto name = Text(*member, "name");
++    if (is_callback(*member)) {
++      out << "    " << module.CType(Text(*member, "type")) << ' ' << Camel(name, false)
++          << " = " << MacroName(name) << "_INIT;\n";
++    } else {
++      WriteMember(out, module, *member, false, false, {}, CppDefault(module, *member, true));
++    }
++  }
++  out << R"CPP(};
++}  // namespace detail
++
++struct DeviceDescriptor : protected detail::DeviceDescriptor {
++    using detail::DeviceDescriptor::nextInChain;
++)CPP";
++  for (const auto* member : members) {
++    if (!is_callback(*member)) {
++      out << "    using detail::DeviceDescriptor::" << Camel(Text(*member, "name"), false) << ";\n";
++    }
++  }
++  out << R"CPP(
++    DeviceDescriptor();
++    struct Init;
++    DeviceDescriptor(Init&& init);
++    operator const WGPUDeviceDescriptor&() const noexcept {
++        return reinterpret_cast<const WGPUDeviceDescriptor&>(*this);
++    }
++
++    template <typename F, typename Userdata, typename Callback = DeviceLostCallback<Userdata>,
++              typename = std::enable_if_t<std::is_convertible_v<F, Callback*>>>
++    void SetDeviceLostCallback(CallbackMode mode, F callback, Userdata userdata) {
++        deviceLostCallbackInfo.mode = static_cast<WGPUCallbackMode>(mode);
++        detail::SetDeviceCallback<WGPUDeviceLostReason, DeviceLostReason>(deviceLostCallbackInfo,
++                                                                        +callback, userdata);
++    }
++
++    template <typename F, typename Callback = DeviceLostCallback<>,
++              typename = std::enable_if_t<std::is_convertible_v<F, Callback>>>
++    void SetDeviceLostCallback(CallbackMode mode, F callback) {
++        using Pointer = DeviceLostCallback<void>*;
++        deviceLostCallbackInfo.mode = static_cast<WGPUCallbackMode>(mode);
++        if constexpr (std::is_convertible_v<F, Pointer>) {
++            detail::SetDeviceCallback<WGPUDeviceLostReason, DeviceLostReason>(deviceLostCallbackInfo, +callback);
++        } else {
++            assert(deviceLostCallbackInfo.callback == nullptr);
++            deviceLostCallbackInfo.callback = [](const WGPUDevice* device, WGPUDeviceLostReason reason,
++                                                  WGPUStringView message, void* callbackParam, void*) {
++                std::unique_ptr<F> callable(reinterpret_cast<F*>(callbackParam));
++                auto borrowed = Device::Acquire(*device);
++                (*callable)(borrowed, static_cast<DeviceLostReason>(reason), StringView(message));
++                borrowed.MoveToCHandle();
++            };
++            deviceLostCallbackInfo.userdata1 = new F(std::move(callback));
++            deviceLostCallbackInfo.userdata2 = nullptr;
++        }
++    }
++
++    template <typename F, typename Userdata, typename Callback = UncapturedErrorCallback<Userdata>,
++              typename = std::enable_if_t<std::is_convertible_v<F, Callback*>>>
++    void SetUncapturedErrorCallback(F callback, Userdata userdata) {
++        detail::SetDeviceCallback<WGPUErrorType, ErrorType>(uncapturedErrorCallbackInfo, +callback, userdata);
++    }
++
++    template <typename F, typename Callback = UncapturedErrorCallback<>,
++              typename = std::enable_if_t<std::is_convertible_v<F, Callback>>>
++    void SetUncapturedErrorCallback(F callback) {
++        static_assert(std::is_convertible_v<F, UncapturedErrorCallback<void>*>,
++                      "Uncaptured error callback cannot capture state");
++        detail::SetDeviceCallback<WGPUErrorType, ErrorType>(uncapturedErrorCallbackInfo, +callback);
++    }
++};
++
++inline DeviceDescriptor::DeviceDescriptor() {
++    static_assert(offsetof(DeviceDescriptor, nextInChain) == offsetof(WGPUDeviceDescriptor, nextInChain));
++)CPP";
++  for (const auto* member : members) {
++    const auto name = Camel(Text(*member, "name"), false);
++    out << "    static_assert(offsetof(DeviceDescriptor, " << name
++        << ") == offsetof(WGPUDeviceDescriptor, " << name << "));\n";
++  }
++  out << "}\n\nstruct DeviceDescriptor::Init {\n    const ChainedStruct* nextInChain;\n";
++  for (const auto* member : members) {
++    if (!is_callback(*member)) {
++      WriteMember(out, module, *member, false, false, {}, CppDefault(module, *member, true));
++    }
++  }
++  out << "};\n\ninline DeviceDescriptor::DeviceDescriptor(Init&& init) : detail::DeviceDescriptor{\n"
++      << "    init.nextInChain";
++  for (const auto* member : members) {
++    if (!is_callback(*member)) {
++      out << ",\n    std::move(init." << Camel(Text(*member, "name"), false) << ')';
++    }
++  }
++  out << "\n} {}\n\n";
++  WriteLayoutAssertions(out, "DeviceDescriptor", "WGPUDeviceDescriptor");
++  out << '\n';
++}
++
++inline void WriteStructureDeclaration(std::ostream& out, const Module& module,
++                                      std::string_view name, const Value& declaration) {
++  const auto type = CppType(module, name);
++  const auto c_type = module.CType(name);
++  const bool chained = dawn_headers::Chain(declaration, "chained");
++  const bool extensible = dawn_headers::Chain(declaration, "extensible");
++  const bool output = ChainOutput(declaration);
++  const bool owns_members = HasFreeMembers(module, name);
++  const std::string_view chain = output ? "ChainedStructOut" : "ChainedStruct";
++  ReadArray(declaration, "chain roots", [&](const Value& root) {
++    out << "// Can be chained in " << CppType(module, Text(root)) << '\n';
++  });
++  out << "struct " << type;
++  if (chained) {
++    out << " : " << chain;
++  }
++  out << " {\n";
++  if (chained || owns_members) {
++    out << "    inline " << type << "();\n";
++  }
++  if (chained) {
++    out << "    struct Init;\n    inline " << type << "(Init&& init);\n";
++  }
++  if (owns_members) {
++    out << "    inline ~" << type << "();\n"
++        << "    " << type << "(const " << type << "&) = delete;\n"
++        << "    " << type << "& operator=(const " << type << "&) = delete;\n"
++        << "    inline " << type << '(' << type << "&&);\n"
++        << "    inline " << type << "& operator=(" << type << "&&);\n";
++  }
++  out << "    inline operator const " << c_type << "&() const noexcept;\n\n";
++  if (extensible) {
++    out << "    " << (output ? "" : "const ") << chain << "* nextInChain = nullptr;\n";
++  }
++  bool first = true;
++  for (const auto* member : Members(module, declaration, "members")) {
++    auto initializer = name == "bind group layout entry" ? LayoutEntryDefault(*member) : std::string();
++    if (initializer.empty()) {
++      initializer = CppDefault(module, *member, true, owns_members);
++    }
++    WriteMember(out, module, *member, owns_members, first && chained, chain, initializer);
++    first = false;
++  }
++  if (owns_members) {
++    out << "\n  private:\n"
++        << "    inline void FreeMembers();\n"
++        << "    static inline void Reset(" << type << "& value);\n";
++  }
++  out << "};\n\n";
++}
++
++inline void WriteFreeMembers(std::ostream& out, const Module& module, std::string_view name,
++                             const std::vector<const Value*>& members, bool wire) {
++  const auto type = CppType(module, name);
++  out << type << "::~" << type << "() { FreeMembers(); }\n\n"
++      << type << "::" << type << '(' << type << "&& other)\n";
++  std::string_view separator = "    : ";
++  for (const auto* member : members) {
++    const auto field = Camel(Text(*member, "name"), false);
++    out << separator << field << "(other." << field << ')';
++    separator = ",\n      ";
++  }
++  out << " {\n    Reset(other);\n}\n\n"
++      << type << "& " << type << "::operator=(" << type << "&& other) {\n"
++      << "    if (&other == this) {\n"
++      << "        return *this;\n"
++      << "    }\n"
++      << "    FreeMembers();\n";
++  for (const auto* member : members) {
++    const auto field = Camel(Text(*member, "name"), false);
++    out << "    detail::AsNonConstReference(this->" << field << ") = std::move(other." << field << ");\n";
++  }
++  out << "    Reset(other);\n"
++      << "    return *this;\n"
++      << "}\n\n"
++      << "void " << type << "::FreeMembers() {\n"
++      << "    if (";
++  separator = {};
++  for (const auto* member : members) {
++    const auto annotation = Text(*member, "annotation", "value");
++    const bool string_view = Text(*member, "type") == "string view" && annotation == "value";
++    if (annotation != "value" || string_view) {
++      out << separator << "this->" << Camel(Text(*member, "name"), false)
++          << (string_view ? ".data" : "") << " != nullptr";
++      separator = " || ";
++    }
++  }
++  if (separator.empty()) {
++    throw std::logic_error("Missing owned Dawn fields for " + type);
++  }
++  out << ") {\n"
++      << "        " << CTypeFunction(name, "free members", wire)
++      << "(*reinterpret_cast<" << module.CType(name) << "*>(this));\n"
++      << "    }\n"
++      << "}\n\n"
++      << "void " << type << "::Reset(" << type << "& value) {\n"
++      << "    " << type << " defaults{};\n";
++  for (const auto* member : members) {
++    const auto field = Camel(Text(*member, "name"), false);
++    out << "    detail::AsNonConstReference(value." << field << ") = defaults." << field << ";\n";
++  }
++  out << "}\n\n";
++}
++
++inline void WriteStructureDefinition(std::ostream& out, const Module& module,
++                                     std::string_view name, const Value& declaration, bool wire) {
++  const auto type = CppType(module, name);
++  const auto c_type = module.CType(name);
++  const auto members = Members(module, declaration, "members");
++  const bool owns_members = HasFreeMembers(module, name);
++  if (dawn_headers::Chain(declaration, "chained")) {
++    const bool output = ChainOutput(declaration);
++    const std::string_view chain = output ? "ChainedStructOut" : "ChainedStruct";
++    const auto tag = "SType::" + CppEnum(name);
++    out << type << "::" << type << "() : " << chain << "{nullptr, " << tag << "} {}\n\n"
++        << "struct " << type << "::Init {\n"
++        << "    " << chain << '*' << (output ? " " : " const ") << "nextInChain;\n";
++    for (const auto* member : members) {
++      WriteMember(out, module, *member, owns_members, false, {}, CppDefault(module, *member, true, owns_members));
++    }
++    out << "};\n\n"
++        << type << "::" << type << '(' << type << "::Init&& init)\n"
++        << "    : " << chain << "{init.nextInChain, " << tag << '}';
++    for (const auto* member : members) {
++      const auto field = Camel(Text(*member, "name"), false);
++      out << ",\n      " << field << "(std::move(init." << field << "))";
++    }
++    out << " {}\n\n";
++  } else if (owns_members) {
++    out << type << "::" << type << "() = default;\n\n";
++  }
++  if (owns_members) {
++    WriteFreeMembers(out, module, name, members, wire);
++  }
++  out << type << "::operator const " << c_type << "&() const noexcept {\n"
++      << "    return *reinterpret_cast<const " << c_type << "*>(this);\n"
++      << "}\n\n";
++  WriteLayoutAssertions(out, type, c_type);
++  if (dawn_headers::Chain(declaration, "extensible")) {
++    out << "static_assert(offsetof(" << type << ", nextInChain) == offsetof("
++        << c_type << ", nextInChain));\n";
++  }
++  for (const auto* member : members) {
++    const auto field = Camel(Text(*member, "name"), false);
++    out << "static_assert(offsetof(" << type << ", " << field << ") == offsetof("
++        << c_type << ", " << field << "));\n";
++  }
++  out << '\n';
++}
++
++inline void WriteCppHeader(std::ostream& out, const Module& module, bool wire) {
++  const std::string_view guard = wire ? "DAWN_WIRE_CLIENT_WEBGPU_CPP_H_" : "WEBGPU_CPP_H_";
++  out << "#ifdef __EMSCRIPTEN__\n"
++      << "#error \"Do not include this header. Emscripten already provides headers needed for WebGPU.\"\n"
++      << "#endif\n\n"
++      << "#ifndef " << guard << "\n#define " << guard << "\n\n"
++      << "#include " << (wire ? "\"dawn/wire/client/webgpu.h\"" : "\"webgpu/webgpu.h\"") << '\n'
++      << R"CPP(#include "webgpu/webgpu_cpp_chained_struct.h"
++#include "webgpu/webgpu_enum_class_bitmasks.h"
++
++#include <cassert>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <limits>
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <tuple>
++#include <type_traits>
++#include <utility>
++
++namespace wgpu {
++
++)CPP";
++  WriteConstants(out, module);
++  WriteEnumDefinitions(out, module);
++  WriteScalarWrappers(out, module);
++  WriteObjectBase(out);
++  WriteLayoutAssertions(out, "ChainedStruct", "WGPUChainedStruct");
++  WriteLayoutAssertions(out, "ChainedStructOut", "WGPUChainedStruct");
++  out << R"CPP(static_assert(offsetof(ChainedStruct, nextInChain) == offsetof(WGPUChainedStruct, next));
++static_assert(offsetof(ChainedStruct, sType) == offsetof(WGPUChainedStruct, sType));
++
++)CPP";
++  if (wire) {
++    out << "namespace dawn::wire::client {\n\n";
++  }
++  const auto structures = dawn_headers::OrderedStructures(module);
++  const auto objects = Declarations(module, "object");
++  for (const auto& [name, declaration] : objects) {
++    out << "class " << CppType(module, name) << ";\n";
++  }
++  for (const auto& [name, declaration] : structures) {
++    out << "struct " << CppType(module, name) << ";\n";
++  }
++  out << '\n';
++  WriteStringView(out);
++  WriteCallbackAliases(out, module);
++  WriteObjectDeclarations(out, module, wire);
++  const auto generic_structure = [](std::string_view name) {
++    return name != "string view" && name != "device descriptor";
++  };
++  for (const auto& [name, declaration] : structures) {
++    if (generic_structure(name)) {
++      WriteStructureDeclaration(out, module, name, *declaration);
++    }
++  }
++  out << "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC diagnostic push\n"
++      << "#pragma GCC diagnostic ignored \"-Winvalid-offsetof\"\n#endif\n\n";
++  WriteDeviceDescriptor(out, module);
++  for (const auto& [name, declaration] : structures) {
++    if (generic_structure(name)) {
++      WriteStructureDefinition(out, module, name, *declaration, wire);
++    }
++  }
++  out << "#if defined(__GNUC__) || defined(__clang__)\n#pragma GCC diagnostic pop\n#endif\n\n";
++  WriteObjectDefinitions(out, module, wire);
++  if (wire) {
++    out << "}  // namespace dawn::wire::client\n\n";
++    for (const auto& records : {std::cref(objects), std::cref(structures)}) {
++      for (const auto& [name, declaration] : records.get()) {
++        const auto type = CppType(module, name);
++        out << "using " << type << " = dawn::wire::client::" << type << ";\n";
++      }
++    }
++    for (const auto& [name, declaration] : Declarations(module, "callback function")) {
++      const auto type = CppType(module, name);
++      out << "template <typename... Userdata>\nusing " << type
++          << " = dawn::wire::client::" << type << "<Userdata...>;\n";
++    }
++  }
++  for (const auto& [name, declaration] : Declarations(module, "typedef")) {
++    out << "using " << CppType(module, name) << " = "
++        << CppType(module, Text(*declaration, "type")) << ";\n";
++  }
++  out << '\n';
++  for (const auto& [name, declaration] : Declarations(module, "function")) {
++    WriteRegularMethod(out, module, {}, name, *declaration, false, wire);
++  }
++  WriteBitmaskTraits(out, module);
++  out << "}  // namespace wgpu\n\n";
++  WriteHashes(out);
++  out << "\n#endif  // " << guard << '\n';
++}
++
++inline void Generate(const Value& schema, const std::filesystem::path& public_path,
++                     const std::filesystem::path& print_path, const std::filesystem::path& chain_path,
++                     const std::filesystem::path& wire_path) {
++  const Module full(schema, true);
++  const Module dawn(schema);
++  const std::array paths{public_path.lexically_normal(), print_path.lexically_normal(),
++                         chain_path.lexically_normal(), wire_path.lexically_normal()};
++  if (std::set(paths.begin(), paths.end()).size() != paths.size()) {
++    throw std::invalid_argument("Dawn C++ headers need distinct output paths");
++  }
++  std::array<std::ostringstream, 4> headers;
++  WriteCppHeader(headers[0], full, false);
++  WritePrint(headers[1], dawn);
++  WriteChains(headers[2]);
++  WriteCppHeader(headers[3], dawn, true);
++  for (size_t index = 0; index < paths.size(); ++index) {
++    WriteGeneratedFile(paths[index], headers[index].str());
++  }
++}
++
++}  // namespace qt_filc::dawn_cpp
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_CPP_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+index 84ff330..345a984 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -41,6 +41,7 @@
+ #include <unordered_set>
+ 
+ #include "qt_filc_write_generated_file.h"
++#include "qt_filc_dawn_cpp.h"
+ #include "qt_filc_dawn_gpu_info.h"
+ #include "qt_filc_dawn_headers.h"
+ #include "qt_filc_dawn_procs.h"
+@@ -176,6 +177,10 @@ int main(int argc, char* argv[]) {
+       qt_filc::dawn_headers::Generate(ReadArchive(argv[2]), argv[3], argv[4], argv[5]);
+       return 0;
+     }
++    if (argc == 7 && std::string_view(argv[1]) == "--generate-cpp-headers") {
++      qt_filc::dawn_cpp::Generate(ReadArchive(argv[2]), argv[3], argv[4], argv[5], argv[6]);
++      return 0;
++    }
+     if (argc == 5 && std::string_view(argv[1]) == "--gpu-info") {
+       qt_filc::GenerateDawnGpuInfo(ReadArchive(argv[2]), argv[3], argv[4]);
+       return 0;
+@@ -184,7 +189,8 @@ int main(int argc, char* argv[]) {
+       throw std::invalid_argument(
+           "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS, --version-header TEMPLATE HEADER, "
+           "--gpu-info JSON HEADER SOURCE, --generate-procs JSON PROCS THREAD_PROCS, or "
+-          "--generate-headers JSON PUBLIC WIRE PROC_TABLE");
++          "--generate-headers JSON PUBLIC WIRE PROC_TABLE, or "
++          "--generate-cpp-headers JSON PUBLIC PRINT CHAINED_STRUCT WIRE");
+     }
+     if (std::string_view(argv[1]) == "--version-header") {
+       WriteVersionHeader(argv[2], argv[3]);
+diff --git a/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn b/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn
+index 42d5610..1b1ce57 100644
+--- a/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn
+@@ -68,14 +68,30 @@ source_set("headers") {
+ # Dawn C++ headers
+ ###############################################################################
+ 
+-dawn_json_generator("cpp_headers_gen") {
+-  target = "cpp_headers"
+-  outputs = [
+-    "include/dawn/webgpu_cpp.h",
+-    "include/dawn/webgpu_cpp_print.h",
+-    "include/webgpu/webgpu_cpp_chained_struct.h",
+-    "include/dawn/wire/client/webgpu_cpp.h",
+-  ]
++if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++  action("cpp_headers_gen") {
++    script = qt_filc_dawn_extract
++    run_script_directly = true
++    inputs = [ "${dawn_root}/src/dawn/dawn.json" ]
++    outputs = [
++      "${dawn_gen_root}/include/dawn/webgpu_cpp.h",
++      "${dawn_gen_root}/include/dawn/webgpu_cpp_print.h",
++      "${dawn_gen_root}/include/webgpu/webgpu_cpp_chained_struct.h",
++      "${dawn_gen_root}/include/dawn/wire/client/webgpu_cpp.h",
++    ]
++    args = [ "--generate-cpp-headers" ] +
++           rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  dawn_json_generator("cpp_headers_gen") {
++    target = "cpp_headers"
++    outputs = [
++      "include/dawn/webgpu_cpp.h",
++      "include/dawn/webgpu_cpp_print.h",
++      "include/webgpu/webgpu_cpp_chained_struct.h",
++      "include/dawn/wire/client/webgpu_cpp.h",
++    ]
++  }
+ }
+ 
+ source_set("cpp_headers") {

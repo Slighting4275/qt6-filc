@@ -1,0 +1,1762 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_cpp.h
+@@ -1386,7 +1386,7 @@
+ inline void Generate(const Value& schema, const std::filesystem::path& public_path,
+                      const std::filesystem::path& print_path, const std::filesystem::path& chain_path,
+                      const std::filesystem::path& wire_path) {
+-  const Module full(schema, true);
++  const Module full(schema, dawn_procs::Profile::kFullHeaders);
+   const Module dawn(schema);
+   const std::array paths{public_path.lexically_normal(), print_path.lexically_normal(),
+                          chain_path.lexically_normal(), wire_path.lexically_normal()};
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -45,6 +45,7 @@
+ #include "qt_filc_dawn_gpu_info.h"
+ #include "qt_filc_dawn_headers.h"
+ #include "qt_filc_dawn_procs.h"
++#include "qt_filc_dawn_wire_serialization.h"
+ 
+ #ifndef __FILC__
+ #error Build this tool with Fil-C.
+@@ -181,6 +182,10 @@
+       qt_filc::dawn_cpp::Generate(ReadArchive(argv[2]), argv[3], argv[4], argv[5], argv[6]);
+       return 0;
+     }
++    if (argc == 5 && std::string_view(argv[1]) == "--generate-wire") {
++      qt_filc::dawn_wire::Generate(ReadArchive(argv[2]), ReadArchive(argv[3]), argv[4]);
++      return 0;
++    }
+     if (argc == 5 && std::string_view(argv[1]) == "--gpu-info") {
+       qt_filc::GenerateDawnGpuInfo(ReadArchive(argv[2]), argv[3], argv[4]);
+       return 0;
+@@ -189,8 +194,9 @@
+       throw std::invalid_argument(
+           "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS, --version-header TEMPLATE HEADER, "
+           "--gpu-info JSON HEADER SOURCE, --generate-procs JSON PROCS THREAD_PROCS, or "
+-          "--generate-headers JSON PUBLIC WIRE PROC_TABLE, or "
+-          "--generate-cpp-headers JSON PUBLIC PRINT CHAINED_STRUCT WIRE");
++          "--generate-headers JSON PUBLIC WIRE PROC_TABLE, "
++          "--generate-cpp-headers JSON PUBLIC PRINT CHAINED_STRUCT WIRE, or "
++          "--generate-wire API_JSON WIRE_JSON OUTPUT_DIR");
+     }
+     if (std::string_view(argv[1]) == "--version-header") {
+       WriteVersionHeader(argv[2], argv[3]);
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h
+@@ -502,7 +502,7 @@
+ 
+ inline void Generate(const Value& schema, const std::filesystem::path& public_path,
+                      const std::filesystem::path& wire_path, const std::filesystem::path& proc_path) {
+-  const Module full(schema, true);
++  const Module full(schema, dawn_procs::Profile::kFullHeaders);
+   const Module dawn(schema);
+   const std::array paths{public_path.lexically_normal(), wire_path.lexically_normal(), proc_path.lexically_normal()};
+   if (std::set(paths.begin(), paths.end()).size() != paths.size()) {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
+@@ -56,21 +56,27 @@
+   }
+ }
+ 
+-inline bool Enabled(const Value& object, bool include_emscripten = false) {
++enum class Profile { kDawn, kFullHeaders, kWire };
++
++inline bool Enabled(const Value& object, Profile profile) {
+   if (!Find(object, "tags")) {
+     return true;
+   }
+   bool enabled = false;
++  bool disabled = false;
+   ReadArray(object, "tags", [&](const Value& value) {
+     const auto tag = Text(value);
++    if (profile == Profile::kWire && tag == "native") {
++      disabled = true;
++    }
+     if (tag == "compat" || tag == "dawn" || tag == "native" || tag == "deprecated" ||
+-        (include_emscripten && tag == "emscripten")) {
++        (profile == Profile::kFullHeaders && tag == "emscripten")) {
+       enabled = true;
+     } else if (tag != "emscripten" && tag != "art") {
+       throw std::invalid_argument("Unknown Dawn tag " + std::string(tag));
+     }
+   });
+-  return enabled;
++  return enabled && !disabled;
+ }
+ 
+ inline bool NameCharacter(char character) {
+@@ -129,8 +135,8 @@
+ 
+ class Module {
+  public:
+-  explicit Module(const Value& schema, bool include_emscripten = false)
+-      : include_emscripten_(include_emscripten) {
++  explicit Module(const Value& schema, Profile profile = Profile::kDawn)
++      : profile_(profile) {
+     const auto* metadata = Find(schema, "_metadata");
+     if (!metadata || Text(*metadata, "api") != "WebGPU" ||
+         Text(*metadata, "namespace") != "wgpu" || Text(*metadata, "c_prefix") != "WGPU" ||
+@@ -203,7 +209,7 @@
+   std::vector<Proc> procs;
+ 
+   bool Includes(const Value& declaration) const {
+-    return Enabled(declaration, include_emscripten_);
++    return Enabled(declaration, profile_);
+   }
+ 
+   const auto& declarations() const { return declarations_; }
+@@ -317,7 +323,7 @@
+     return proc;
+   }
+ 
+-  bool include_emscripten_;
++  Profile profile_;
+   std::map<std::string_view, const Value*, std::less<>> declarations_;
+ };
+ 
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_wire.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_wire.h
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_wire.h
+@@ -0,0 +1,912 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Copyright 2019, 2020, 2023 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice,
++//    this list of conditions and the following disclaimer.
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_WIRE_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_WIRE_H_
++
++#include <span>
++
++#include "qt_filc_dawn_headers.h"
++
++namespace qt_filc::dawn_wire {
++
++using dawn_headers::Declarations;
++using dawn_procs::Camel;
++using dawn_procs::Find;
++using dawn_procs::Module;
++using dawn_procs::ReadArray;
++using dawn_procs::Text;
++using rapidjson::Value;
++
++struct Member {
++  std::string_view name;
++  std::string_view type;
++  std::string_view annotation;
++  std::string_view id_type;
++  std::string_view handle_type;
++  const Value* schema = nullptr;
++  bool return_value = false;
++};
++
++struct Command {
++  std::string_view owner;
++  std::string_view method;
++  std::string_view name;
++  std::string suffix;
++  std::vector<Member> members;
++};
++
++class WireModel {
++ public:
++  WireModel(const Value& schema, const Value& wire)
++      : module(schema, dawn_procs::Profile::kWire), objects(Declarations(module, "object")) {
++    const auto* specials = Find(wire, "special items");
++    if (!specials || !specials->IsObject()) {
++      throw std::invalid_argument("Missing Dawn wire special items");
++    }
++    const auto read_names = [&](const char* key) {
++      std::set<std::string_view> result;
++      ReadArray(*specials, key, [&](const Value& value) {
++        if (!result.emplace(Text(value)).second) {
++          throw std::invalid_argument("Duplicate Dawn wire special item in " + std::string(key));
++        }
++      });
++      return result;
++    };
++    client_side_commands = read_names("client_side_commands");
++    client_side_structures = read_names("client_side_structures");
++    client_handwritten_commands = read_names("client_handwritten_commands");
++    client_special_objects = read_names("client_special_objects");
++    server_pre_handlers = read_names("server_custom_pre_handler_commands");
++    client_handwritten_commands.insert(client_side_commands.begin(), client_side_commands.end());
++
++    for (const auto& [name, object] : objects) {
++      ReadArray(*object, "methods", [&](const Value& method) {
++        if (!module.Includes(method)) {
++          return;
++        }
++        const auto method_name = Text(method, "name");
++        const auto suffix = Camel(name) + Camel(method_name);
++        const auto* result = Find(method, "returns");
++        const auto type = !result ? "void" : result->IsString() ? Text(*result) : Text(*result, "type");
++        const bool returns_object = Text(module.Declaration(type), "category") == "object";
++        if (type != "void" && !returns_object) {
++          if (!client_handwritten_commands.contains(suffix)) {
++            throw std::invalid_argument("Missing handwritten Dawn wire method " + suffix);
++          }
++          return;
++        }
++        if (client_side_commands.contains(suffix)) {
++          return;
++        }
++        Command command{name, method_name, {}, suffix, {{"self", name, "value", {}, {}, nullptr}}};
++        ReadArray(method, "args", [&](const Value& arg) {
++          if (module.Includes(arg)) {
++            command.members.push_back(ReadMember(arg));
++          }
++        });
++        if (returns_object) {
++          command.members.push_back({"result", "ObjectHandle", "value", {}, type, nullptr, true});
++        }
++        commands.push_back(std::move(command));
++      });
++    }
++
++    ReadCommands(wire, "commands", commands);
++    ReadCommands(wire, "return commands", return_commands);
++    SortCommands(commands);
++    SortCommands(return_commands);
++  }
++
++  Module module;
++  std::vector<std::pair<std::string_view, const Value*>> objects;
++  std::set<std::string_view> client_side_commands;
++  std::set<std::string_view> client_side_structures;
++  std::set<std::string_view> client_handwritten_commands;
++  std::set<std::string_view> client_special_objects;
++  std::set<std::string_view> server_pre_handlers;
++  std::vector<Command> commands;
++  std::vector<Command> return_commands;
++
++ private:
++  Member ReadMember(const Value& record) const {
++    Member member{
++        Text(record, "name"), Text(record, "type"), Text(record, "annotation", "value"),
++        Text(record, "id_type"), Text(record, "handle_type"), &record,
++        dawn_headers::Flag(record, "is_return_value"),
++    };
++    Camel(member.name);
++    module.CType(member.type, member.annotation);
++    for (const auto name : {member.id_type, member.handle_type}) {
++      if (!name.empty() && Text(module.Declaration(name), "category") != "object") {
++        throw std::invalid_argument("Dawn wire identifier references a non-object type " + std::string(name));
++      }
++    }
++    return member;
++  }
++
++  void ReadCommands(const Value& wire, const char* section, std::vector<Command>& output) const {
++    const auto* declared = Find(wire, section);
++    if (!declared || !declared->IsObject()) {
++      throw std::invalid_argument("Missing Dawn wire " + std::string(section));
++    }
++    for (const auto& declaration : declared->GetObject()) {
++      const auto name = Text(declaration.name);
++      if (!declaration.value.IsArray()) {
++        throw std::invalid_argument("Expected member list for Dawn wire command " + std::string(name));
++      }
++      Command command{{}, {}, name, Camel(name), {}};
++      for (const auto& member : declaration.value.GetArray()) {
++        command.members.push_back(ReadMember(member));
++      }
++      output.push_back(std::move(command));
++    }
++  }
++
++  static void SortCommands(std::vector<Command>& commands) {
++    const auto name = [](const Command& command) {
++      return command.name.empty() ? std::string(command.owner) + ' ' + std::string(command.method)
++                                  : std::string(command.name);
++    };
++    std::ranges::sort(commands, {}, name);
++    std::set<std::string_view> suffixes;
++    for (const auto& command : commands) {
++      if (!suffixes.insert(command.suffix).second) {
++        throw std::invalid_argument("Duplicate Dawn wire command " + command.suffix);
++      }
++    }
++  }
++};
++
++inline void WriteObjectType(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#ifndef DAWNWIRE_OBJECTTYPE_AUTOGEN_H_
++#define DAWNWIRE_OBJECTTYPE_AUTOGEN_H_
++
++#include "dawn/common/ityp_array.h"
++
++namespace dawn::wire {
++
++)CPP"
++      << "constexpr uint32_t kObjectTypes = " << wire.objects.size() << ";\n\n"
++      << "enum class ObjectType : uint32_t {\n";
++  for (const auto& [name, definition] : wire.objects) {
++    out << "    " << Camel(name) << ",\n";
++  }
++  out << R"CPP(};
++
++template <typename T>
++using PerObjectType = ityp::array<ObjectType, T, kObjectTypes>;
++
++}  // namespace dawn::wire
++
++#endif  // DAWNWIRE_OBJECTTYPE_AUTOGEN_H_
++)CPP";
++}
++
++inline void WriteApiObjects(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#ifndef DAWNWIRE_CLIENT_APIOBJECTS_AUTOGEN_H_
++#define DAWNWIRE_CLIENT_APIOBJECTS_AUTOGEN_H_
++
++#include "dawn/wire/ObjectType_autogen.h"
++#include "dawn/wire/client/ObjectBase.h"
++
++namespace dawn::wire::client {
++
++template <typename T>
++inline constexpr ObjectType ObjectTypeToTypeEnum = static_cast<ObjectType>(-1);
++
++)CPP";
++  for (const auto& [name, object] : wire.objects) {
++    const auto type = Camel(name);
++    const auto c_type = wire.module.CType(name);
++    if (wire.client_special_objects.contains(type)) {
++      out << "class " << type << ";\n";
++    } else {
++      out << "struct " << type << " final : ObjectBase {\n"
++          << "    using ObjectBase::ObjectBase;\n"
++          << "    ObjectType GetObjectType() const override { return ObjectType::" << type << "; }\n"
++          << "};\n";
++    }
++    out << "inline " << type << "* FromAPI(" << c_type << " object) {\n"
++        << "    return reinterpret_cast<" << type << "*>(object);\n}\n"
++        << "inline " << c_type << " ToAPI(" << type << "* object) {\n"
++        << "    return reinterpret_cast<" << c_type << ">(object);\n}\n\n"
++        << "template <>\ninline constexpr ObjectType ObjectTypeToTypeEnum<" << type
++        << "> = ObjectType::" << type << ";\n\n";
++  }
++  out << "}  // namespace dawn::wire::client\n\n#endif  // DAWNWIRE_CLIENT_APIOBJECTS_AUTOGEN_H_\n";
++}
++
++inline void WriteTraits(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#ifndef DAWNWIRE_SERVER_WGPUTRAITS_AUTOGEN_H_
++#define DAWNWIRE_SERVER_WGPUTRAITS_AUTOGEN_H_
++
++#include "dawn/dawn_proc_table.h"
++
++namespace dawn::wire::server {
++
++template <typename T>
++struct WGPUTraits;
++
++)CPP";
++  const auto write = [&](std::string_view type, std::string_view function) {
++    out << "template <>\nstruct WGPUTraits<" << wire.module.CType(type) << "> {\n"
++        << "    static constexpr auto " << function << " = &DawnProcTable::"
++        << Camel(type, false) << function << ";\n};\n\n";
++  };
++  for (const auto& [name, object] : wire.objects) {
++    write(name, "Release");
++  }
++  for (const auto& [name, structure] : Declarations(wire.module, "structure")) {
++    const auto proc = Camel(name) + "FreeMembers";
++    if (std::ranges::any_of(wire.module.procs, [&](const auto& item) { return item.suffix == proc; })) {
++      write(name, "FreeMembers");
++    }
++  }
++  out << "}  // namespace dawn::wire::server\n\n#endif  // DAWNWIRE_SERVER_WGPUTRAITS_AUTOGEN_H_\n";
++}
++
++inline void WriteWireCmd(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#ifndef DAWNWIRE_WIRECMD_AUTOGEN_H_
++#define DAWNWIRE_WIRECMD_AUTOGEN_H_
++
++#include <webgpu/webgpu.h>
++
++#include "dawn/wire/BufferConsumer.h"
++#include "dawn/wire/ObjectType_autogen.h"
++#include "dawn/wire/ObjectHandle.h"
++#include "dawn/wire/WireResult.h"
++
++namespace dawn::wire {
++
++class DeserializeAllocator {
++  public:
++    virtual void* GetSpace(size_t size) = 0;
++};
++
++class ObjectIdResolver {
++  public:
++)CPP";
++  for (const auto& [name, definition] : wire.objects) {
++    out << "    virtual WireResult GetFromId(ObjectId id, " << wire.module.CType(name) << "* out) const = 0;\n"
++        << "    virtual WireResult GetOptionalFromId(ObjectId id, " << wire.module.CType(name)
++        << "* out) const = 0;\n";
++  }
++  out << "};\n\nclass ObjectIdProvider {\n  public:\n";
++  for (const auto& [name, definition] : wire.objects) {
++    out << "    virtual WireResult GetId(" << wire.module.CType(name) << " object, ObjectId* out) const = 0;\n"
++        << "    virtual WireResult GetOptionalId(" << wire.module.CType(name) << " object, ObjectId* out) const = 0;\n";
++  }
++  out << "};\n\n";
++  const auto emit_enum = [&](std::string_view name, const std::vector<Command>& commands) {
++    out << "enum class " << name << " : uint32_t {\n";
++    for (const auto& command : commands) {
++      out << "    " << command.suffix << ",\n";
++    }
++    out << "};\n\n";
++  };
++  emit_enum("WireCmd", wire.commands);
++  emit_enum("ReturnWireCmd", wire.return_commands);
++  out << "struct CmdHeader {\n    uint64_t commandSize;\n};\n\n";
++  const auto emit_commands = [&](std::string_view prefix, const std::vector<Command>& commands) {
++    for (const auto& command : commands) {
++      out << "struct " << prefix << command.suffix << "Cmd {\n"
++          << R"CPP(    size_t GetRequiredSize() const;
++    WireResult Serialize(size_t commandSize, SerializeBuffer* serializeBuffer,
++                         const ObjectIdProvider& objectIdProvider) const;
++    WireResult Serialize(size_t commandSize, SerializeBuffer* serializeBuffer) const;
++    WireResult Deserialize(DeserializeBuffer* deserializeBuffer, DeserializeAllocator* allocator,
++                           const ObjectIdResolver& resolver);
++    WireResult Deserialize(DeserializeBuffer* deserializeBuffer, DeserializeAllocator* allocator);
++)CPP";
++      if (!command.owner.empty()) {
++        out << "    ObjectId selfId;\n";
++      }
++      for (const auto& member : command.members) {
++        out << "    " << wire.module.CType(member.type, member.annotation) << ' '
++            << Camel(member.name, false) << ";\n";
++      }
++      out << "};\n\n";
++    }
++  };
++  emit_commands("", wire.commands);
++  emit_commands("Return", wire.return_commands);
++  out << "}  // namespace dawn::wire\n\n#endif  // DAWNWIRE_WIRECMD_AUTOGEN_H_\n";
++}
++
++std::string WireType(const WireModel& wire, const Member& member) {
++  if (Text(wire.module.Declaration(member.type), "category") != "object") {
++    return wire.module.CType(member.type, member.annotation);
++  }
++  if (member.annotation != "value") {
++    throw std::invalid_argument("Unexpected pointer to Dawn wire object " + std::string(member.type));
++  }
++  return Camel(member.type) + '*';
++}
++
++inline void WriteClientBase(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#ifndef DAWNWIRE_CLIENT_CLIENTBASE_AUTOGEN_H_
++#define DAWNWIRE_CLIENT_CLIENTBASE_AUTOGEN_H_
++
++#include "dawn/wire/ChunkedCommandHandler.h"
++#include "dawn/wire/WireCmd_autogen.h"
++#include "dawn/wire/client/ApiObjects.h"
++
++namespace dawn::wire::client {
++
++class ClientBase : public ChunkedCommandHandler, public ObjectIdProvider {
++  public:
++    ClientBase() = default;
++    ~ClientBase() override = default;
++
++  private:
++)CPP";
++  for (const auto& [name, object] : wire.objects) {
++    const auto c = wire.module.CType(name);
++    out << "    WireResult GetId(" << c << " object, ObjectId* out) const final {\n"
++        << "        DAWN_ASSERT(out != nullptr);\n"
++        << "        if (object == nullptr) {\n            return WireResult::FatalError;\n        }\n"
++        << "        *out = FromAPI(object)->GetWireId();\n"
++        << "        return WireResult::Success;\n    }\n\n"
++        << "    WireResult GetOptionalId(" << c << " object, ObjectId* out) const final {\n"
++        << "        DAWN_ASSERT(out != nullptr);\n"
++        << "        *out = object == nullptr ? 0 : FromAPI(object)->GetWireId();\n"
++        << "        return WireResult::Success;\n    }\n\n";
++  }
++  out << "};\n\n}  // namespace dawn::wire::client\n\n#endif  // DAWNWIRE_CLIENT_CLIENTBASE_AUTOGEN_H_\n";
++}
++
++inline void WriteClientPrototypes(std::ostream& out, const WireModel& wire) {
++  for (const auto& command : wire.return_commands) {
++    out << "WireResult Handle" << command.suffix << "(DeserializeBuffer* deserializeBuffer);\n"
++        << "WireResult Do" << command.suffix << '(';
++    std::string_view separator;
++    for (const auto& member : command.members) {
++      out << separator << (member.handle_type.empty() ? WireType(wire, member) : Camel(member.handle_type) + '*')
++          << ' ' << Camel(member.name, false);
++      separator = ", ";
++    }
++    out << ");\n\n";
++  }
++}
++
++inline void WriteClientHandlers(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#include "dawn/common/Assert.h"
++#include "dawn/wire/client/Client.h"
++
++namespace dawn::wire::client {
++
++)CPP";
++  for (const auto& command : wire.return_commands) {
++    out << "WireResult Client::Handle" << command.suffix << "(DeserializeBuffer* deserializeBuffer) {\n"
++        << "    Return" << command.suffix << "Cmd cmd;\n"
++        << "    WIRE_TRY(cmd.Deserialize(deserializeBuffer, &mWireCommandAllocator));\n";
++    for (const auto& member : command.members) {
++      if (member.handle_type.empty()) {
++        continue;
++      }
++      if (member.type != "ObjectHandle") {
++        throw std::invalid_argument("Invalid incoming Dawn wire handle " + std::string(member.name));
++      }
++      const auto type = Camel(member.handle_type);
++      const auto name = Camel(member.name, false);
++      out << "    " << type << "* " << name << " = Get<" << type << ">(cmd." << name << ".id);\n"
++          << "    if (" << name << " && " << name << "->GetWireGeneration() != cmd." << name
++          << ".generation) {\n        " << name << " = nullptr;\n    }\n";
++    }
++    out << "    return Do" << command.suffix << '(';
++    std::string_view separator;
++    for (const auto& member : command.members) {
++      out << separator << (member.handle_type.empty() ? "cmd." : "") << Camel(member.name, false);
++      separator = ", ";
++    }
++    out << ");\n}\n\n";
++  }
++  out << R"CPP(const volatile char* Client::HandleCommandsImpl(const volatile char* commands, size_t size) {
++    DeserializeBuffer buffer(commands, size);
++    while (buffer.AvailableSize() >= sizeof(CmdHeader) + sizeof(ReturnWireCmd)) {
++        switch (HandleChunkedCommands(buffer.Buffer(), buffer.AvailableSize())) {
++            case ChunkedCommandsResult::Consumed:
++                return commands + size;
++            case ChunkedCommandsResult::Error:
++                return nullptr;
++            case ChunkedCommandsResult::Passthrough:
++                break;
++        }
++        const auto* address = buffer.Buffer() + sizeof(CmdHeader);
++        const auto id = *reinterpret_cast<const volatile ReturnWireCmd*>(address);
++        WireResult result = WireResult::FatalError;
++        switch (id) {
++)CPP";
++  for (const auto& command : wire.return_commands) {
++    out << "            case ReturnWireCmd::" << command.suffix << ":\n"
++        << "                result = Handle" << command.suffix << "(&buffer);\n"
++        << "                break;\n";
++  }
++  out << R"CPP(        }
++        if (result != WireResult::Success) {
++            return nullptr;
++        }
++        mWireCommandAllocator.Reset();
++    }
++    return buffer.AvailableSize() == 0 ? commands : nullptr;
++}
++
++}  // namespace dawn::wire::client
++)CPP";
++}
++
++inline void WriteApiProcs(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#include <algorithm>
++#include <cstring>
++#include <iterator>
++#include <string_view>
++#include <type_traits>
++#include <utility>
++#include <vector>
++
++#include "dawn/wire/client/Client.h"
++#include "dawn/wire/client/webgpu.h"
++
++namespace dawn::wire::client {
++
++template <typename Parent, typename Child, typename... Args>
++Child* Create(Parent parent, Args... args) {
++    if constexpr (std::is_constructible_v<Child, const ObjectBaseParams&, Args...>) {
++        return parent->GetClient()->template Make<Child>(args...).Detach();
++    } else if constexpr (std::is_constructible_v<Child, const ObjectBaseParams&, const ObjectHandle&, Args...>) {
++        return parent->GetClient()->template Make<Child>(parent->GetEventManagerHandle(), args...).Detach();
++    } else if constexpr (std::is_base_of_v<ObjectWithEventsBase, Child>) {
++        return parent->GetClient()->template Make<Child>(parent->GetEventManagerHandle()).Detach();
++    } else {
++        return parent->GetClient()->template Make<Child>().Detach();
++    }
++}
++
++}  // namespace dawn::wire::client
++
++)CPP";
++  std::map<std::string, std::string, std::less<>> receivers;
++  std::set<std::string, std::less<>> free_members;
++  for (const auto& [name, object] : wire.objects) {
++    receivers.emplace(wire.module.CType(name), Camel(name));
++  }
++  for (const auto& [name, structure] : Declarations(wire.module, "structure")) {
++    free_members.insert(Camel(name) + "FreeMembers");
++  }
++  std::map<std::string_view, const Command*, std::less<>> generated;
++  for (const auto& command : wire.commands) {
++    if (!command.owner.empty() && !wire.client_handwritten_commands.contains(command.suffix)) {
++      generated.emplace(command.suffix, &command);
++    }
++  }
++  std::vector<const dawn_procs::Proc*> members;
++  std::vector<const dawn_procs::Proc*> globals;
++  for (const auto& proc : wire.module.procs) {
++    const auto receiver = proc.parameters.empty() ? receivers.end() : receivers.find(proc.parameters.front().type);
++    const bool object_method = receiver != receivers.end() && proc.suffix.starts_with(receiver->second);
++    const bool free = free_members.contains(proc.suffix);
++    if (!object_method && !free) {
++      globals.push_back(&proc);
++      continue;
++    }
++    members.push_back(&proc);
++    out << "DAWN_WIRE_EXPORT " << (proc.nullable_result ? "WGPU_NULLABLE " : "")
++        << proc.result << " wgpuDawnWireClient" << proc.suffix << '(';
++    const auto& self = proc.parameters.front();
++    out << (self.nullable ? "WGPU_NULLABLE " : "") << self.type << " cSelf";
++    for (const auto& param : std::span(proc.parameters).subspan(1)) {
++      out << ", " << (param.nullable ? "WGPU_NULLABLE " : "") << param.type << ' ' << param.name;
++    }
++    out << ") {\n";
++    if (free) {
++      out << "    dawn::wire::client::APIFreeMembers(cSelf);\n}\n\n";
++      continue;
++    }
++    const auto& object = receiver->second;
++    out << "    auto* self = dawn::wire::client::FromAPI(cSelf);\n";
++    const auto write_args = [&](bool leading_separator) {
++      std::string_view separator = leading_separator ? ", " : "";
++      for (const auto& param : std::span(proc.parameters).subspan(1)) {
++        out << separator << param.name;
++        separator = ", ";
++      }
++    };
++    if (const auto command = generated.find(proc.suffix); command != generated.end()) {
++      out << "    dawn::wire::" << proc.suffix << "Cmd cmd;\n    cmd.self = cSelf;\n";
++      const auto result = std::ranges::find(command->second->members, true, &Member::return_value);
++      const bool returns_object = result != command->second->members.end();
++      if (returns_object) {
++        out << "    using namespace dawn::wire::client;\n"
++            << "    auto* result = Create<" << object << "*, " << Camel(result->handle_type) << ">(self";
++        write_args(true);
++        out << ");\n    cmd.result = result->GetWireHandle();\n";
++      }
++      for (const auto& param : std::span(proc.parameters).subspan(1)) {
++        out << "    cmd." << param.name << " = " << param.name << ";\n";
++      }
++      out << "    self->GetClient()->SerializeCommand(cmd);\n";
++      if (returns_object) {
++        out << "    return ToAPI(result);\n";
++      }
++    } else {
++      out << "    return self->API" << proc.suffix.substr(object.size()) << '(';
++      write_args(false);
++      out << ");\n";
++    }
++    out << "}\n\n";
++  }
++  std::ranges::sort(members, {}, [](const auto* proc) { return proc->suffix; });
++  out << R"CPP(namespace {
++struct ProcEntry {
++    WGPUProc proc;
++    std::string_view name;
++};
++
++const ProcEntry kProcs[] = {
++)CPP";
++  for (const auto* proc : members) {
++    out << "    {reinterpret_cast<WGPUProc>(wgpuDawnWireClient" << proc->suffix
++        << "), \"wgpu" << proc->suffix << "\"},\n";
++  }
++  out << R"CPP(};
++}  // namespace
++
++DAWN_WIRE_EXPORT WGPUProc wgpuDawnWireClientGetProcAddress(WGPUStringView name) {
++    if (!name.data) {
++        return nullptr;
++    }
++    const std::string_view procName(name.data, name.length != WGPU_STRLEN ? name.length : strlen(name.data));
++    const auto entry = std::lower_bound(std::begin(kProcs), std::end(kProcs), procName,
++        [](const ProcEntry& proc, std::string_view requested) { return proc.name < requested; });
++    if (entry != std::end(kProcs) && entry->name == procName) {
++        return entry->proc;
++    }
++)CPP";
++  for (const auto* proc : globals) {
++    out << "    if (procName == \"wgpu" << proc->suffix << "\") {\n"
++        << "        return reinterpret_cast<WGPUProc>(wgpuDawnWireClient" << proc->suffix << ");\n    }\n";
++  }
++  out << R"CPP(    return nullptr;
++}
++
++namespace dawn::wire::client {
++
++std::vector<std::string_view> GetProcMapNamesForTesting() {
++    std::vector<std::string_view> names;
++    names.reserve(std::size(kProcs));
++    for (const auto& entry : kProcs) {
++        names.push_back(entry.name);
++    }
++    return names;
++}
++
++constexpr DawnProcTable MakeProcTable() {
++    DawnProcTable procs{};
++)CPP";
++  for (const auto& proc : wire.module.procs) {
++    out << "    procs." << proc.field << " = wgpuDawnWireClient" << proc.suffix << ";\n";
++  }
++  out << R"CPP(    return procs;
++}
++
++static DawnProcTable gProcTable = MakeProcTable();
++
++const DawnProcTable& GetProcs() {
++    return gProcTable;
++}
++
++}  // namespace dawn::wire::client
++)CPP";
++}
++
++inline void WriteServerDoerSignature(std::ostream& out, const WireModel& wire, const Command& command,
++                             std::string_view qualifier) {
++  out << "WireResult " << qualifier << "Do" << command.suffix << '(';
++  std::string_view separator;
++  for (const auto& member : command.members) {
++    out << separator;
++    if (member.return_value) {
++      out << wire.module.CType(member.handle_type.empty() ? member.type : member.handle_type) << '*';
++    } else if (!member.id_type.empty()) {
++      out << "Known<" << wire.module.CType(member.id_type) << '>';
++    } else {
++      out << wire.module.CType(member.type, member.annotation);
++    }
++    out << ' ' << Camel(member.name, false);
++    separator = ", ";
++  }
++  out << ')';
++}
++
++inline void WriteServerPrototypes(std::ostream& out, const WireModel& wire) {
++  for (const auto& command : wire.commands) {
++    out << "WireResult Handle" << command.suffix << "(DeserializeBuffer* deserializeBuffer);\n";
++    WriteServerDoerSignature(out, wire, command, {});
++    out << ";\n\n";
++  }
++  for (const auto name : wire.server_pre_handlers) {
++    out << "WireResult PreHandle" << name << "(const " << name << "Cmd& cmd);\n";
++  }
++}
++
++inline void WriteServerDoers(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#include "dawn/common/Assert.h"
++#include "dawn/wire/server/Server.h"
++
++namespace dawn::wire::server {
++
++)CPP";
++  for (const auto& command : wire.commands) {
++    if (command.owner.empty()) {
++      continue;
++    }
++    WriteServerDoerSignature(out, wire, command, "Server::");
++    out << " {\n    ";
++    const auto result = std::ranges::find(command.members, true, &Member::return_value);
++    if (result != command.members.end()) {
++      out << '*' << Camel(result->name, false) << " = ";
++    }
++    out << "mProcs." << Camel(command.owner, false) << Camel(command.method) << '(';
++    std::string_view separator;
++    for (const auto& member : command.members) {
++      if (!member.return_value) {
++        out << separator << Camel(member.name, false);
++        separator = ", ";
++      }
++    }
++    out << ");\n";
++    if (result != command.members.end()) {
++      out << "    DAWN_ASSERT(*" << Camel(result->name, false) << " != nullptr);\n";
++    }
++    out << "    return WireResult::Success;\n}\n\n";
++  }
++  out << "WireResult Server::DoUnregisterObject(ObjectType type, ObjectId id) {\n"
++      << "    switch (type) {\n";
++  for (const auto& [name, object] : wire.objects) {
++    const auto type = wire.module.CType(name);
++    out << "        case ObjectType::" << Camel(name) << ": {\n"
++        << "            ObjectData<" << type << "> data;\n"
++        << "            WIRE_TRY(Free<" << type << ">(id, &data));\n"
++        << "            if (data.state == AllocationState::Allocated) {\n"
++        << "                DAWN_ASSERT(data.handle != nullptr);\n";
++    if (name == "device") {
++      out << "                mProcs.deviceDestroy(data.handle);\n";
++    }
++    out << "                Release(data.handle);\n"
++        << "            }\n            return WireResult::Success;\n        }\n";
++  }
++  out << "        default:\n            return WireResult::FatalError;\n"
++      << "    }\n}\n\n}  // namespace dawn::wire::server\n";
++}
++
++inline void WriteServerBase(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#ifndef DAWNWIRE_SERVER_SERVERBASE_AUTOGEN_H_
++#define DAWNWIRE_SERVER_SERVERBASE_AUTOGEN_H_
++
++#include <tuple>
++
++#include "dawn/common/Mutex.h"
++#include "dawn/dawn_proc_table.h"
++#include "dawn/wire/ChunkedCommandHandler.h"
++#include "dawn/wire/Wire.h"
++#include "dawn/wire/WireCmd_autogen.h"
++#include "dawn/wire/WireDeserializeAllocator.h"
++#include "dawn/wire/server/ObjectStorage.h"
++#include "dawn/wire/server/WGPUTraits_autogen.h"
++
++namespace dawn::wire::server {
++
++class ServerBase : public ChunkedCommandHandler, public ObjectIdResolver {
++  public:
++    ServerBase(const DawnProcTable& procs) : mProcs(procs) {}
++    ~ServerBase() override = default;
++    Mutex::AutoLock GetGuard() { return Mutex::AutoLock(&mMutex); }
++
++  protected:
++    DawnProcTable mProcs;
++
++    template <typename T>
++    WireResult Get(ObjectId id, Reserved<T>* result) {
++        return std::get<KnownObjects<T>>(mKnown).Get(id, result);
++    }
++
++    template <typename T>
++    WireResult Get(ObjectId id, Known<T>* result) {
++        return std::get<KnownObjects<T>>(mKnown).Get(id, result);
++    }
++
++    template <typename T>
++    WireResult FillReservation(ObjectHandle handle, T nativeHandle, Known<T>* known = nullptr) {
++        auto result = std::get<KnownObjects<T>>(mKnown).FillReservation(handle, nativeHandle, known);
++        if (result == WireResult::FatalError) {
++            Release(nativeHandle);
++        }
++        return result;
++    }
++
++    template <typename T>
++    WireResult Allocate(Reserved<T>* result, ObjectHandle handle,
++                        AllocationState state = AllocationState::Allocated) {
++        auto guard = GetGuard();
++        return std::get<KnownObjects<T>>(mKnown).Allocate(result, handle, state);
++    }
++
++    template <typename T>
++    WireResult Free(ObjectId id, ObjectData<T>* data) {
++        auto guard = GetGuard();
++        Reserved<T> object;
++        WIRE_TRY(Get(id, &object));
++        *data = std::move(*object.data);
++        std::get<KnownObjects<T>>(mKnown).Free(id);
++        return WireResult::Success;
++    }
++
++    bool IsDeviceKnown(WGPUDevice device) const {
++        return std::get<KnownObjects<WGPUDevice>>(mKnown).IsKnown(device);
++    }
++    std::vector<WGPUDevice> GetAllDeviceHandles() const {
++        return std::get<KnownObjects<WGPUDevice>>(mKnown).GetAllHandles();
++    }
++    std::vector<WGPUInstance> GetAllInstanceHandles() const {
++        return std::get<KnownObjects<WGPUInstance>>(mKnown).GetAllHandles();
++    }
++
++    template <typename T>
++    void Release(T handle) {
++        (mProcs.*WGPUTraits<T>::Release)(handle);
++    }
++
++    void DestroyAllObjects() {
++        // Releasing devices first completes their asynchronous work.
++        DestroyKnown<WGPUDevice>();
++)CPP";
++  for (const auto& [name, object] : wire.objects) {
++    if (name != "device") {
++      out << "        DestroyKnown<" << wire.module.CType(name) << ">();\n";
++    }
++  }
++  out << R"CPP(    }
++
++  private:
++    template <typename T>
++    void DestroyKnown() {
++        for (T handle : std::get<KnownObjects<T>>(mKnown).AcquireAllHandles()) {
++            Release(handle);
++        }
++    }
++
++)CPP";
++  for (const auto& [name, object] : wire.objects) {
++    const auto type = wire.module.CType(name);
++    out << "    WireResult GetFromId(ObjectId id, " << type << "* out) const final {\n"
++        << "        return std::get<KnownObjects<" << type << ">>(mKnown).GetNativeHandle(id, out);\n"
++        << "    }\n"
++        << "    WireResult GetOptionalFromId(ObjectId id, " << type << "* out) const final {\n"
++        << "        if (id == 0) {\n            *out = nullptr;\n            return WireResult::Success;\n"
++        << "        }\n        return GetFromId(id, out);\n    }\n\n";
++  }
++  out << "    // Allocate and Free synchronize mutations with asynchronous callbacks.\n"
++      << "    Mutex mMutex;\n    std::tuple<\n";
++  std::string_view separator;
++  for (const auto& [name, object] : wire.objects) {
++    out << separator << "        KnownObjects<" << wire.module.CType(name) << '>';
++    separator = ",\n";
++  }
++  out << "\n    > mKnown;\n};\n\n}  // namespace dawn::wire::server\n\n"
++      << "#endif  // DAWNWIRE_SERVER_SERVERBASE_AUTOGEN_H_\n";
++}
++
++inline void WriteServerHandlers(std::ostream& out, const WireModel& wire) {
++  out << R"CPP(#include "dawn/common/Assert.h"
++#include "dawn/wire/server/Server.h"
++
++namespace dawn::wire::server {
++
++)CPP";
++  for (const auto& command : wire.commands) {
++    out << "WireResult Server::Handle" << command.suffix << "(DeserializeBuffer* deserializeBuffer) {\n"
++        << "    " << command.suffix << "Cmd cmd;\n"
++        << "    WIRE_TRY(cmd.Deserialize(deserializeBuffer, &mAllocator, *this));\n";
++    if (wire.server_pre_handlers.contains(command.suffix)) {
++      out << "    WIRE_TRY(PreHandle" << command.suffix << "(cmd));\n";
++    }
++    for (const auto& member : command.members) {
++      const auto name = Camel(member.name, false);
++      if (member.return_value && !member.handle_type.empty()) {
++        const auto type = wire.module.CType(member.handle_type);
++        out << "    Reserved<" << type << "> " << name << "Data;\n"
++            << "    WIRE_TRY(Allocate(&" << name << "Data, cmd." << name << "));\n"
++            << "    " << name << "Data->generation = cmd." << name << ".generation;\n";
++      }
++    }
++    for (const auto& member : command.members) {
++      if (!member.id_type.empty()) {
++        const auto name = Camel(member.name, false);
++        out << "    Known<" << wire.module.CType(member.id_type) << "> " << name << "Handle;\n"
++            << "    WIRE_TRY(Get(cmd." << name << ", &" << name << "Handle));\n";
++      }
++    }
++    out << "    return Do" << command.suffix << '(';
++    std::string_view separator;
++    for (const auto& member : command.members) {
++      const auto name = Camel(member.name, false);
++      out << separator;
++      if (member.return_value) {
++        out << (member.handle_type.empty() ? "&cmd." + name : '&' + name + "Data->handle");
++      } else if (!member.id_type.empty()) {
++        out << name << "Handle";
++      } else {
++        out << "cmd." << name;
++      }
++      separator = ", ";
++    }
++    out << ");\n}\n\n";
++  }
++  out << R"CPP(const volatile char* Server::HandleCommandsImpl(const volatile char* commands, size_t size) {
++    DeserializeBuffer buffer(commands, size);
++    while (buffer.AvailableSize() >= sizeof(CmdHeader) + sizeof(WireCmd)) {
++        switch (HandleChunkedCommands(buffer.Buffer(), buffer.AvailableSize())) {
++            case ChunkedCommandsResult::Consumed:
++                return commands + size;
++            case ChunkedCommandsResult::Error:
++                return nullptr;
++            case ChunkedCommandsResult::Passthrough:
++                break;
++        }
++        const auto* address = buffer.Buffer() + sizeof(CmdHeader);
++        const auto id = *reinterpret_cast<const volatile WireCmd*>(address);
++        WireResult result;
++        switch (id) {
++)CPP";
++  for (const auto& command : wire.commands) {
++    out << "            case WireCmd::" << command.suffix << ":\n"
++        << "                result = Handle" << command.suffix << "(&buffer);\n"
++        << "                break;\n";
++  }
++  out << R"CPP(            default:
++                result = WireResult::FatalError;
++        }
++        if (result != WireResult::Success) {
++            return nullptr;
++        }
++        mAllocator.Reset();
++    }
++    for (auto instance : GetAllInstanceHandles()) {
++        if (DoInstanceProcessEvents(instance) != WireResult::Success) {
++            return nullptr;
++        }
++    }
++    return buffer.AvailableSize() == 0 ? commands : nullptr;
++}
++
++}  // namespace dawn::wire::server
++)CPP";
++}
++
++}  // namespace qt_filc::dawn_wire
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_WIRE_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_wire_serialization.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_wire_serialization.h
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_wire_serialization.h
+@@ -0,0 +1,656 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Copyright 2019, 2020, 2023 The Dawn & Tint Authors
++//
++// Redistribution and use in source and binary forms, with or without
++// modification, are permitted provided that the following conditions are met:
++//
++// 1. Redistributions of source code must retain the above copyright notice,
++//    this list of conditions and the following disclaimer.
++// 2. Redistributions in binary form must reproduce the above copyright notice,
++//    this list of conditions and the following disclaimer in the documentation
++//    and/or other materials provided with the distribution.
++// 3. Neither the name of the copyright holder nor the names of its
++//    contributors may be used to endorse or promote products derived from
++//    this software without specific prior written permission.
++//
++// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++// AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++// IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
++// DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
++// FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
++// DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
++// SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
++// CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
++// OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_WIRE_SERIALIZATION_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_WIRE_SERIALIZATION_H_
++
++#include "qt_filc_dawn_wire.h"
++
++namespace qt_filc::dawn_wire {
++
++struct WireRecord {
++  std::string_view schema_name;
++  std::string symbol;
++  std::string type;
++  std::string command;
++  std::vector<Member> members;
++  bool returned = false;
++  bool derived = false;
++  bool chained = false;
++  bool extensible = false;
++};
++
++class WireSerializerWriter {
++ public:
++  explicit WireSerializerWriter(const WireModel& wire)
++      : wire_(wire) {
++    const auto& module = wire.module;
++    for (const auto& [name, structure] : dawn_headers::OrderedStructures(module)) {
++      if (name == "string view" || wire.client_side_structures.contains(Camel(name))) {
++        continue;
++      }
++      const auto type = module.CType(name);
++      WireRecord record{
++          .schema_name = name,
++          .symbol = type,
++          .type = type,
++          .command = {},
++          .members = {},
++          .chained = dawn_headers::Chain(*structure, "chained"),
++          .extensible = dawn_headers::Chain(*structure, "extensible"),
++      };
++      ReadArray(*structure, "members", [&](const Value& member) {
++        if (module.Includes(member)) {
++          record.members.push_back({
++              Text(member, "name"), Text(member, "type"), Text(member, "annotation", "value"),
++              {}, {}, &member,
++          });
++        }
++      });
++      ReadArray(*structure, "chain roots", [&](const Value& root) {
++        extensions_[Text(root)].push_back(name);
++      });
++      records_.push_back(std::move(record));
++    }
++    AppendCommands(wire.commands, false);
++    AppendCommands(wire.return_commands, true);
++  }
++
++  void Write(std::ostream& out) const {
++    WritePreamble(out);
++    for (const auto& record : records_) {
++      WriteTransfer(out, record);
++    }
++    for (const auto& record : records_) {
++      WriteSignatures(out, record);
++    }
++    for (const auto& record : records_) {
++      WriteExtraSize(out, record);
++      WriteSerialize(out, record);
++      WriteDeserialize(out, record);
++    }
++    WriteErrors(out);
++    for (const auto& record : records_) {
++      if (!record.command.empty()) {
++        WriteEntryPoints(out, record);
++      }
++    }
++    out << "}  // namespace dawn::wire\n";
++  }
++
++ private:
++  static bool Flag(const Member& member, const char* name) {
++    const auto* value = member.schema ? Find(*member.schema, name) : nullptr;
++    if (!value) {
++      return false;
++    }
++    if (value->IsBool()) {
++      return value->GetBool();
++    }
++    if (value->IsString() && (Text(*value) == "true" || Text(*value) == "false")) {
++      return Text(*value) == "true";
++    }
++    throw std::invalid_argument("Invalid Dawn wire member attribute " + std::string(name));
++  }
++
++  void AppendCommands(const std::vector<Command>& commands, bool returned) {
++    for (const auto& command : commands) {
++      auto symbol = (returned ? "Return" : "") + command.suffix;
++      auto type = symbol + "Cmd";
++      records_.push_back({
++          .schema_name = {},
++          .symbol = std::move(symbol),
++          .type = std::move(type),
++          .command = command.suffix,
++          .members = command.members,
++          .returned = returned,
++          .derived = !command.owner.empty(),
++      });
++    }
++  }
++
++  std::string_view Category(const Member& member) const {
++    return Text(wire_.module.Declaration(member.type), "category");
++  }
++
++  bool Serializable(const Member& member) const {
++    return Category(member) != "function pointer" && Category(member) != "callback function" &&
++           Category(member) != "callback info" && member.type != "void *";
++  }
++
++  bool Translated(const Member& member) const {
++    const auto category = Category(member);
++    return category == "object" || category == "structure" || member.type == "size_t";
++  }
++
++  std::string TransferType(const Member& member) const {
++    const auto category = Category(member);
++    if (category == "object") {
++      return "ObjectId";
++    }
++    if (category == "structure") {
++      return wire_.module.CType(member.type) + "Transfer";
++    }
++    if (member.type == "size_t") {
++      return "uint64_t";
++    }
++    if (!Serializable(member)) {
++      throw std::invalid_argument("Unsupported Dawn wire transfer type " + std::string(member.type));
++    }
++    return wire_.module.CType(member.type);
++  }
++
++  bool Presence(const Member& member) const {
++    return member.annotation != "value" && Category(member) != "object" && Flag(member, "optional");
++  }
++
++  std::string Length(const Member& member, std::string_view expression) const {
++    const auto* length = member.schema ? Find(*member.schema, "length") : nullptr;
++    if (!length) {
++      if (Category(member) == "object") {
++        throw std::invalid_argument("Missing length of Dawn wire object array " + std::string(member.name));
++      }
++      return "1u";
++    }
++    if (length->IsUint64() && length->GetUint64() > 0) {
++      return std::to_string(length->GetUint64()) + "ULL";
++    }
++    if (length->IsString()) {
++      if (Presence(member)) {
++        throw std::invalid_argument("Optional Dawn wire pointer requires a fixed length " + std::string(member.name));
++      }
++      return std::string(expression) + Camel(Text(*length), false);
++    }
++    throw std::invalid_argument("Invalid Dawn wire member length " + std::string(member.name));
++  }
++
++  std::vector<const Member*> WireOrder(const WireRecord& record) const {
++    std::vector<const Member*> order;
++    for (const auto& member : record.members) {
++      if (member.annotation == "const*const*") {
++        throw std::invalid_argument("Unsupported Dawn wire pointer argument " + std::string(member.name));
++      }
++      order.push_back(&member);
++    }
++    std::ranges::stable_sort(order, std::greater{}, [](const auto* member) { return member->annotation; });
++    return order;
++  }
++
++  std::vector<std::string_view> Extensions(const WireRecord& record, bool for_read) const {
++    std::vector<std::string_view> result;
++    if (const auto found = extensions_.find(record.schema_name); found != extensions_.end()) {
++      result = found->second;
++    }
++    if (for_read) {
++      constexpr std::string_view invalid = "dawn injected invalid s type";
++      if (std::ranges::find(result, invalid) == result.end()) {
++        result.push_back(invalid);
++      }
++    }
++    return result;
++  }
++
++  static void WritePreamble(std::ostream& out) {
++    out << R"CPP(#include "dawn/wire/WireCmd_autogen.h"
++
++#include "dawn/common/Assert.h"
++#include "dawn/common/Log.h"
++#include "dawn/common/Numeric.h"
++#include "dawn/wire/BufferConsumer_impl.h"
++#include "dawn/wire/Wire.h"
++
++#include <cstring>
++#include <limits>
++
++#if defined(__GNUC__) || defined(__clang__)
++#pragma GCC diagnostic ignored "-Winvalid-offsetof"
++#endif
++
++namespace dawn::wire {
++namespace {
++
++template <typename T, typename Count>
++WireResult GetSpace(DeserializeAllocator* allocator, Count count, T** out) {
++    const auto bytes = WireAlignSizeofN<T>(count);
++    if (!bytes) {
++        return WireResult::FatalError;
++    }
++    *out = static_cast<T*>(allocator->GetSpace(*bytes));
++    return *out ? WireResult::Success : WireResult::FatalError;
++}
++
++void AddBytes(size_t& size, size_t amount) {
++    constexpr auto max = std::numeric_limits<size_t>::max();
++    size = amount > max - size ? max : size + amount;
++}
++
++struct WGPUChainedStructTransfer {
++    WGPUSType sType;
++    bool hasNext;
++};
++
++struct WGPUStringViewTransfer {
++    bool has_data;
++    uint64_t length;
++};
++
++size_t WGPUStringViewGetExtraRequiredSize(const WGPUStringView& record) {
++    const auto length = record.length == WGPU_STRLEN
++        ? (record.data ? std::strlen(record.data) : 0) : record.length;
++    return WireAlignSizeofN<char>(length).value_or(std::numeric_limits<size_t>::max());
++}
++
++WireResult WGPUStringViewSerialize(const WGPUStringView& record, WGPUStringViewTransfer* transfer,
++                                  SerializeBuffer* buffer, const ObjectIdProvider&) {
++    transfer->has_data = record.data != nullptr;
++    uint64_t length = record.length;
++    if (record.data) {
++        if (length == WGPU_STRLEN) {
++            length = std::strlen(record.data);
++        }
++        if (length > 0) {
++            char* destination;
++            WIRE_TRY(buffer->NextN(length, &destination));
++            memcpy(destination, record.data, length);
++        }
++    }
++    transfer->length = length;
++    return WireResult::Success;
++}
++
++WireResult WGPUStringViewDeserialize(WGPUStringView* record,
++                                    const volatile WGPUStringViewTransfer* transfer,
++                                    DeserializeBuffer* buffer, DeserializeAllocator* allocator,
++                                    const ObjectIdResolver&) {
++    const bool has_data = transfer->has_data;
++    const uint64_t length = transfer->length;
++    if (length > WGPU_STRLEN || (!has_data && length != 0 && length != WGPU_STRLEN)) {
++        return WireResult::FatalError;
++    }
++    if (!has_data || length == 0) {
++        record->data = has_data ? "" : nullptr;
++        record->length = static_cast<size_t>(length);
++        return WireResult::Success;
++    }
++    const volatile char* source;
++    char* destination;
++    WIRE_TRY(buffer->ReadN(length, &source));
++    WIRE_TRY(GetSpace(allocator, length, &destination));
++    memcpy(destination, const_cast<const char*>(source), static_cast<size_t>(length));
++    record->data = destination;
++    record->length = static_cast<size_t>(length);
++    return WireResult::Success;
++}
++
++)CPP";
++  }
++
++  void WriteTransfer(std::ostream& out, const WireRecord& record) const {
++    const auto transfer = record.symbol + "Transfer";
++    out << "struct " << transfer;
++    if (!record.command.empty()) {
++      out << " : CmdHeader";
++    }
++    out << " {\n";
++    if (!record.command.empty()) {
++      out << "    " << (record.returned ? "ReturnWireCmd" : "WireCmd") << " commandId;\n";
++    } else if (record.extensible) {
++      out << "    WGPUBool hasNextInChain;\n";
++    } else if (record.chained) {
++      out << "    WGPUChainedStructTransfer chain;\n";
++    }
++    for (const auto& member : record.members) {
++      if (!Serializable(member)) {
++        continue;
++      }
++      if (member.annotation == "value") {
++        out << "    " << TransferType(member) << ' ' << Camel(member.name, false) << ";\n";
++      } else if (Presence(member)) {
++        out << "    WGPUBool has_" << Camel(member.name, false) << ";\n";
++      }
++    }
++    out << "};\n";
++    if (!record.command.empty()) {
++      out << "static_assert(offsetof(" << transfer << ", commandSize) == 0);\n"
++          << "static_assert(offsetof(" << transfer << ", commandId) == sizeof(CmdHeader));\n";
++    } else if (record.chained) {
++      out << "static_assert(offsetof(" << transfer << ", chain) == 0);\n";
++    }
++    out << '\n';
++  }
++
++  static void WriteSignatures(std::ostream& out, const WireRecord& record) {
++    out << "[[maybe_unused]] size_t " << record.symbol << "GetExtraRequiredSize(const " << record.type << "&);\n"
++        << "[[maybe_unused]] WireResult " << record.symbol << "Serialize(const " << record.type << "&, "
++        << record.symbol << "Transfer*, SerializeBuffer*, const ObjectIdProvider&);\n"
++        << "[[maybe_unused]] WireResult " << record.symbol << "Deserialize(" << record.type << "*, const volatile "
++        << record.symbol << "Transfer*, DeserializeBuffer*, DeserializeAllocator*, const ObjectIdResolver&);\n";
++  }
++
++  void WriteExtraSize(std::ostream& out, const WireRecord& record) const {
++    out << "\nsize_t " << record.symbol << "GetExtraRequiredSize([[maybe_unused]] const "
++        << record.type << "& record) {\n    size_t bytes = 0;\n";
++    if (record.extensible) {
++      out << "    for (auto next = record.nextInChain; next; next = next->next) {\n"
++          << "        switch (next->sType) {\n";
++      for (const auto extension : Extensions(record, false)) {
++        const auto type = wire_.module.CType(extension);
++        out << "            case " << dawn_headers::EnumConstant("s type", extension) << ":\n"
++            << "                AddBytes(bytes, WireAlignSizeof<" << type << "Transfer>());\n"
++            << "                AddBytes(bytes, " << type << "GetExtraRequiredSize("
++            << "*reinterpret_cast<const " << type << "*>(next)));\n"
++            << "                break;\n";
++      }
++      out << "            default:\n"
++          << "                AddBytes(bytes, WireAlignSizeof<WGPUDawnInjectedInvalidSTypeTransfer>());\n"
++          << "                break;\n        }\n    }\n";
++    }
++    for (const auto* member : WireOrder(record)) {
++      if (!Serializable(*member) || Flag(*member, "skip_serialize")) {
++        continue;
++      }
++      const auto name = Camel(member->name, false);
++      const bool structure = Category(*member) == "structure";
++      if (member->annotation != "value") {
++        out << "    ";
++        if (Presence(*member)) {
++          out << "if (record." << name << ") ";
++        }
++        out << "{\n        const auto count = " << Length(*member, "record.") << ";\n"
++            << "        const auto size = WireAlignSizeofN<" << TransferType(*member) << ">(count);\n"
++            << "        if (!size) {\n            return std::numeric_limits<size_t>::max();\n        }\n"
++            << "        AddBytes(bytes, *size);\n";
++        if (structure) {
++          out << "        for (size_t index = 0; index < count; ++index) {\n"
++              << "            AddBytes(bytes, " << wire_.module.CType(member->type)
++              << "GetExtraRequiredSize(record." << name << "[index]));\n        }\n";
++        }
++        out << "    }\n";
++      } else if (structure) {
++        out << "    AddBytes(bytes, " << wire_.module.CType(member->type)
++            << "GetExtraRequiredSize(record." << name << "));\n";
++      }
++    }
++    out << "    return bytes;\n}\n";
++  }
++
++  void Encode(std::ostream& out, const Member& member, const std::string& source,
++              const std::string& target, std::string_view indent, bool optional) const {
++    const auto category = Category(member);
++    out << indent;
++    if (category == "object") {
++      out << "WIRE_TRY(provider.Get" << (optional ? "Optional" : "") << "Id(" << source << ", &" << target << "));\n";
++    } else if (category == "structure") {
++      out << "WIRE_TRY(" << wire_.module.CType(member.type) << "Serialize(" << source << ", &" << target
++          << ", buffer, provider));\n";
++    } else if (!Serializable(member)) {
++      out << "if (" << source << " != nullptr) { return WireResult::FatalError; }\n";
++    } else {
++      out << target << " = " << source << ";\n";
++    }
++  }
++
++  void Decode(std::ostream& out, const Member& member, const std::string& source,
++              const std::string& target, std::string_view indent, bool optional) const {
++    const auto category = Category(member);
++    out << indent;
++    if (category == "object") {
++      out << "WIRE_TRY(resolver.Get" << (optional ? "Optional" : "") << "FromId(" << source << ", &" << target << "));\n";
++    } else if (category == "structure") {
++      out << "WIRE_TRY(" << wire_.module.CType(member.type) << "Deserialize(&" << target << ", &" << source
++          << ", buffer, allocator, resolver));\n";
++    } else if (category == "callback info") {
++      out << target << " = " << dawn_headers::MacroName(member.type) << "_INIT;\n";
++    } else if (!Serializable(member)) {
++      out << target << " = nullptr;\n";
++    } else if (member.type == "size_t") {
++      out << "if (" << source << " > std::numeric_limits<size_t>::max()) { return WireResult::FatalError; }\n"
++          << indent << target << " = checked_cast<size_t>(" << source << ");\n";
++    } else {
++      out << target << " = " << source << ";\n";
++    }
++  }
++
++  void WriteSerialize(std::ostream& out, const WireRecord& record) const {
++    out << "\nWireResult " << record.symbol << "Serialize([[maybe_unused]] const " << record.type
++        << "& record, [[maybe_unused]] " << record.symbol << "Transfer* transfer,\n"
++        << "    [[maybe_unused]] SerializeBuffer* buffer, [[maybe_unused]] const ObjectIdProvider& provider) {\n";
++    if (!record.command.empty()) {
++      out << "    transfer->commandId = " << (record.returned ? "ReturnWireCmd" : "WireCmd")
++          << "::" << record.command << ";\n";
++    }
++    if (record.extensible) {
++      out << "    transfer->hasNextInChain = record.nextInChain != nullptr;\n"
++          << "    for (auto next = record.nextInChain; next; next = next->next) {\n"
++          << "        switch (next->sType) {\n";
++      for (const auto extension : Extensions(record, false)) {
++        const auto type = wire_.module.CType(extension);
++        out << "            case " << dawn_headers::EnumConstant("s type", extension) << ": {\n"
++            << "                " << type << "Transfer* entry;\n"
++            << "                WIRE_TRY(buffer->Next(&entry));\n"
++            << "                memset(entry, 0, sizeof(*entry));\n"
++            << "                entry->chain = {next->sType, next->next != nullptr};\n"
++            << "                WIRE_TRY(" << type << "Serialize(*reinterpret_cast<const " << type
++            << "*>(next), entry, buffer, provider));\n                break;\n            }\n";
++      }
++      out << R"CPP(            default: {
++                dawn::WarningLog() << "Unknown sType " << next->sType << " discarded.";
++                WGPUDawnInjectedInvalidSTypeTransfer* entry;
++                WIRE_TRY(buffer->Next(&entry));
++                memset(entry, 0, sizeof(*entry));
++                entry->chain = {WGPUSType_DawnInjectedInvalidSType, next->next != nullptr};
++                entry->invalidSType = next->sType;
++                break;
++            }
++        }
++    }
++)CPP";
++    }
++    for (const auto* member : WireOrder(record)) {
++      if (Flag(*member, "skip_serialize") || Category(*member) == "callback info") {
++        continue;
++      }
++      const auto name = Camel(member->name, false);
++      if (member->annotation == "value") {
++        Encode(out, *member, "record." + name, "transfer->" + name, "    ", Flag(*member, "optional"));
++        continue;
++      }
++      const auto type = TransferType(*member);
++      if (Presence(*member)) {
++        out << "    transfer->has_" << name << " = record." << name << " != nullptr;\n"
++            << "    if (transfer->has_" << name << ") {\n";
++      } else {
++        out << "    {\n";
++      }
++      out << "        const auto count = " << Length(*member, "record.") << ";\n"
++          << "        if (count != 0 && record." << name << " == nullptr) { return WireResult::FatalError; }\n"
++          << "        " << type << "* entries;\n        WIRE_TRY(buffer->NextN(count, &entries));\n";
++      if (Translated(*member)) {
++        out << "        for (size_t index = 0; index < count; ++index) {\n";
++        if (Category(*member) == "structure") {
++          out << "            memset(&entries[index], 0, sizeof(entries[index]));\n";
++        }
++        Encode(out, *member, "record." + name + "[index]", "entries[index]", "            ",
++               Flag(*member, "array_element_optional"));
++        out << "        }\n";
++      } else {
++        out << "        if (count != 0) { memcpy(entries, record." << name
++            << ", sizeof(*entries) * count); }\n";
++      }
++      out << "    }\n";
++    }
++    out << "    return WireResult::Success;\n}\n";
++  }
++
++  void WriteDeserialize(std::ostream& out, const WireRecord& record) const {
++    out << "\nWireResult " << record.symbol << "Deserialize([[maybe_unused]] " << record.type
++        << "* record, [[maybe_unused]] const volatile " << record.symbol << "Transfer* transfer,\n"
++        << "    [[maybe_unused]] DeserializeBuffer* buffer, [[maybe_unused]] DeserializeAllocator* allocator,\n"
++        << "    [[maybe_unused]] const ObjectIdResolver& resolver) {\n";
++    if (!record.command.empty()) {
++      out << "    if (transfer->commandId != " << (record.returned ? "ReturnWireCmd" : "WireCmd")
++          << "::" << record.command << ") { return WireResult::FatalError; }\n";
++    }
++    if (record.derived) {
++      out << "    record->selfId = transfer->self;\n";
++    }
++    if (record.extensible) {
++      out << R"CPP(    auto** tail = &record->nextInChain;
++    bool hasNext = transfer->hasNextInChain;
++    while (hasNext) {
++        const volatile WGPUChainedStructTransfer* header;
++        WIRE_TRY(buffer->Peek(&header));
++        const auto sType = header->sType;
++        hasNext = header->hasNext;
++        switch (sType) {
++)CPP";
++      for (const auto extension : Extensions(record, true)) {
++        const auto type = wire_.module.CType(extension);
++        out << "            case " << dawn_headers::EnumConstant("s type", extension) << ": {\n"
++            << "                const volatile " << type << "Transfer* entry;\n"
++            << "                " << type << "* value;\n"
++            << "                WIRE_TRY(buffer->Read(&entry));\n"
++            << "                WIRE_TRY(GetSpace(allocator, 1u, &value));\n"
++            << "                value->chain.sType = sType;\n"
++            << "                value->chain.next = nullptr;\n"
++            << "                WIRE_TRY(" << type << "Deserialize(value, entry, buffer, allocator, resolver));\n"
++            << "                *tail = &value->chain;\n                tail = &value->chain.next;\n"
++            << "                break;\n            }\n";
++      }
++      out << "            default:\n                return WireResult::FatalError;\n"
++          << "        }\n    }\n    *tail = nullptr;\n";
++    }
++    for (const auto* member : WireOrder(record)) {
++      const auto name = Camel(member->name, false);
++      if (member->annotation == "value") {
++        Decode(out, *member, "transfer->" + name, "record->" + name, "    ", Flag(*member, "optional"));
++        continue;
++      }
++      const auto type = TransferType(*member);
++      if (Presence(*member)) {
++        out << "    record->" << name << " = nullptr;\n"
++            << "    if (transfer->has_" << name << ") {\n";
++      } else {
++        out << "    {\n";
++      }
++      out << "        const auto count = " << Length(*member, "record->") << ";\n"
++          << "        const volatile " << type << "* entries;\n"
++          << "        WIRE_TRY(buffer->ReadN(count, &entries));\n";
++      if (Flag(*member, "wire_is_data_only")) {
++        out << "        record->" << name << " = const_cast<const " << type << "*>(entries);\n";
++      } else {
++        out << "        " << wire_.module.CType(member->type) << "* decoded;\n"
++            << "        WIRE_TRY(GetSpace(allocator, count, &decoded));\n"
++            << "        record->" << name << " = decoded;\n";
++        if (Translated(*member)) {
++          out << "        for (size_t index = 0; index < count; ++index) {\n";
++          Decode(out, *member, "entries[index]", "decoded[index]", "            ",
++                 Flag(*member, "array_element_optional"));
++          out << "        }\n";
++        } else {
++          out << "        if (count != 0) { memcpy(decoded, const_cast<const " << type
++              << "*>(entries), sizeof(*entries) * count); }\n";
++        }
++      }
++      out << "    }\n";
++    }
++    out << "    return WireResult::Success;\n}\n";
++  }
++
++  void WriteErrors(std::ostream& out) const {
++    out << "\nclass ErrorObjectIdProvider final : public ObjectIdProvider {\n";
++    for (const auto& [name, object] : wire_.objects) {
++      const auto type = wire_.module.CType(name);
++      out << "    WireResult GetId(" << type << ", ObjectId*) const override { return WireResult::FatalError; }\n"
++          << "    WireResult GetOptionalId(" << type << ", ObjectId*) const override { return WireResult::FatalError; }\n";
++    }
++    out << "};\n\nclass ErrorObjectIdResolver final : public ObjectIdResolver {\n";
++    for (const auto& [name, object] : wire_.objects) {
++      const auto type = wire_.module.CType(name);
++      out << "    WireResult GetFromId(ObjectId, " << type << "*) const override { return WireResult::FatalError; }\n"
++          << "    WireResult GetOptionalFromId(ObjectId, " << type << "*) const override { return WireResult::FatalError; }\n";
++    }
++    out << "};\n\n}  // namespace\n\n";
++  }
++
++  static void WriteEntryPoints(std::ostream& out, const WireRecord& record) {
++    const auto type = record.symbol + "Transfer";
++    out << "size_t " << record.type << "::GetRequiredSize() const {\n"
++        << "    size_t bytes = WireAlignSizeof<" << type << ">();\n"
++        << "    AddBytes(bytes, " << record.symbol << "GetExtraRequiredSize(*this));\n"
++        << "    return bytes;\n}\n\n"
++        << "WireResult " << record.type << "::Serialize(size_t commandSize, SerializeBuffer* serializeBuffer,\n"
++        << "    const ObjectIdProvider& provider) const {\n"
++        << "    " << type << "* transfer;\n    WIRE_TRY(serializeBuffer->Next(&transfer));\n"
++        << "    memset(transfer, 0, sizeof(*transfer));\n    transfer->commandSize = commandSize;\n"
++        << "    return " << record.symbol << "Serialize(*this, transfer, serializeBuffer, provider);\n}\n\n"
++        << "WireResult " << record.type << "::Serialize(size_t commandSize, SerializeBuffer* serializeBuffer) const {\n"
++        << "    const ErrorObjectIdProvider provider;\n    return Serialize(commandSize, serializeBuffer, provider);\n}\n\n"
++        << "WireResult " << record.type << "::Deserialize(DeserializeBuffer* deserializeBuffer, DeserializeAllocator* allocator,\n"
++        << "    const ObjectIdResolver& resolver) {\n"
++        << "    const volatile " << type << "* transfer;\n    WIRE_TRY(deserializeBuffer->Read(&transfer));\n"
++        << "    return " << record.symbol << "Deserialize(this, transfer, deserializeBuffer, allocator, resolver);\n}\n\n"
++        << "WireResult " << record.type << "::Deserialize(DeserializeBuffer* deserializeBuffer, DeserializeAllocator* allocator) {\n"
++        << "    const ErrorObjectIdResolver resolver;\n    return Deserialize(deserializeBuffer, allocator, resolver);\n}\n\n";
++  }
++
++  const WireModel& wire_;
++  std::vector<WireRecord> records_;
++  std::map<std::string_view, std::vector<std::string_view>, std::less<>> extensions_;
++};
++
++inline void Generate(const Value& api, const Value& schema,
++                     const std::filesystem::path& output_root) {
++  const WireModel wire(api, schema);
++  std::vector<std::pair<std::filesystem::path, std::string>> outputs;
++  const auto write = [&](std::string_view path, auto emit) {
++    std::ostringstream contents;
++    emit(contents, wire);
++    outputs.emplace_back(output_root / "src/dawn/wire" / path, contents.str());
++  };
++  write("ObjectType_autogen.h", WriteObjectType);
++  write("WireCmd_autogen.h", WriteWireCmd);
++  write("WireCmd_autogen.cpp", [](std::ostream& out, const WireModel& model) {
++    WireSerializerWriter(model).Write(out);
++  });
++  write("client/ApiObjects_autogen.h", WriteApiObjects);
++  write("client/ApiProcs_autogen.cpp.inc", WriteApiProcs);
++  write("client/ClientBase_autogen.h", WriteClientBase);
++  write("client/ClientHandlers_autogen.cpp", WriteClientHandlers);
++  write("client/ClientPrototypes_autogen.inc", WriteClientPrototypes);
++  write("server/ServerBase_autogen.h", WriteServerBase);
++  write("server/ServerDoers_autogen.cpp", WriteServerDoers);
++  write("server/ServerHandlers_autogen.cpp", WriteServerHandlers);
++  write("server/ServerPrototypes_autogen.inc", WriteServerPrototypes);
++  write("server/WGPUTraits_autogen.h", WriteTraits);
++  for (const auto& [path, contents] : outputs) {
++    qt_filc::WriteGeneratedFile(path, contents);
++  }
++}
++
++}  // namespace qt_filc::dawn_wire
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_WIRE_SERIALIZATION_H_
+diff --git a/src/3rdparty/chromium/third_party/dawn/src/dawn/wire/BUILD.gn b/src/3rdparty/chromium/third_party/dawn/src/dawn/wire/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/dawn/src/dawn/wire/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/src/dawn/wire/BUILD.gn
+@@ -43,23 +43,42 @@
+   ]
+ }
+ 
+-dawn_json_generator("gen") {
+-  target = "wire"
+-  outputs = [
+-    "src/dawn/wire/ObjectType_autogen.h",
+-    "src/dawn/wire/WireCmd_autogen.h",
+-    "src/dawn/wire/WireCmd_autogen.cpp",
+-    "src/dawn/wire/client/ApiObjects_autogen.h",
+-    "src/dawn/wire/client/ApiProcs_autogen.cpp.inc",
+-    "src/dawn/wire/client/ClientBase_autogen.h",
+-    "src/dawn/wire/client/ClientHandlers_autogen.cpp",
+-    "src/dawn/wire/client/ClientPrototypes_autogen.inc",
+-    "src/dawn/wire/server/ServerBase_autogen.h",
+-    "src/dawn/wire/server/ServerDoers_autogen.cpp",
+-    "src/dawn/wire/server/ServerHandlers_autogen.cpp",
+-    "src/dawn/wire/server/ServerPrototypes_autogen.inc",
+-    "src/dawn/wire/server/WGPUTraits_autogen.h",
+-  ]
++_wire_outputs = [
++  "src/dawn/wire/ObjectType_autogen.h",
++  "src/dawn/wire/WireCmd_autogen.h",
++  "src/dawn/wire/WireCmd_autogen.cpp",
++  "src/dawn/wire/client/ApiObjects_autogen.h",
++  "src/dawn/wire/client/ApiProcs_autogen.cpp.inc",
++  "src/dawn/wire/client/ClientBase_autogen.h",
++  "src/dawn/wire/client/ClientHandlers_autogen.cpp",
++  "src/dawn/wire/client/ClientPrototypes_autogen.inc",
++  "src/dawn/wire/server/ServerBase_autogen.h",
++  "src/dawn/wire/server/ServerDoers_autogen.cpp",
++  "src/dawn/wire/server/ServerHandlers_autogen.cpp",
++  "src/dawn/wire/server/ServerPrototypes_autogen.inc",
++  "src/dawn/wire/server/WGPUTraits_autogen.h",
++]
++
++if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++  action("gen") {
++    script = qt_filc_dawn_extract
++    run_script_directly = true
++    inputs = [
++      "${dawn_root}/src/dawn/dawn.json",
++      "${dawn_root}/src/dawn/dawn_wire.json",
++    ]
++    outputs = []
++    foreach(output, _wire_outputs) {
++      outputs += [ "${dawn_gen_root}/${output}" ]
++    }
++    args = [ "--generate-wire" ] +
++           rebase_path(inputs + [ dawn_gen_root ], root_build_dir)
++  }
++} else {
++  dawn_json_generator("gen") {
++    target = "wire"
++    outputs = _wire_outputs
++  }
+ }
+ 
+ group("abseil") {

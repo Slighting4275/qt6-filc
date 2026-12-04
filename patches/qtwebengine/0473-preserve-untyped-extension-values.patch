@@ -1,0 +1,169 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -939,7 +939,7 @@
+ using DictionaryTypes = std::map<std::string, const Value*, std::less<>>;
+ using ScalarAliases = std::map<std::string_view, std::string_view, std::less<>>;
+ 
+-enum class ParameterKind { kScalar, kEnum, kDictionary, kArray };
++enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue };
+ 
+ struct Parameter {
+   std::string name;
+@@ -974,6 +974,9 @@
+   if (type == "binary") {
+     return Parameter{std::move(name), "std::vector<uint8_t>", "GetBlob", "is_blob", optional};
+   }
++  if (type == "any") {
++    return Parameter{std::move(name), "base::Value", {}, {}, optional, ParameterKind::kValue};
++  }
+   return std::nullopt;
+ }
+ 
+@@ -1080,6 +1083,9 @@
+     if (item.kind == ParameterKind::kArray || item.optional) {
+       throw std::invalid_argument("Unsupported extension array item type " + name);
+     }
++    if (item.kind == ParameterKind::kValue) {
++      return {std::move(name), "base::Value::List", "GetList", "is_list", optional, ParameterKind::kValue};
++    }
+     return {std::move(name), "std::vector<" + item.type + '>', "GetList", "is_list", optional,
+             ParameterKind::kArray, item.kind == ParameterKind::kEnum ? item.type : std::string(),
+             item.kind == ParameterKind::kDictionary};
+@@ -1123,11 +1129,15 @@
+                      std::string_view destination, std::string_view indent, std::string_view failure,
+                      std::string_view error_key = {}) {
+   const bool with_errors = !error_key.empty();
++  if (parameter.check.empty()) {
++    source << indent << destination << " = " << input << ".Clone();\n";
++    return;
++  }
+   const auto expected = [&]() -> std::string_view {
+     if (parameter.kind == ParameterKind::kDictionary) {
+       return "dictionary";
+     }
+-    if (parameter.kind == ParameterKind::kArray) {
++    if (parameter.kind == ParameterKind::kArray || parameter.getter == "GetList") {
+       return "list";
+     }
+     if (parameter.getter == "GetInt") {
+@@ -1194,6 +1204,8 @@
+     source << indent << "if (!json_schema_compiler::util::Populate"
+            << (parameter.optional ? "Optional" : "") << "ArrayFromList(" << input << ".GetList(), "
+            << destination << error_argument << "))\n" << indent << "  return " << failure << ";\n";
++  } else if (parameter.kind == ParameterKind::kValue) {
++    source << indent << destination << " = " << input << '.' << parameter.getter << "().Clone();\n";
+   } else {
+     source << indent << destination << " = " << input << '.' << parameter.getter << "();\n";
+   }
+@@ -1206,6 +1218,9 @@
+   if (parameter.kind == ParameterKind::kDictionary) {
+     return '(' + variable + ").ToValue()";
+   }
++  if (parameter.kind == ParameterKind::kValue) {
++    return '(' + variable + ").Clone()";
++  }
+   if (!parameter.enum_element.empty()) {
+     return "[](const auto& values) {\n"
+            "      base::Value::List list;\n"
+@@ -1225,8 +1240,8 @@
+ 
+ void RenderManifestProperty(std::ostream& source, const Parameter& parameter,
+                             const std::string& constant, bool root) {
+-  if (parameter.getter == "GetBlob") {
+-    throw std::invalid_argument("Manifest properties must use JSON types");
++  if (parameter.getter == "GetBlob" || parameter.kind == ParameterKind::kValue) {
++    throw std::invalid_argument("Unsupported extension manifest property type " + parameter.type);
+   }
+   const auto* dictionary = root ? "root_dict" : "dict";
+   source << "  if (!";
+@@ -1339,6 +1354,9 @@
+   serialize << "base::Value::Dict " << qualified << "::ToValue() const {\n  base::Value::Dict value;\n";
+   std::set<std::string> names;
+   for (const auto& property : properties.GetObject()) {
++    if (Flag(property.value, "nocompile")) {
++      continue;
++    }
+     const auto key = Text(property.name);
+     const auto member = ReadParameter(property.value, key, enums, dictionaries, aliases);
+     if (!names.insert(member.name).second) {
+@@ -1371,7 +1389,7 @@
+     source << '\n';
+     const auto field = "this->" + member.name;
+     const auto copied = "copy." + member.name;
+-    if (member.kind == ParameterKind::kDictionary) {
++    if (member.kind == ParameterKind::kDictionary || member.kind == ParameterKind::kValue) {
+       if (member.optional) {
+         clone << "  if (" << field << ")\n    " << copied << " = " << field << "->Clone();\n";
+       } else {
+@@ -1460,6 +1478,9 @@
+       throw std::invalid_argument("Recursive extension dictionary " + std::string(id));
+     }
+     for (const auto& property : properties.GetObject()) {
++      if (Flag(property.value, "nocompile")) {
++        continue;
++      }
+       const auto* reference = Find(property.value, "$ref");
+       if (!reference) {
+         if (const auto* items = Find(property.value, "items"); items && items->IsObject()) {
+@@ -1573,8 +1594,11 @@
+   source << ")\n    return std::nullopt;\n  Params params;\n";
+   for (size_t index = 0; index < params.size(); ++index) {
+     const auto& param = params[index];
+-    source << "  if (args.size() > " << index << " && !args[" << index << "].is_none()) {\n"
+-           << "    const auto& input = args[" << index << "];\n";
++    source << "  if (args.size() > " << index;
++    if (param.optional || !param.check.empty()) {
++      source << " && !args[" << index << "].is_none()";
++    }
++    source << ") {\n    const auto& input = args[" << index << "];\n";
+     RenderReadValue(source, param, "input", "params." + param.name, "    ", "std::nullopt");
+     source << "  }";
+     if (!param.optional) {
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -86,6 +86,7 @@
+   if (enable_extensions) {
+     filc_scalar_sources += get_path_info([
+                                           "app_current_window_internal.idl",
++                                          "app_runtime.idl",
+                                           "app_view_guest_internal.json",
+                                           "guest_view_internal.json",
+                                           "hid.idl",
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -27,6 +27,7 @@
+ #include "extensions/buildflags/buildflags.h"
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
++#include "extensions/common/api/app_runtime.h"
+ #include "extensions/common/api/serial.h"
+ #include "extensions/common/api/socket.h"
+ #endif
+@@ -472,5 +473,27 @@
+     if (created_socket.size() != 1 || !created_socket[0].is_dict() ||
+         created_socket[0].GetDict().FindInt("socketId") != 17)
+         return 51;
++
++    namespace app_runtime = extensions::api::app_runtime;
++    auto request_data = base::Value::Dict()
++            .Set("embedderId", "fixture")
++            .Set("data", base::Value::List().Append(7).Append(base::Value()));
++    const auto request = app_runtime::EmbedRequest::FromValue(request_data);
++    if (!request || !request->data || !request->data->is_list())
++        return 52;
++    request_data.FindList("data")->clear();
++    const auto copy = request->Clone();
++    const auto embed_event = app_runtime::OnEmbedRequested::Create(copy);
++    if (embed_event.size() != 1 || !embed_event[0].is_dict())
++        return 53;
++    const auto* embed_data = embed_event[0].GetDict().FindList("data");
++    if (!embed_data || embed_data->size() != 2 || (*embed_data)[0] != base::Value(7) ||
++        !(*embed_data)[1].is_none() || embed_event[0].GetDict().Find("allow") ||
++        embed_event[0].GetDict().Find("deny"))
++        return 54;
++    request_data.Remove("data");
++    const auto absent = app_runtime::EmbedRequest::FromValue(request_data);
++    if (!absent || absent->data || absent->ToValue().Find("data"))
++        return 55;
+ #endif
+ }

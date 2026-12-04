@@ -1,0 +1,322 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index 0a7bcd8..8a59250 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -988,7 +988,7 @@ struct DictionaryType {
+ };
+ using DictionaryTypes = std::map<std::string, DictionaryType, std::less<>>;
+ 
+-enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue, kFunction };
++enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue, kFunction, kChoice };
+ 
+ struct Parameter {
+   std::string name;
+@@ -1004,6 +1004,7 @@ struct Parameter {
+   const Value* inline_additional = nullptr;
+   std::string_view api_name{};
+   std::string inline_array_element{};
++  const Value* inline_choices = nullptr;
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -1117,9 +1118,18 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+                         bool allow_inline_parameters = false) {
+   auto name = FieldName(field_name);
+   const auto optional = Flag(param, "optional");
+-  if (Find(param, "choices") || Find(param, "enum") || Find(param, "default")) {
++  if (Find(param, "enum") || Find(param, "default")) {
+     throw std::invalid_argument("Unsupported compound or defaulted extension parameter " + name);
+   }
++  if (const auto* choices = Find(param, "choices")) {
++    if (in_array || !allow_inline_parameters || !choices->IsArray() || choices->Empty()) {
++      throw std::invalid_argument("Unsupported extension choice " + name);
++    }
++    auto type = ClassName(name);
++    Parameter parameter{std::move(name), std::move(type), {}, {}, optional, ParameterKind::kChoice};
++    parameter.inline_choices = choices;
++    return parameter;
++  }
+   if (const auto* reference = Find(param, "$ref")) {
+     const auto target = Text(*reference);
+     if (const auto enumeration = enums.find(target); enumeration != enums.end()) {
+@@ -1247,6 +1257,16 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+                      std::string_view destination, std::string_view indent, std::string_view failure,
+                      std::string_view error_key = {}) {
+   const bool with_errors = !error_key.empty();
++  const auto error_argument = with_errors ? ", error" : "";
++  const auto read_record = [&] {
++    source << indent << "auto converted = " << parameter.type << "::FromValue(" << input << error_argument << ");\n"
++           << indent << "if (!converted)\n" << indent << "  return " << failure << ";\n"
++           << indent << destination << " = std::move(*converted);\n";
++  };
++  if (parameter.kind == ParameterKind::kChoice) {
++    read_record();
++    return;
++  }
+   const bool callback_placeholder = parameter.kind == ParameterKind::kFunction && parameter.getter.empty();
+   if (callback_placeholder && parameter.optional) {
+     source << indent << "static_cast<void>(" << input << ");\n"
+@@ -1278,7 +1298,6 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+     }
+     return "string";
+   };
+-  const auto error_argument = with_errors ? ", error" : "";
+   source << indent << "if (!" << input << '.' << parameter.check << "()";
+   if (parameter.getter == "GetDouble") {
+     source << " && !" << input << ".is_int()";
+@@ -1318,9 +1337,7 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+       source << indent << "}\n";
+     }
+   } else if (parameter.kind == ParameterKind::kDictionary) {
+-    source << indent << "auto converted = " << parameter.type << "::FromValue(" << input << error_argument << ");\n"
+-           << indent << "if (!converted)\n" << indent << "  return " << failure << ";\n"
+-           << indent << destination << " = std::move(*converted);\n";
++    read_record();
+   } else if (!parameter.enum_element.empty()) {
+     const auto& type = parameter.enum_element;
+     const Parameter item{"element", type, "GetString", "is_string", false, ParameterKind::kEnum};
+@@ -1356,7 +1373,7 @@ std::string RenderValueExpression(const Parameter& parameter, const std::string&
+   if (parameter.kind == ParameterKind::kEnum) {
+     return "ToString(" + variable + ')';
+   }
+-  if (parameter.kind == ParameterKind::kDictionary) {
++  if (parameter.kind == ParameterKind::kDictionary || parameter.kind == ParameterKind::kChoice) {
+     return '(' + variable + ").ToValue()";
+   }
+   if (parameter.kind == ParameterKind::kValue ||
+@@ -1481,12 +1498,18 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+                       const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
+                       std::string_view owner = {}, bool has_additional_properties = false);
+ 
++void RenderChoices(std::ostream& header, std::ostream& source, const Parameter& parameter,
++                   std::string_view owner, const Enums& enums, const DictionaryTypes& dictionaries,
++                   const ScalarAliases& aliases, bool with_errors);
++
+ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
+                             std::string_view owner, const Enums& enums,
+                             const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
+                             bool with_errors = false) {
+   const auto& type = parameter.inline_array_element.empty() ? parameter.type : parameter.inline_array_element;
+-  if (parameter.inline_properties) {
++  if (parameter.inline_choices) {
++    RenderChoices(header, source, parameter, owner, enums, dictionaries, aliases, with_errors);
++  } else if (parameter.inline_properties) {
+     RenderDictionary(header, source, type, *parameter.inline_properties,
+                      enums, dictionaries, aliases, with_errors, false, owner,
+                      parameter.inline_additional != nullptr);
+@@ -1506,6 +1529,7 @@ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Par
+ void RenderCloneField(std::ostream& clone, const Parameter& member, const std::string& field) {
+   const auto copied = "copy." + member.name;
+   if (member.kind == ParameterKind::kDictionary || member.kind == ParameterKind::kValue ||
++      member.kind == ParameterKind::kChoice ||
+       (member.kind == ParameterKind::kFunction && member.getter.empty())) {
+     if (member.optional) {
+       clone << "  if (" << field << ")\n    " << copied << " = " << field << "->Clone();\n";
+@@ -1529,6 +1553,96 @@ void RenderCloneField(std::ostream& clone, const Parameter& member, const std::s
+   }
+ }
+ 
++std::string ChoiceName(const Value& type) {
++  if (const auto* items = Find(type, "items")) {
++    return ChoiceName(*items) + 's';
++  }
++  if (const auto* reference = Find(type, "$ref")) {
++    return std::string(Text(*reference));
++  }
++  return std::string(Text(type, "type"));
++}
++
++void RenderChoices(std::ostream& header, std::ostream& source, const Parameter& parameter,
++                   std::string_view owner, const Enums& enums, const DictionaryTypes& dictionaries,
++                   const ScalarAliases& aliases, bool with_errors) {
++  const auto& type = parameter.type;
++  const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
++  const auto error_parameter = with_errors ? ", std::u16string& error" : "";
++  const auto error_argument = with_errors ? ", error" : "";
++  header << "struct " << type << " {\n"
++         << "  " << type << "();\n  ~" << type << "();\n"
++         << "  " << type << "(const " << type << "&) = delete;\n"
++         << "  " << type << "& operator=(const " << type << "&) = delete;\n"
++         << "  " << type << '(' << type << "&&) noexcept;\n"
++         << "  " << type << "& operator=(" << type << "&&) noexcept;\n"
++         << "  static bool Populate(const base::Value&, " << type << '&' << error_parameter << ");\n"
++         << "  static std::optional<" << type << "> FromValue(const base::Value&" << error_parameter << ");\n"
++         << "  " << type << " Clone() const;\n"
++         << "  base::Value ToValue() const;\n\n";
++  std::ostringstream nested;
++  std::ostringstream clone;
++  std::ostringstream serialize;
++  source << qualified << "::" << type << "() = default;\n"
++         << qualified << "::~" << type << "() = default;\n"
++         << qualified << "::" << type << '(' << type << "&&) noexcept = default;\n"
++         << qualified << "& " << qualified << "::operator=(" << type << "&&) noexcept = default;\n\n"
++         << "bool " << qualified << "::Populate(const base::Value& value, " << type << "& out"
++         << error_parameter << ") {\n"
++         << "  " << type << " parsed;\n";
++  clone << qualified << ' ' << qualified << "::Clone() const {\n  " << type << " copy;\n";
++  serialize << "base::Value " << qualified << "::ToValue() const {\n  base::Value result;\n";
++  std::set<std::string> alternatives;
++  std::string expected = "expected ";
++  std::string_view delimiter;
++  for (const auto& choice : parameter.inline_choices->GetArray()) {
++    const auto choice_name = ChoiceName(choice);
++    auto identifier = choice_name;
++    std::ranges::replace(identifier, '.', '_');
++    auto member = ReadParameter(choice, identifier, enums, dictionaries, aliases, false, true);
++    if (member.check.empty() || member.optional || !alternatives.insert(member.name).second) {
++      throw std::invalid_argument("Invalid or repeated extension choice " + choice_name);
++    }
++    member.name = "as_" + member.name;
++    member.optional = true;
++    RenderInlineParameter(header, nested, member, qualified, enums, dictionaries, aliases, with_errors);
++    header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
++    source << "  if (value." << member.check << "()) {\n";
++    RenderReadValue(source, member, "value", "parsed." + member.name, "    ", "false",
++                    with_errors ? choice_name : std::string_view());
++    source << "    out = std::move(parsed);\n    return true;\n  }\n";
++    const auto field = "this->" + member.name;
++    RenderCloneField(clone, member, field);
++    const bool is_enum = member.kind == ParameterKind::kEnum;
++    serialize << "  if (" << field;
++    if (is_enum) {
++      serialize << " != " << member.type << "::kNone";
++    }
++    serialize << ") {\n"
++              << "    DCHECK(result.is_none());\n"
++              << "    result = base::Value(" << RenderValueExpression(member, is_enum ? field : '*' + field)
++              << ");\n"
++              << "  }\n";
++    expected += delimiter;
++    expected += choice_name;
++    delimiter = " or ";
++  }
++  if (with_errors) {
++    source << "  error = u" << QuoteCString(expected + ", got ")
++           << " + base::ASCIIToUTF16(base::Value::GetTypeName(value.type()));\n";
++  }
++  header << "};\n\n";
++  source << "  return false;\n}\n\n"
++         << "std::optional<" << qualified << "> " << qualified << "::FromValue(const base::Value& value"
++         << error_parameter << ") {\n"
++         << "  " << type << " result;\n"
++         << "  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
++         << "  return result;\n}\n\n"
++         << clone.str() << "  return copy;\n}\n\n"
++         << serialize.str() << "  DCHECK(!result.is_none());\n  return result;\n}\n\n"
++         << nested.str();
++}
++
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+                       const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
+@@ -1715,6 +1829,9 @@ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums&
+       if (const auto* additional = Find(member, "additionalProperties"); additional && additional->IsObject()) {
+         visit_children(visit_children, *additional);
+       }
++      for (const auto& choice : Array(member, "choices")) {
++        visit_children(visit_children, choice);
++      }
+       if (const auto* nested = Find(member, "properties"); nested && nested->IsObject()) {
+         for (const auto& property : nested->GetObject()) {
+           visit_children(visit_children, property.value);
+@@ -1851,7 +1968,7 @@ void RenderParams(std::ostream& header, std::ostream& source, const std::vector<
+   for (size_t index = 0; index < params.size(); ++index) {
+     const auto& param = params[index];
+     source << "  if (args.size() > " << index;
+-    if (with_errors || param.optional || !param.check.empty()) {
++    if (with_errors || param.optional || !param.check.empty() || param.kind == ParameterKind::kChoice) {
+       source << " && !args[" << index << "].is_none()";
+     }
+     source << ") {\n    const auto& input = args[" << index << "];\n";
+@@ -2262,11 +2379,12 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+   source << "// Generated by the Qt Fil-C extension schema compiler.\n"
+          << "#include " << QuoteCString(include) << "\n"
+          << "#include <utility>\n"
++         << "#include \"base/check.h\"\n"
+          << "#include \"base/notreached.h\"\n"
+          << "#include \"base/strings/utf_string_conversions.h\"\n"
+          << "#include \"tools/json_schema_compiler/util.h\"\n";
+   if (with_errors) {
+-    source << "#include \"base/check.h\"\n#include \"base/strings/string_number_conversions.h\"\n";
++    source << "#include \"base/strings/string_number_conversions.h\"\n";
+   }
+   const auto* manifest = Find(api, "manifest_keys");
+   if (manifest) {
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 25309fb..ae6fa42 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -82,6 +82,7 @@ generated_types("generated_api_types") {
+                                        "protocol_handlers.idl",
+                                        "runtime.json",
+                                        "shared_module.idl",
++                                       "storage.json",
+                                        "system_cpu.idl",
+                                        "system_memory.idl",
+                                        "system_network.idl",
+@@ -99,6 +100,7 @@ generated_types("generated_api_types") {
+                                           "app_current_window_internal.idl",
+                                           "app_runtime.idl",
+                                           "app_view_guest_internal.json",
++                                          "app_window.idl",
+                                           "automation_internal.idl",
+                                           "file_system.idl",
+                                           "guest_view_internal.json",
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index ffed6c6..bff1982 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -24,6 +24,7 @@
+ #include "extensions/common/api/protocol_handlers.h"
+ #include "extensions/common/api/runtime.h"
+ #include "extensions/common/api/shared_module.h"
++#include "extensions/common/api/storage.h"
+ #include "extensions/common/api/system_cpu.h"
+ #include "extensions/common/api/system_memory.h"
+ #include "extensions/common/api/system_network.h"
+@@ -37,6 +38,7 @@
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "extensions/common/api/app_runtime.h"
++#include "extensions/common/api/app_window.h"
+ #include "extensions/common/api/file_system.h"
+ #include "extensions/common/api/icon_variants.h"
+ #include "extensions/common/api/printer_provider.h"
+@@ -706,4 +708,37 @@ int main()
+             return 79;
+     }
+ #endif
++
++    {
++        namespace storage = extensions::api::storage;
++        using StorageGet = storage::StorageArea::Get::Params;
++        const auto keys = StorageGet::Create(base::Value::List().Append(
++                base::Value::List().Append("first").Append("second")));
++        if (!keys || !keys->keys || keys->keys->as_strings != std::vector<std::string>{"first", "second"} ||
++            keys->keys->Clone().ToValue().GetList().size() != 2 ||
++            StorageGet::Create(base::Value::List().Append(base::Value::List().Append(7))))
++            return 80;
++        const auto default_keys = base::Value::Dict().Set("first", 1).Set("second", true);
++        const auto defaults = StorageGet::Create(base::Value::List().Append(default_keys.Clone()));
++        if (!defaults || !defaults->keys || !defaults->keys->as_object ||
++            defaults->keys->Clone().ToValue().GetDict() != default_keys ||
++            storage::sync::QUOTA_BYTES != 102400 || storage::local::QUOTA_BYTES != 10485760)
++            return 81;
++    }
++
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++    {
++        using WindowOptions = extensions::api::app_window::CreateWindowOptions;
++        const auto simple_frame = WindowOptions::FromValue(base::Value::Dict().Set("frame", "none"));
++        if (!simple_frame || !simple_frame->frame || simple_frame->frame->as_string != "none")
++            return 82;
++        const auto frame_options = base::Value::Dict().Set("frame",
++                base::Value::Dict().Set("type", "chrome").Set("color", "#112233"));
++        const auto styled_frame = WindowOptions::FromValue(frame_options);
++        if (!styled_frame || !styled_frame->frame || !styled_frame->frame->as_frame_options ||
++            styled_frame->frame->as_frame_options->color != "#112233" ||
++            styled_frame->Clone().ToValue() != frame_options)
++            return 83;
++    }
++#endif
+ }

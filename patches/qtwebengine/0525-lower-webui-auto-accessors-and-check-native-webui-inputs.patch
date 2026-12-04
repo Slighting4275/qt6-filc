@@ -1,0 +1,531 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1605,6 +1605,12 @@
+ #else
+       throw std::invalid_argument("WebUI minification requires the Fil-C TypeScript generator");
+ #endif
++    } else if (command == "webui-lint") {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++      qt_filc::LintWebUiFiles(std::span(argv + 2, argc - 2));
++#else
++      throw std::invalid_argument("WebUI lint requires the Fil-C TypeScript generator");
++#endif
+     } else if (command == "webui-minify-file" && argc == 4) {
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+       qt_filc::WriteGeneratedFile(
+@@ -1832,7 +1838,7 @@
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+           "webui-css-wrapper, webui-html-wrapper, webui-ts-library, webui-module-bundle, "
+-          "webui-minify, webui-minify-file, "
++          "webui-minify, webui-minify-file, webui-lint, "
+           "about-tracing, "
+           "grit-preprocess, blink-make-names, "
+           "blink-qualified-attribute-names, blink-element-factory, blink-element-type-helpers, "
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -2499,7 +2499,10 @@
+ 
+   std::string ReturnType() const {
+     const auto body = Field(function_, "body");
+-    const auto count = ts_node_named_child_count(body);
++    auto count = ts_node_named_child_count(body);
++    while (count > 0 && Kind(ts_node_named_child(body, count - 1)) == "comment") {
++      --count;
++    }
+     // A direct return at the end of the body rules out an implicit undefined.
+     if (Kind(body) != "statement_block" || count == 0 ||
+         Kind(ts_node_named_child(body, count - 1)) != "return_statement") {
+@@ -2604,6 +2607,10 @@
+     if (HasLocalBinding(source_, identifier, name)) {
+       return {};
+     }
++    constexpr std::string_view constructors[]{"Array", "Boolean", "Number", "Object", "String"};
++    if (std::ranges::contains(constructors, name) && IsGlobal(identifier, name)) {
++      return "typeof " + std::string(name);
++    }
+     const auto constant = TopLevelConstant(source_, identifier, name);
+     return ExpressionType(Field(constant, "value"), depth + 1);
+   }
+@@ -2620,6 +2627,20 @@
+     }
+     const auto callee = Field(call, "function");
+     const auto name = NodeText(source_, callee);
++    if (Kind(callee) == "call_expression" &&
++        ts_node_named_child_count(Field(call, "arguments")) == 0) {
++      const auto bound = Field(callee, "function");
++      const auto target = Field(bound, "object");
++      const auto arguments = Field(callee, "arguments");
++      if (Kind(bound) == "member_expression" && Kind(target) == "identifier" &&
++          NodeText(source_, Field(bound, "property")) == "bind" &&
++          ts_node_named_child_count(arguments) == 1 &&
++          Kind(ts_node_named_child(arguments, 0)) == "this" &&
++          imported_values_.contains(NodeText(source_, target)) &&
++          !HasLocalBinding(source_, target, NodeText(source_, target))) {
++        return "ReturnType<typeof " + std::string(NodeText(source_, target)) + '>';
++      }
++    }
+     if (Kind(callee) == "member_expression" && !HasToken(callee, "optional_chain")) {
+       const auto receiver = Field(callee, "object");
+       const auto method = NodeText(source_, Field(callee, "property"));
+@@ -3474,7 +3495,8 @@
+ 
+ using SyntaxTree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
+ 
+-SyntaxTree ParseSource(const fs::path& path, std::string_view source) {
++SyntaxTree ParseSource(const fs::path& path, std::string_view source,
++                       bool allow_errors = false) {
+   if (source.size() > std::numeric_limits<uint32_t>::max()) {
+     throw std::invalid_argument("DevTools input is too large: " +
+                                 path.string());
+@@ -3488,12 +3510,67 @@
+   SyntaxTree tree(ts_parser_parse_string(parser.get(), nullptr, source.data(),
+                                          static_cast<uint32_t>(source.size())),
+                   ts_tree_delete);
+-  if (!tree || ts_node_has_error(ts_tree_root_node(tree.get()))) {
++  if (!tree || (!allow_errors && ts_node_has_error(ts_tree_root_node(tree.get())))) {
+     throw std::invalid_argument("Cannot parse TypeScript in " + path.string());
+   }
+   return tree;
+ }
+ 
++void CollectAutoAccessorEdits(const fs::path& path, std::string_view source,
++                              TSNode node, size_t& names,
++                              std::vector<SourceEdit>& edits) {
++  if (Kind(node) == "public_field_definition") {
++    TSNode keyword{};
++    bool decorator = false;
++    for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
++      const auto child = ts_node_child(node, i);
++      const auto kind = Kind(child);
++      if (kind == "accessor" || (kind == "ERROR" && NodeText(source, child) == "accessor")) {
++        keyword = child;
++      }
++      decorator |= kind == "decorator";
++    }
++    if (!ts_node_is_null(keyword)) {
++      const auto name = Field(node, "name");
++      const auto annotation = Field(node, "type");
++      if (decorator || Kind(name) != "property_identifier" ||
++          !IsTypeAnnotation(Kind(annotation)) || HasToken(node, "?") || HasToken(node, "declare")) {
++        Unsupported(path, node);
++      }
++      std::string storage;
++      do {
++        storage = "#qtFilcAccessor" + std::to_string(names++);
++      } while (source.contains(storage));
++      const auto modifiers = source.substr(ts_node_start_byte(node),
++          ts_node_start_byte(keyword) - ts_node_start_byte(node));
++      const auto property = std::string(NodeText(source, name));
++      const auto type = std::string(NodeText(source, annotation));
++      const auto value = Field(node, "value");
++      std::string replacement;
++      if (HasToken(node, "static")) {
++        replacement += "static ";
++      }
++      replacement += storage + type;
++      if (!ts_node_is_null(value)) {
++        replacement += " = ";
++        replacement += NodeText(source, value);
++      }
++      replacement += ";\n";
++      replacement += modifiers;
++      replacement += "get " + property + "()" + type + " { return this." + storage + "; }\n";
++      replacement += modifiers;
++      replacement += "set " + property + "(value" + type + ") { this." + storage + " = value; }";
++      auto edit = RemoveNode(node);
++      edit.replacement = std::move(replacement);
++      edits.push_back(std::move(edit));
++      return;
++    }
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++    CollectAutoAccessorEdits(path, source, ts_node_named_child(node, i), names, edits);
++  }
++}
++
+ uint32_t ReadStringEscape(const fs::path& path,
+                           TSNode node,
+                           std::string_view literal,
+@@ -5966,6 +6043,158 @@
+ 
+ }  // namespace
+ 
++std::string LowerTypeScriptAutoAccessors(const fs::path& path, std::string_view source) {
++  if (!source.contains("accessor")) {
++    return std::string(source);
++  }
++  const auto tree = ParseSource(path, source, true);
++  size_t names = 0;
++  std::vector<SourceEdit> edits;
++  CollectAutoAccessorEdits(path, source, ts_tree_root_node(tree.get()), names, edits);
++  if (edits.empty()) {
++    return std::string(source);
++  }
++  DevToolsTypeScriptOutput output;
++  RenderErasedSource(source, edits, output);
++  return std::move(output.script);
++}
++
++void VerifyWebUiTypeScriptLint(const fs::path& path, std::string_view source,
++                               bool define_class_fields) {
++  const auto tree = ParseSource(path, source, true);
++  const auto root = ts_tree_root_node(tree.get());
++  const auto checked = LowerTypeScriptAutoAccessors(path, source);
++  ParseSource(path, checked);
++  bool lit = false;
++  bool polymer = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) == "import_statement") {
++      auto module = NodeText(source, Field(statement, "source"));
++      if (module.size() >= 2) {
++        module = module.substr(1, module.size() - 2);
++        lit |= module.ends_with("/resources/lit/v3_0/lit.rollup.js");
++        polymer |= module.ends_with("/resources/polymer/v3_0/polymer/polymer_bundled.min.js");
++      }
++    }
++  }
++  const auto report = [&](TSNode node, std::string_view rule, std::string_view detail) {
++    const auto line = ts_node_start_point(node).row + 1;
++    const auto directive = "eslint-disable-next-line " + std::string(rule);
++    for (auto previous = ts_node_prev_named_sibling(node); Kind(previous) == "comment";
++         previous = ts_node_prev_named_sibling(previous)) {
++      if (ts_node_end_point(previous).row + 2 == line &&
++          NodeText(source, previous).contains(directive)) {
++        return;
++      }
++    }
++    throw std::runtime_error(path.string() + ':' + std::to_string(line) + " [" +
++                             std::string(rule) + "] " + std::string(detail));
++  };
++  const auto visit = [&](auto&& self, TSNode node) -> void {
++    const auto kind = Kind(node);
++    if (IsClassDeclaration(kind) && (lit || polymer)) {
++      const auto body = Field(node, "body");
++      std::map<std::string_view, TSNode> properties;
++      std::set<std::string_view> fields;
++      for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++        const auto member = ts_node_named_child(body, i);
++        if (Kind(member) == "method_definition" &&
++            NodeText(source, Field(member, "name")) == "properties") {
++          const auto statements = Field(member, "body");
++          for (uint32_t j = 0; j < ts_node_named_child_count(statements); ++j) {
++            const auto statement = ts_node_named_child(statements, j);
++            const auto value = ts_node_named_child(statement, 0);
++            if (Kind(statement) != "return_statement" || Kind(value) != "object") {
++              continue;
++            }
++            for (uint32_t k = 0; k < ts_node_named_child_count(value); ++k) {
++              const auto pair = ts_node_named_child(value, k);
++              const auto key = Field(pair, "key");
++              if (Kind(pair) == "pair" && Kind(key) == "property_identifier") {
++                properties.emplace(NodeText(source, key), pair);
++              }
++            }
++          }
++        }
++      }
++      for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++        const auto member = ts_node_named_child(body, i);
++        if (Kind(member) != "public_field_definition") {
++          continue;
++        }
++        const auto name = NodeText(source, Field(member, "name"));
++        bool accessor = HasToken(member, "accessor");
++        for (uint32_t j = 0; j < ts_node_named_child_count(member); ++j) {
++          const auto child = ts_node_named_child(member, j);
++          accessor |= Kind(child) == "ERROR" && NodeText(source, child) == "accessor";
++        }
++        const bool reactive = properties.contains(name);
++        fields.insert(name);
++        if (lit && define_class_fields && reactive != accessor) {
++          report(member, "@webui-eslint/lit-property-accessor",
++                 reactive ? "A reactive Lit field requires accessor."
++                          : "A nonreactive Lit field must be an ordinary field.");
++        }
++        if (polymer && define_class_fields && !accessor && reactive != HasToken(member, "declare")) {
++          report(member, "@webui-eslint/polymer-property-declare",
++                 reactive ? "A reactive Polymer field requires declare."
++                          : "A nonreactive Polymer field must be an ordinary field.");
++        }
++      }
++      if (polymer) {
++        for (const auto& [name, declaration] : properties) {
++          if (!fields.contains(name) && !name.ends_with("Enum") && !name.ends_with("Enum_")) {
++            report(declaration, "@webui-eslint/polymer-property-class-member",
++                   "A Polymer property also requires a class field.");
++          }
++        }
++      }
++    }
++    if (kind == "as_expression") {
++      auto value = ts_node_named_child(node, 0);
++      if (Kind(value) == "parenthesized_expression") {
++        value = ts_node_named_child(value, 0);
++      }
++      const auto type = ts_node_named_child(node, 1);
++      if (Kind(value) == "as_expression" && !ts_node_is_null(type) &&
++          NodeText(source, ts_node_named_child(value, 1)) == NodeText(source, type)) {
++        report(node, "@typescript-eslint/no-unnecessary-type-assertion",
++               "The value already has the asserted type.");
++      }
++    }
++    if (IsFunctionScope(kind) && HasToken(node, "async")) {
++      const auto body = Field(node, "body");
++      if (Kind(body) == "statement_block" && ts_node_named_child_count(body) > 0 &&
++          !HasValueReturn(body)) {
++        const auto awaits = [&](auto&& recurse, TSNode statement) -> bool {
++          if (Kind(statement) == "await_expression" ||
++              (Kind(statement) == "for_in_statement" && HasToken(statement, "await"))) {
++            return true;
++          }
++          if (IsFunctionScope(Kind(statement))) {
++            return false;
++          }
++          for (uint32_t i = 0; i < ts_node_named_child_count(statement); ++i) {
++            if (recurse(recurse, ts_node_named_child(statement, i))) {
++              return true;
++            }
++          }
++          return false;
++        };
++        if (!awaits(awaits, body)) {
++          report(node, "@typescript-eslint/require-await",
++                 "An async function must await work or return a promise.");
++        }
++      }
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++      self(self, ts_node_named_child(node, i));
++    }
++  };
++  visit(visit, root);
++}
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+                                                 std::string_view source,
+                                                 DevToolsTypeScriptMode mode,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -42,6 +42,10 @@
+ 
+ void VerifyTypeScriptSyntax(const std::filesystem::path& path,
+                             std::string_view source);
++std::string LowerTypeScriptAutoAccessors(const std::filesystem::path& path,
++                                         std::string_view source);
++void VerifyWebUiTypeScriptLint(const std::filesystem::path& path,
++                               std::string_view source, bool define_class_fields);
+ 
+ std::string MinifyWebUiJavaScript(const std::filesystem::path& path,
+                                   std::string_view source,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc
+@@ -382,7 +382,7 @@
+       output = "import {css, CSSResultGroup} from '" + scheme +
+                "//resources/lit/v3_0/lit.rollup.js';\n" + imports + "\n\n";
+       output += R"(let instance: CSSResultGroup|null = null;
+-export function getCss() {
++export function getCss(): CSSResultGroup {
+   return instance || (instance = [...[)";
+       for (size_t i = 0; i < dependencies.size(); ++i) {
+         if (i != 0) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_html.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_html.cc
+@@ -232,13 +232,13 @@
+     output = import("{html} from ", kLit) + "import type {" + class_name +
+              "} from './" + stem + ".js';\n" + imports +
+              "\nexport function getHtml(this: " + class_name +
+-             ") {\n  return html";
++             "): ReturnType<typeof html> {\n  return html";
+   } else if (type == Template::kPolymer) {
+     output = import("{html} from ", kPolymer) +
+-             "export function getTemplate() {\n  return html";
++             "export function getTemplate(): ReturnType<typeof html> {\n  return html";
+   } else {
+     output = import("{getTrustedHTML} from ", kStaticTypes) +
+-             "export function getTemplate() {\n  return getTrustedHTML";
++             "export function getTemplate(): ReturnType<typeof getTrustedHTML> {\n  return getTrustedHTML";
+   }
+   return output + "`<!--_html_template_start_-->" + content +
+          "<!--_html_template_end_-->`;\n}";
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -140,6 +140,7 @@
+ 
+ struct InheritedOptions {
+   std::optional<bool> skip_lib_check;
++  std::optional<bool> define_class_fields;
+   Strings types;
+ };
+ 
+@@ -160,6 +161,13 @@
+         }
+         output.skip_lib_check = skip->value.GetBool();
+       }
++      const auto fields = compiler->value.FindMember("useDefineForClassFields");
++      if (!output.define_class_fields && fields != compiler->value.MemberEnd()) {
++        if (!fields->value.IsBool()) {
++          throw std::runtime_error("Invalid useDefineForClassFields in " + config.string());
++        }
++        output.define_class_fields = fields->value.GetBool();
++      }
+       const auto types = compiler->value.FindMember("types");
+       if (seen.size() == 1 && types != compiler->value.MemberEnd()) {
+         if (!types->value.IsArray()) {
+@@ -292,7 +300,7 @@
+     }
+     auto [cached, load] = sources_.try_emplace(*file);
+     if (load) {
+-      cached->second = ReadNormalizedText(*file);
++      cached->second = LowerTypeScriptAutoAccessors(*file, ReadNormalizedText(*file));
+     }
+     const auto result = ResolveTypeScriptExport(*file, cached->second, name,
+         [&](std::string_view next, std::string_view symbol) {
+@@ -446,8 +454,9 @@
+     const auto mode = file.extension() == ".js" ? DevToolsTypeScriptMode::kLegacyJavaScript
+         : options.composite ? DevToolsTypeScriptMode::kAnnotatedFunctions
+                             : DevToolsTypeScriptMode::kScriptOnly;
++    const auto source_text = LowerTypeScriptAutoAccessors(file, ReadNormalizedText(file));
+     const auto compiled = EmitDevToolsTypeScript(
+-        file, ReadNormalizedText(file), mode,
++        file, source_text, mode,
+         [&](std::string_view module, std::string_view name) {
+           const auto kind = exports.Resolve(file, module, name);
+           if (kind == TypeScriptSymbolKind::kMissing) {
+@@ -569,4 +578,20 @@
+   WriteGeneratedFile(manifest, data.GetString());
+ }
+ 
++void LintWebUiFiles(std::span<char*> arguments) {
++  const Options options(arguments);
++  const auto root = Absolute(options.Required("--in_folder"));
++  const auto config = Absolute(options.Required("--tsconfig_base"));
++  const auto inherited = ReadInheritedOptions(config);
++  for (const auto& source : options.List("--in_files")) {
++    const auto path = Absolute(root / source);
++    if (!IsWithin(path, root) || path.extension() != ".ts") {
++      throw std::runtime_error("Invalid WebUI lint input " + source);
++    }
++    VerifyWebUiTypeScriptLint(path, ReadNormalizedText(path),
++                              inherited.define_class_fields.value_or(true));
++  }
++  WriteGeneratedFile(options.Required("--out_manifest"), "");
++}
++
+ }  // namespace qt_filc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
+@@ -11,6 +11,7 @@
+ 
+ void GenerateWebUiTsLibrary(std::span<char*> arguments);
+ void MinifyWebUiFiles(std::span<char*> arguments);
++void LintWebUiFiles(std::span<char*> arguments);
+ 
+ }  // namespace qt_filc
+ 
+--- a/src/3rdparty/chromium/ui/webui/resources/tools/build_webui.gni
++++ b/src/3rdparty/chromium/ui/webui/resources/tools/build_webui.gni
+@@ -494,6 +494,7 @@
+ 
+   if (enable_type_aware_eslint_checks) {
+     eslint_ts("lint") {
++      filc_native = defined(invoker.filc_native) && invoker.filc_native
+       in_folder = preprocess_dir
+       in_files = filter_exclude(all_ts_files, [ "*.js" ])
+       tsconfig = "$target_gen_dir/tsconfig_build_ts.json"
+--- a/src/3rdparty/chromium/ui/webui/resources/tools/eslint_ts.gni
++++ b/src/3rdparty/chromium/ui/webui/resources/tools/eslint_ts.gni
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//third_party/node/node.gni")
+ 
+ # GN rule to run ESlint type-aware checks on TypeScript files. Unlike the ESLint
+@@ -10,8 +11,14 @@
+ # file) to run.
+ 
+ template("eslint_ts") {
+-  node(target_name) {
+-    script = "//ui/webui/resources/tools/eslint_ts.py"
++  _native = defined(invoker.filc_native) && invoker.filc_native &&
++            qt_filc_devtools_type_declarations && qt_filc_header_generators != ""
++  _action = "node"
++  if (_native) {
++    _action = "action"
++  }
++  not_needed(invoker, [ "filc_native" ])
++  target(_action, target_name) {
+ 
+     forward_variables_from(invoker,
+                            [
+@@ -21,32 +28,46 @@
+                              "tsconfig",
+                            ])
+ 
+-    # The file holding the ESLint configuration.
+-    config_base = "//ui/webui/resources/tools/eslint_ts.config_base.mjs"
+-
+-    inputs = [
+-      config_base,
+-      tsconfig,
+-      "//ui/webui/resources/tools/webui_eslint_plugin.mjs",
+-    ]
+-    outputs = [ "$target_gen_dir/eslint.config.mjs" ]
+-
++    inputs = [ tsconfig ]
+     foreach(f, in_files) {
+       extension = get_path_info(f, "extension")
+       assert(extension == "ts")
+       inputs += [ "${in_folder}/${f}" ]
+     }
+ 
+-    args = [
+-             "--in_folder",
+-             rebase_path(in_folder, root_build_dir),
+-             "--out_folder",
+-             rebase_path(target_gen_dir, root_build_dir),
+-             "--config_base",
+-             rebase_path(config_base, target_gen_dir),
+-             "--tsconfig",
+-             rebase_path(tsconfig, target_gen_dir),
+-             "--in_files",
+-           ] + in_files
++    if (_native) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      outputs = [ "$target_gen_dir/${target_name}.stamp" ]
++      args = [
++               "webui-lint",
++               "--in_folder",
++               rebase_path(in_folder, root_build_dir),
++               "--tsconfig_base",
++               rebase_path(tsconfig, root_build_dir),
++               "--out_manifest",
++               rebase_path(outputs[0], root_build_dir),
++               "--in_files",
++             ] + in_files
++    } else {
++      script = "//ui/webui/resources/tools/eslint_ts.py"
++      config_base = "//ui/webui/resources/tools/eslint_ts.config_base.mjs"
++      inputs += [
++        config_base,
++        "//ui/webui/resources/tools/webui_eslint_plugin.mjs",
++      ]
++      outputs = [ "$target_gen_dir/eslint.config.mjs" ]
++      args = [
++               "--in_folder",
++               rebase_path(in_folder, root_build_dir),
++               "--out_folder",
++               rebase_path(target_gen_dir, root_build_dir),
++               "--config_base",
++               rebase_path(config_base, target_gen_dir),
++               "--tsconfig",
++               rebase_path(tsconfig, target_gen_dir),
++               "--in_files",
++             ] + in_files
++    }
+   }
+ }

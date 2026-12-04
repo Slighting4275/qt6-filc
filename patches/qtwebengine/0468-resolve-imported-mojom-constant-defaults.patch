@@ -1,0 +1,108 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -112,6 +112,7 @@
+   std::optional<int32_t> minimum_version = std::nullopt;
+   std::optional<std::string> enum_default = std::nullopt;
+   std::optional<std::string> constant_default = std::nullopt;
++  std::optional<std::string> resolved_constant_default = std::nullopt;
+   bool union_default = false;
+ };
+ 
+@@ -711,7 +712,7 @@
+     for (auto& definition : module.structs) {
+       for (auto& field : definition.fields) {
+         qualify(qualify, field.type, definition.name);
+-        ResolveStructField(module, definition.stable, field, for_module, definition.constants);
++        ResolveStructField(module, definition.stable, field, for_module, &definition);
+       }
+     }
+     for (auto& definition : module.unions) {
+@@ -1931,34 +1932,45 @@
+   }
+ 
+   void ResolveConstantDefault(const StructModule& module,
+-                              std::span<const MojomConstant> scope,
++                              const MojomStruct* scope,
+                               StructField& field) const {
+     const auto name = std::string_view(*field.constant_default);
+     if (auto builtin = FindFloatingBuiltin(field.type.name, name)) {
+       field.default_value = std::move(*builtin);
+       return;
+     }
++    std::string qualified;
+     const auto find_in_module = [&](const StructModule& owner,
+                                     std::string_view reference) -> const MojomConstant* {
+       const auto prefix = owner.namespace_name + '.';
+       if (reference.starts_with(prefix)) {
+         reference.remove_prefix(prefix.size());
+-      } else if (&owner != &module) {
++      } else if (owner.namespace_name != module.namespace_name) {
+         return nullptr;
+       }
+       const auto separator = reference.find('.');
+       if (separator == reference.npos) {
+-        return FindConstant(owner.constants, reference);
++        if (const auto* constant = FindConstant(owner.constants, reference)) {
++          qualified = prefix + std::string(reference);
++          return constant;
++        }
++        return nullptr;
+       }
+       const auto parent = std::ranges::find(owner.structs, reference.substr(0, separator),
+                                             &MojomStruct::name);
+       if (parent == owner.structs.end()) {
+         return nullptr;
+       }
+-      return FindConstant(parent->constants, reference.substr(separator + 1));
++      if (const auto* constant = FindConstant(parent->constants, reference.substr(separator + 1))) {
++        qualified = prefix + std::string(reference);
++        return constant;
++      }
++      return nullptr;
+     };
+-    const auto* constant = FindConstant(scope, name);
+-    if (!constant) {
++    const auto* constant = scope ? FindConstant(scope->constants, name) : nullptr;
++    if (constant) {
++      qualified = module.namespace_name + '.' + scope->name + '.' + constant->name;
++    } else {
+       constant = find_in_module(module, name);
+     }
+     for (const auto* dependency : module.imports) {
+@@ -1975,10 +1987,11 @@
+       Error("Invalid Mojom constant default " + std::string(name) + " for " + field.type.name);
+     }
+     field.default_value = constant->literal;
++    field.resolved_constant_default = std::move(qualified);
+   }
+ 
+   void ResolveStructField(StructModule& module, bool stable, StructField& field,
+-                          bool for_module, std::span<const MojomConstant> scope = {}) const {
++                          bool for_module, const MojomStruct* scope = nullptr) const {
+     const auto kind = ResolveFieldType(module, stable, field.type);
+     if (!for_module && (field.type.nullable || !field.type.parameters.empty() || kind.cpp_type.empty())) {
+       Error("Unsupported Mojom C++ binding field type " + field.type.name);
+@@ -2919,7 +2932,9 @@
+   } else {
+     writer.NumberProperty("ordinal", field.ordinal);
+   }
+-  if (field.default_value) {
++  if (field.resolved_constant_default) {
++    writer.ReferenceProperty("default", values.at(*field.resolved_constant_default));
++  } else if (field.default_value) {
+     WriteLiteralProperty(writer, "default", *field.default_value);
+   } else if (field.enum_default) {
+     writer.ReferenceProperty("default", values.at(*field.enum_default));
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
+@@ -2750,6 +2750,9 @@
+ # modules dependencies if it looks necessary, at that time we can put all of
+ # those high-level service worker mojom files there.
+ mojom("mojom_core") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   generate_java = true
+   sources = [
+     "array_buffer/array_buffer_contents.mojom",
+

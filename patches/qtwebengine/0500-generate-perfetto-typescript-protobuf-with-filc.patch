@@ -1,0 +1,1001 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -722,11 +722,7 @@
+         if(NOT TARGET ${filc_ts_proto_plugin_target})
+             add_executable(${filc_ts_proto_plugin_target} EXCLUDE_FROM_ALL
+                 "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc")
+-            target_compile_features(${filc_ts_proto_plugin_target} PRIVATE cxx_std_20)
+-            set(ts_proto_entry_point
+-                "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/third_party/node/node_modules/ts-proto/protoc-gen-ts_proto")
+-            target_compile_definitions(${filc_ts_proto_plugin_target} PRIVATE
+-                "QT_FILC_TS_PROTO_ENTRY_POINT=\"${ts_proto_entry_point}\"")
++            target_compile_features(${filc_ts_proto_plugin_target} PRIVATE cxx_std_23)
+             set_target_properties(${filc_ts_proto_plugin_target} PROPERTIES
+                 AUTOMOC OFF
+                 RUNTIME_OUTPUT_DIRECTORY "${filc_generator_dir}/$<0:>"
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_ts_proto_plugin.cc
+@@ -1,33 +1,948 @@
+-// Copyright 2025 The Chromium Authors
++// Copyright 2026 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include <cstdlib>
+-#include <exception>
++#include <algorithm>
++#include <array>
++#include <bit>
++#include <cstdint>
++#include <filesystem>
+ #include <iostream>
++#include <iterator>
++#include <limits>
++#include <map>
++#include <optional>
++#include <set>
++#include <sstream>
+ #include <stdexcept>
++#include <string>
++#include <string_view>
+ #include <utility>
+-
+-#include "qt_filc_process.h"
++#include <vector>
+ 
+ #ifndef __FILC__
+-#error Build this plugin launcher with Fil-C.
++#error Build this protoc plugin with Fil-C.
+ #endif
+ 
+-int main(int argc, char* argv[]) {
++namespace {
++
++namespace fs = std::filesystem;
++
++struct WireField {
++  uint32_t number;
++  unsigned type;
++  uint64_t integer = 0;
++  std::string_view bytes = {};
++
++  std::string_view Text() const {
++    if (type != 2) {
++      throw std::runtime_error("Invalid length-delimited descriptor field");
++    }
++    return bytes;
++  }
++
++  uint64_t Integer() const {
++    if (type != 0) {
++      throw std::runtime_error("Invalid integer descriptor field");
++    }
++    return integer;
++  }
++};
++
++class WireReader {
++ public:
++  explicit WireReader(std::string_view input) : input_(input) {}
++
++  std::optional<WireField> Next() {
++    if (input_.empty()) {
++      return std::nullopt;
++    }
++    const auto tag = Varint();
++    if (tag < 8 || tag > std::numeric_limits<uint32_t>::max()) {
++      throw std::runtime_error("Invalid descriptor field number");
++    }
++    WireField field{static_cast<uint32_t>(tag >> 3), static_cast<unsigned>(tag & 7)};
++    switch (field.type) {
++      case 0:
++        field.integer = Varint();
++        break;
++      case 1:
++        Take(8);
++        break;
++      case 2:
++        field.bytes = Take(Varint());
++        break;
++      case 5:
++        Take(4);
++        break;
++      default:
++        throw std::runtime_error("Invalid descriptor wire type");
++    }
++    return field;
++  }
++
++ private:
++  uint64_t Varint() {
++    uint64_t result = 0;
++    for (unsigned shift = 0; shift <= 63; shift += 7) {
++      const auto byte = static_cast<unsigned char>(Take(1).front());
++      if (shift == 63 && byte > 1) {
++        break;
++      }
++      result |= static_cast<uint64_t>(byte & 0x7f) << shift;
++      if ((byte & 0x80) == 0) {
++        return result;
++      }
++    }
++    throw std::runtime_error("Invalid descriptor varint");
++  }
++
++  std::string_view Take(uint64_t size) {
++    if (size > input_.size()) {
++      throw std::runtime_error("Truncated descriptor");
++    }
++    const auto bytes = input_.substr(0, size);
++    input_.remove_prefix(size);
++    return bytes;
++  }
++
++  std::string_view input_;
++};
++
++void AppendVarint(std::string& output, uint64_t value) {
++  while (value > 0x7f) {
++    output.push_back(static_cast<char>((value & 0x7f) | 0x80));
++    value >>= 7;
++  }
++  output.push_back(static_cast<char>(value));
++}
++
++void AppendText(std::string& output, uint32_t number, std::string_view value) {
++  AppendVarint(output, (uint64_t{number} << 3) | 2);
++  AppendVarint(output, value.size());
++  output += value;
++}
++
++enum class Type : unsigned {
++  kDouble = 1, kFloat, kInt64, kUInt64, kInt32, kFixed64, kFixed32, kBool,
++  kString, kGroup, kMessage, kBytes, kUInt32, kEnum, kSFixed32, kSFixed64,
++  kSInt32, kSInt64
++};
++
++enum class Label : unsigned { kOptional = 1, kRequired, kRepeated };
++
++struct FieldType {
++  std::string_view method;
++  std::string_view script;
++  unsigned wire_type;
++  bool packable;
++  bool long_number = false;
++};
++
++constexpr std::array<FieldType, 19> kTypes{{
++    {},
++    {"double", "number", 1, true},
++    {"float", "number", 5, true},
++    {"int64", "number", 0, true, true},
++    {"uint64", "number", 0, true, true},
++    {"int32", "number", 0, true},
++    {"fixed64", "number", 1, true, true},
++    {"fixed32", "number", 5, true},
++    {"bool", "boolean", 0, true},
++    {"string", "string", 2, false},
++    {},
++    {"", "", 2, false},
++    {"bytes", "Uint8Array", 2, false},
++    {"uint32", "number", 0, true},
++    {"int32", "", 0, true},
++    {"sfixed32", "number", 5, true},
++    {"sfixed64", "number", 1, true, true},
++    {"sint32", "number", 0, true},
++    {"sint64", "number", 0, true, true},
++}};
++
++struct Field {
++  std::string_view name;
++  std::string_view type_name;
++  std::string_view default_value;
++  uint32_t number = 0;
++  Type type{};
++  Label label{};
++  bool oneof = false;
++
++  bool Repeated() const { return label == Label::kRepeated; }
++  const FieldType& Info() const { return kTypes.at(static_cast<unsigned>(type)); }
++};
++
++struct Enum {
++  std::string qualified;
++  std::string symbol;
++  std::vector<std::pair<std::string_view, int32_t>> values;
++};
++
++struct Message {
++  std::string qualified;
++  std::string symbol;
++  std::vector<Field> fields;
++};
++
++struct File {
++  std::string_view path;
++  std::string_view package;
++  std::vector<Message> messages;
++  std::vector<Enum> enums;
++};
++
++bool Alpha(char character) {
++  return (character >= 'A' && character <= 'Z') ||
++         (character >= 'a' && character <= 'z');
++}
++
++bool Identifier(std::string_view name) {
++  return !name.empty() && (Alpha(name.front()) || name.front() == '_') &&
++         std::ranges::all_of(name, [](char character) {
++           return Alpha(character) || character == '_' ||
++                  (character >= '0' && character <= '9');
++         });
++}
++
++std::string Qualified(std::string_view scope, std::string_view name) {
++  return std::string(scope) + '.' + std::string(name);
++}
++
++std::string Symbol(std::string_view scope, std::string_view name) {
++  return scope.empty() ? std::string(name)
++                       : std::string(scope) + '_' + std::string(name);
++}
++
++std::string FieldName(std::string_view name) {
++  if (!name.contains('_')) {
++    return std::string(name);
++  }
++  const bool lower = std::ranges::any_of(name, [](char c) { return c >= 'a' && c <= 'z'; });
++  std::string result;
++  bool uppercase = false;
++  for (auto character : name) {
++    if (character == '_') {
++      uppercase = true;
++      continue;
++    }
++    if (!lower && character >= 'A' && character <= 'Z') {
++      character += 'a' - 'A';
++    }
++    if (uppercase && character >= 'a' && character <= 'z') {
++      character -= 'a' - 'A';
++    }
++    result += character;
++    uppercase = false;
++  }
++  return result;
++}
++
++Field ParseField(std::string_view data) {
++  Field result;
++  WireReader reader(data);
++  while (const auto field = reader.Next()) {
++    switch (field->number) {
++      case 1:
++        result.name = field->Text();
++        break;
++      case 3: {
++        const auto number = field->Integer();
++        if (number == 0 || number >= (uint64_t{1} << 29)) {
++          throw std::runtime_error("Out-of-range protobuf field number");
++        }
++        result.number = static_cast<uint32_t>(number);
++        break;
++      }
++      case 4: {
++        const auto label = field->Integer();
++        if (label < 1 || label > 3) {
++          throw std::runtime_error("Unknown protobuf field label");
++        }
++        result.label = static_cast<Label>(label);
++        break;
++      }
++      case 5: {
++        const auto type = field->Integer();
++        if (type == 0 || type >= kTypes.size() || type == static_cast<unsigned>(Type::kGroup)) {
++          throw std::runtime_error("Unsupported protobuf field type");
++        }
++        result.type = static_cast<Type>(type);
++        break;
++      }
++      case 6:
++        result.type_name = field->Text();
++        break;
++      case 7:
++        result.default_value = field->Text();
++        break;
++      case 9:
++        field->Integer();
++        result.oneof = true;
++        break;
++    }
++  }
++  if (!Identifier(result.name) || result.number == 0 ||
++      result.type == Type{} || result.label == Label{} ||
++      (result.Repeated() && result.oneof)) {
++    throw std::runtime_error("Invalid protobuf field descriptor");
++  }
++  return result;
++}
++
++std::pair<std::string_view, int32_t> ParseEnumValue(std::string_view data) {
++  std::string_view name;
++  std::optional<int32_t> value;
++  WireReader reader(data);
++  while (const auto field = reader.Next()) {
++    if (field->number == 1) {
++      name = field->Text();
++    } else if (field->number == 2) {
++      value = std::bit_cast<int32_t>(static_cast<uint32_t>(field->Integer()));
++    }
++  }
++  if (!Identifier(name) || !value) {
++    throw std::runtime_error("Invalid protobuf enumerator");
++  }
++  return {name, *value};
++}
++
++void ParseEnum(File& file, std::string_view data, std::string_view scope,
++               std::string_view symbol) {
++  WireReader reader(data);
++  std::string_view name;
++  Enum enumeration;
++  while (const auto field = reader.Next()) {
++    if (field->number == 1) {
++      name = field->Text();
++    } else if (field->number == 2) {
++      enumeration.values.push_back(ParseEnumValue(field->Text()));
++    }
++  }
++  if (!Identifier(name) || enumeration.values.empty()) {
++    throw std::runtime_error("Invalid protobuf enum descriptor");
++  }
++  enumeration.qualified = Qualified(scope, name);
++  enumeration.symbol = Symbol(symbol, name);
++  file.enums.push_back(std::move(enumeration));
++}
++
++void CheckMessageOptions(std::string_view data) {
++  WireReader reader(data);
++  while (const auto field = reader.Next()) {
++    if (field->number == 7 && field->Integer()) {
++      throw std::runtime_error("The WebUI protobuf generator does not support map entries");
++    }
++  }
++}
++
++void ParseMessage(File& file, std::string_view data, std::string_view scope,
++                  std::string_view symbol, size_t depth) {
++  if (depth > 100) {
++    throw std::runtime_error("Protobuf message nesting limit exceeded");
++  }
++  WireReader reader(data);
++  Message message;
++  std::string_view name;
++  std::vector<std::string_view> children, enums;
++  std::set<uint32_t> numbers;
++  std::set<std::string> names;
++  while (const auto field = reader.Next()) {
++    switch (field->number) {
++      case 1:
++        name = field->Text();
++        break;
++      case 2: {
++        const auto member = ParseField(field->Text());
++        if (!names.insert(FieldName(member.name)).second || !numbers.insert(member.number).second) {
++          throw std::runtime_error("Duplicate WebUI protobuf field");
++        }
++        message.fields.push_back(member);
++        break;
++      }
++      case 3:
++        children.push_back(field->Text());
++        break;
++      case 4:
++        enums.push_back(field->Text());
++        break;
++      case 7:
++        CheckMessageOptions(field->Text());
++        break;
++    }
++  }
++  if (!Identifier(name)) {
++    throw std::runtime_error("Invalid protobuf message descriptor");
++  }
++  message.qualified = Qualified(scope, name);
++  message.symbol = Symbol(symbol, name);
++  const auto qualified_name = message.qualified;
++  const auto type_name = message.symbol;
++  file.messages.push_back(std::move(message));
++  for (const auto child : children) {
++    ParseMessage(file, child, qualified_name, type_name, depth + 1);
++  }
++  for (const auto enumeration : enums) {
++    ParseEnum(file, enumeration, qualified_name, type_name);
++  }
++}
++
++File ParseFile(std::string_view data) {
++  WireReader reader(data);
++  File file;
++  std::vector<std::string_view> messages, enums;
++  while (const auto field = reader.Next()) {
++    switch (field->number) {
++      case 1:
++        file.path = field->Text();
++        break;
++      case 2:
++        file.package = field->Text();
++        break;
++      case 3:
++        throw std::runtime_error("The WebUI protobuf generator requires a self-contained schema");
++      case 4:
++        messages.push_back(field->Text());
++        break;
++      case 5:
++        enums.push_back(field->Text());
++        break;
++      case 6:
++        throw std::runtime_error("The WebUI protobuf generator does not emit services");
++      case 12:
++        if (field->Text() != "proto2") {
++          throw std::runtime_error("The WebUI protobuf generator requires proto2");
++        }
++        break;
++    }
++  }
++  const auto scope = file.package.empty() ? std::string{} : '.' + std::string(file.package);
++  for (const auto message : messages) {
++    ParseMessage(file, message, scope, {}, 0);
++  }
++  for (const auto enumeration : enums) {
++    ParseEnum(file, enumeration, scope, {});
++  }
++  return file;
++}
++
++std::string Quote(std::string_view text) {
++  static constexpr char digits[] = "0123456789abcdef";
++  std::string result = "\"";
++  for (const unsigned char character : text) {
++    if (character == '"' || character == '\\') {
++      result += '\\';
++      result += character;
++    } else if (character < 0x20) {
++      result += "\\u00";
++      result += digits[character >> 4];
++      result += digits[character & 15];
++    } else {
++      result += character;
++    }
++  }
++  result += '"';
++  return result;
++}
++
++class ScriptWriter {
++ public:
++  explicit ScriptWriter(const File& file) : file_(file) {
++    std::set<std::string_view> symbols;
++    for (const auto& message : file.messages) {
++      if (!symbols.insert(message.symbol).second ||
++          !messages_.emplace(message.qualified, &message).second) {
++        throw std::runtime_error("Duplicate protobuf message type " + message.qualified);
++      }
++    }
++    for (const auto& enumeration : file.enums) {
++      if (!symbols.insert(enumeration.symbol).second ||
++          !enums_.emplace(enumeration.qualified, &enumeration).second) {
++        throw std::runtime_error("Duplicate protobuf enum type " + enumeration.qualified);
++      }
++    }
++  }
++
++  void Write(std::ostream& out) const {
++    out << "// Code generated from " << file_.path << " by the Fil-C protoc plugin.\n"
++        << "import { BinaryReader, BinaryWriter } from '@bufbuild/protobuf/wire';\n\n"
++        << "export const protobufPackage = " << Quote(file_.package) << ";\n\n";
++    for (const auto& enumeration : file_.enums) {
++      WriteEnum(out, enumeration);
++    }
++    for (const auto& message : file_.messages) {
++      WriteInterface(out, message);
++    }
++    for (const auto& message : file_.messages) {
++      WriteMessage(out, message);
++    }
++    out << R"TS(
++function readEnd(reader: BinaryReader, length: number): number {
++  const end = reader.pos + length;
++  if (end > reader.len) {
++    throw new RangeError("Truncated protobuf message");
++  }
++  return end;
++}
++
++function longToNumber(value: bigint | string): number {
++  const result = Number(value);
++  if (!Number.isSafeInteger(result)) {
++    throw new globalThis.Error("Protobuf value is outside the safe integer range");
++  }
++  return result;
++}
++
++function bytesFromBase64(value: string): Uint8Array<ArrayBuffer> {
++  const decoded = globalThis.atob(value);
++  return Uint8Array.from(decoded, (character) => character.charCodeAt(0));
++}
++
++function base64FromBytes(value: Uint8Array): string {
++  let bytes = "";
++  for (const byte of value) {
++    bytes += String.fromCharCode(byte);
++  }
++  return globalThis.btoa(bytes);
++}
++
++function isSet(value: unknown): boolean {
++  return value !== null && value !== undefined;
++}
++
++type Builtin = Date | Function | Uint8Array | string | number | boolean | undefined;
++export type DeepPartial<T> = T extends Builtin ? T
++  : T extends Array<infer U> ? Array<DeepPartial<U>>
++  : T extends ReadonlyArray<infer U> ? ReadonlyArray<DeepPartial<U>>
++  : T extends object ? { [K in keyof T]?: DeepPartial<T[K]> }
++  : Partial<T>;
++
++type KeysOfUnion<T> = T extends T ? keyof T : never;
++export type Exact<P, I extends P> = P extends Builtin ? P
++  : P & { [K in keyof P]: Exact<P[K], I[K]> }
++      & { [K in Exclude<keyof I, KeysOfUnion<P>>]: never };
++
++export interface MessageFns<T> {
++  encode(message: T, writer?: BinaryWriter): BinaryWriter;
++  decode(input: BinaryReader | Uint8Array, length?: number): T;
++  fromJSON(object: any): T;
++  toJSON(message: T): unknown;
++  create<I extends Exact<DeepPartial<T>, I>>(base?: I): T;
++  fromPartial<I extends Exact<DeepPartial<T>, I>>(object: I): T;
++}
++)TS";
++  }
++
++ private:
++  const Enum& Enumeration(const Field& field) const {
++    const auto type = enums_.find(field.type_name);
++    if (type == enums_.end()) {
++      throw std::runtime_error("Unknown protobuf enum " + std::string(field.type_name));
++    }
++    return *type->second;
++  }
++
++  std::string_view TypeName(const Field& field) const {
++    if (field.type == Type::kMessage) {
++      const auto type = messages_.find(field.type_name);
++      if (type == messages_.end()) {
++        throw std::runtime_error("Unknown protobuf message " + std::string(field.type_name));
++      }
++      return type->second->symbol;
++    }
++    return field.type == Type::kEnum ? Enumeration(field).symbol : field.Info().script;
++  }
++
++  std::string Default(const Field& field) const {
++    if (field.Repeated()) {
++      return "[]";
++    }
++    if (field.oneof || field.type == Type::kMessage) {
++      return "undefined";
++    }
++    if (field.type == Type::kBytes) {
++      return "new Uint8Array(0)";
++    }
++    if (field.type == Type::kString) {
++      return Quote(field.default_value);
++    }
++    if (field.type == Type::kBool) {
++      return field.default_value == "true" ? "true" : "false";
++    }
++    if (field.type == Type::kEnum) {
++      const auto& enumeration = Enumeration(field);
++      const auto find_default = [&](const auto& value) {
++        return field.default_value.empty() ? value.second == 0 : value.first == field.default_value;
++      };
++      const auto selected = std::ranges::find_if(enumeration.values, find_default);
++      const auto& value = selected == enumeration.values.end() ? enumeration.values.front() : *selected;
++      return enumeration.symbol + '.' + std::string(value.first);
++    }
++    if (field.default_value.empty()) {
++      return "0";
++    }
++    if (field.default_value == "inf") {
++      return "Infinity";
++    }
++    if (field.default_value == "-inf") {
++      return "-Infinity";
++    }
++    if (field.default_value == "nan") {
++      return "NaN";
++    }
++    if (!std::ranges::all_of(field.default_value, [](const char c) {
++          return (c >= '0' && c <= '9') || c == '+' || c == '-' ||
++                 c == 'e' || c == 'E' || c == '.';
++        })) {
++      throw std::runtime_error("Invalid protobuf numeric default");
++    }
++    return std::string(field.default_value);
++  }
++
++  static void WriteEnum(std::ostream& out, const Enum& enumeration) {
++    const auto& name = enumeration.symbol;
++    out << "export enum " << name << " {\n";
++    for (const auto& [key, value] : enumeration.values) {
++      out << "  " << key << " = " << value << ",\n";
++    }
++    out << "  UNRECOGNIZED = -1,\n}\n\n"
++        << "export function " << name << "FromJSON(object: any): " << name
++        << " {\n  switch (object) {\n";
++    std::set<int32_t> used;
++    for (const auto& [key, value] : enumeration.values) {
++      if (used.insert(value).second) {
++        out << "    case " << value << ":\n";
++      }
++      out << "    case " << Quote(key) << ": return " << name << '.' << key << ";\n";
++    }
++    out << "    default: return " << name << ".UNRECOGNIZED;\n  }\n}\n\n"
++        << "export function " << name << "ToJSON(object: " << name
++        << "): string {\n  switch (object) {\n";
++    used.clear();
++    for (const auto& [key, value] : enumeration.values) {
++      if (used.insert(value).second) {
++        out << "    case " << name << '.' << key << ": return " << Quote(key) << ";\n";
++      }
++    }
++    out << "    default: return \"UNRECOGNIZED\";\n  }\n}\n\n";
++  }
++
++  void WriteInterface(std::ostream& out, const Message& message) const {
++    out << "export interface " << message.symbol << " {\n";
++    for (const auto& field : message.fields) {
++      const auto name = FieldName(field.name);
++      out << "  " << (Identifier(name) ? name : Quote(name)) << "?: " << TypeName(field)
++          << (field.Repeated() ? "[]" : "") << " | undefined;\n";
++    }
++    out << "}\n\n";
++  }
++
++  static uint32_t Tag(const Field& field, unsigned wire) {
++    return (field.number << 3) | wire;
++  }
++
++  static std::string Access(std::string_view object, std::string_view field) {
++    return Identifier(field) ? std::string(object) + '.' + std::string(field)
++                             : std::string(object) + '[' + Quote(field) + ']';
++  }
++
++  void WriteField(std::ostream& out, const Field& field,
++                  std::string_view value, std::string_view indent) const {
++    out << indent;
++    const auto tag = Tag(field, field.Info().wire_type);
++    if (field.type == Type::kMessage) {
++      out << TypeName(field) << ".encode(" << value << ", writer.uint32(" << tag
++          << ").fork()).join();\n";
++    } else {
++      out << "writer.uint32(" << tag << ")." << field.Info().method << '(' << value << ");\n";
++    }
++  }
++
++  void WriteEncode(std::ostream& out, const Message& message) const {
++    out << "  encode(" << (message.fields.empty() ? "_" : "message") << ": "
++        << message.symbol << ", writer: BinaryWriter = new BinaryWriter()): BinaryWriter {\n";
++    for (const auto& field : message.fields) {
++      const auto value = Access("message", FieldName(field.name));
++      if (field.Repeated()) {
++        out << "    if (" << value << " !== undefined && " << value << ".length !== 0) {\n";
++        if (field.Info().packable) {
++          out << "      writer.uint32(" << Tag(field, 2) << ").fork();\n"
++              << "      for (const entry of " << value << ") writer." << field.Info().method
++              << "(entry);\n      writer.join();\n";
++        } else {
++          out << "      for (const entry of " << value << ") {\n";
++          WriteField(out, field, "entry", "        ");
++          out << "      }\n";
++        }
++      } else {
++        out << "    if (" << value << " !== undefined";
++        if (field.type == Type::kBytes && !field.oneof) {
++          out << " && " << value << ".length !== 0";
++        } else if (field.type != Type::kMessage && !field.oneof) {
++          out << " && " << value << " !== " << Default(field);
++        }
++        out << ") {\n";
++        WriteField(out, field, value, "      ");
++      }
++      out << "    }\n";
++    }
++    out << "    return writer;\n  },\n";
++  }
++
++  std::string ReadValue(const Field& field) const {
++    if (field.type == Type::kMessage) {
++      return std::string(TypeName(field)) + ".decode(reader, reader.uint32())";
++    }
++    const auto read = "reader." + std::string(field.Info().method) + "()";
++    if (field.type == Type::kEnum) {
++      return read + " as " + std::string(TypeName(field));
++    }
++    return field.Info().long_number ? "longToNumber(" + read + ')' : read;
++  }
++
++  void WriteDecode(std::ostream& out, const Message& message) const {
++    const auto& name = message.symbol;
++    out << "  decode(input: BinaryReader | Uint8Array, length?: number): " << name
++        << " {\n    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);\n"
++        << "    const end = length === undefined ? reader.len : readEnd(reader, length);\n"
++        << "    const message = createBase" << name << "();\n"
++        << "    while (reader.pos < end) {\n      const tag = reader.uint32();\n"
++        << "      if (tag === 0 || (tag & 7) === 4) break;\n      switch (tag) {\n";
++    for (const auto& field : message.fields) {
++      const auto value = Access("message", FieldName(field.name));
++      const auto read = ReadValue(field);
++      out << "        case " << Tag(field, field.Info().wire_type) << ":\n";
++      if (field.Repeated()) {
++        out << "          " << value << "!.push(" << read << ");\n";
++      } else {
++        out << "          " << value << " = " << read << ";\n";
++      }
++      out << "          break;\n";
++      if (field.Repeated() && field.Info().packable) {
++        out << "        case " << Tag(field, 2) << ": {\n"
++            << "          const packedEnd = readEnd(reader, reader.uint32());\n"
++            << "          if (packedEnd > end) throw new RangeError(\"Truncated packed protobuf field\");\n"
++            << "          while (reader.pos < packedEnd) " << value << "!.push(" << read << ");\n"
++            << "          if (reader.pos !== packedEnd) throw new RangeError(\"Invalid packed protobuf field\");\n"
++            << "          break;\n        }\n";
++      }
++    }
++    out << "        default: reader.skip(tag & 7, tag >>> 3);\n"
++        << "      }\n      if (reader.pos > end) throw new RangeError(\"Invalid protobuf field boundary\");\n"
++        << "    }\n    return message;\n  },\n";
++  }
++
++  std::string ConvertJson(const Field& field, std::string_view expression, bool parse) const {
++    const std::string value(expression);
++    if (field.type == Type::kMessage) {
++      return std::string(TypeName(field)) + (parse ? ".fromJSON(" : ".toJSON(") + value + ')';
++    }
++    if (field.type == Type::kEnum) {
++      return std::string(TypeName(field)) + (parse ? "FromJSON(" : "ToJSON(") + value + ')';
++    }
++    if (field.type == Type::kBytes) {
++      return parse ? "bytesFromBase64(String(" + value + "))"
++                   : "base64FromBytes(" + value + ')';
++    }
++    if (!parse) {
++      return field.Info().script == "number" && field.type != Type::kDouble &&
++                     field.type != Type::kFloat
++                 ? "Math.round(" + value + ')'
++                 : value;
++    }
++    if (field.type == Type::kString) {
++      return "String(" + value + ')';
++    }
++    if (field.type == Type::kBool) {
++      return "Boolean(" + value + ')';
++    }
++    return "Number(" + value + ')';
++  }
++
++  void WriteJson(std::ostream& out, const Message& message) const {
++    const auto& name = message.symbol;
++    out << "  fromJSON(" << (message.fields.empty() ? "_" : "object") << ": any): " << name
++        << " {\n    const message = createBase" << name << "();\n";
++    for (const auto& field : message.fields) {
++      const auto property = FieldName(field.name);
++      const auto member = Access("message", property);
++      const auto source = Access("object", property);
++      const auto original = Access("object", field.name);
++      out << "    {\n      const entry = " << source;
++      if (original != source) {
++        out << " ?? " << original;
++      }
++      out << ";\n";
++      if (field.Repeated()) {
++        out << "      if (Array.isArray(entry)) " << member << " = entry.map((value) => "
++            << ConvertJson(field, "value", true) << ");\n";
++      } else {
++        out << "      if (isSet(entry)) " << member << " = "
++            << ConvertJson(field, "entry", true) << ";\n";
++      }
++      out << "    }\n";
++    }
++    out << "    return message;\n  },\n"
++        << "  toJSON(" << (message.fields.empty() ? "_" : "message") << ": " << name
++        << "): unknown {\n    const output: Record<string, unknown> = {};\n";
++    for (const auto& field : message.fields) {
++      const auto property = FieldName(field.name);
++      const auto member = Access("message", property);
++      const auto target = Access("output", property);
++      out << "    if (" << member << " !== undefined";
++      if (field.Repeated() || field.type == Type::kBytes) {
++        out << " && " << member << ".length !== 0";
++      } else if (field.type != Type::kMessage && !field.oneof) {
++        out << " && " << member << " !== " << Default(field);
++      }
++      out << ") {\n      " << target << " = ";
++      if (field.Repeated()) {
++        out << member << ".map((value) => " << ConvertJson(field, "value", false) << ");\n";
++      } else {
++        out << ConvertJson(field, member, false) << ";\n";
++      }
++      out << "    }\n";
++    }
++    out << "    return output;\n  },\n";
++  }
++
++  void WritePartial(std::ostream& out, const Message& message) const {
++    const auto& name = message.symbol;
++    out << "  create<I extends Exact<DeepPartial<" << name << ">, I>>(base?: I): " << name
++        << " {\n    return " << name << ".fromPartial(base ?? ({} as I));\n  },\n"
++        << "  fromPartial<I extends Exact<DeepPartial<" << name << ">, I>>("
++        << (message.fields.empty() ? "_" : "object") << ": I): " << name
++        << " {\n    const message = createBase" << name << "();\n";
++    for (const auto& field : message.fields) {
++      const auto property = FieldName(field.name);
++      const auto member = Access("message", property);
++      const auto source = Access("object", property);
++      out << "    " << member << " = ";
++      if (field.Repeated()) {
++        out << source << "?.map((value) => ";
++        if (field.type == Type::kMessage) {
++          out << TypeName(field) << ".fromPartial(value)";
++        } else {
++          out << "value";
++        }
++        out << ") ?? []";
++      } else if (field.type == Type::kMessage) {
++        out << source << " !== undefined && " << source << " !== null ? "
++            << TypeName(field) << ".fromPartial(" << source << ") : undefined";
++      } else {
++        out << source << " ?? " << Default(field);
++      }
++      out << ";\n";
++    }
++    out << "    return message;\n  },\n";
++  }
++
++  void WriteMessage(std::ostream& out, const Message& message) const {
++    const auto& name = message.symbol;
++    out << "function createBase" << name << "(): " << name << " {\n  return {\n";
++    for (const auto& field : message.fields) {
++      const auto property = FieldName(field.name);
++      out << "    " << (Identifier(property) ? property : Quote(property)) << ": "
++          << Default(field) << ",\n";
++    }
++    out << "  };\n}\n\n"
++        << "export const " << name << ": MessageFns<" << name << "> = {\n";
++    WriteEncode(out, message);
++    WriteDecode(out, message);
++    WriteJson(out, message);
++    WritePartial(out, message);
++    out << "};\n\n";
++  }
++
++  const File& file_;
++  std::map<std::string_view, const Message*, std::less<>> messages_;
++  std::map<std::string_view, const Enum*, std::less<>> enums_;
++};
++
++void CheckOptions(std::string_view parameters) {
++  std::set<std::string_view> expected{
++      "env=browser", "esModuleInterop=true", "importSuffix=.js", "useOptionals=all",
++  };
++  while (!parameters.empty()) {
++    const auto end = parameters.find(',');
++    if (expected.erase(parameters.substr(0, end)) != 1) {
++      throw std::runtime_error("Unsupported WebUI protoc generator option");
++    }
++    if (end == parameters.npos) {
++      break;
++    }
++    parameters.remove_prefix(end + 1);
++  }
++  if (!expected.empty()) {
++    throw std::runtime_error("Incomplete WebUI protoc generator options");
++  }
++}
++
++std::string Response(std::string_view request) {
++  WireReader reader(request);
++  std::set<std::string_view> requested;
++  std::string_view parameters;
++  std::vector<std::string_view> descriptors;
++  while (const auto field = reader.Next()) {
++    if (field->number == 1) {
++      requested.insert(field->Text());
++    } else if (field->number == 2) {
++      parameters = field->Text();
++    } else if (field->number == 15) {
++      descriptors.push_back(field->Text());
++    }
++  }
++  std::string output;
+   try {
+-    const char* node = std::getenv("NODEJS_EXECUTABLE");
+-    if (!node || !*node) {
+-      throw std::runtime_error(
+-          "NODEJS_EXECUTABLE must be set to the nodejs executable");
++    CheckOptions(parameters);
++    for (const auto descriptor : descriptors) {
++      const auto file = ParseFile(descriptor);
++      if (!requested.erase(file.path)) {
++        continue;
++      }
++      fs::path path(file.path);
++      if (path.empty() || path.is_absolute() || path.extension() != ".proto" ||
++          !std::ranges::all_of(file.path, [](char c) {
++            return Alpha(c) || (c >= '0' && c <= '9') || c == '/' ||
++                   c == '_' || c == '.' || c == '-';
++          }) ||
++          std::ranges::any_of(path, [](const auto& part) { return part == "." || part == ".."; })) {
++        throw std::runtime_error("Invalid WebUI protobuf output path");
++      }
++      path.replace_extension(".ts");
++      std::ostringstream script;
++      ScriptWriter(file).Write(script);
++      std::string encoded;
++      AppendText(encoded, 1, path.generic_string());
++      AppendText(encoded, 15, script.str());
++      AppendText(output, 15, encoded);
++    }
++    if (!requested.empty() || output.empty()) {
++      throw std::runtime_error("Missing WebUI protobuf schema to generate");
+     }
++  } catch (const std::exception& error) {
++    output.clear();
++    AppendText(output, 1, error.what());
++  }
++  return output;
++}
++
++}  // namespace
+ 
+-    qt_filc::Command command{node, QT_FILC_TS_PROTO_ENTRY_POINT};
+-    command.insert(command.end(), argv + 1, argv + argc);
+-    // The protoc plugin protocol exchanges binary messages on stdin and stdout.
+-    return qt_filc::Run(std::move(command), environ);
++int main() {
++  try {
++    const std::string request(std::istreambuf_iterator<char>(std::cin), {});
++    if (std::cin.bad()) {
++      throw std::runtime_error("Cannot read protoc request");
++    }
++    const auto response = Response(request);
++    std::cout.write(response.data(), response.size());
++    if (!std::cout) {
++      throw std::runtime_error("Cannot write protoc response");
++    }
+   } catch (const std::exception& error) {
+-    std::cerr << "Qt Fil-C ts-proto launcher: " << error.what() << '\n';
++    std::cerr << "Qt Fil-C ts-proto plugin: " << error.what() << '\n';
+     return 1;
+   }
+ }
+diff --git a/src/3rdparty/chromium/third_party/protobuf/proto_library.gni b/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
+--- a/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
++++ b/src/3rdparty/chromium/third_party/protobuf/proto_library.gni
+@@ -573,9 +573,10 @@
+         "--protoc-gen-ts",
+         "./" + rebase_path(_protoc_gen_ts_path, root_build_dir),
+       ]
+-      inputs += [ _protoc_gen_ts_path ] + _protoc_gen_ts_launcher_deps +
+-                _protoc_gen_ts_runtime_deps
+-#      deps += [ "//third_party/node:check_version" ]
++      inputs += [ _protoc_gen_ts_path ]
++      if (qt_filc_ts_proto_plugin == "") {
++        inputs += _protoc_gen_ts_launcher_deps + _protoc_gen_ts_runtime_deps
++      }
+     }
+ 
+     if (_generate_with_plugin) {

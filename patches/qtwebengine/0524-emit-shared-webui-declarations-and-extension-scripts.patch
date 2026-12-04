@@ -1,0 +1,448 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1772,6 +1772,49 @@
+          Kind(ts_node_named_child(arguments, 0)) == "string";
+ }
+ 
++bool IsBooleanClosureCall(std::string_view source, TSNode call) {
++  const auto expression = Field(call, "function");
++  const auto args = Field(call, "arguments");
++  if (Kind(call) != "call_expression" || Kind(expression) != "parenthesized_expression" ||
++      Kind(args) != "arguments" || ts_node_named_child_count(args) != 0) {
++    return false;
++  }
++  const auto function = ts_node_named_child(expression, 0);
++  const auto body = Field(function, "body");
++  if (Kind(function) != "arrow_function" || Kind(body) != "statement_block") {
++    return false;
++  }
++  std::string_view binding;
++  const auto boolean = [](TSNode value) { return Kind(value) == "true" || Kind(value) == "false"; };
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto statement = ts_node_named_child(body, i);
++    if (Kind(statement) == "comment") {
++      continue;
++    }
++    if (binding.empty() && Kind(statement) == "lexical_declaration" &&
++        ts_node_named_child_count(statement) == 1) {
++      const auto variable = ts_node_named_child(statement, 0);
++      const auto name = Field(variable, "name");
++      if (Kind(name) != "identifier" || !boolean(Field(variable, "value"))) {
++        return false;
++      }
++      binding = NodeText(source, name);
++    } else if (Kind(statement) == "return_statement" && !binding.empty()) {
++      return i + 1 == ts_node_named_child_count(body) &&
++             NodeText(source, ts_node_named_child(statement, 0)) == binding;
++    } else {
++      const auto assignment = ts_node_named_child(statement, 0);
++      if (binding.empty() || Kind(statement) != "expression_statement" ||
++          Kind(assignment) != "assignment_expression" ||
++          NodeText(source, Field(assignment, "left")) != binding ||
++          !boolean(Field(assignment, "right"))) {
++        return false;
++      }
++    }
++  }
++  return false;
++}
++
+ void AppendConstantDeclaration(const fs::path& path,
+                                std::string_view source,
+                                TSNode variable,
+@@ -1806,6 +1849,11 @@
+     type = "unique symbol";
+   } else if (IsArrayJoinCall(source, value)) {
+     type = "string";
++  } else if ((Kind(value) == "call_expression" &&
++              Kind(Field(Field(value, "function"), "object")) == "regex" &&
++              NodeText(source, Field(Field(value, "function"), "property")) == "test") ||
++             IsBooleanClosureCall(source, value)) {
++    type = "boolean";
+   } else if (Kind(value) == "binary_expression" && IsNumericExpression(source, value)) {
+     type = "number";
+   } else if (Kind(value) == "binary_expression" && IsStringExpression(value)) {
+@@ -1956,6 +2004,58 @@
+ 
+ std::string InferFunctionResult(std::string_view source, TSNode function);
+ 
++std::string_view DeclaredClassMethodResult(std::string_view source,
++                                           TSNode declaration, TSNode member) {
++  const auto name = NodeText(source, Field(member, "name"));
++  auto program = ts_node_parent(declaration);
++  while (!ts_node_is_null(program) && Kind(program) != "program") {
++    program = ts_node_parent(program);
++  }
++  bool overrides = false;
++  for (uint32_t i = 0; i < ts_node_named_child_count(member); ++i) {
++    overrides |= Kind(ts_node_named_child(member, i)) == "override_modifier";
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++    const auto heritage = ts_node_named_child(declaration, i);
++    if (Kind(heritage) != "class_heritage") {
++      continue;
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(heritage); ++j) {
++      const auto clause = ts_node_named_child(heritage, j);
++      const bool interface = Kind(clause) == "implements_clause";
++      if (!interface && (Kind(clause) != "extends_clause" || !overrides)) {
++        continue;
++      }
++      if (ts_node_named_child_count(clause) != 1) {
++        continue;
++      }
++      const auto contract_name = NodeText(
++          source, interface ? ts_node_named_child(clause, 0) : Field(clause, "value"));
++      for (uint32_t k = 0; k < ts_node_named_child_count(program); ++k) {
++        auto target = ts_node_named_child(program, k);
++        if (Kind(target) == "export_statement") {
++          target = Field(target, "declaration");
++        }
++        const bool matches_kind = interface ? Kind(target) == "interface_declaration"
++                                            : IsClassDeclaration(Kind(target));
++        if (!matches_kind || NodeText(source, Field(target, "name")) != contract_name) {
++          continue;
++        }
++        const auto body = Field(target, "body");
++        for (uint32_t n = 0; n < ts_node_named_child_count(body); ++n) {
++          const auto method = ts_node_named_child(body, n);
++          if (NodeText(source, Field(method, "name")) == name &&
++              HasToken(method, "static") == HasToken(member, "static") &&
++              ts_node_is_null(Field(method, "type_parameters"))) {
++            return TypeText(source, Field(method, "return_type"));
++          }
++        }
++      }
++    }
++  }
++  return {};
++}
++
+ void AppendClassDeclaration(const fs::path& path,
+                             std::string_view source,
+                             TSNode statement,
+@@ -2026,6 +2126,18 @@
+       continue;
+     }
+     const auto member_name = Field(member, "name");
++    if (kind == "method_definition" && i > 0) {
++      auto previous = i;
++      TSNode signature;
++      do {
++        signature = ts_node_named_child(body, --previous);
++      } while (previous > 0 && Kind(signature) == "comment");
++      if (Kind(signature) == "method_signature" &&
++          NodeText(source, Field(signature, "name")) == NodeText(source, member_name) &&
++          HasToken(signature, "static") == HasToken(member, "static")) {
++        continue;
++      }
++    }
+     if (Kind(member_name) == "private_property_identifier" &&
+         (kind == "public_field_definition" || kind == "method_definition" ||
+          kind == "method_signature")) {
+@@ -2169,9 +2281,12 @@
+       const auto result = Field(member, "return_type");
+       const bool constructor = NodeText(source, member_name) == "constructor";
+       const bool setter = HasToken(member, "set");
+-      const auto inferred = !constructor && !setter && ts_node_is_null(result)
+-                                ? InferFunctionResult(source, member)
+-                                : std::string{};
++      auto inferred = !constructor && !setter && ts_node_is_null(result)
++                          ? InferFunctionResult(source, member)
++                          : std::string{};
++      if (!constructor && !setter && ts_node_is_null(result) && inferred.empty()) {
++        inferred = DeclaredClassMethodResult(source, declaration, member);
++      }
+       if (Kind(parameters) != "formal_parameters" ||
+           (!constructor && !setter && inferred.empty() && !IsTypeAnnotation(Kind(result))) ||
+           (constructor && HasToken(member, "static"))) {
+@@ -2610,8 +2725,7 @@
+ 
+ std::string InferFunctionResult(std::string_view source, TSNode function) {
+   const auto body = Field(function, "body");
+-  if (Kind(body) != "statement_block" || HasToken(function, "*") ||
+-      HasToken(function, "get")) {
++  if (Kind(body) != "statement_block" || HasToken(function, "*")) {
+     return {};
+   }
+   if (!HasValueReturn(body)) {
+@@ -5684,12 +5798,183 @@
+   return result;
+ }
+ 
++namespace {
++
++std::string_view JsDocFor(std::string_view source, TSNode node) {
++  for (auto previous = ts_node_prev_named_sibling(node); Kind(previous) == "comment";
++       previous = ts_node_prev_named_sibling(previous)) {
++    const auto text = NodeText(source, previous);
++    if (text.starts_with("/**")) {
++      return text;
++    }
++  }
++  return {};
++}
++
++std::string JsDocType(std::string_view type) {
++  if (type.starts_with("...")) {
++    return JsDocType(type.substr(3)) + "[]";
++  }
++  if (type.starts_with('!')) {
++    return JsDocType(type.substr(1));
++  }
++  if (type.starts_with('?')) {
++    return JsDocType(type.substr(1)) + " | null";
++  }
++  return type == "*" ? "any" : std::string(type);
++}
++
++struct JsDocSignature {
++  std::string result;
++  std::string value;
++  std::map<std::string_view, std::string_view, std::less<>> parameters;
++};
++
++JsDocSignature ParseJsDoc(std::string_view text) {
++  JsDocSignature signature;
++  for (auto marker = text.find('@'); marker != text.npos;
++       marker = text.find('@', marker + 1)) {
++    const auto end = text.find_first_of(" \t\n\r", marker);
++    const auto tag = text.substr(marker, end - marker);
++    if ((tag != "@param" && tag != "@return" && tag != "@type") || end == text.npos) {
++      continue;
++    }
++    const auto open = text.find_first_not_of(" \t", end);
++    if (open == text.npos || text[open] != '{') {
++      continue;
++    }
++    const auto close = text.find('}', open + 1);
++    if (close == text.npos) {
++      continue;
++    }
++    const auto type = text.substr(open + 1, close - open - 1);
++    if (tag == "@type") {
++      signature.value = JsDocType(type);
++    } else if (tag == "@return") {
++      signature.result = JsDocType(type);
++    } else {
++      const auto start = text.find_first_not_of(" \t", close + 1);
++      if (start != text.npos) {
++        signature.parameters.emplace(text.substr(start, text.find_first_of(" \t\n\r", start) - start), type);
++      }
++    }
++  }
++  return signature;
++}
++
++void AppendJsDocMethod(const fs::path& path, std::string_view source, TSNode method,
++                       std::string& declarations) {
++  const auto annotation = ParseJsDoc(JsDocFor(source, method));
++  const auto name = NodeText(source, Field(method, "name"));
++  const auto parameters = Field(method, "parameters");
++  const bool constructor = name == "constructor";
++  const bool setter = HasToken(method, "set");
++  if (Kind(method) == "method_definition") {
++    declarations += "  ";
++    if (HasToken(method, "static")) {
++      declarations += "static ";
++    }
++    if (setter) {
++      declarations += "set ";
++    }
++  } else {
++    declarations += "declare function ";
++  }
++  declarations += name;
++  declarations += '(';
++  for (uint32_t i = 0; i < ts_node_named_child_count(parameters); ++i) {
++    const auto parameter = ts_node_named_child(parameters, i);
++    const auto pattern = Kind(parameter) == "identifier" ? parameter : Field(parameter, "pattern");
++    const auto argument = NodeText(source, pattern);
++    const auto type = annotation.parameters.find(argument);
++    if (type == annotation.parameters.end()) {
++      Unsupported(path, method);
++    }
++    if (i != 0) {
++      declarations += ", ";
++    }
++    if (type->second.starts_with("...")) {
++      declarations += "...";
++    }
++    declarations += argument;
++    declarations += ": ";
++    declarations += JsDocType(type->second);
++  }
++  declarations += ')';
++  if (!constructor && !setter) {
++    declarations += ": ";
++    declarations += annotation.result.empty() ? "void" : annotation.result;
++  }
++  declarations += ";\n";
++}
++
++DevToolsTypeScriptOutput EmitLegacyJavaScript(
++    const fs::path& path, std::string_view source, TSNode root) {
++  DevToolsTypeScriptOutput result;
++  result.script = source;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto node = ts_node_named_child(root, i);
++    const auto kind = Kind(node);
++    if (kind == "variable_declaration") {
++      const auto type = ParseJsDoc(JsDocFor(source, node)).value;
++      const auto name = Field(ts_node_named_child(node, 0), "name");
++      if (type.empty() || Kind(name) != "identifier" || ts_node_named_child_count(node) != 1) {
++        Unsupported(path, node);
++      }
++      result.declarations += "declare var " + std::string(NodeText(source, name)) +
++                             ": " + type + ";\n";
++    } else if (kind == "function_declaration") {
++      AppendJsDocMethod(path, source, node, result.declarations);
++    } else if (kind == "class_declaration") {
++      result.declarations += "declare class " + std::string(NodeText(source, Field(node, "name"))) + " {\n";
++      const auto body = Field(node, "body");
++      for (uint32_t j = 0; j < ts_node_named_child_count(body); ++j) {
++        const auto method = ts_node_named_child(body, j);
++        if (Kind(method) == "comment") {
++          continue;
++        }
++        if (Kind(method) != "method_definition") {
++          Unsupported(path, method);
++        }
++        if (NodeText(source, Field(method, "name")) == "constructor") {
++          const auto statements = Field(method, "body");
++          for (uint32_t k = 0; k < ts_node_named_child_count(statements); ++k) {
++            const auto statement = ts_node_named_child(statements, k);
++            const auto assignment = ts_node_named_child(statement, 0);
++            const auto member = Field(assignment, "left");
++            const auto property = Field(member, "property");
++            if (Kind(statement) == "expression_statement" && Kind(assignment) == "assignment_expression" &&
++                Kind(member) == "member_expression" && Kind(Field(member, "object")) == "this" &&
++                Kind(property) == "property_identifier") {
++              const auto type = ParseJsDoc(JsDocFor(source, statement)).value;
++              if (!type.empty()) {
++                result.declarations += "  " + std::string(NodeText(source, property)) +
++                                       ": " + type + ";\n";
++              }
++            }
++          }
++        }
++        AppendJsDocMethod(path, source, method, result.declarations);
++      }
++      result.declarations += "}\n";
++    } else if (kind != "comment" && kind != "expression_statement" && kind != "empty_statement") {
++      Unsupported(path, node);
++    }
++  }
++  return result;
++}
++
++}  // namespace
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+                                                 std::string_view source,
+                                                 DevToolsTypeScriptMode mode,
+                                                 const TypeScriptTypeOnlyBinding& type_only_binding) {
+   const auto tree = ParseSource(path, source);
+   const auto root = ts_tree_root_node(tree.get());
++  if (mode == DevToolsTypeScriptMode::kLegacyJavaScript) {
++    return EmitLegacyJavaScript(path, source, root);
++  }
+   if (mode == DevToolsTypeScriptMode::kDeclarationsWithConstEnumNamespaces) {
+     return EmitConstEnumDeclarations(path, source, root);
+   }
+@@ -5705,8 +5990,9 @@
+   DevToolsTypeScriptOutput result;
+   const bool preserve_const_enums =
+       mode == DevToolsTypeScriptMode::kAnnotatedFunctionsWithConstEnums;
++  const bool emit_declarations = mode != DevToolsTypeScriptMode::kScriptOnly;
+   const bool annotated = mode == DevToolsTypeScriptMode::kAnnotatedFunctions ||
+-                         preserve_const_enums;
++                         preserve_const_enums || !emit_declarations;
+   ConstEnums enums;
+   std::set<std::string_view> namespaces;
+   std::set<std::string_view> type_bindings;
+@@ -5942,8 +6228,9 @@
+       }
+       edits.push_back(std::move(edit));
+     } else if (annotated && IsClassDeclaration(declaration_kind)) {
+-      if (exported ||
+-          required_local_declarations.contains(NodeText(source, Field(declaration, "name")))) {
++      if (emit_declarations &&
++          (exported ||
++           required_local_declarations.contains(NodeText(source, Field(declaration, "name"))))) {
+         AppendClassDeclaration(path, source, statement, declaration, namespaces,
+                                value_bindings, result.declarations);
+       }
+@@ -5953,14 +6240,15 @@
+       runtime = true;
+     } else if (annotated && exported &&
+                declaration_kind == "function_signature") {
+-      AppendExportDeclaration(path, source, statement, namespaces,
+-                              result.declarations);
++      if (emit_declarations) {
++        AppendExportDeclaration(path, source, statement, namespaces, result.declarations);
++      }
+       overload = NodeText(source, Field(declaration, "name"));
+       edits.push_back(RemoveNode(statement));
+     } else if (annotated && kind == "function_signature") {
+       edits.push_back(RemoveNode(statement));
+     } else if (annotated && exported) {
+-      if (overload.empty()) {
++      if (emit_declarations && overload.empty()) {
+         AppendExportDeclaration(path, source, statement, namespaces,
+                                 result.declarations);
+       }
+@@ -5976,7 +6264,7 @@
+                              (kind == "lexical_declaration" &&
+                               (HasToken(statement, "const") ||
+                                HasToken(statement, "let"))))) {
+-      if (kind == "function_declaration" &&
++      if (emit_declarations && kind == "function_declaration" &&
+           required_local_declarations.contains(NodeText(source, Field(statement, "name")))) {
+         AppendExportDeclaration(path, source, statement, namespaces, result.declarations);
+       }
+@@ -6005,7 +6293,7 @@
+               }
+             }
+           }
+-          if (Kind(variable) == "variable_declarator" &&
++          if (emit_declarations && Kind(variable) == "variable_declarator" &&
+               required_local_declarations.contains(NodeText(source, Field(variable, "name")))) {
+             AppendConstantDeclaration(path, source, variable, namespaces, result.declarations);
+           }
+@@ -6033,6 +6321,9 @@
+   } else {
+     result.script = module ? "export {};\n" : "";
+   }
++  if (!emit_declarations) {
++    result.declarations.clear();
++  }
+   return result;
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -19,6 +19,8 @@
+   kDeclarationsWithConstEnumNamespaces,
+   kAnnotatedFunctions,
+   kAnnotatedFunctionsWithConstEnums,
++  kScriptOnly,
++  kLegacyJavaScript,
+   kModuleEntrypoint,
+   kDataModule,
+ };
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -443,8 +443,11 @@
+     auto declaration = script;
+     script.replace_extension(".js");
+     declaration.replace_extension(".d.ts");
++    const auto mode = file.extension() == ".js" ? DevToolsTypeScriptMode::kLegacyJavaScript
++        : options.composite ? DevToolsTypeScriptMode::kAnnotatedFunctions
++                            : DevToolsTypeScriptMode::kScriptOnly;
+     const auto compiled = EmitDevToolsTypeScript(
+-        file, ReadNormalizedText(file), DevToolsTypeScriptMode::kAnnotatedFunctions,
++        file, ReadNormalizedText(file), mode,
+         [&](std::string_view module, std::string_view name) {
+           const auto kind = exports.Resolve(file, module, name);
+           if (kind == TypeScriptSymbolKind::kMissing) {

@@ -1,0 +1,160 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -612,6 +612,7 @@
+   bool fallback_to_low_resolution = false;
+   size_t id_offset = 0;
+   std::string path_key = {};
++  bool skip_in_resource_map = false;
+ };
+ 
+ struct BinaryPackGroup {
+@@ -741,19 +742,29 @@
+   const auto use_base_dir = Attribute(node, "use_base_dir");
+   if (use_base_dir == "false" && !options.generated_root.empty() &&
+       file.starts_with("${")) {
+-    const auto path_start = file.find("}/");
+-    if (path_start != std::string::npos) {
+-      const auto name = std::string_view(file).substr(2, path_start - 2);
++    const auto close = file.find('}');
++    if (close != std::string::npos) {
++      const auto name = std::string_view(file).substr(2, close - 2);
++      const auto suffix = std::string_view(file).substr(close + 1);
+       const auto define = options.defines.find(name);
+       const auto* value = define == options.defines.end()
+           ? nullptr : std::get_if<std::string>(&define->second);
+-      if (name == "root_gen_dir" ||
+-          (value && fs::path(*value).lexically_normal() ==
+-                        options.generated_root.lexically_normal())) {
++      if (suffix.starts_with('/') &&
++          (name == "root_gen_dir" ||
++           (value && fs::path(*value).lexically_normal() ==
++                         options.generated_root.lexically_normal()))) {
+         return (options.generated_root /
+-                LocalPackPath(std::string_view(file).substr(path_start + 2)))
++                LocalPackPath(suffix.substr(1)))
+             .lexically_normal();
+       }
++      if (suffix.empty() && value) {
++        const auto relative = fs::absolute(*value).lexically_normal().lexically_relative(
++            fs::absolute(options.generated_root).lexically_normal());
++        if (!relative.empty() && relative != "." && *relative.begin() != ".." &&
++            !relative.is_absolute()) {
++          return (options.generated_root / relative).lexically_normal();
++        }
++      }
+     }
+   }
+   if (!use_base_dir.empty() && use_base_dir != "true") {
+@@ -772,7 +783,7 @@
+     throw std::runtime_error("Expected a GRIT BINDATA or chrome_html include");
+   }
+   CheckAttributes(node, {"name", "file", "type", "compress", "use_base_dir", "preprocess",
+-                         "flattenhtml", "resource_path"});
++                         "flattenhtml", "resource_path", "skip_in_resource_map"});
+   const auto file = PackAssetPath(node, source_dir, options);
+   const auto extension = file.extension().string();
+   const auto compression = Attribute(node, "compress");
+@@ -811,6 +822,7 @@
+   }
+   BinaryPackResource resource{Attribute(node, "name"), file, {}, coding, payload};
+   resource.path_key = Attribute(node, "resource_path");
++  resource.skip_in_resource_map = PackBoolean(Attribute(node, "skip_in_resource_map"), false);
+   if (resource.path_key.empty() && Attribute(node, "use_base_dir") != "false") {
+     auto relative = Attribute(node, "file");
+     std::ranges::replace(relative, '\\', '/');
+@@ -1101,7 +1113,8 @@
+                             const fs::path& ids,
+                             std::string_view resource_group,
+                             const fs::path& generated_root = {},
+-                            size_t generated_count = 0) {
++                            size_t generated_count = 0,
++                            const qt_filc::GritDefines& defines = {}) {
+   const auto text = NormalizeNewlines(ReadFile(ids));
+   const auto spec = SpecParser(ids, text).Parse();
+   const auto source =
+@@ -1116,6 +1129,12 @@
+         *relative.begin() != "..") {
+       key = "<(SHARED_INTERMEDIATE_DIR)/" + relative.generic_string();
+       generated = true;
++      if (const auto entry = defines.find("DEVTOOLS_GRD_PATH"); entry != defines.end()) {
++        const auto* value = std::get_if<std::string>(&entry->second);
++        if (value && fs::absolute(*value + ".grd").lexically_normal() == absolute) {
++          key = "<(DEVTOOLS_GRD_PATH).grd";
++        }
++      }
+     }
+   }
+   const auto group = std::ranges::find(spec.groups, key, &Group::grd);
+@@ -1534,7 +1553,7 @@
+   std::set<uint16_t> assigned;
+   for (const auto& group : pack.groups) {
+     const auto first_id = FirstPackResourceId(grd, ids, group.type, options.generated_root,
+-                                            group.id_count);
++                                            group.id_count, options.defines);
+     CheckPackIdRange(grd, first_id, group.id_count);
+     for (const auto& resource : group.resources) {
+       if (!resource.active) {
+@@ -1555,8 +1574,11 @@
+   std::string map_source;
+   if (!pack.map_header.empty()) {
+     const auto name = PackMapName(pack.header);
++    const auto count = std::ranges::count_if(resources, [](const auto& entry) {
++      return !entry.second->skip_in_resource_map;
++    });
+     const auto declaration = "const webui::ResourcePath " + name + '[' +
+-                             std::to_string(resources.size()) + ']';
++                             std::to_string(count) + ']';
+     const auto source_dir = pack.map_source.parent_path();
+     constexpr std::string_view notice =
+         "// This file is automatically generated by GRIT.  Do not edit.\n\n";
+@@ -1568,6 +1590,9 @@
+         "\"\n\n" + declaration + " = {\n";
+     std::set<std::string_view> path_keys;
+     for (const auto& [id, resource] : resources) {
++      if (resource->skip_in_resource_map) {
++        continue;
++      }
+       const auto& symbol = resource->name;
+       const auto& key = pack.map_by_file ? resource->path_key : symbol;
+       if (pack.map_by_file && (key.empty() || !path_keys.insert(key).second)) {
+--- a/src/3rdparty/chromium/content/browser/devtools/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/devtools/BUILD.gn
+@@ -4,6 +4,7 @@
+ 
+ import("//build/config/compiler/pgo/pgo.gni")
+ import("//build/config/devtools.gni")
++import("//build/config/filc.gni")
+ import("//components/viz/common/debugger/viz_debugger.gni")
+ import("//content/browser/devtools/features.gni")
+ import("//device/bluetooth/emulation/buildflags.gni")
+@@ -35,12 +36,24 @@
+       "grit/devtools_resources_map.h",
+     ]
+ 
+-    grit_flags = [
+-      "-E",
+-      "protocol_file=" + rebase_path(
+-              "$root_gen_dir/third_party/blink/public/devtools_protocol/protocol.json",
+-              root_build_dir),
+-    ]
++    _protocol_file = rebase_path(
++        "$root_gen_dir/third_party/blink/public/devtools_protocol/protocol.json",
++        root_build_dir)
++    if (qt_filc_grit_data_pack != "" && is_linux && !is_chromeos) {
++      filc_binary_data_pack = true
++      filc_pack_source_root = root_gen_dir
++      defines = [
++        "protocol_file=$_protocol_file",
++        "DEVTOOLS_GRD_PATH=" + rebase_path(
++                get_path_info(source, "dir") + "/" + get_path_info(source, "name"),
++                root_build_dir),
++      ]
++    } else {
++      grit_flags = [
++        "-E",
++        "protocol_file=$_protocol_file",
++      ]
++    }
+ 
+     deps = [
+       "//third_party/blink/public/devtools_protocol:protocol_version",

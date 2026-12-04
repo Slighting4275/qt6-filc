@@ -1,0 +1,402 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index 846e3ff..df92b58 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -41,13 +41,17 @@ bool Lowercase(char character) { return character >= 'a' && character <= 'z'; }
+ bool Uppercase(char character) { return character >= 'A' && character <= 'Z'; }
+ bool Digit(char character) { return character >= '0' && character <= '9'; }
+ 
+-bool Identifier(std::string_view name) {
+-  return !name.empty() && !Digit(name.front()) &&
++bool SchemaIdentifier(std::string_view name) {
++  return !name.empty() &&
+          std::ranges::all_of(name, [](char character) {
+            return Lowercase(character) || Uppercase(character) || Digit(character) || character == '_';
+          });
+ }
+ 
++bool Identifier(std::string_view name) {
++  return SchemaIdentifier(name) && !Digit(name.front());
++}
++
+ char Upper(char character) {
+   return Lowercase(character) ? static_cast<char>(character - 'a' + 'A') : character;
+ }
+@@ -57,7 +61,7 @@ char Lower(char character) {
+ }
+ 
+ std::string ClassName(std::string_view name) {
+-  if (!Identifier(name)) {
++  if (!SchemaIdentifier(name)) {
+     throw std::invalid_argument("Invalid extension schema name " + std::string(name));
+   }
+   const bool unix_style = std::ranges::none_of(name, Uppercase);
+@@ -71,17 +75,23 @@ std::string ClassName(std::string_view name) {
+       capitalize = false;
+     }
+   }
+-  if (result.empty() || Digit(result.front())) {
++  if (result.empty()) {
+     throw std::invalid_argument("Invalid extension C++ class name " + std::string(name));
+   }
++  if (Digit(result.front())) {
++    result.insert(result.begin(), '_');
++  }
+   return result;
+ }
+ 
+ std::string FieldName(std::string_view name) {
+-  if (!Identifier(name)) {
++  if (!SchemaIdentifier(name)) {
+     throw std::invalid_argument("Invalid extension schema field " + std::string(name));
+   }
+   std::string result;
++  if (Digit(name.front())) {
++    result += '_';
++  }
+   for (size_t index = 0; index < name.size(); ++index) {
+     if (index && Uppercase(name[index]) && (Lowercase(name[index - 1]) ||
+         (Uppercase(name[index - 1]) && index + 1 < name.size() && Lowercase(name[index + 1])))) {
+@@ -349,6 +359,7 @@ class LegacyIdlParser {
+     bool nocompile = false;
+     std::string_view deprecated;
+     std::string_view instance_of;
++    std::vector<std::string_view> platforms;
+   };
+ 
+   std::string_view StringAttribute(std::string_view attribute) {
+@@ -361,6 +372,32 @@ class LegacyIdlParser {
+     return text;
+   }
+ 
++  std::vector<std::string_view> ReadPlatforms() {
++    Expect("=");
++    Expect("(");
++    std::vector<std::string_view> platforms;
++    do {
++      if (token_.kind != web_idl::TokenKind::kString || token_.text.empty()) {
++        Error("Expected a platform string");
++      }
++      platforms.push_back(token_.text);
++      Advance();
++    } while (Take(","));
++    Expect(")");
++    return platforms;
++  }
++
++  void WritePlatforms(Value& declaration, std::span<const std::string_view> names) {
++    if (names.empty()) {
++      return;
++    }
++    Value platforms(rapidjson::kArrayType);
++    for (const auto name : names) {
++      platforms.PushBack(String(name), allocator());
++    }
++    declaration.AddMember("platforms", platforms, allocator());
++  }
++
+   ParameterAttributes ReadParameterAttributes(bool dictionary_member = false) {
+     ParameterAttributes attributes;
+     if (!Take("[")) {
+@@ -377,6 +414,8 @@ class LegacyIdlParser {
+       } else if (name == "instanceOf" && attributes.instance_of.empty()) {
+         Expect("=");
+         attributes.instance_of = Name();
++      } else if (dictionary_member && name == "platforms" && attributes.platforms.empty()) {
++        attributes.platforms = ReadPlatforms();
+       } else {
+         Error("Unsupported or repeated legacy extension parameter attribute " + std::string(name));
+       }
+@@ -386,6 +425,7 @@ class LegacyIdlParser {
+   }
+ 
+   void WriteMemberAttributes(Value& value, const ParameterAttributes& attributes) {
++    WritePlatforms(value, attributes.platforms);
+     if (attributes.nodoc) {
+       value.AddMember("nodoc", true, allocator());
+     }
+@@ -565,18 +605,8 @@ class LegacyIdlParser {
+         Error("Repeated legacy extension attribute " + std::string(attribute));
+       }
+       if (attribute == "platforms") {
+-        Expect("=");
+-        Expect("(");
+-        Value platforms(rapidjson::kArrayType);
+-        do {
+-          if (token_.kind != web_idl::TokenKind::kString) {
+-            Error("Expected a platform string");
+-          }
+-          platforms.PushBack(String(token_.text), allocator());
+-          Advance();
+-        } while (Take(","));
+-        Expect(")");
+-        declaration.AddMember("platforms", platforms, allocator());
++        const auto platforms = ReadPlatforms();
++        WritePlatforms(declaration, platforms);
+       } else if (attribute == "nodoc" || attribute == "nocompile" ||
+                  (is_member && attribute == "trailingCallbackIsFunctionParameter") ||
+                  (!is_member && attribute == "generate_error_messages")) {
+@@ -1071,7 +1101,7 @@ ScalarAliases ReadScalarAliases(const Value& schema) {
+     }
+     if (parameter) {
+       const auto id = Text(type, "id");
+-      if (!Identifier(id) || !aliases.emplace(id, std::move(*parameter)).second) {
++      if (!SchemaIdentifier(id) || !aliases.emplace(id, std::move(*parameter)).second) {
+         throw std::invalid_argument("Invalid or repeated extension alias " + std::string(id));
+       }
+     }
+@@ -1093,7 +1123,7 @@ Enums ReadEnums(const Value& schema, const ScalarAliases& aliases) {
+       continue;
+     }
+     const auto literals = Array(type, "enum");
+-    if (!Identifier(id) || aliases.contains(id) || Text(type, "type") != "string" || literals.empty()) {
++    if (!SchemaIdentifier(id) || aliases.contains(id) || Text(type, "type") != "string" || literals.empty()) {
+       throw std::invalid_argument("Unsupported extension schema type " + id);
+     }
+     std::set<std::string, std::less<>> names{"kNone", "kMaxValue"};
+@@ -1118,6 +1148,9 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+                         const ScalarAliases& aliases, bool in_array = false,
+                         bool allow_inline_parameters = false) {
+   auto name = FieldName(field_name);
++  const auto class_name = [&] {
++    return ClassName(Digit(field_name.front()) ? field_name : std::string_view(name));
++  };
+   const auto optional = Flag(param, "optional");
+   if (Find(param, "enum") || Find(param, "default")) {
+     throw std::invalid_argument("Unsupported compound or defaulted extension parameter " + name);
+@@ -1126,7 +1159,7 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+     if (in_array || !allow_inline_parameters || !choices->IsArray() || choices->Empty()) {
+       throw std::invalid_argument("Unsupported extension choice " + name);
+     }
+-    auto type = ClassName(name);
++    auto type = class_name();
+     Parameter parameter{std::move(name), std::move(type), {}, {}, optional, ParameterKind::kChoice};
+     parameter.inline_choices = choices;
+     return parameter;
+@@ -1184,14 +1217,14 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+     const bool arbitrary_values = additional_type && Text(*additional_type) == "any";
+     if ((!properties || (properties->IsObject() && properties->ObjectEmpty())) &&
+         additional && additional->IsObject()) {
+-      auto class_name = ClassName(name);
+-      return {std::move(name), std::move(class_name), {}, "is_dict", optional,
++      auto record_name = class_name();
++      return {std::move(name), std::move(record_name), {}, "is_dict", optional,
+               ParameterKind::kDictionary, {}, false, true, nullptr,
+               arbitrary_values ? nullptr : additional};
+     }
+     if (allow_inline_parameters && properties && properties->IsObject() && (!additional || arbitrary_values)) {
+-      auto class_name = ClassName(name);
+-      return {std::move(name), std::move(class_name), {}, "is_dict", optional,
++      auto record_name = class_name();
++      return {std::move(name), std::move(record_name), {}, "is_dict", optional,
+               ParameterKind::kDictionary, {}, false, true, properties, additional};
+     }
+   }
+@@ -1248,7 +1281,7 @@ DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const
+     if (!choices && category != "object" && (category != "array" || aliases.contains(id))) {
+       continue;
+     }
+-    if (!Identifier(id) || enums.contains(id) || aliases.contains(id) || records.contains(id)) {
++    if (!SchemaIdentifier(id) || enums.contains(id) || aliases.contains(id) || records.contains(id)) {
+       throw std::invalid_argument("Unsupported or repeated extension type " + std::string(id));
+     }
+     if (choices) {
+@@ -1462,6 +1495,13 @@ void RenderManifestProperty(std::ostream& source, const Parameter& parameter,
+   source << "    return false;\n  }\n";
+ }
+ 
++std::string ManifestConstant(std::string_view field) {
++  if (field.size() > 1 && field.front() == '_' && Digit(field[1])) {
++    return "k" + std::string(field.substr(1));
++  }
++  return "k" + ClassName(field);
++}
++
+ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+                           std::string_view owner, std::string_view type, bool with_errors,
+                           const Parameter* element = nullptr) {
+@@ -1553,13 +1593,15 @@ void RenderChoices(std::ostream& header, std::ostream& source, const Parameter&
+ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
+                             std::string_view owner, const Enums& enums,
+                             const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
+-                            bool with_errors = false) {
++                            bool with_errors = false, bool used_in_manifest = false) {
+   const auto& type = parameter.inline_array_element.empty() ? parameter.type : parameter.inline_array_element;
+   if (parameter.inline_choices) {
+-    RenderChoices(header, source, parameter, owner, enums, dictionaries, aliases, with_errors);
++    RenderChoices(header, source, parameter, owner, enums, dictionaries, aliases,
++                  with_errors, used_in_manifest);
+   } else if (parameter.inline_properties) {
+     RenderDictionary(header, source, type, *parameter.inline_properties,
+-                     enums, dictionaries, aliases, with_errors, false, owner,
++                     enums, dictionaries, aliases, with_errors,
++                     used_in_manifest && parameter.kind == ParameterKind::kDictionary, owner,
+                      parameter.inline_additional != nullptr);
+   } else if (parameter.inline_dictionary) {
+     std::optional<Parameter> element;
+@@ -1767,14 +1809,16 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+       throw std::invalid_argument("Repeated extension dictionary field " + member.name);
+     }
+     if (used_in_manifest) {
+-      if (member.inline_dictionary || (member.array_of_dictionaries && !with_errors)) {
++      if ((member.inline_dictionary && !member.inline_properties) ||
++          (member.array_of_dictionaries && !with_errors)) {
+         throw std::invalid_argument("Unsupported named manifest dictionary property " + std::string(key));
+       }
+-      const auto constant = "k" + ClassName(member.name);
++      const auto constant = ManifestConstant(member.name);
+       header << "  static constexpr char " << constant << "[] = " << QuoteCString(key) << ";\n";
+       RenderManifestProperty(parse_manifest, member, constant, false);
+     }
+-    RenderInlineParameter(header, nested, member, qualified, enums, dictionaries, aliases, with_errors);
++    RenderInlineParameter(header, nested, member, qualified, enums, dictionaries, aliases,
++                          with_errors, used_in_manifest);
+     header << "  " << member.DeclarationType() << ' ' << member.name << "{};\n";
+     source << "  if (const auto* field = value.Find(" << QuoteCString(key) << ")) {\n"
+            << "    const auto& input = *field;\n";
+@@ -1842,6 +1886,9 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+ void CollectManifestDictionaries(const Value& properties, const DictionaryTypes& dictionaries,
+                                  std::set<std::string_view>& referenced) {
+   for (const auto& property : properties.GetObject()) {
++    if (const auto* inline_properties = Find(property.value, "properties")) {
++      CollectManifestDictionaries(*inline_properties, dictionaries, referenced);
++    }
+     if (const auto* reference = Find(property.value, "$ref")) {
+       const auto type = dictionaries.find(Text(*reference));
+       if (type != dictionaries.end() && !type->second.imported &&
+@@ -2165,24 +2212,30 @@ void RenderManifestKeys(std::ostream& header, std::ostream& source,
+          << "                                       ManifestKeys& out, std::u16string& error) {\n"
+          << "  using namespace json_schema_compiler::manifest_parse_util;\n"
+          << "  std::vector<std::string_view> error_path_reversed;\n";
++  std::ostringstream nested_definitions;
+   std::set<std::string> names;
+   for (const auto& member : keys.GetObject()) {
+     const auto literal = Text(member.name);
+-    const auto parameter = ReadParameter(member.value, literal, enums, dictionaries, aliases);
++    const auto parameter = ReadParameter(member.value, literal, enums, dictionaries, aliases,
++                                         false, true);
+     const auto& field = parameter.name;
+-    const auto key = "k" + ClassName(field);
+-    if (!names.insert(field).second || parameter.inline_dictionary ||
++    const auto key = ManifestConstant(field);
++    if (!names.insert(field).second || (parameter.inline_dictionary && !parameter.inline_properties) ||
+         (parameter.array_of_dictionaries && !with_errors)) {
+       throw std::invalid_argument("Unsupported or repeated extension manifest key " + std::string(literal));
+     }
+     const bool enumeration = parameter.kind == ParameterKind::kEnum;
++    std::ostringstream nested;
++    RenderInlineParameter(header, nested, parameter, "ManifestKeys", enums, dictionaries, aliases,
++                          with_errors, true);
+     header << "  static constexpr char " << key << "[] = " << QuoteCString(literal) << ";\n"
+            << "  " << parameter.DeclarationType() << ' ' << field
+            << (enumeration ? " = " + parameter.type + "::kNone" : "{}") << ";\n";
+     RenderManifestProperty(source, parameter, key, true);
++    nested_definitions << nested.str();
+   }
+   header << "};\n\n";
+-  source << "  return true;\n}\n\n";
++  source << "  return true;\n}\n\n" << nested_definitions.str();
+ }
+ 
+ rapidjson::Document ReadExtensionSchema(const fs::path& input) {
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 0cb3cd6..3ec37be 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -81,6 +81,7 @@ generated_types("generated_api_types") {
+                                        "offscreen.idl",
+                                        "power.idl",
+                                        "protocol_handlers.idl",
++                                       "requirements.json",
+                                        "runtime.json",
+                                        "shared_module.idl",
+                                        "storage.json",
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index d7b547c..877a2d6 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -23,6 +23,7 @@
+ #include "extensions/common/api/offscreen.h"
+ #include "extensions/common/api/power.h"
+ #include "extensions/common/api/protocol_handlers.h"
++#include "extensions/common/api/requirements.h"
+ #include "extensions/common/api/runtime.h"
+ #include "extensions/common/api/shared_module.h"
+ #include "extensions/common/api/storage.h"
+@@ -761,17 +762,40 @@ int main()
+             return 86;
+ 
+         namespace manifest = extensions::api::extensions_manifest_types;
+-        std::u16string error;
++        std::u16string manifest_error;
+         auto app = manifest::KioskSecondaryAppsType::FromValue(
+-                base::Value::Dict().Set("id", "companion").Set("enabled_on_launch", true), error);
++                base::Value::Dict().Set("id", "companion").Set("enabled_on_launch", true), manifest_error);
+         manifest::KioskSecondaryApps apps;
+-        if (!app || !error.empty())
++        if (!app || !manifest_error.empty())
+             return 87;
+         apps.push_back(app->Clone());
+         const auto hosts = manifest::SocketHostPatterns::FromValue(
+-                base::Value(base::Value::List().Append("localhost:1234")), error);
++                base::Value(base::Value::List().Append("localhost:1234")), manifest_error);
+         if (apps.front().id != "companion" || apps.front().enabled_on_launch != true ||
+             !hosts || hosts->Clone().as_strings != std::vector<std::string>{"localhost:1234"})
+             return 88;
+     }
++
++    {
++        namespace requirements = extensions::api::requirements;
++        requirements::ManifestKeys parsed;
++        std::u16string requirements_error;
++        const auto feature_list = base::Value::List().Append("webgl").Append("css3d");
++        const auto fields = base::Value::Dict()
++                .Set("3D", base::Value::Dict().Set("features", feature_list.Clone()))
++                .Set("plugins", base::Value::Dict().Set("npapi", false));
++        const auto manifest = base::Value::Dict().Set("requirements", fields.Clone());
++        if (!requirements::ManifestKeys::ParseFromDictionary(manifest, parsed, requirements_error) ||
++            !parsed.requirements || !parsed.requirements->_3d || !parsed.requirements->plugins ||
++            parsed.requirements->_3d->features !=
++                    std::vector{requirements::_3DFeature::kWebgl, requirements::_3DFeature::kCss3d} ||
++            parsed.requirements->plugins->npapi != false || parsed.requirements->Clone().ToValue() != fields)
++            return 89;
++        const auto invalid = base::Value::Dict().Set("requirements", base::Value::Dict().Set(
++                "3D", base::Value::Dict().Set("features", base::Value::List().Append("wrong"))));
++        if (requirements::ManifestKeys::ParseFromDictionary(invalid, parsed, requirements_error) ||
++            requirements_error.find(u"requirements.3D.features") == std::u16string::npos ||
++            requirements_error.find(u"wrong") == std::u16string::npos)
++            return 90;
++    }
+ }
+diff --git a/src/3rdparty/chromium/chrome/common/extensions/api/BUILD.gn b/src/3rdparty/chromium/chrome/common/extensions/api/BUILD.gn
+index 2418cff..77e9774 100644
+--- a/src/3rdparty/chromium/chrome/common/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/chrome/common/extensions/api/BUILD.gn
+@@ -81,8 +81,12 @@ generated_types("generated_api_types") {
+   filc_scalar_sources =
+       get_path_info([ "enterprise_hardware_platform.idl" ], "abspath")
+   if (is_qtwebengine) {
+-    filc_scalar_sources +=
+-        get_path_info([ "webrtc_logging_private.idl" ], "abspath")
++    filc_scalar_sources += get_path_info([
++                                          "chrome_url_overrides.idl",
++                                          "manifest_types.json",
++                                          "webrtc_logging_private.idl",
++                                        ],
++                                        "abspath")
+   }
+   configs = [ "//build/config:precompiled_headers" ]
+   schema_include_rules = chrome_extensions_api_schema_include_rules
+diff --git a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+index c975773..f74b513 100644
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+@@ -408,6 +408,8 @@ template("generated_types") {
+     }
+     lib_sources += get_target_outputs(":$schema_generator_name")
+     lib_public_deps += [ ":$schema_generator_name" ]
++  } else {
++    not_needed(invoker, [ "root", "schema_include_rules" ])
+   }
+   if (defined(native_generator_name)) {
+     lib_sources += get_target_outputs(":$native_generator_name")

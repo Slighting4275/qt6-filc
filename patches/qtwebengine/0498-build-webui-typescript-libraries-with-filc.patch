@@ -1,0 +1,912 @@
+diff --git a/cmake/Functions.cmake b/cmake/Functions.cmake
+--- a/cmake/Functions.cmake
++++ b/cmake/Functions.cmake
+@@ -637,6 +637,7 @@
+                 target_sources(${filc_generator_target} PRIVATE
+                     "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_collect_strings.cc"
+                     "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc"
++                    "${WEBENGINE_ROOT_SOURCE_DIR}/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc"
+                     "${filc_tree_sitter_runtime}/src/lib.c"
+                     "${filc_typescript_grammar}/parser.c"
+                     "${filc_typescript_grammar}/scanner.c")
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -70,6 +70,7 @@
+ #include "toolchain/qt_filc_stylesheets.h"
+ #include "toolchain/qt_filc_webrtc_field_trials.h"
+ #include "toolchain/qt_filc_webui_html.h"
++#include "toolchain/qt_filc_webui_ts_library.h"
+ #include "toolchain/qt_filc_write_generated_file.h"
+ 
+ #ifndef __FILC__
+@@ -1576,6 +1577,12 @@
+       GenerateWebUiCss(std::span(argv + 2, argc - 2));
+     } else if (command == "webui-html-wrapper") {
+       qt_filc::GenerateWebUiHtmlWrappers(std::span(argv + 2, argc - 2));
++    } else if (command == "webui-ts-library") {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++      qt_filc::GenerateWebUiTsLibrary(std::span(argv + 2, argc - 2));
++#else
++      throw std::invalid_argument("WebUI libraries require the Fil-C TypeScript generator");
++#endif
+     } else if (command == "blink-make-names" && argc >= 5) {
+       qt_filc::GenerateBlinkNames(argv[2], argv[3],
+                                   std::span(argv + 4, argc - 4));
+@@ -1789,7 +1796,7 @@
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+-          "webui-css-wrapper, webui-html-wrapper, grit-preprocess, blink-make-names, "
++          "webui-css-wrapper, webui-html-wrapper, webui-ts-library, grit-preprocess, blink-make-names, "
+           "blink-qualified-attribute-names, blink-element-factory, blink-element-type-helpers, "
+           "blink-event-factory, json-struct-table, "
+           "blink-sanitizer-names, blink-sanitizer-config, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -6,6 +6,7 @@
+ #define BUILD_TOOLCHAIN_QT_FILC_DEVTOOLS_TYPESCRIPT_H_
+ 
+ #include <filesystem>
++#include <functional>
+ #include <span>
+ #include <string>
+ #include <string_view>
+@@ -28,10 +29,28 @@
+   std::string mappings;
+ };
+ 
++using TypeScriptTypeOnlyBinding =
++    std::function<bool(std::string_view module, std::string_view name)>;
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(
+     const std::filesystem::path& path,
+     std::string_view source,
+-    DevToolsTypeScriptMode mode);
++    DevToolsTypeScriptMode mode,
++    const TypeScriptTypeOnlyBinding& type_only_binding = {});
++
++void VerifyTypeScriptSyntax(const std::filesystem::path& path,
++                            std::string_view source);
++
++enum class TypeScriptSymbolKind { kMissing, kType, kValue };
++using TypeScriptModuleSymbol =
++    std::function<TypeScriptSymbolKind(std::string_view module,
++                                      std::string_view name)>;
++
++TypeScriptSymbolKind ResolveTypeScriptExport(
++    const std::filesystem::path& path,
++    std::string_view source,
++    std::string_view name,
++    const TypeScriptModuleSymbol& imported_symbol);
+ 
+ struct DevToolsUiString {
+   std::string key;
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1898,6 +1898,8 @@
+                                  std::string_view source,
+                                  TSNode function);
+ 
++bool HasValueReturn(TSNode statement);
++
+ void AppendClassDeclaration(const fs::path& path,
+                             std::string_view source,
+                             TSNode statement,
+@@ -2100,8 +2102,12 @@
+       const auto result = Field(member, "return_type");
+       const bool constructor = NodeText(source, member_name) == "constructor";
+       const bool setter = HasToken(member, "set");
++      const bool infer_void =
++          ts_node_is_null(result) && Kind(Field(member, "body")) == "statement_block" &&
++          !HasToken(member, "async") && !HasToken(member, "*") &&
++          !HasToken(member, "get") && !HasValueReturn(Field(member, "body"));
+       if (Kind(parameters) != "formal_parameters" ||
+-          (!constructor && !setter && !IsTypeAnnotation(Kind(result))) ||
++          (!constructor && !setter && !infer_void && !IsTypeAnnotation(Kind(result))) ||
+           (constructor && HasToken(member, "static"))) {
+         Unsupported(path, member);
+       }
+@@ -2131,7 +2137,7 @@
+                                   constructor);
+       if (!constructor && !setter) {
+         declarations += ": ";
+-        declarations += TypeText(source, result);
++        declarations += infer_void ? "void" : TypeText(source, result);
+       }
+     } else {
+       Unsupported(path, member);
+@@ -2594,6 +2600,7 @@
+ bool EraseTypeImports(const fs::path& path,
+                       std::string_view source,
+                       TSNode statement,
++                      const TypeScriptTypeOnlyBinding& type_only_binding,
+                       std::vector<SourceEdit>& edits) {
+   const auto clause = CheckRuntimeImport(path, statement, true);
+   if (Kind(clause) != "named_imports") {
+@@ -2606,7 +2613,13 @@
+     if (Kind(specifier) == "comment") {
+       continue;
+     }
+-    if (HasToken(specifier, "type")) {
++    const auto from = Field(statement, "source");
++    const auto module =
++        ts_node_is_null(from) ? std::string_view{} : NodeText(source, from);
++    if (HasToken(specifier, "type") ||
++        (type_only_binding &&
++         type_only_binding(module.substr(1, module.size() - 2),
++                           NodeText(source, Field(specifier, "name"))))) {
+       erased = true;
+       continue;
+     }
+@@ -2683,6 +2696,7 @@
+                         TSNode statement,
+                         const std::set<std::string_view>& type_bindings,
+                         const std::set<std::string_view>& value_bindings,
++                        const TypeScriptTypeOnlyBinding& type_only_binding,
+                         std::vector<SourceEdit>& edits) {
+   if (HasToken(statement, "type")) {
+     edits.push_back(RemoveNode(statement));
+@@ -2723,8 +2737,11 @@
+       Unsupported(path, specifier);
+     }
+     const auto local = NodeText(source, name);
++    const auto module = NodeText(source, from);
+     if (HasToken(specifier, "type") ||
+-        (ts_node_is_null(from) && type_bindings.contains(local))) {
++        (ts_node_is_null(from) && type_bindings.contains(local)) ||
++        (!ts_node_is_null(from) && type_only_binding &&
++         type_only_binding(module.substr(1, module.size() - 2), local))) {
+       erased = true;
+       continue;
+     }
+@@ -4731,9 +4748,165 @@
+ 
+ }  // namespace
+ 
++void VerifyTypeScriptSyntax(const fs::path& path, std::string_view source) {
++  ParseSource(path, source);
++}
++
++TypeScriptSymbolKind ResolveTypeScriptExport(
++    const fs::path& path,
++    std::string_view source,
++    std::string_view name,
++    const TypeScriptModuleSymbol& imported_symbol) {
++  using Symbol = TypeScriptSymbolKind;
++  const auto tree = ParseSource(path, source);
++  const auto root = ts_tree_root_node(tree.get());
++  const auto declaration_kind = [&](auto&& self, TSNode declaration,
++                                    std::string_view local) -> Symbol {
++    if (ts_node_is_null(declaration)) {
++      return Symbol::kMissing;
++    }
++    const auto kind = Kind(declaration);
++    if (kind == "ambient_declaration" || kind == "lexical_declaration" ||
++        kind == "variable_declaration" ||
++        kind == "expression_statement") {
++      for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++        const auto symbol =
++            self(self, ts_node_named_child(declaration, i), local);
++        if (symbol != Symbol::kMissing) {
++          return symbol;
++        }
++      }
++    }
++    const auto binding = Field(declaration, "name");
++    if (ts_node_is_null(binding) || NodeText(source, binding) != local) {
++      return Symbol::kMissing;
++    }
++    return kind == "interface_declaration" || kind == "type_alias_declaration"
++               ? Symbol::kType
++               : Symbol::kValue;
++  };
++  const auto module_name = [&](TSNode statement) -> std::string_view {
++    const auto from = Field(statement, "source");
++    if (Kind(from) != "string") {
++      return {};
++    }
++    const auto literal = NodeText(source, from);
++    return literal.substr(1, literal.size() - 2);
++  };
++  const auto resolve_local = [&](std::string_view local) {
++    Symbol result = Symbol::kMissing;
++    for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++      auto statement = ts_node_named_child(root, i);
++      if (Kind(statement) == "export_statement") {
++        statement = Field(statement, "declaration");
++      }
++      if (Kind(statement) == "import_statement") {
++        const auto from = module_name(statement);
++        for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++          const auto clause = ts_node_named_child(statement, j);
++          if (Kind(clause) != "import_clause") {
++            continue;
++          }
++          for (uint32_t k = 0; k < ts_node_named_child_count(clause); ++k) {
++            const auto bindings = ts_node_named_child(clause, k);
++            if (Kind(bindings) != "named_imports") {
++              continue;
++            }
++            for (uint32_t l = 0; l < ts_node_named_child_count(bindings); ++l) {
++              const auto specifier = ts_node_named_child(bindings, l);
++              const auto imported = Field(specifier, "name");
++              const auto alias = Field(specifier, "alias");
++              const auto binding = ts_node_is_null(alias) ? imported : alias;
++              if (!ts_node_is_null(binding) && NodeText(source, binding) == local) {
++                return HasToken(statement, "type") || HasToken(specifier, "type")
++                           ? Symbol::kType
++                           : imported_symbol(from, NodeText(source, imported));
++              }
++            }
++          }
++        }
++      }
++      const auto kind = declaration_kind(declaration_kind, statement, local);
++      if (kind == Symbol::kValue) {
++        return kind;
++      }
++      if (kind == Symbol::kType) {
++        result = kind;
++      }
++    }
++    return result;
++  };
++
++  Symbol result = Symbol::kMissing;
++  std::vector<std::string_view> stars;
++  for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++    const auto statement = ts_node_named_child(root, i);
++    if (Kind(statement) != "export_statement") {
++      continue;
++    }
++    const auto from = module_name(statement);
++    if (HasToken(statement, "*")) {
++      if (name != "default" && !from.empty()) {
++        stars.push_back(from);
++      }
++      continue;
++    }
++    if (name == "default" && HasToken(statement, "default")) {
++      return Symbol::kValue;
++    }
++    const auto declared =
++        declaration_kind(declaration_kind, Field(statement, "declaration"), name);
++    if (declared == Symbol::kValue) {
++      return declared;
++    }
++    if (declared == Symbol::kType) {
++      result = declared;
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++      const auto clause = ts_node_named_child(statement, j);
++      if (Kind(clause) != "export_clause") {
++        continue;
++      }
++      for (uint32_t k = 0; k < ts_node_named_child_count(clause); ++k) {
++        const auto specifier = ts_node_named_child(clause, k);
++        const auto imported = Field(specifier, "name");
++        const auto alias = Field(specifier, "alias");
++        const auto binding = ts_node_is_null(alias) ? imported : alias;
++        if (ts_node_is_null(binding) || NodeText(source, binding) != name) {
++          continue;
++        }
++        if (HasToken(statement, "type") || HasToken(specifier, "type")) {
++          result = Symbol::kType;
++        } else {
++          const auto local = NodeText(source, imported);
++          const auto kind = from.empty() ? resolve_local(local)
++                                         : imported_symbol(from, local);
++          if (kind == Symbol::kValue) {
++            return kind;
++          }
++          if (kind == Symbol::kType) {
++            result = kind;
++          }
++        }
++      }
++    }
++  }
++  if (result != Symbol::kMissing) {
++    return result;
++  }
++  for (const auto module : stars) {
++    const auto kind = imported_symbol(module, name);
++    if (kind != Symbol::kMissing) {
++      return kind;
++    }
++  }
++  return result;
++}
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+                                                 std::string_view source,
+-                                                DevToolsTypeScriptMode mode) {
++                                                DevToolsTypeScriptMode mode,
++                                                const TypeScriptTypeOnlyBinding& type_only_binding) {
+   const auto tree = ParseSource(path, source);
+   const auto root = ts_tree_root_node(tree.get());
+   if (mode == DevToolsTypeScriptMode::kDeclarationsWithConstEnumNamespaces) {
+@@ -4942,14 +5115,15 @@
+       result.declarations += '\n';
+       edits.push_back(RemoveNode(statement));
+     } else if (annotated && kind == "import_statement") {
+-      runtime |= EraseTypeImports(path, source, statement, edits);
++      runtime |= EraseTypeImports(path, source, statement, type_only_binding, edits);
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+     } else if (annotated && exported && ts_node_is_null(declaration)) {
+       result.declarations += NodeText(source, statement);
+       result.declarations += '\n';
+       runtime |=
+-          EraseTypeReexports(path, source, statement, type_bindings, value_bindings, edits);
++          EraseTypeReexports(path, source, statement, type_bindings, value_bindings,
++                             type_only_binding, edits);
+     } else if (annotated && declaration_kind == "enum_declaration") {
+       result.declarations += exported ? "export declare " : "declare ";
+       result.declarations += NodeText(source, declaration);
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_WEBUI_TS_LIBRARY_H_
++#define BUILD_TOOLCHAIN_QT_FILC_WEBUI_TS_LIBRARY_H_
++
++#include <span>
++
++namespace qt_filc {
++
++void GenerateWebUiTsLibrary(std::span<char*> arguments);
++
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_WEBUI_TS_LIBRARY_H_
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -0,0 +1,442 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "toolchain/qt_filc_webui_ts_library.h"
++
++// RapidJSON's packed pointers discard Fil-C capabilities.
++#define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
++#include <rapidjson/document.h>
++#include <rapidjson/prettywriter.h>
++#include <rapidjson/stringbuffer.h>
++
++#include <algorithm>
++#include <filesystem>
++#include <map>
++#include <optional>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "toolchain/qt_filc_devtools_typescript.h"
++#include "toolchain/qt_filc_read_text.h"
++#include "toolchain/qt_filc_write_generated_file.h"
++
++#ifndef __FILC__
++#error Build this generator with Fil-C.
++#endif
++
++namespace qt_filc {
++namespace {
++
++namespace fs = std::filesystem;
++using Strings = std::vector<std::string>;
++using Mappings = std::map<std::string, Strings, std::less<>>;
++
++class Options {
++ public:
++  explicit Options(std::span<char*> arguments) {
++    for (size_t i = 0; i < arguments.size();) {
++      const std::string_view key(arguments[i++]);
++      if (key == "--composite") {
++        composite = true;
++        continue;
++      }
++      auto [entry, inserted] = values_.try_emplace(std::string(key));
++      if (!inserted) {
++        throw std::invalid_argument("Repeated TypeScript option " + std::string(key));
++      }
++      const bool list = key == "--definitions" || key == "--path_mappings" ||
++                        key == "--in_files" || key == "--manifest_excludes" ||
++                        key == "--deps";
++      const bool scalar = key == "--root_gen_dir" || key == "--root_src_dir" ||
++                          key == "--root_dir" || key == "--gen_dir" ||
++                          key == "--out_dir" || key == "--output_suffix" ||
++                          key == "--tsconfig_base" || key == "--path_mappings_file" ||
++                          key == "--platform";
++      if (list) {
++        while (i < arguments.size() && !std::string_view(arguments[i]).starts_with("--")) {
++          entry->second.emplace_back(arguments[i++]);
++        }
++      } else if (scalar && i < arguments.size() &&
++                 !std::string_view(arguments[i]).starts_with("--")) {
++        entry->second.emplace_back(arguments[i++]);
++      } else {
++        throw std::invalid_argument("Invalid TypeScript option " + std::string(key));
++      }
++    }
++  }
++
++  const Strings& List(std::string_view key) const {
++    static const Strings empty;
++    const auto found = values_.find(key);
++    return found == values_.end() ? empty : found->second;
++  }
++
++  std::string Value(std::string_view key, std::string fallback = {}) const {
++    const auto& list = List(key);
++    return list.empty() ? std::move(fallback) : list.front();
++  }
++
++  std::string Required(std::string_view key) const {
++    auto value = Value(key);
++    if (value.empty()) {
++      throw std::invalid_argument("Missing TypeScript option " + std::string(key));
++    }
++    return value;
++  }
++
++  bool composite = false;
++
++ private:
++  Mappings values_;
++};
++
++rapidjson::Document ReadJsonObject(const fs::path& path) {
++  const auto text = ReadBinaryFile(path);
++  rapidjson::Document result;
++  if (result.Parse(text.data(), text.size()).HasParseError() || !result.IsObject()) {
++    throw std::runtime_error("Invalid JSON object in " + path.string());
++  }
++  return result;
++}
++
++std::string JsonString(const rapidjson::Value& value, const fs::path& path) {
++  if (!value.IsString()) {
++    throw std::runtime_error("Expected a string in " + path.string());
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++using Writer = rapidjson::PrettyWriter<rapidjson::StringBuffer>;
++
++void WriteString(Writer& writer, std::string_view text) {
++  if (!writer.String(text.data(), text.size())) {
++    throw std::runtime_error("Invalid UTF-8 in TypeScript project");
++  }
++}
++
++void WriteStrings(Writer& writer, const Strings& strings) {
++  writer.StartArray();
++  for (const auto& text : strings) {
++    WriteString(writer, text);
++  }
++  writer.EndArray();
++}
++
++fs::path Absolute(const fs::path& path) {
++  return fs::absolute(path).lexically_normal();
++}
++
++bool IsWithin(const fs::path& file, const fs::path& directory) {
++  const auto relative = file.lexically_relative(directory);
++  return !relative.empty() && *relative.begin() != "..";
++}
++
++struct InheritedOptions {
++  std::optional<bool> skip_lib_check;
++  Strings types;
++};
++
++InheritedOptions ReadInheritedOptions(fs::path config) {
++  InheritedOptions output;
++  std::set<fs::path> seen;
++  while (seen.insert(config).second) {
++    const auto contents = ReadJsonObject(config);
++    if (const auto compiler = contents.FindMember("compilerOptions");
++        compiler != contents.MemberEnd()) {
++      if (!compiler->value.IsObject()) {
++        throw std::runtime_error("Invalid compilerOptions in " + config.string());
++      }
++      const auto skip = compiler->value.FindMember("skipLibCheck");
++      if (!output.skip_lib_check && skip != compiler->value.MemberEnd()) {
++        if (!skip->value.IsBool()) {
++          throw std::runtime_error("Invalid skipLibCheck in " + config.string());
++        }
++        output.skip_lib_check = skip->value.GetBool();
++      }
++      const auto types = compiler->value.FindMember("types");
++      if (seen.size() == 1 && types != compiler->value.MemberEnd()) {
++        if (!types->value.IsArray()) {
++          throw std::runtime_error("Invalid types in " + config.string());
++        }
++        Strings configured_types;
++        for (const auto& type : types->value.GetArray()) {
++          configured_types.push_back(JsonString(type, config));
++        }
++        if (!std::ranges::contains(configured_types, "trusted-types")) {
++          const auto roots = compiler->value.FindMember("typeRoots");
++          if (roots == compiler->value.MemberEnd() || !roots->value.IsArray() ||
++              std::ranges::none_of(roots->value.GetArray(), [&](const auto& root) {
++                return JsonString(root, config).ends_with("third_party/node/node_modules/@types");
++              })) {
++            throw std::runtime_error("TypeScript typeRoots must provide trusted-types");
++          }
++          configured_types.emplace_back("trusted-types");
++          output.types = std::move(configured_types);
++        }
++      }
++    }
++    const auto parent = contents.FindMember("extends");
++    if (parent == contents.MemberEnd()) {
++      return output;
++    }
++    config = Absolute(config.parent_path() / JsonString(parent->value, config));
++  }
++  throw std::runtime_error("Cyclic TypeScript configuration at " + config.string());
++}
++
++Mappings ReadMappings(const Options& options, const fs::path& gen) {
++  Mappings mappings;
++  if (const auto source = options.Value("--path_mappings_file"); !source.empty()) {
++    const auto path = gen / source;
++    const auto json = ReadJsonObject(path);
++    for (const auto& mapping : json.GetObject()) {
++      if (!mapping.value.IsArray()) {
++        throw std::runtime_error("Invalid TypeScript paths in " + path.string());
++      }
++      auto& paths = mappings[JsonString(mapping.name, path)];
++      for (const auto& file : mapping.value.GetArray()) {
++        paths.push_back(JsonString(file, path));
++      }
++    }
++  }
++  for (const auto& mapping : options.List("--path_mappings")) {
++    const auto separator = mapping.find('|');
++    if (separator == mapping.npos || separator == 0 || separator + 1 == mapping.size()) {
++      throw std::runtime_error("Invalid TypeScript path mapping " + mapping);
++    }
++    mappings[mapping.substr(0, separator)].push_back(
++        (fs::path("./") / mapping.substr(separator + 1)).generic_string());
++  }
++  return mappings;
++}
++
++class ModuleExports {
++ public:
++  ModuleExports(fs::path gen, fs::path packages,
++                const Mappings& paths, const std::set<fs::path>& inputs)
++      : gen_(std::move(gen)), packages_(std::move(packages)), paths_(paths), inputs_(inputs) {}
++
++  TypeScriptSymbolKind Resolve(const fs::path& from, std::string_view module,
++                               std::string_view name) {
++    using Symbol = TypeScriptSymbolKind;
++    const auto file = Find(from, module);
++    if (!file) {
++      return Symbol::kMissing;
++    }
++    auto key = std::pair(*file, std::string(name));
++    const auto [active, first] = active_.insert(key);
++    if (!first) {
++      return Symbol::kMissing;
++    }
++    auto [cached, load] = sources_.try_emplace(*file);
++    if (load) {
++      cached->second = ReadNormalizedText(*file);
++    }
++    const auto result = ResolveTypeScriptExport(*file, cached->second, name,
++        [&](std::string_view next, std::string_view symbol) {
++          return Resolve(*file, next, symbol);
++        });
++    active_.erase(active);
++    return result;
++  }
++
++ private:
++  std::optional<fs::path> Find(const fs::path& from, std::string_view module) const {
++    std::vector<fs::path> candidates;
++    if (const auto mapping = paths_.find(module); mapping != paths_.end()) {
++      for (const auto& path : mapping->second) {
++        candidates.push_back(gen_ / path);
++      }
++    }
++    if (module.starts_with("./") || module.starts_with("../")) {
++      candidates.push_back(from.parent_path() / module);
++    } else {
++      candidates.push_back(packages_ / module);
++      candidates.push_back(packages_ / module / "index.d.ts");
++    }
++    for (auto candidate : candidates) {
++      candidate = Absolute(candidate);
++      if (inputs_.contains(candidate)) {
++        return candidate;
++      }
++      if (candidate.extension() == ".js") {
++        auto declaration = candidate;
++        declaration.replace_extension(".d.ts");
++        if (inputs_.contains(declaration)) {
++          return declaration;
++        }
++        candidate.replace_extension(".ts");
++        if (inputs_.contains(candidate)) {
++          return candidate;
++        }
++      }
++    }
++    return std::nullopt;
++  }
++
++  fs::path gen_;
++  fs::path packages_;
++  const Mappings& paths_;
++  const std::set<fs::path>& inputs_;
++  std::map<fs::path, std::string> sources_;
++  std::set<std::pair<fs::path, std::string>> active_;
++};
++
++}  // namespace
++
++void GenerateWebUiTsLibrary(std::span<char*> arguments) {
++  const Options options(arguments);
++  const auto gen = Absolute(options.Required("--gen_dir"));
++  const auto gen_root = Absolute(gen / options.Required("--root_gen_dir"));
++  const auto source_root = Absolute(gen / options.Required("--root_src_dir"));
++  const auto root = Absolute(options.Required("--root_dir"));
++  const auto output_arg = options.Required("--out_dir");
++  const auto out = Absolute(output_arg);
++  const auto suffix = options.Required("--output_suffix");
++  const auto platform = options.Value("--platform", "other");
++  const auto extends = options.Value("--tsconfig_base",
++      (source_root / "tools/typescript/tsconfig_base.json").lexically_relative(gen).generic_string());
++  if (suffix == "." || suffix == ".." || suffix.find_first_of("/\\") != suffix.npos ||
++      !IsWithin(gen, gen_root) || !IsWithin(out, gen_root) ||
++      (!IsWithin(root, source_root) && !IsWithin(root, gen_root)) ||
++      (platform != "other" && platform != "chromeos_ash" && platform != "ios")) {
++    throw std::invalid_argument("Invalid WebUI TypeScript project paths or platform");
++  }
++  const auto inherited = ReadInheritedOptions(Absolute(gen / extends));
++  const auto mappings = ReadMappings(options, gen);
++  const auto& sources = options.List("--in_files");
++  const auto& definitions = options.List("--definitions");
++  const auto& excluded = options.List("--manifest_excludes");
++  const auto& deps = options.List("--deps");
++  const auto shared_definitions = source_root / "tools/typescript/definitions";
++  bool local_definitions = false;
++  std::set<fs::path> inputs;
++  Strings files;
++  for (const auto& source : sources) {
++    const auto file = Absolute(root / source);
++    if (!IsWithin(file, root) || file.extension() != ".ts" || source.ends_with(".d.ts") ||
++        !inputs.insert(file).second) {
++      throw std::runtime_error("Invalid WebUI TypeScript source " + source);
++    }
++    files.push_back(file.lexically_relative(gen).generic_string());
++  }
++  for (const auto& definition : definitions) {
++    const auto file = Absolute(gen / definition);
++    if (!definition.ends_with(".d.ts") || !fs::is_regular_file(file) ||
++        !inputs.insert(file).second) {
++      throw std::runtime_error("Invalid WebUI TypeScript definition " + definition);
++    }
++    local_definitions |= !IsWithin(file, shared_definitions);
++    files.push_back(definition);
++  }
++  if (files.empty()) {
++    throw std::runtime_error("Empty WebUI TypeScript project");
++  }
++  if (!inherited.skip_lib_check.value_or(!local_definitions)) {
++    for (const auto& definition : definitions) {
++      const auto file = Absolute(gen / definition);
++      VerifyTypeScriptSyntax(file, ReadNormalizedText(file));
++    }
++  }
++
++  std::vector<std::pair<fs::path, std::string>> outputs;
++  ModuleExports exports(gen, source_root / "third_party/node/node_modules", mappings, inputs);
++  Strings manifest;
++  for (const auto& source : sources) {
++    const auto file = Absolute(root / source);
++    auto script = file.lexically_relative(root);
++    auto declaration = script;
++    script.replace_extension(".js");
++    declaration.replace_extension(".d.ts");
++    const auto compiled = EmitDevToolsTypeScript(
++        file, ReadNormalizedText(file), DevToolsTypeScriptMode::kAnnotatedFunctions,
++        [&](std::string_view module, std::string_view name) {
++          const auto kind = exports.Resolve(file, module, name);
++          if (kind == TypeScriptSymbolKind::kMissing) {
++            throw std::runtime_error("Unknown WebUI export " + std::string(name) +
++                                     " from " + std::string(module) + " in " + file.string());
++          }
++          return kind == TypeScriptSymbolKind::kType;
++        });
++    if (!std::ranges::contains(excluded, source)) {
++      manifest.push_back(script.generic_string());
++    }
++    outputs.emplace_back(out / script, compiled.script);
++    if (options.composite) {
++      outputs.emplace_back(out / declaration, compiled.declarations);
++    }
++  }
++
++  rapidjson::StringBuffer config;
++  Writer writer(config);
++  writer.SetIndent(' ', 2);
++  writer.StartObject();
++  writer.Key("extends");
++  WriteString(writer, extends);
++  writer.Key("compilerOptions");
++  writer.StartObject();
++  if (!inherited.types.empty()) {
++    writer.Key("types");
++    WriteStrings(writer, inherited.types);
++  }
++  writer.Key("rootDir");
++  WriteString(writer, root.lexically_relative(gen).generic_string());
++  writer.Key("outDir");
++  WriteString(writer, out.lexically_relative(gen).generic_string());
++  if (options.composite) {
++    writer.Key("composite");
++    writer.Bool(true);
++    writer.Key("declaration");
++    writer.Bool(true);
++    writer.Key("tsBuildInfoFile");
++    WriteString(writer, "tsconfig_" + suffix + ".tsbuildinfo");
++  }
++  if (!inherited.skip_lib_check && !local_definitions) {
++    writer.Key("skipLibCheck");
++    writer.Bool(true);
++  }
++  writer.Key("paths");
++  writer.StartObject();
++  for (const auto& [name, paths] : mappings) {
++    writer.Key(name.data(), name.size());
++    WriteStrings(writer, paths);
++  }
++  writer.EndObject();
++  writer.EndObject();
++  writer.Key("files");
++  WriteStrings(writer, files);
++  if (!deps.empty()) {
++    writer.Key("references");
++    writer.StartArray();
++    for (const auto& dep : deps) {
++      writer.StartObject();
++      writer.Key("path");
++      WriteString(writer, dep);
++      writer.EndObject();
++    }
++    writer.EndArray();
++  }
++  writer.EndObject();
++  outputs.emplace_back(gen / ("tsconfig_" + suffix + ".json"), config.GetString());
++  if (!sources.empty()) {
++    rapidjson::StringBuffer data;
++    Writer manifest_writer(data);
++    manifest_writer.StartObject();
++    manifest_writer.Key("base_dir");
++    WriteString(manifest_writer, output_arg);
++    manifest_writer.Key("files");
++    WriteStrings(manifest_writer, manifest);
++    manifest_writer.EndObject();
++    outputs.emplace_back(gen / (suffix + "_manifest.json"), data.GetString());
++  }
++  for (const auto& [path, contents] : outputs) {
++    WriteGeneratedFile(path, contents);
++  }
++}
++
++}  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/tools/typescript/definitions/BUILD.gn b/src/3rdparty/chromium/tools/typescript/definitions/BUILD.gn
+--- a/src/3rdparty/chromium/tools/typescript/definitions/BUILD.gn
++++ b/src/3rdparty/chromium/tools/typescript/definitions/BUILD.gn
+@@ -10,6 +10,7 @@
+ # the same files over and over again, which in turn improves the performance of
+ # TypeScript compiler invocations.
+ ts_library("build_ts") {
++  filc_native = true
+   tsconfig_base = "tsconfig_base.json"
+   composite = true
+   definitions = [
+diff --git a/src/3rdparty/chromium/tools/typescript/ts_library.gni b/src/3rdparty/chromium/tools/typescript/ts_library.gni
+--- a/src/3rdparty/chromium/tools/typescript/ts_library.gni
++++ b/src/3rdparty/chromium/tools/typescript/ts_library.gni
+@@ -2,11 +2,31 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//third_party/node/node.gni")
+ 
+ template("ts_library") {
+-  node(target_name) {
+-    script = "//tools/typescript/ts_library.py"
++  _filc_native = defined(invoker.filc_native) && invoker.filc_native &&
++                 qt_filc_devtools_type_declarations &&
++                 qt_filc_header_generators != ""
++  _action_type = "node"
++  if (_filc_native) {
++    _action_type = "action"
++  }
++
++  target(_action_type, target_name) {
++    inputs = [ "//tools/typescript/tsconfig_base.json" ]
++    if (_filc_native) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++    } else {
++      script = "//tools/typescript/ts_library.py"
++      inputs += [
++        "//tools/typescript/path_utils.py",
++        "//tools/typescript/validate_tsconfig.py",
++      ]
++    }
++    not_needed(invoker, [ "filc_native" ])
+ 
+     forward_variables_from(invoker,
+                            [
+@@ -20,11 +40,6 @@
+                              "visibility",
+                            ])
+ 
+-    inputs = [
+-      "//tools/typescript/path_utils.py",
+-      "//tools/typescript/tsconfig_base.json",
+-      "//tools/typescript/validate_tsconfig.py",
+-    ]
+     outputs = [ "$target_gen_dir/tsconfig_$target_name.json" ]
+ 
+     assert(defined(in_files) || defined(invoker.definitions))
+@@ -59,7 +74,11 @@
+       }
+     }
+ 
+-    args = [
++    args = []
++    if (_filc_native) {
++      args += [ "webui-ts-library" ]
++    }
++    args += [
+       "--root_gen_dir",
+       rebase_path(root_gen_dir, target_gen_dir),
+       "--root_src_dir",
+diff --git a/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn b/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn
+@@ -10,6 +10,7 @@
+ import("//ui/webui/webui_features.gni")
+ 
+ ts_library("build_ts") {
++  filc_native = true
+   visibility = [
+     ":build_bundle",
+ 
+diff --git a/src/3rdparty/chromium/third_party/polymer/v3_0/BUILD.gn b/src/3rdparty/chromium/third_party/polymer/v3_0/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/polymer/v3_0/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/polymer/v3_0/BUILD.gn
+@@ -107,6 +107,7 @@
+ }
+ 
+ ts_library("library") {
++  filc_native = true
+   visibility = [
+     # Lit has officially being declared as the preferred framework (over
+     # Polymer) for new Desktop WebUI code, see [1] and [2]

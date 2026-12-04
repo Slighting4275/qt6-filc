@@ -1,0 +1,243 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index e6f8c77..5487a45 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -988,7 +988,7 @@ struct DictionaryType {
+ };
+ using DictionaryTypes = std::map<std::string, DictionaryType, std::less<>>;
+ 
+-enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue };
++enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue, kFunction };
+ 
+ struct Parameter {
+   std::string name;
+@@ -1003,6 +1003,7 @@ struct Parameter {
+   const Value* inline_properties = nullptr;
+   const Value* inline_additional = nullptr;
+   std::string_view api_name{};
++  std::string inline_array_element{};
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -1037,9 +1038,16 @@ Parameter ArrayParameter(const Parameter& item, std::string name, bool optional)
+   if (item.kind == ParameterKind::kValue) {
+     return {std::move(name), "base::Value::List", "GetList", "is_list", optional, ParameterKind::kValue};
+   }
+-  return {std::move(name), "std::vector<" + item.type + '>', "GetList", "is_list", optional,
+-          ParameterKind::kArray, item.kind == ParameterKind::kEnum ? item.type : std::string(),
+-          item.kind == ParameterKind::kDictionary};
++  Parameter array{std::move(name), "std::vector<" + item.type + '>', "GetList", "is_list", optional,
++                  ParameterKind::kArray, item.kind == ParameterKind::kEnum ? item.type : std::string(),
++                  item.kind == ParameterKind::kDictionary};
++  if (item.inline_dictionary) {
++    array.inline_dictionary = true;
++    array.inline_properties = item.inline_properties;
++    array.inline_additional = item.inline_additional;
++    array.inline_array_element = item.type;
++  }
++  return array;
+ }
+ 
+ ScalarAliases ReadScalarAliases(const Value& schema) {
+@@ -1135,7 +1143,13 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+   if (auto scalar = ScalarParameter(type, name, optional)) {
+     return std::move(*scalar);
+   }
+-  if (type == "object" && !in_array) {
++  if (type == "function" && !in_array) {
++    const bool serializable = Flag(param, "serializableFunction");
++    return {std::move(name), serializable ? "std::string" : "base::Value::Dict",
++            serializable ? "GetString" : "", serializable ? "is_string" : "is_dict",
++            optional, ParameterKind::kFunction};
++  }
++  if (type == "object") {
+     const auto* properties = Find(param, "properties");
+     const auto* additional = Find(param, "additionalProperties");
+     if (!properties && additional && additional->IsObject()) {
+@@ -1156,7 +1170,8 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+     if (!items || !items->IsObject()) {
+       throw std::invalid_argument("Unsupported extension array item type " + name);
+     }
+-    const auto item = ReadParameter(*items, "item", enums, dictionaries, aliases, true);
++    const auto item = ReadParameter(*items, std::string(field_name) + "Type",
++                                    enums, dictionaries, aliases, true, allow_inline_parameters);
+     if (item.kind == ParameterKind::kArray || item.optional) {
+       throw std::invalid_argument("Unsupported extension array item type " + name);
+     }
+@@ -1221,12 +1236,18 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+                      std::string_view destination, std::string_view indent, std::string_view failure,
+                      std::string_view error_key = {}) {
+   const bool with_errors = !error_key.empty();
++  const bool callback_placeholder = parameter.kind == ParameterKind::kFunction && parameter.getter.empty();
++  if (callback_placeholder && parameter.optional) {
++    source << indent << "static_cast<void>(" << input << ");\n"
++           << indent << destination << ".emplace();\n";
++    return;
++  }
+   if (parameter.check.empty()) {
+     source << indent << destination << " = " << input << ".Clone();\n";
+     return;
+   }
+   const auto expected = [&]() -> std::string_view {
+-    if (parameter.kind == ParameterKind::kDictionary) {
++    if (parameter.kind == ParameterKind::kDictionary || callback_placeholder) {
+       return "dictionary";
+     }
+     if (parameter.kind == ParameterKind::kArray || parameter.getter == "GetList") {
+@@ -1251,6 +1272,9 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+   if (parameter.getter == "GetDouble") {
+     source << " && !" << input << ".is_int()";
+   }
++  if (callback_placeholder) {
++    source << " || !" << input << ".GetDict().empty()";
++  }
+   source << ')';
+   if (with_errors) {
+     const auto message = "'" + std::string(error_key) + "': expected " + std::string(expected()) + ", got ";
+@@ -1263,6 +1287,9 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+   if (with_errors) {
+     source << indent << "}\n";
+   }
++  if (callback_placeholder) {
++    return;
++  }
+   if (parameter.kind == ParameterKind::kEnum) {
+     source << indent << destination << " = " << EnumFunction(parameter.type, "Parse")
+            << '(' << input << ".GetString());\n"
+@@ -1321,7 +1348,8 @@ std::string RenderValueExpression(const Parameter& parameter, const std::string&
+   if (parameter.kind == ParameterKind::kDictionary) {
+     return '(' + variable + ").ToValue()";
+   }
+-  if (parameter.kind == ParameterKind::kValue) {
++  if (parameter.kind == ParameterKind::kValue ||
++      (parameter.kind == ParameterKind::kFunction && parameter.getter.empty())) {
+     return '(' + variable + ").Clone()";
+   }
+   if (!parameter.enum_element.empty()) {
+@@ -1446,8 +1474,9 @@ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Par
+                             std::string_view owner, const Enums& enums,
+                             const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
+                             bool with_errors = false) {
++  const auto& type = parameter.inline_array_element.empty() ? parameter.type : parameter.inline_array_element;
+   if (parameter.inline_properties) {
+-    RenderDictionary(header, source, parameter.type, *parameter.inline_properties,
++    RenderDictionary(header, source, type, *parameter.inline_properties,
+                      enums, dictionaries, aliases, with_errors, false, owner);
+   } else if (parameter.inline_dictionary) {
+     std::optional<Parameter> element;
+@@ -1457,7 +1486,7 @@ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Par
+         throw std::invalid_argument("Unsupported dictionary entry type for " + parameter.name);
+       }
+     }
+-    RenderOpenDictionary(header, source, owner, parameter.type, with_errors,
++    RenderOpenDictionary(header, source, owner, type, with_errors,
+                          element ? &*element : nullptr);
+   }
+ }
+@@ -1546,7 +1575,8 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+     source << '\n';
+     const auto field = "this->" + member.name;
+     const auto copied = "copy." + member.name;
+-    if (member.kind == ParameterKind::kDictionary || member.kind == ParameterKind::kValue) {
++    if (member.kind == ParameterKind::kDictionary || member.kind == ParameterKind::kValue ||
++        (member.kind == ParameterKind::kFunction && member.getter.empty())) {
+       if (member.optional) {
+         clone << "  if (" << field << ")\n    " << copied << " = " << field << "->Clone();\n";
+       } else {
+@@ -1808,8 +1838,9 @@ void RenderResults(std::ostream& header, std::ostream& source, const std::vector
+   for (const auto& param : params) {
+     RenderInlineParameter(header, source, param, {}, enums, dictionaries, aliases, with_errors);
+     signature << delimiter;
+-    if (param.getter == "GetString" || param.getter == "GetBlob" ||
+-        param.kind != ParameterKind::kScalar) {
++    if (param.kind != ParameterKind::kFunction &&
++        (param.getter == "GetString" || param.getter == "GetBlob" ||
++         param.kind != ParameterKind::kScalar)) {
+       signature << "const " << param.type << '&';
+     } else {
+       signature << param.type;
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 83e1c6b..a294ee1 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -89,17 +89,21 @@ generated_types("generated_api_types") {
+                                        "web_accessible_resources_mv2.idl",
+                                      ],
+                                      "abspath")
++  filc_scalar_import_sources = [ "extension_types.json" ]
+   if (enable_extensions) {
+     filc_scalar_sources += get_path_info([
+                                           "app_current_window_internal.idl",
+                                           "app_runtime.idl",
+                                           "app_view_guest_internal.json",
+                                           "automation_internal.idl",
++                                          "file_system.idl",
+                                           "guest_view_internal.json",
+                                           "hid.idl",
+                                           "mime_handler_private.idl",
+                                           "mime_handler_view_guest_internal.json",
+                                           "networking_private.idl",
++                                          "printer_provider.idl",
++                                          "printer_provider_internal.idl",
+                                           "scripts_internal.idl",
+                                           "serial.idl",
+                                           "socket.idl",
+@@ -113,8 +117,11 @@ generated_types("generated_api_types") {
+                                           "web_view_internal.json",
+                                         ],
+                                         "abspath")
++    filc_scalar_import_sources += [
++      "printer_provider.idl",
++      "usb.idl",
++    ]
+   }
+-  filc_scalar_import_sources = [ "extension_types.json" ]
+   filc_scalar_smoke_sources = [ "qt_filc_scalar_schema_smoke.cc" ]
+   root_namespace = extensions_api_root_namespace
+   deps = [
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index 799edbc..0eeba3b 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -33,6 +33,9 @@
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "extensions/common/api/app_runtime.h"
++#include "extensions/common/api/file_system.h"
++#include "extensions/common/api/printer_provider.h"
++#include "extensions/common/api/printer_provider_internal.h"
+ #include "extensions/common/api/serial.h"
+ #include "extensions/common/api/socket.h"
+ #include "extensions/common/api/web_view_internal.h"
+@@ -622,4 +625,31 @@ int main()
+         rule_error.find(u"Error at key 'addRules': Parsing array failed at index 0") == std::u16string::npos ||
+         rule_error.find(u"'ResourceType': expected string") == std::u16string::npos)
+         return 70;
++
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++    namespace choose = extensions::api::file_system::ChooseEntry::Results;
++    choose::Entry entry;
++    entry.additional_properties.Set("name", "selected");
++    std::vector<choose::FileEntriesType> chosen_files;
++    chosen_files.emplace_back().additional_properties.Set("name", "example.txt");
++    const auto entries = choose::Create(entry, chosen_files);
++    if (entries.size() != 2 || entries[0].GetDict() != entry.ToValue() ||
++        entries[1].GetList().size() != 1 ||
++        entries[1].GetList()[0].GetDict() != chosen_files.front().Clone().ToValue())
++        return 71;
++
++    namespace printer = extensions::api::printer_provider;
++    using ReportPrinters = extensions::api::printer_provider_internal::ReportPrinters::Params;
++    static_assert(std::is_same_v<decltype(ReportPrinters::printers),
++                                 std::optional<std::vector<printer::PrinterInfo>>>);
++    const auto printers = ReportPrinters::Create(base::Value::List().Append(42).Append(
++            base::Value::List().Append(base::Value::Dict().Set("id", "printer-1").Set("name", "Fixture"))));
++    if (!printers || printers->request_id != 42 || !printers->printers ||
++        printers->printers->size() != 1 || printers->printers->front().name != "Fixture")
++        return 72;
++    const auto printer_event = printer::OnGetPrintersRequested::Create(base::Value::Dict());
++    if (printer_event.size() != 1 || !printer_event[0].is_dict() || !printer_event[0].GetDict().empty() ||
++        std::string_view(printer::OnGetPrintersRequested::kEventName) != "printerProvider.onGetPrintersRequested")
++        return 73;
++#endif
+ }

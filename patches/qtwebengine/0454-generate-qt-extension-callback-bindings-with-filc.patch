@@ -1,0 +1,134 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -441,6 +441,13 @@
+       } else if (attribute == "nodoc" || (is_member && attribute == "nocompile") ||
+                  (!is_member && attribute == "generate_error_messages")) {
+         declaration.AddMember(String(attribute), Value(true), allocator());
++      } else if (is_member && attribute == "doesNotSupportPromises") {
++        Expect("=");
++        if (token_.kind != web_idl::TokenKind::kString || token_.text.empty()) {
++          Error("Expected a reason for a callback that does not support promises");
++        }
++        declaration.AddMember(String(attribute), String(token_.text), allocator());
++        Advance();
+       } else if (!is_member && attribute == "implemented_in") {
+         Expect("=");
+         if (token_.kind != web_idl::TokenKind::kString || declaration.HasMember("compiler_options")) {
+@@ -462,10 +469,8 @@
+     ReadAttributes(function, true);
+     Expect("static");
+     const auto return_type = Name();
+-    if (return_type != "void" && !Flag(function, "nocompile")) {
+-      Error("Expected a void legacy extension function or event");
+-    }
+-    function.AddMember("name", String(Name()), allocator());
++    const auto function_name = Name();
++    function.AddMember("name", String(function_name), allocator());
+     Expect("(");
+     Value parameters(rapidjson::kArrayType);
+     if (!Take(")")) {
+@@ -491,6 +496,21 @@
+     }
+     Expect(";");
+     function.AddMember("parameters", parameters, allocator());
++    const bool synchronous_callback = function.HasMember("doesNotSupportPromises");
++    if (synchronous_callback) {
++      if (!function.HasMember("returns_async")) {
++        Error("doesNotSupportPromises requires a trailing asynchronous extension callback");
++      }
++      Value reason(function["doesNotSupportPromises"], allocator());
++      function["returns_async"].AddMember("does_not_support_promises", reason, allocator());
++      function.RemoveMember("doesNotSupportPromises");
++    }
++    if (return_type != "void" && !Flag(function, "nocompile")) {
++      if (!synchronous_callback) {
++        Error("Expected a void legacy extension function or event");
++      }
++      function.AddMember("returns", Parameter(return_type, function_name, false), allocator());
++    }
+     return function;
+   }
+ 
+@@ -647,12 +667,13 @@
+ }
+ 
+ std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums,
+-                                      const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
++                                      const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
++                                      bool allow_open_results = false) {
+   std::vector<Parameter> parameters;
+   std::set<std::string, std::less<>> names;
+   for (const auto& param : Array(function, "parameters")) {
+     auto parameter = ReadParameter(param, Text(param, "name"), enums, dictionaries, aliases);
+-    if (parameter.inline_dictionary) {
++    if (parameter.inline_dictionary && !allow_open_results) {
+       throw std::invalid_argument("Inline extension objects must be declared within a dictionary");
+     }
+     const auto& name = parameter.name;
+@@ -813,7 +834,8 @@
+ 
+ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+                           std::string_view owner, std::string_view type, bool with_errors) {
+-  const auto qualified = std::string(owner) + "::" + std::string(type);
++  const auto qualified = owner.empty() ? std::string(type)
++                                       : std::string(owner) + "::" + std::string(type);
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+   const auto error_argument = with_errors ? ", error" : "";
+   header << "  struct " << type << " {\n"
+@@ -1120,6 +1142,9 @@
+     if (param.optional) {
+       throw std::invalid_argument("Optional extension result is unsupported: " + param.name);
+     }
++    if (param.inline_dictionary) {
++      RenderOpenDictionary(header, source, {}, param.type, false);
++    }
+     signature << delimiter;
+     if (param.getter == "GetString" || param.getter == "GetBlob" ||
+         param.kind != ParameterKind::kScalar) {
+@@ -1295,16 +1320,18 @@
+     if (section == "SendMessage") {
+       section = "PassMessage";
+     }
+-    if (Find(function, "returns")) {
++    const auto* results = Find(function, "returns_async");
++    const auto* no_promises = results ? Find(*results, "does_not_support_promises") : nullptr;
++    if (Find(function, "returns") && (!no_promises || Text(*no_promises).empty())) {
+       throw std::invalid_argument("Synchronous extension results are unsupported in " + section);
+     }
+     header << "namespace " << section << " {\n";
+     source << "namespace " << section << " {\n";
+     RenderParams(header, source, ReadParameters(function, enums, dictionaries, aliases));
+-    if (const auto* results = Find(function, "returns_async")) {
++    if (results) {
+       header << "namespace Results {\n";
+       source << "namespace Results {\n";
+-      RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases));
++      RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases, true));
+       header << "}  // namespace Results\n";
+       source << "}  // namespace Results\n";
+     }
+@@ -1320,7 +1347,7 @@
+     header << "namespace " << section << " {\nextern const char kEventName[];\n";
+     source << "namespace " << section << " {\nconst char kEventName[] = "
+            << QuoteCString(std::string(name) + '.' + std::string(event_name)) << ";\n";
+-    RenderResults(header, source, ReadParameters(event, enums, dictionaries, aliases));
++    RenderResults(header, source, ReadParameters(event, enums, dictionaries, aliases, true));
+     header << "}  // namespace " << section << "\n\n";
+     source << "}  // namespace " << section << "\n\n";
+   }
+--- a/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
+@@ -31,7 +31,12 @@
+ 
+ generated_types("generated_api_types") {
+   sources = webengine_extensions_api_schema_files
+-  filc_scalar_sources = get_path_info([ "pdf_viewer_private.idl" ], "abspath")
++  filc_scalar_sources = get_path_info([
++                                       "pdf_viewer_private.idl",
++                                       "resources_private.idl",
++                                       "webrtc_desktop_capture_private.idl",
++                                     ],
++                                     "abspath")
+ 
+   root_namespace = webengine_extensions_api_root_namespace
+ 

@@ -1,0 +1,484 @@
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
+@@ -0,0 +1,417 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_PROCS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_PROCS_H_
++
++#include <algorithm>
++#include <filesystem>
++#include <map>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include <rapidjson/document.h>
++
++#include "qt_filc_write_generated_file.h"
++
++namespace qt_filc {
++namespace dawn_procs {
++
++using rapidjson::Value;
++
++inline const Value* Find(const Value& object, const char* key) {
++  if (!object.IsObject()) {
++    throw std::invalid_argument("Expected a Dawn declaration");
++  }
++  const auto iter = object.FindMember(key);
++  return iter == object.MemberEnd() ? nullptr : &iter->value;
++}
++
++inline std::string_view Text(const Value& value) {
++  if (!value.IsString()) {
++    throw std::invalid_argument("Expected a Dawn string");
++  }
++  return {value.GetString(), value.GetStringLength()};
++}
++
++inline std::string_view Text(const Value& object, const char* key,
++                             std::string_view fallback = {}) {
++  const auto* value = Find(object, key);
++  return value ? Text(*value) : fallback;
++}
++
++inline void ReadArray(const Value& object, const char* key, auto item) {
++  if (const auto* values = Find(object, key)) {
++    if (!values->IsArray()) {
++      throw std::invalid_argument("Expected a Dawn array " + std::string(key));
++    }
++    for (const auto& value : values->GetArray()) {
++      item(value);
++    }
++  }
++}
++
++inline bool Enabled(const Value& object) {
++  if (!Find(object, "tags")) {
++    return true;
++  }
++  bool enabled = false;
++  ReadArray(object, "tags", [&](const Value& value) {
++    const auto tag = Text(value);
++    if (tag == "compat" || tag == "dawn" || tag == "native" || tag == "deprecated") {
++      enabled = true;
++    } else if (tag != "emscripten" && tag != "art") {
++      throw std::invalid_argument("Unknown Dawn tag " + std::string(tag));
++    }
++  });
++  return enabled;
++}
++
++inline bool NameCharacter(char character) {
++  return (character >= 'a' && character <= 'z') ||
++         (character >= 'A' && character <= 'Z') ||
++         (character >= '0' && character <= '9') || character == '_';
++}
++
++inline std::string Camel(std::string_view name, bool capitalize = true) {
++  if (name.empty() || name.front() == ' ' || name.back() == ' ') {
++    throw std::invalid_argument("Invalid Dawn name " + std::string(name));
++  }
++  std::string result;
++  result.reserve(name.size());
++  bool previous_space = false;
++  for (char character : name) {
++    if (character == ' ' && !previous_space) {
++      previous_space = true;
++      capitalize = true;
++      continue;
++    }
++    if (!NameCharacter(character)) {
++      throw std::invalid_argument("Invalid Dawn name " + std::string(name));
++    }
++    if (capitalize && character >= 'a' && character <= 'z') {
++      character += 'A' - 'a';
++    }
++    result += character;
++    capitalize = false;
++    previous_space = false;
++  }
++  return result;
++}
++
++inline std::string SortKey(std::string_view name) {
++  auto key = Camel(name);
++  std::ranges::transform(key, key.begin(), [](char character) {
++    return character >= 'A' && character <= 'Z' ? character + ('a' - 'A') : character;
++  });
++  return key;
++}
++
++struct Parameter {
++  std::string type;
++  std::string name;
++};
++
++struct Proc {
++  std::string suffix;
++  std::string field;
++  std::string result;
++  std::vector<Parameter> parameters;
++};
++
++class Module {
++ public:
++  explicit Module(const Value& schema) {
++    const auto* metadata = Find(schema, "_metadata");
++    if (!metadata || Text(*metadata, "api") != "WebGPU" ||
++        Text(*metadata, "namespace") != "wgpu" || Text(*metadata, "c_prefix") != "WGPU" ||
++        Text(*metadata, "proc_table_prefix") != "Dawn") {
++      throw std::invalid_argument("Expected Dawn's WebGPU API metadata");
++    }
++    for (const auto& member : schema.GetObject()) {
++      const auto name = Text(member.name);
++      if (name.starts_with('_') || !Enabled(member.value)) {
++        continue;
++      }
++      if (!declarations_.emplace(name, &member.value).second) {
++        throw std::invalid_argument("Repeated Dawn declaration " + std::string(name));
++      }
++    }
++
++    const auto make_order = [](const auto& natural) {
++      auto ordered = natural;
++      std::ranges::stable_sort(ordered, {}, [](const auto& entry) {
++        return SortKey(entry.first);
++      });
++      return ordered;
++    };
++    std::vector<std::pair<std::string_view, const Value*>> functions;
++    std::vector<std::pair<std::string_view, const Value*>> receivers;
++    for (const auto& member : schema.GetObject()) {
++      const auto name = Text(member.name);
++      if (!declarations_.contains(name)) {
++        continue;
++      }
++      const auto category = Text(member.value, "category");
++      if (category == "function") {
++        functions.emplace_back(name, &member.value);
++      } else if (category == "object" || category == "structure") {
++        receivers.emplace_back(name, &member.value);
++      }
++    }
++    auto ordered_functions = make_order(functions);
++    std::ranges::stable_partition(ordered_functions, [](const auto& entry) {
++      return entry.first != "get proc address";
++    });
++    for (const auto& [name, declaration] : ordered_functions) {
++      procs.push_back(ReadProc({}, name, declaration));
++    }
++    for (const auto& [name, declaration] : make_order(receivers)) {
++      if (Text(*declaration, "category") == "object") {
++        std::vector<std::pair<std::string_view, const Value*>> methods;
++        ReadArray(*declaration, "methods", [&](const Value& method) {
++          if (Enabled(method)) {
++            methods.emplace_back(Text(method, "name"), &method);
++          }
++        });
++        for (const auto& [method_name, method] : make_order(methods)) {
++          procs.push_back(ReadProc(name, method_name, method));
++        }
++        procs.push_back(ReadProc(name, "add ref", nullptr));
++        procs.push_back(ReadProc(name, "release", nullptr));
++      } else if (NeedsFreeMembers(*declaration)) {
++        procs.push_back(ReadProc(name, "free members", nullptr));
++      }
++    }
++    std::set<std::string_view> names;
++    for (const auto& proc : procs) {
++      if (!names.insert(proc.suffix).second) {
++        throw std::invalid_argument("Repeated Dawn procedure " + proc.suffix);
++      }
++    }
++  }
++
++  std::vector<Proc> procs;
++
++ private:
++  bool NeedsFreeMembers(const Value& structure) const {
++    const auto* out = Find(structure, "out");
++    if (out && !out->IsBool()) {
++      throw std::invalid_argument("Expected a boolean Dawn output structure flag");
++    }
++    const auto is_output = [&](const char* attribute) {
++      const auto* value = Find(structure, attribute);
++      if (!value || (value->IsBool() && !value->GetBool())) {
++        return false;
++      }
++      const auto direction = Text(*value);
++      if (direction != "in" && direction != "out") {
++        throw std::invalid_argument("Invalid Dawn chain direction");
++      }
++      return direction == "out";
++    };
++    if (!(out && out->GetBool()) && !is_output("chained") && !is_output("extensible")) {
++      return false;
++    }
++    bool needs_free = false;
++    ReadArray(structure, "members", [&](const Value& member) {
++      if (Enabled(member) && (Text(member, "annotation", "value") != "value" ||
++                              Text(member, "type") == "string view")) {
++        needs_free = true;
++      }
++    });
++    return needs_free;
++  }
++
++  std::string CType(std::string_view name, std::string_view annotation = "value") const {
++    const auto type = declarations_.find(name);
++    if (type == declarations_.end()) {
++      throw std::invalid_argument("Unknown Dawn API type " + std::string(name));
++    }
++    std::string spelling;
++    if (Text(*type->second, "category") == "native" && name != "bool") {
++      if (name.empty() || !std::ranges::all_of(name, [](char character) {
++            return NameCharacter(character) || character == ' ' || character == '*';
++          })) {
++        throw std::invalid_argument("Invalid Dawn native type " + std::string(name));
++      }
++      spelling = name;
++    } else {
++      spelling = "WGPU" + Camel(name);
++    }
++    if (annotation == "*") {
++      return spelling + " *";
++    }
++    if (annotation == "const*") {
++      return spelling + " const *";
++    }
++    if (annotation == "const*const*") {
++      return "const " + spelling + "* const *";
++    }
++    if (annotation != "value") {
++      throw std::invalid_argument("Invalid Dawn pointer annotation " + std::string(annotation));
++    }
++    return spelling;
++  }
++
++  Proc ReadProc(std::string_view owner, std::string_view name,
++                const Value* declaration) const {
++    Proc proc{Camel(name), Camel(name, false), "void", {}};
++    if (!owner.empty()) {
++      proc.suffix = Camel(owner) + proc.suffix;
++      proc.field = Camel(owner, false) + Camel(name);
++      proc.parameters.push_back({CType(owner), Camel(owner, false)});
++    }
++    if (declaration) {
++      if (const auto* result = Find(*declaration, "returns")) {
++        proc.result = result->IsString()
++            ? CType(Text(*result))
++            : CType(Text(*result, "type"), Text(*result, "annotation", "value"));
++      }
++      ReadArray(*declaration, "args", [&](const Value& argument) {
++        proc.parameters.push_back({
++            CType(Text(argument, "type"), Text(argument, "annotation", "value")),
++            Camel(Text(argument, "name"), false),
++        });
++      });
++    }
++    return proc;
++  }
++
++  std::map<std::string_view, const Value*, std::less<>> declarations_;
++};
++
++inline void WriteWrapper(std::ostream& output, const Proc& proc, bool per_thread) {
++  const auto name = (per_thread ? "ThreadDispatch" : "wgpu") + proc.suffix;
++  if (per_thread) {
++    output << "static ";
++  } else {
++    output << "DAWN_NO_SANITIZE(\"cfi-icall\")\n";
++  }
++  output << proc.result << ' ' << name << '(';
++  std::string_view separator;
++  for (const auto& parameter : proc.parameters) {
++    output << separator << parameter.type << ' ' << parameter.name;
++    separator = ", ";
++  }
++  output << ") {\n";
++  if (per_thread) {
++    output << "    auto* proc = perThreadProcs." << proc.field << ";\n"
++           << "    if (!proc) {\n"
++           << "        proc = defaultProc." << proc.field << ";\n"
++           << "    }\n";
++  }
++  output << "    ";
++  if (proc.result != "void") {
++    output << "return ";
++  }
++  output << (per_thread ? "proc" : "procs." + proc.field) << '(';
++  separator = {};
++  for (const auto& parameter : proc.parameters) {
++    output << separator << parameter.name;
++    separator = ", ";
++  }
++  output << ");\n}\n\n";
++}
++
++inline void Generate(const Value& schema, const std::filesystem::path& procs_output,
++                     const std::filesystem::path& threads_output) {
++  const Module module(schema);
++  if (procs_output.lexically_normal() == threads_output.lexically_normal() ||
++      !std::ranges::any_of(module.procs, [](const Proc& proc) {
++        return proc.field == "createInstance" && proc.result == "WGPUInstance" &&
++               proc.parameters.size() == 1 &&
++               proc.parameters[0].type == "WGPUInstanceDescriptor const *";
++      })) {
++    throw std::invalid_argument("Invalid Dawn procedure outputs or CreateInstance declaration");
++  }
++  std::ostringstream procs;
++  std::ostringstream threads;
++  ReadArray(schema, "_comment", [&](const Value& value) {
++    const auto line = Text(value);
++    if (line.find_first_of("\r\n") != std::string_view::npos) {
++      throw std::invalid_argument("Expected a single Dawn copyright comment line");
++    }
++    procs << "// " << line << '\n';
++    threads << "// " << line << '\n';
++  });
++  procs << R"CPP(// Generated from dawn.json. Do not edit.
++#include "dawn/dawn_proc.h"
++
++#include "dawn/common/Compiler.h"
++#include "dawn/common/Log.h"
++
++WGPUInstance CreateInstanceThatWarns(const WGPUInstanceDescriptor* desc) {
++    dawn::ErrorLog() <<
++        R"(The \"null\" wgpuCreateInstance from dawn_proc was called which always returns nullptr. You either need to:
++  - call dawnProcSetProcs with a DawnProcTable object retrieved somewhere else, or
++  - (most likely) link against a different target that implements WebGPU directly, for example webgpu_dawn)";
++    return nullptr;
++}
++
++constexpr DawnProcTable MakeNullProcTable() {
++    DawnProcTable procs = {};
++    procs.createInstance = CreateInstanceThatWarns;
++    return procs;
++}
++
++static DawnProcTable kNullProcs = MakeNullProcTable();
++static DawnProcTable procs = MakeNullProcTable();
++
++void dawnProcSetProcs(const DawnProcTable* procs_) {
++    if (procs_) {
++        procs = *procs_;
++    } else {
++        procs = kNullProcs;
++    }
++}
++
++)CPP";
++  threads << R"CPP(// Generated from dawn.json. Do not edit.
++#include "dawn/dawn_thread_dispatch_proc.h"
++
++#include <thread>
++
++static DawnProcTable nullProcs;
++static DawnProcTable defaultProc;
++thread_local DawnProcTable perThreadProcs;
++
++void dawnProcSetDefaultThreadProcs(const DawnProcTable* procs) {
++    if (procs) {
++        defaultProc = *procs;
++    } else {
++        defaultProc = nullProcs;
++    }
++}
++
++void dawnProcSetPerThreadProcs(const DawnProcTable* procs) {
++    if (procs) {
++        perThreadProcs = *procs;
++    } else {
++        perThreadProcs = nullProcs;
++    }
++}
++
++)CPP";
++  for (const auto& proc : module.procs) {
++    WriteWrapper(procs, proc, false);
++    WriteWrapper(threads, proc, true);
++  }
++  threads << "extern \"C\" {\nDawnProcTable dawnThreadDispatchProcTable = {\n";
++  for (const auto& proc : module.procs) {
++    threads << "    ThreadDispatch" << proc.suffix << ",\n";
++  }
++  threads << "};\n}\n";
++  qt_filc::WriteGeneratedFile(procs_output, procs.str());
++  qt_filc::WriteGeneratedFile(threads_output, threads.str());
++}
++
++}  // namespace dawn_procs
++}  // namespace qt_filc
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_PROCS_H_
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -42,6 +42,7 @@
+ 
+ #include "qt_filc_write_generated_file.h"
+ #include "qt_filc_dawn_gpu_info.h"
++#include "qt_filc_dawn_procs.h"
+ 
+ #ifndef __FILC__
+ #error Build this tool with Fil-C.
+@@ -166,6 +167,10 @@
+ 
+ int main(int argc, char* argv[]) {
+   try {
++    if (argc == 5 && std::string_view(argv[1]) == "--generate-procs") {
++      qt_filc::dawn_procs::Generate(ReadArchive(argv[2]), argv[3], argv[4]);
++      return 0;
++    }
+     if (argc == 5 && std::string_view(argv[1]) == "--gpu-info") {
+       qt_filc::GenerateDawnGpuInfo(ReadArchive(argv[2]), argv[3], argv[4]);
+       return 0;
+@@ -173,7 +178,7 @@
+     if (argc != 4 || std::string_view(argv[2]).empty() || std::string_view(argv[3]).empty()) {
+       throw std::invalid_argument(
+           "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS, --version-header TEMPLATE HEADER, "
+-          "or --gpu-info JSON HEADER SOURCE");
++          "--gpu-info JSON HEADER SOURCE, or --generate-procs JSON PROCS THREAD_PROCS");
+     }
+     if (std::string_view(argv[1]) == "--version-header") {
+       WriteVersionHeader(argv[2], argv[3]);
+--- a/src/3rdparty/chromium/third_party/dawn/src/dawn/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/src/dawn/BUILD.gn
+@@ -42,12 +42,25 @@
+ # Dawn proc
+ ###############################################################################
+ 
+-dawn_json_generator("proc_gen") {
+-  target = "proc"
+-  outputs = [
+-    "src/dawn/dawn_proc.cpp",
+-    "src/dawn/dawn_thread_dispatch_proc.cpp",
+-  ]
++if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++  action("proc_gen") {
++    script = qt_filc_dawn_extract
++    run_script_directly = true
++    inputs = [ "${dawn_root}/src/dawn/dawn.json" ]
++    outputs = [
++      "${dawn_gen_root}/src/dawn/dawn_proc.cpp",
++      "${dawn_gen_root}/src/dawn/dawn_thread_dispatch_proc.cpp",
++    ]
++    args = [ "--generate-procs" ] + rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  dawn_json_generator("proc_gen") {
++    target = "proc"
++    outputs = [
++      "src/dawn/dawn_proc.cpp",
++      "src/dawn/dawn_thread_dispatch_proc.cpp",
++    ]
++  }
+ }
+ 
+ dawn_component("proc") {

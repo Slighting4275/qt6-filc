@@ -1,0 +1,563 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+index 5fc514d..5e2d14b 100644
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -37,6 +37,7 @@
+ #include <vector>
+ 
+ #include "base/md5.h"
++#include "toolchain/qt_filc_about_credits.h"
+ #include "toolchain/qt_filc_autofill_patterns.h"
+ #include "toolchain/qt_filc_blink_names.h"
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
+@@ -1615,6 +1616,9 @@ int main(int argc, char* argv[]) {
+                                         std::span(argv + 7, argc - 7));
+     } else if (command == "baked-domain-configs" && argc == 4) {
+       GenerateBakedDomainConfigs(argv[2], argv[3]);
++    } else if (command == "about-credits" && argc >= 6) {
++      qt_filc::credits::Generate(argv[2], argv[3], argv[4],
++                                 std::span(argv + 6, argc - 6), argv[5]);
+     } else if (command == "ssl-error-assistant" && argc == 6) {
+       GenerateSslErrorAssistant(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "scalar-extension-schema" && argc >= 6) {
+diff --git a/src/3rdparty/chromium/components/resources/BUILD.gn b/src/3rdparty/chromium/components/resources/BUILD.gn
+index 83c3057..ac64273 100644
+--- a/src/3rdparty/chromium/components/resources/BUILD.gn
++++ b/src/3rdparty/chromium/components/resources/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//build/config/android/config.gni")
+ import("//build/config/chrome_build.gni")
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//components/safe_browsing/buildflags.gni")
+ import("//components/site_isolation/site_isolation.gni")
+ import("//components/supervised_user/buildflags.gni")
+@@ -139,7 +140,6 @@ grit("components_scaled_resources") {
+ 
+ if (generate_about_credits) {
+   action("about_credits") {
+-    script = "//tools/licenses/licenses.py"
+     depfile = "$target_gen_dir/$target_name.d"
+ 
+     inputs = [
+@@ -150,17 +150,31 @@ if (generate_about_credits) {
+ 
+     outputs = [ about_credits_file ]
+ 
+-    args = [
+-      "--target-os=$target_os",
+-      "--depfile",
+-      rebase_path(depfile, root_build_dir),
+-      "credits",
+-      rebase_path(about_credits_file, root_build_dir),
+-    ]
+-
+-    # Defined by downstream projects.
+-    if (defined(extra_third_party_notice_dirs)) {
+-      args += [ "--extra-third-party-dirs=$extra_third_party_notice_dirs" ]
++    if (is_linux && qt_filc_header_generators != "") {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args = [
++        "about-credits",
++        rebase_path("//.", root_build_dir),
++        rebase_path(about_credits_file, root_build_dir),
++        rebase_path(depfile, root_build_dir),
++        rebase_path("../webui/about/resources", root_build_dir),
++      ]
++      if (defined(extra_third_party_notice_dirs)) {
++        args += extra_third_party_notice_dirs
++      }
++    } else {
++      script = "//tools/licenses/licenses.py"
++      args = [
++        "--target-os=$target_os",
++        "--depfile",
++        rebase_path(depfile, root_build_dir),
++        "credits",
++        rebase_path(about_credits_file, root_build_dir),
++      ]
++      if (defined(extra_third_party_notice_dirs)) {
++        args += [ "--extra-third-party-dirs=$extra_third_party_notice_dirs" ]
++      }
+     }
+   }
+ } else {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_about_credits.h b/src/3rdparty/chromium/build/toolchain/qt_filc_about_credits.h
+new file mode 100644
+index 0000000..f8f0ca5
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_about_credits.h
+@@ -0,0 +1,472 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_ABOUT_CREDITS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_ABOUT_CREDITS_H_
++
++#include <algorithm>
++#include <array>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <map>
++#include <set>
++#include <span>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <tuple>
++#include <vector>
++
++#include <rapidjson/document.h>
++
++#include "qt_filc_write_generated_file.h"
++
++namespace qt_filc::credits {
++
++namespace fs = std::filesystem;
++using namespace std::literals;
++
++// Keep the source-tree discovery rules used by Chromium's Linux credits page.
++constexpr std::array kPrunedPaths{
++    "third_party/adobe"sv, "third_party/android_tools_internal"sv,
++    "third_party/widevine"sv, "third_party/valgrind"sv,
++    "components/variations/test_data/cipd"sv, "build/secondary"sv,
++    "third_party/bison"sv, "third_party/chromite"sv, "third_party/clang-format"sv,
++    "third_party/cygwin"sv, "third_party/gnu_binutils"sv, "third_party/gold"sv,
++    "third_party/gperf"sv, "third_party/lighttpd"sv, "third_party/llvm"sv,
++    "third_party/llvm-build"sv, "third_party/mingw-w64"sv,
++    "third_party/nacl_sdk_binaries"sv, "third_party/pefile"sv, "third_party/perl"sv,
++    "third_party/psyco_win32"sv, "third_party/pyelftools"sv, "third_party/pylib"sv,
++    "third_party/pywebsocket"sv, "third_party/syzygy"sv, "third_party/amd"sv,
++    "third_party/clear_cache"sv, "third_party/gnu"sv, "third_party/googlemac"sv,
++    "third_party/pcre"sv, "third_party/psutils"sv, "third_party/sawbuck"sv,
++    "third_party/wix"sv, "chrome/browser/resources/chromeos/quickoffice"sv, "clank"sv,
++    "third_party/barhopper"sv, "components/optimization_guide/internal/third_party"sv,
++    "third_party/devtools-frontend-internal"sv, "third_party/directxsdk"sv,
++    "isolate_deps_dir"sv, "tools/binary_size/libsupersize/testdata"sv,
++    "third_party/webrtc_overrides"sv, "buildtools/third_party/libc++"sv,
++    "buildtools/third_party/libc++abi"sv, "buildtools/third_party/libunwind"sv,
++};
++
++constexpr std::array kAdditionalPaths{
++    "chrome/test/chromeos/autotest"sv, "chrome/test/data"sv, "native_client"sv,
++    "third_party/android_deps/autorolled"sv, "third_party/boringssl/src/third_party/fiat"sv,
++    "third_party/devtools-frontend/src/front_end/third_party"sv,
++    "third_party/devtools-frontend-internal/front_end/third_party"sv,
++    "tools/page_cycler/acid3"sv, "url/third_party/mozilla"sv, "v8"sv,
++    "v8/strongtalk"sv, "v8/fdlibm"sv,
++};
++
++struct LicenseOverride {
++  std::string_view directory;
++  std::string_view name;
++  std::string_view url;
++  std::string_view license;
++  std::string_view file = "LICENSE";
++};
++
++constexpr LicenseOverride kOverrides[] = {
++    {"native_client", "native client", "https://code.google.com/p/nativeclient", "BSD",
++     "//native_client/LICENSE"},
++    {"third_party/angle", "Almost Native Graphics Layer Engine",
++     "https://chromium.googlesource.com/angle/angle/", "BSD"},
++    {"third_party/cros_system_api", "Chromium OS system API",
++     "https://www.chromium.org/chromium-os", "BSD", "//LICENSE.chromium_os"},
++    {"third_party/ipcz", "ipcz",
++     "https://chromium.googlesource.com/chromium/src/third_party/ipcz", "BSD",
++     "//third_party/ipcz/LICENSE"},
++    {"third_party/lss", "linux-syscall-support",
++     "https://chromium.googlesource.com/linux-syscall-support/", "BSD",
++     "//third_party/lss/LICENSE"},
++    {"third_party/openscreen/src/third_party/abseil", "abseil",
++     "https://github.com/abseil/abseil-cpp/", "Apache 2.0", "//third_party/abseil-cpp/LICENSE"},
++    {"third_party/openscreen/src/third_party/boringssl", "BoringSSL",
++     "https://boringssl.googlesource.com/boringssl/", "BSDish", "//third_party/boringssl/src/LICENSE"},
++    {"third_party/openscreen/src/third_party/jsoncpp", "jsoncpp",
++     "https://github.com/open-source-parsers/jsoncpp", "MIT", "//third_party/jsoncpp/LICENSE"},
++    {"third_party/openscreen/src/third_party/mozilla", "mozilla",
++     "https://github.com/mozilla", "MPL 1.1/GPL 2.0/LGPL 2.1", "LICENSE.txt"},
++    {"third_party/pdfium", "PDFium", "https://pdfium.googlesource.com/pdfium/", "BSD"},
++    {"third_party/ppapi", "ppapi", "https://code.google.com/p/ppapi/", ""},
++    {"third_party/crashpad/crashpad/third_party/getopt", "getopt",
++     "https://sourceware.org/ml/newlib/2005/msg00758.html", "Public domain",
++     "//third_party/crashpad/crashpad/third_party/getopt/LICENSE"},
++    {"third_party/crashpad/crashpad/third_party/xnu", "xnu",
++     "https://opensource.apple.com/source/xnu/", "Apple Public Source License 2.0", "APPLE_LICENSE"},
++    {"third_party/v8-i18n", "Internationalization Library for v8",
++     "https://code.google.com/p/v8-i18n/", "Apache 2.0"},
++    {"third_party/blink", "WebKit", "https://webkit.org/",
++     "BSD and LGPL v2 and LGPL v2.1", "//third_party/blink/LICENSE_FOR_ABOUT_CREDITS"},
++    {"v8", "V8 JavaScript Engine", "https://v8.dev/", "BSD"},
++    {"v8/strongtalk", "Strongtalk", "https://www.strongtalk.org/", "BSD", "//v8/LICENSE.strongtalk"},
++    {"v8/fdlibm", "fdlibm", "https://www.netlib.org/fdlibm/", "Freely Distributable", "//v8/LICENSE.fdlibm"},
++    {"third_party/swiftshader", "SwiftShader", "https://swiftshader.googlesource.com/SwiftShader",
++     "Apache 2.0 and compatible licenses", "//third_party/swiftshader/LICENSE.txt"},
++    {"third_party/swiftshader/third_party/SPIRV-Tools", "SPIRV-Tools",
++     "https://github.com/KhronosGroup/SPIRV-Tools", "Apache 2.0",
++     "//third_party/swiftshader/third_party/SPIRV-Tools/LICENSE"},
++    {"third_party/swiftshader/third_party/SPIRV-Headers", "SPIRV-Headers",
++     "https://github.com/KhronosGroup/SPIRV-Headers", "Apache 2.0",
++     "//third_party/swiftshader/third_party/SPIRV-Headers/LICENSE"},
++    {"third_party/dawn/third_party/khronos", "khronos_platform",
++     "https://registry.khronos.org/EGL/", "Apache 2.0", "//third_party/dawn/third_party/khronos/LICENSE"},
++};
++
++constexpr std::array kMetadataFiles{
++    "README.chromium", "README.crashpad", "README.v8", "README.pdfium", "README.angle",
++};
++
++inline std::string Read(const fs::path& path) {
++  std::ifstream input(path, std::ios::binary);
++  if (!input) {
++    throw std::runtime_error("Cannot read credits input " + path.string());
++  }
++  input.exceptions(std::ios::badbit);
++  return std::string(std::istreambuf_iterator<char>(input), {});
++}
++
++inline std::string Lowercase(std::string_view text) {
++  std::string lowered(text);
++  for (auto& c : lowered) {
++    if (c >= 'A' && c <= 'Z') {
++      c += 'a' - 'A';
++    }
++  }
++  return lowered;
++}
++
++inline std::string_view Trim(std::string_view text) {
++  constexpr auto whitespace = " \t\r\n\f\v"sv;
++  const auto first = text.find_first_not_of(whitespace);
++  if (first == text.npos) {
++    return {};
++  }
++  return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
++}
++
++inline bool HiddenDirectory(const fs::path& name) {
++  return name == ".git" || name == ".svn" || name == "layout_tests";
++}
++
++inline bool ContainsFiles(const fs::path& directory) {
++  if (!fs::is_directory(directory)) {
++    return false;
++  }
++  for (auto it = fs::recursive_directory_iterator(directory); it != fs::recursive_directory_iterator(); ++it) {
++    if (!it->is_directory()) {
++      return true;
++    }
++    const auto name = it->path().filename();
++    if (name == ".git" || name == ".svn") {
++      it.disable_recursion_pending();
++    }
++  }
++  return false;
++}
++
++using Paths = std::set<fs::path>;
++
++inline Paths DiscoverDirectories(const fs::path& root, std::span<char* const> extra, Paths& depfiles) {
++  Paths found;
++  const auto add = [&](const auto& add_path, fs::path path) -> void {
++    path = path.lexically_normal();
++    if (found.contains(path) || std::ranges::contains(kPrunedPaths, path.generic_string()) ||
++        !ContainsFiles(root / path)) {
++      return;
++    }
++    found.insert(path);
++    const auto additional = root / path / "additional_readme_paths.json";
++    if (!fs::is_regular_file(additional)) {
++      return;
++    }
++    depfiles.insert(additional);
++    const auto contents = Read(additional);
++    rapidjson::Document list;
++    if (list.Parse(contents.data(), contents.size()).HasParseError() || !list.IsArray()) {
++      throw std::invalid_argument("Invalid additional credits paths in " + additional.string());
++    }
++    for (const auto& item : list.GetArray()) {
++      if (!item.IsString() || !item.GetStringLength()) {
++        throw std::invalid_argument("Invalid additional credits path in " + additional.string());
++      }
++      add_path(add_path, path / std::string_view(item.GetString(), item.GetStringLength()));
++    }
++  };
++  for (auto it = fs::recursive_directory_iterator(root); it != fs::recursive_directory_iterator(); ++it) {
++    if (!it->is_directory()) {
++      continue;
++    }
++    const auto path = it->path().lexically_relative(root);
++    const auto path_text = path.generic_string();
++    if (HiddenDirectory(path.filename()) || path_text.starts_with("out")) {
++      it.disable_recursion_pending();
++      continue;
++    }
++    if (path.parent_path().filename() == "third_party") {
++      add(add, path);
++    }
++    if (std::ranges::contains(kPrunedPaths, path_text) || std::ranges::contains(kAdditionalPaths, path_text)) {
++      it.disable_recursion_pending();
++    }
++  }
++  for (const auto path : kAdditionalPaths) {
++    add(add, path);
++  }
++  for (const auto* path : extra) {
++    add(add, fs::path(path).relative_path());
++  }
++  return found;
++}
++
++using Metadata = std::map<std::string, std::string, std::less<>>;
++
++inline std::vector<Metadata> ReadMetadata(const fs::path& path) {
++  constexpr std::array fields{"name"sv, "url"sv, "license"sv, "license file"sv,
++                              "shipped"sv, "shipped in chromium"sv};
++  std::vector<Metadata> records;
++  Metadata current;
++  std::istringstream input(Read(path));
++  for (std::string line; std::getline(input, line);) {
++    const auto content = Trim(line);
++    if (content == "-------------------- DEPENDENCY DIVIDER --------------------") {
++      if (!current.empty()) {
++        records.push_back(std::move(current));
++        current.clear();
++      }
++      continue;
++    }
++    const auto separator = content.find(": ");
++    if (separator == content.npos) {
++      continue;
++    }
++    const auto field = Lowercase(content.substr(0, separator));
++    if (std::ranges::contains(fields, field) && !current.try_emplace(field, content.substr(separator + 2)).second) {
++      return {};
++    }
++  }
++  if (!current.empty()) {
++    records.push_back(std::move(current));
++  }
++  return records;
++}
++
++inline std::string_view Lookup(const Metadata& record, std::string_view key) {
++  const auto found = record.find(key);
++  return found == record.end() ? std::string_view() : found->second;
++}
++
++inline std::vector<fs::path> LicenseFiles(const fs::path& root, const fs::path& directory,
++                                          std::string_view list, bool shipped) {
++  if (list.empty()) {
++    list = "LICENSE";
++  }
++  std::vector<fs::path> files;
++  const auto add = [&](std::string_view name) {
++    auto file = (name.starts_with('/') ? root : root / directory) / fs::path(name).relative_path();
++    file = file.lexically_normal();
++    if (fs::is_regular_file(file)) {
++      files.push_back(std::move(file));
++    }
++  };
++  while (!list.empty()) {
++    const auto comma = list.find(',');
++    const auto name = Trim(list.substr(0, comma));
++    if (name == "NOT_SHIPPED") {
++      if (!shipped) {
++        return {};
++      }
++    } else if (!name.empty()) {
++      add(name);
++    }
++    if (comma == list.npos) {
++      break;
++    }
++    list.remove_prefix(comma + 1);
++  }
++  if (files.empty()) {
++    add("COPYING");
++  }
++  return files;
++}
++
++inline std::string Utf8WithReplacement(std::string_view text) {
++  std::string converted;
++  while (!text.empty()) {
++    const auto lead = static_cast<unsigned char>(text.front());
++    if (lead < 0x80) {
++      converted += text.front();
++      text.remove_prefix(1);
++      continue;
++    }
++    const size_t width = lead >= 0xc2 && lead <= 0xdf ? 2 :
++                         lead >= 0xe0 && lead <= 0xef ? 3 :
++                         lead >= 0xf0 && lead <= 0xf4 ? 4 : 0;
++    size_t count = 1;
++    while (count < width && count < text.size()) {
++      const auto byte = static_cast<unsigned char>(text[count]);
++      if (byte < 0x80 || byte > 0xbf ||
++          (count == 1 && ((lead == 0xe0 && byte < 0xa0) || (lead == 0xed && byte > 0x9f) ||
++                          (lead == 0xf0 && byte < 0x90) || (lead == 0xf4 && byte > 0x8f)))) {
++        break;
++      }
++      ++count;
++    }
++    converted += count == width ? text.substr(0, width) : "\xef\xbf\xbd"sv;
++    text.remove_prefix(count);
++  }
++  return converted;
++}
++
++inline std::string HtmlEscape(std::string_view text) {
++  std::string escaped;
++  for (size_t index = 0; index < text.size(); ++index) {
++    switch (text[index]) {
++      case '&': escaped += "&amp;"; break;
++      case '<': escaped += "&lt;"; break;
++      case '>': escaped += "&gt;"; break;
++      case '"': escaped += "&quot;"; break;
++      case '\'': escaped += "&#x27;"; break;
++      case '/':
++        if (index && text[index - 1] == '*') {
++          escaped += ' ';
++        }
++        escaped += '/';
++        break;
++      default: escaped += text[index]; break;
++    }
++  }
++  return escaped;
++}
++
++inline void Fill(std::string& text, std::string_view key, std::string_view value) {
++  const auto token = "{{" + std::string(key) + "}}";
++  auto position = text.find(token);
++  while (position != text.npos) {
++    text.replace(position, token.size(), value);
++    position = text.find(token, position + value.size());
++  }
++}
++
++inline void AppendDepfilePath(std::string& text, const fs::path& path) {
++  for (const char c : path.generic_string()) {
++    if (c == '\r' || c == '\n' || c == '\t') {
++      throw std::invalid_argument("Invalid whitespace in credits dependency path");
++    }
++    if (c == '$') {
++      text += '$';
++    } else if (c == ' ' || c == '#' || c == ':' || c == '\\') {
++      text += '\\';
++    }
++    text += c;
++  }
++}
++
++struct Entry {
++  std::string sort_name;
++  std::string html;
++};
++
++inline void Generate(const fs::path& root, const fs::path& output_path, const fs::path& depfile,
++                     std::span<char* const> extra, const fs::path& templates) {
++  if (output_path.lexically_normal() == depfile.lexically_normal()) {
++    throw std::invalid_argument("Credits output and dependency paths must differ");
++  }
++  const auto page_path = templates / "about_credits.tmpl";
++  const auto entry_path = templates / "about_credits_entry.tmpl";
++  const auto statement_path = templates / "about_credits_reciprocal.tmpl";
++  auto page = Read(page_path);
++  const auto entry_template = Read(entry_path);
++  auto statement = Read(statement_path);
++  Paths dependencies{page_path, entry_path, statement_path, "build.ninja"};
++  std::vector<Entry> entries;
++  std::map<std::string, std::string, std::less<>> seen;
++  const auto add_entry = [&](std::string_view name, std::string_view url, std::string_view license,
++                             const std::vector<fs::path>& files, bool chromium = false) {
++    if (name.empty() || url.empty() || license.empty() || files.empty()) {
++      return;
++    }
++    std::string body;
++    for (const auto& file : files) {
++      if (&file != &files.front()) {
++        body += "\n\n";
++      }
++      body += Utf8WithReplacement(Read(file));
++    }
++    std::string sanitized(name);
++    std::ranges::replace(sanitized, ' ', '-');
++    std::string html = entry_template;
++    Fill(html, "name", HtmlEscape(name));
++    Fill(html, "name-sanitized", HtmlEscape(sanitized));
++    Fill(html, "url", HtmlEscape(url));
++    Fill(html, "license", HtmlEscape(body));
++    Fill(html, "license-type", HtmlEscape(license));
++    if (!chromium) {
++      const auto [existing, inserted] = seen.try_emplace(std::string(name), html);
++      if (!inserted && existing->second == html) {
++        return;
++      }
++    }
++    dependencies.insert(files.begin(), files.end());
++    entries.push_back({Lowercase(name), std::move(html)});
++  };
++  add_entry("The Chromium Project", "https://www.chromium.org", "BSD 3-clause \"New\" or \"Revised\" License",
++            {root / "LICENSE"}, true);
++  for (const auto& directory : DiscoverDirectories(root, extra, dependencies)) {
++    const auto key = directory.generic_string();
++    const auto override = std::ranges::find(kOverrides, key, &LicenseOverride::directory);
++    if (override != std::end(kOverrides)) {
++      add_entry(override->name, override->url, override->license, LicenseFiles(root, directory, override->file, true));
++      continue;
++    }
++    for (const auto* metadata_name : kMetadataFiles) {
++      const auto path = root / directory / metadata_name;
++      if (!fs::is_regular_file(path)) {
++        continue;
++      }
++      dependencies.insert(path);
++      for (const auto& record : ReadMetadata(path)) {
++        const auto shipped = record.contains("shipped in chromium") ? Lookup(record, "shipped in chromium")
++                                                                    : Lookup(record, "shipped");
++        if (shipped == "no") {
++          continue;
++        }
++        const auto files = LicenseFiles(root, directory, Lookup(record, "license file"), shipped == "yes");
++        add_entry(Lookup(record, "name"), Lookup(record, "url"), Lookup(record, "license"), files);
++      }
++    }
++  }
++  std::ranges::sort(entries, [](const Entry& left, const Entry& right) {
++    return std::tie(left.sort_name, left.html) < std::tie(right.sort_name, right.html);
++  });
++  std::string contents;
++  for (size_t index = 0; index < entries.size(); ++index) {
++    auto& entry = entries[index];
++    Fill(entry.html, "id", std::to_string(index));
++    if (index) {
++      contents += '\n';
++    }
++    contents += entry.html;
++  }
++  Fill(statement, "opensource_project", "Chromium");
++  Fill(statement, "opensource_link", "https://source.chromium.org/chromium");
++  Fill(page, "entries", contents);
++  Fill(page, "reciprocal-license-statement", statement);
++
++  std::string depfile_contents;
++  AppendDepfilePath(depfile_contents, output_path);
++  depfile_contents += ':';
++  for (const auto& dependency : dependencies) {
++    depfile_contents += ' ';
++    AppendDepfilePath(depfile_contents, dependency);
++  }
++  depfile_contents += '\n';
++  WriteGeneratedFile(output_path, "<!-- Generated by the Qt Fil-C credits tool; do not edit. -->" + page);
++  WriteGeneratedFile(depfile, depfile_contents);
++}
++
++}  // namespace qt_filc::credits
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_ABOUT_CREDITS_H_

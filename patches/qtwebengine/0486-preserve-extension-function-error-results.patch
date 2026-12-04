@@ -1,0 +1,290 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index 2b9ff53..e6f8c77 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -1002,6 +1002,7 @@ struct Parameter {
+   bool inline_dictionary = false;
+   const Value* inline_properties = nullptr;
+   const Value* inline_additional = nullptr;
++  std::string_view api_name{};
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -1170,8 +1171,10 @@ std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums,
+   std::vector<Parameter> parameters;
+   std::set<std::string, std::less<>> names;
+   for (const auto& param : Array(function, "parameters")) {
+-    auto parameter = ReadParameter(param, Text(param, "name"), enums, dictionaries, aliases,
++    const auto name_in_schema = Text(param, "name");
++    auto parameter = ReadParameter(param, name_in_schema, enums, dictionaries, aliases,
+                                    false, true);
++    parameter.api_name = name_in_schema;
+     const auto& name = parameter.name;
+     if (!names.insert(name).second) {
+       throw std::invalid_argument("Duplicate extension parameter " + name);
+@@ -1209,6 +1212,11 @@ std::string EnumFunction(std::string_view type, std::string_view prefix,
+          std::string(type.substr(name_start)) + std::string(suffix);
+ }
+ 
++std::string_view UnqualifiedType(std::string_view type) {
++  const auto separator = type.rfind("::");
++  return separator == type.npos ? type : type.substr(separator + 2);
++}
++
+ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::string_view input,
+                      std::string_view destination, std::string_view indent, std::string_view failure,
+                      std::string_view error_key = {}) {
+@@ -1260,7 +1268,9 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+            << '(' << input << ".GetString());\n"
+            << indent << "if (" << destination << " == " << parameter.type << "::kNone)";
+     if (with_errors) {
+-      source << " {\n" << indent << "  error = " << EnumFunction(parameter.type, "Get", "ParseError")
++      const auto name = std::string(UnqualifiedType(parameter.type));
++      source << " {\n" << indent << "  error = u" << QuoteCString("'" + name + "': ")
++             << " + " << EnumFunction(parameter.type, "Get", "ParseError")
+              << '(' << input << ".GetString());\n";
+     } else {
+       source << '\n';
+@@ -1274,23 +1284,29 @@ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::stri
+            << indent << "if (!converted)\n" << indent << "  return " << failure << ";\n"
+            << indent << destination << " = std::move(*converted);\n";
+   } else if (!parameter.enum_element.empty()) {
+-    if (with_errors) {
+-      throw std::invalid_argument("Manifest dictionary enum arrays need indexed diagnostics");
+-    }
++    const auto& type = parameter.enum_element;
++    const Parameter item{"element", type, "GetString", "is_string", false, ParameterKind::kEnum};
++    const auto enum_name = UnqualifiedType(type);
+     source << indent << parameter.type << " converted;\n"
+            << indent << "converted.reserve(" << input << ".GetList().size());\n"
+            << indent << "for (const auto& element : " << input << ".GetList()) {\n"
+-           << indent << "  if (!element.is_string())\n" << indent << "    return " << failure << ";\n"
+-           << indent << "  const auto enum_value = " << EnumFunction(parameter.enum_element, "Parse")
+-           << "(element.GetString());\n"
+-           << indent << "  if (enum_value == " << parameter.enum_element << "::kNone)\n"
+-           << indent << "    return " << failure << ";\n"
+-           << indent << "  converted.push_back(enum_value);\n" << indent << "}\n"
++           << indent << "  " << type << " enum_value{};\n";
++    RenderReadValue(source, item, "element", "enum_value", std::string(indent) + "  ", failure,
++                    with_errors ? enum_name : std::string_view());
++    source << indent << "  converted.push_back(enum_value);\n" << indent << "}\n"
+            << indent << destination << " = std::move(converted);\n";
+   } else if (parameter.kind == ParameterKind::kArray) {
++    if (with_errors) {
++      source << indent << "std::u16string array_error;\n";
++    }
+     source << indent << "if (!json_schema_compiler::util::Populate"
+            << (parameter.optional ? "Optional" : "") << "ArrayFromList(" << input << ".GetList(), "
+-           << destination << error_argument << "))\n" << indent << "  return " << failure << ";\n";
++           << destination << (with_errors ? ", array_error" : "") << ")) {\n";
++    if (with_errors) {
++      source << indent << "  error = u" << QuoteCString("Error at key '" + std::string(error_key) + "': ")
++             << " + array_error;\n";
++    }
++    source << indent << "  return " << failure << ";\n" << indent << "}\n";
+   } else if (parameter.kind == ParameterKind::kValue) {
+     source << indent << destination << " = " << input << '.' << parameter.getter << "().Clone();\n";
+   } else {
+@@ -1720,52 +1736,77 @@ void RenderNamespaceConstants(std::ostream& header, std::ostream& source, const
+ }
+ 
+ void RenderParams(std::ostream& header, std::ostream& source, const std::vector<Parameter>& params,
+-                  const Enums& enums, const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
++                  const Enums& enums, const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
++                  bool with_errors) {
+   if (params.empty()) {
+     return;
+   }
+-  header << "struct Params {\n"
+-         << "  static std::optional<Params> Create(const base::Value::List& args);\n"
++  header << "struct Params {\n";
++  if (with_errors) {
++    header << "  static base::expected<Params, std::u16string> Create(const base::Value::List& args);\n";
++  }
++  const auto error_parameter = with_errors ? ", std::u16string& error" : "";
++  header << "  static std::optional<Params> Create(const base::Value::List& args" << error_parameter << ");\n"
+          << "  Params(const Params&) = delete;\n  Params& operator=(const Params&) = delete;\n"
+          << "  Params(Params&&) noexcept;\n  Params& operator=(Params&&) noexcept;\n  ~Params();\n";
+   for (const auto& param : params) {
+-    RenderInlineParameter(header, source, param, "Params", enums, dictionaries, aliases);
++    RenderInlineParameter(header, source, param, "Params", enums, dictionaries, aliases, with_errors);
+     header << "  " << param.DeclarationType() << ' ' << param.name << "{};\n";
+   }
+   header << " private:\n  Params();\n};\n\n";
+   source << "Params::Params() = default;\nParams::Params(Params&&) noexcept = default;\n"
+          << "Params& Params::operator=(Params&&) noexcept = default;\nParams::~Params() = default;\n\n"
+-         << "std::optional<Params> Params::Create(const base::Value::List& args) {\n";
++         << "std::optional<Params> Params::Create(const base::Value::List& args" << error_parameter << ") {\n";
+   const auto required = std::ranges::count(params, false, &Parameter::optional);
+   source << "  if (args.size() > " << params.size();
+   if (required) {
+     source << " || args.size() < " << required;
+   }
+-  source << ")\n    return std::nullopt;\n  Params params;\n";
++  source << ") {\n";
++  if (with_errors) {
++    source << "    error = u\"expected " << params.size() << " arguments, got \" + base::NumberToString16(args.size());\n";
++  }
++  source << "    return std::nullopt;\n  }\n  Params params;\n";
+   for (size_t index = 0; index < params.size(); ++index) {
+     const auto& param = params[index];
+     source << "  if (args.size() > " << index;
+-    if (param.optional || !param.check.empty()) {
++    if (with_errors || param.optional || !param.check.empty()) {
+       source << " && !args[" << index << "].is_none()";
+     }
+     source << ") {\n    const auto& input = args[" << index << "];\n";
+-    RenderReadValue(source, param, "input", "params." + param.name, "    ", "std::nullopt");
++    RenderReadValue(source, param, "input", "params." + param.name, "    ", "std::nullopt",
++                    with_errors ? param.api_name : std::string_view());
+     source << "  }";
+     if (!param.optional) {
+-      source << " else {\n    return std::nullopt;\n  }";
++      source << " else {\n";
++      if (with_errors) {
++        source << "    error = u" << QuoteCString("'" + std::string(param.api_name) + "' is required") << ";\n";
++      }
++      source << "    return std::nullopt;\n  }";
+     }
+     source << '\n';
+   }
+   source << "  return params;\n}\n\n";
++  if (with_errors) {
++    source << "base::expected<Params, std::u16string> Params::Create(const base::Value::List& args) {\n"
++           << "  std::u16string error;\n"
++           << "  auto result = Create(args, error);\n"
++           << "  if (!result) {\n"
++           << "    DCHECK(!error.empty());\n"
++           << "    return base::unexpected(std::move(error));\n"
++           << "  }\n"
++           << "  return std::move(*result);\n}\n\n";
++  }
+ }
+ 
+ void RenderResults(std::ostream& header, std::ostream& source, const std::vector<Parameter>& params,
+-                   const Enums& enums, const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
++                   const Enums& enums, const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
++                   bool with_errors) {
+   std::ostringstream signature;
+   std::string_view delimiter;
+   signature << "base::Value::List Create(";
+   for (const auto& param : params) {
+-    RenderInlineParameter(header, source, param, {}, enums, dictionaries, aliases);
++    RenderInlineParameter(header, source, param, {}, enums, dictionaries, aliases, with_errors);
+     signature << delimiter;
+     if (param.getter == "GetString" || param.getter == "GetBlob" ||
+         param.kind != ParameterKind::kScalar) {
+@@ -2074,9 +2115,6 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+       }
+     }
+   }
+-  if (with_errors && (!Array(api, "functions").empty() || !Array(api, "events").empty())) {
+-    throw std::invalid_argument(input.string() + ": error generation is supported for manifest dictionaries");
+-  }
+   const auto namespace_name = ExtensionCppNamespace(namespace_pattern, name);
+   const auto relative = output_dir.lexically_normal().lexically_relative(generated_root.lexically_normal());
+   if (relative.empty() || *relative.begin() == ".." || !Identifier(input.stem().string())) {
+@@ -2099,6 +2137,9 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+          << "#ifndef " << guard << "\n#define " << guard << "\n\n"
+          << "#include <cstdint>\n#include <map>\n#include <optional>\n#include <string>\n#include <string_view>\n#include <vector>\n"
+          << "#include \"base/values.h\"\n";
++  if (with_errors) {
++    header << "#include \"base/types/expected.h\"\n";
++  }
+   for (const auto& external : external_headers) {
+     header << "#include " << QuoteCString(external) << '\n';
+   }
+@@ -2109,6 +2150,9 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+          << "#include \"base/notreached.h\"\n"
+          << "#include \"base/strings/utf_string_conversions.h\"\n"
+          << "#include \"tools/json_schema_compiler/util.h\"\n";
++  if (with_errors) {
++    source << "#include \"base/check.h\"\n#include \"base/strings/string_number_conversions.h\"\n";
++  }
+   const auto* manifest = Find(api, "manifest_keys");
+   if (manifest) {
+     source << "#include <vector>\n"
+@@ -2147,12 +2191,12 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+     header << "namespace " << section << " {\n";
+     source << "namespace " << section << " {\n";
+     RenderParams(header, source, ReadParameters(function, enums, dictionaries, aliases),
+-                 enums, dictionaries, aliases);
++                 enums, dictionaries, aliases, with_errors);
+     if (results) {
+       header << "namespace Results {\n";
+       source << "namespace Results {\n";
+       RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases),
+-                    enums, dictionaries, aliases);
++                    enums, dictionaries, aliases, with_errors);
+       header << "}  // namespace Results\n";
+       source << "}  // namespace Results\n";
+     }
+@@ -2169,7 +2213,7 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+     source << "namespace " << section << " {\nconst char kEventName[] = "
+            << QuoteCString(std::string(name) + '.' + std::string(event_name)) << ";\n";
+     RenderResults(header, source, ReadParameters(event, enums, dictionaries, aliases),
+-                  enums, dictionaries, aliases);
++                  enums, dictionaries, aliases, with_errors);
+     header << "}  // namespace " << section << "\n\n";
+     source << "}  // namespace " << section << "\n\n";
+   }
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 6eaf7de..83e1c6b 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -64,6 +64,7 @@ generated_types("generated_api_types") {
+                                        "clipboard.idl",
+                                        "content_scripts.idl",
+                                        "cross_origin_isolation.idl",
++                                       "declarative_net_request.idl",
+                                        "dns.idl",
+                                        "extension_options_internal.idl",
+                                        "extension_types.json",
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index a6e3ff8..799edbc 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -8,6 +8,7 @@
+ #include "extensions/common/api/clipboard.h"
+ #include "extensions/common/api/content_scripts.h"
+ #include "extensions/common/api/cross_origin_isolation.h"
++#include "extensions/common/api/declarative_net_request.h"
+ #include "extensions/common/api/dns.h"
+ #include "extensions/common/api/extension_options_internal.h"
+ #include "extensions/common/api/extension_types.h"
+@@ -590,4 +591,35 @@ int main()
+     const auto variation_response = variation::Create(variation_copy);
+     if (variation_response.size() != 1 || variation_response[0].GetDict() != parameters)
+         return 66;
++
++    namespace dnr = extensions::api::declarative_net_request;
++    using DnrParams = dnr::UpdateDynamicRules::Params;
++    const auto rule = base::Value::Dict()
++            .Set("id", 1)
++            .Set("action", base::Value::Dict().Set("type", "allow"))
++            .Set("condition", base::Value::Dict()
++                    .Set("resourceTypes", base::Value::List().Append("main_frame")));
++    const auto add = base::Value::List().Append(
++            base::Value::Dict().Set("addRules", base::Value::List().Append(rule.Clone())));
++    const auto parsed_rule = DnrParams::Create(add);
++    if (!parsed_rule.has_value() || !parsed_rule->options.add_rules || parsed_rule->options.add_rules->size() != 1 ||
++        parsed_rule->options.add_rules->front().condition.resource_types !=
++                std::vector{dnr::ResourceType::kMainFrame} ||
++        parsed_rule->options.add_rules->front().ToValue() != rule)
++        return 67;
++    const auto reply = dnr::GetDynamicRules::Results::Create(*parsed_rule->options.add_rules);
++    if (reply.size() != 1 || reply[0].GetList().size() != 1 || reply[0].GetList()[0].GetDict() != rule)
++        return 68;
++    const auto empty_rule_args = DnrParams::Create(base::Value::List());
++    if (empty_rule_args.has_value() || empty_rule_args.error() != u"expected 1 arguments, got 0")
++        return 69;
++    auto invalid_rule = rule.Clone();
++    invalid_rule.FindDict("condition")->Set("resourceTypes", base::Value::List().Append(2));
++    const auto invalid_args = base::Value::List().Append(
++            base::Value::Dict().Set("addRules", base::Value::List().Append(std::move(invalid_rule))));
++    std::u16string rule_error;
++    if (DnrParams::Create(invalid_args, rule_error) ||
++        rule_error.find(u"Error at key 'addRules': Parsing array failed at index 0") == std::u16string::npos ||
++        rule_error.find(u"'ResourceType': expected string") == std::u16string::npos)
++        return 70;
+ }

@@ -1,0 +1,82 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -4778,8 +4778,8 @@
+ }
+ 
+ template <typename Predicate>
+-bool MojomTypeContains(const MojomType& type, const StructModule& module, Predicate matches) {
+-  std::set<std::string_view> checked_records;
++bool VisitMojomTypesUntil(const MojomType& type, const StructModule& module, Predicate matches,
++                          std::set<std::string_view>& checked_records) {
+   const auto contains = [&](auto&& check, const MojomType& value, const StructModule& source) -> bool {
+     if (matches(value)) {
+       return true;
+@@ -4796,17 +4796,23 @@
+       return false;
+     }
+     const auto name = kind.substr(kind.rfind('.') + 1);
+-    const auto fields_contain_handles = [&](const auto& record) {
++    const auto fields_match = [&](const auto& record) {
+       return record.name == name && std::ranges::any_of(record.fields, [&](const auto& field) {
+         return check(check, field.type, *owner);
+       });
+     };
+-    return std::ranges::any_of(owner->structs, fields_contain_handles) ||
+-           std::ranges::any_of(owner->unions, fields_contain_handles);
++    return std::ranges::any_of(owner->structs, fields_match) ||
++           std::ranges::any_of(owner->unions, fields_match);
+   };
+   return contains(contains, type, module);
+ }
+ 
++template <typename Predicate>
++bool MojomTypeContains(const MojomType& type, const StructModule& module, Predicate matches) {
++  std::set<std::string_view> checked_records;
++  return VisitMojomTypesUntil(type, module, matches, checked_records);
++}
++
+ bool ContainsMojomHandles(const MojomType& type, const StructModule& module) {
+   return MojomTypeContains(type, module, [](const auto& value) {
+     return value.name == "handle" || value.name.starts_with("handle<") || FindEndpointKind(value.name);
+@@ -5371,7 +5377,7 @@
+     if (handle) {
+       value = "input.Take" + suffix;
+       if (handle->is_endpoint) {
+-        value += '<' + parameter.type + '>';
++        value += '<' + CppWrapperFieldType(field, context.blink, context.typemap) + '>';
+       }
+       value += "()";
+     } else if (field.reference || IsCppEnumField(field)) {
+@@ -6607,6 +6613,16 @@
+                                           bool blink) {
+   std::set<std::string> headers;
+   std::set<std::string> trait_headers;
++  std::set<std::string_view> checked_records;
++  const auto append_serialization_traits = [&](const MojomType& type) {
++    VisitMojomTypesUntil(type, module, [&](const MojomType& nested) {
++      const auto name = MojomTypemapName(nested.resolved.spec);
++      if (const auto* mapping = FindCppTypemap(typemap, name)) {
++        AppendTypemapHeaders(trait_headers, *mapping, name, "traits_headers");
++      }
++      return false;
++    }, checked_records);
++  };
+   const auto append_mapping = [&](const rapidjson::Value& mapping, std::string_view name) {
+     AppendTypemapHeaders(headers, mapping, name);
+     AppendTypemapHeaders(trait_headers, mapping, name, "traits_headers");
+@@ -6678,6 +6694,7 @@
+       append_mapping(*mapping, name);
+     }
+     for (const auto& field : record.fields) {
++      append_serialization_traits(field.type);
+       if (IsOwnedCppHandle(field)) {
+         continue;
+       }
+@@ -6730,6 +6747,7 @@
+   const auto append_method_headers = [&](std::span<const StructField> parameters) {
+     for (const auto& field : parameters) {
+       append_method_type(append_method_type, field.type, field.spec);
++      append_serialization_traits(field.type);
+     }
+   };
+   for (const auto& interface : module.interfaces) {

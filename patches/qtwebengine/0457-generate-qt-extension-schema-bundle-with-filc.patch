@@ -1,0 +1,326 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -7,6 +7,8 @@
+ #define RAPIDJSON_48BITPOINTER_OPTIMIZATION 0
+ #include <rapidjson/document.h>
+ #include <rapidjson/error/en.h>
++#include <rapidjson/stringbuffer.h>
++#include <rapidjson/writer.h>
+ 
+ #include <algorithm>
+ #include <map>
+@@ -467,6 +469,7 @@
+   Value ReadFunction(bool is_event) {
+     Value function(rapidjson::kObjectType);
+     ReadAttributes(function, true);
++    function.AddMember("type", "function", allocator());
+     Expect("static");
+     const auto return_type = Name();
+     const auto function_name = Name();
+@@ -1239,12 +1242,7 @@
+   source << "  return true;\n}\n\n";
+ }
+ 
+-}  // namespace
+-
+-void GenerateScalarExtensionSchema(const fs::path& input,
+-                                   const fs::path& output_dir,
+-                                   const fs::path& generated_root,
+-                                   std::string_view namespace_pattern) {
++rapidjson::Document ReadExtensionSchema(const fs::path& input) {
+   const auto contents = ReadNormalizedText(input);
+   if (contents.contains('\0')) {
+     throw std::invalid_argument(input.string() + ": NUL in extension schema");
+@@ -1256,8 +1254,57 @@
+     schema.Parse<rapidjson::kParseCommentsFlag | rapidjson::kParseValidateEncodingFlag>(
+         contents.data(), contents.size());
+   }
+-  if (schema.HasParseError() || !schema.IsArray() || schema.Size() != 1) {
+-    throw std::invalid_argument(input.string() + ": invalid scalar extension schema");
++  if (schema.HasParseError() || !schema.IsArray() || schema.Empty()) {
++    throw std::invalid_argument(input.string() + ": invalid extension schema");
++  }
++  return schema;
++}
++
++void PrefixExtensionName(Value& object, const char* key, const std::string& prefix,
++                         rapidjson::Document::AllocatorType& allocator) {
++  const auto item = object.FindMember(key);
++  if (item != object.MemberEnd()) {
++    const auto name = Text(item->value);
++    if (!name.contains('.')) {
++      const auto qualified = prefix + std::string(name);
++      item->value.SetString(qualified.data(), static_cast<rapidjson::SizeType>(qualified.size()), allocator);
++    }
++  }
++}
++
++void PrepareBundledSchema(Value& value, const std::string& prefix,
++                          rapidjson::Document::AllocatorType& allocator) {
++  if (value.IsArray()) {
++    for (auto& item : value.GetArray()) {
++      PrepareBundledSchema(item, prefix, allocator);
++    }
++  } else if (value.IsObject()) {
++    for (auto item = value.MemberBegin(); item != value.MemberEnd();) {
++      const auto name = Text(item->name);
++      const auto& member = item->value;
++      if ((name == "description" && member.IsString()) ||
++          (name == "compiler_options" && member.IsObject()) ||
++          ((name == "nodoc" || name == "nocompile") && member.IsBool()) ||
++          name == "manifest_keys") {
++        item = value.EraseMember(item);
++      } else {
++        PrepareBundledSchema(item->value, prefix, allocator);
++        ++item;
++      }
++    }
++    PrefixExtensionName(value, "$ref", prefix, allocator);
++  }
++}
++
++}  // namespace
++
++void GenerateScalarExtensionSchema(const fs::path& input,
++                                   const fs::path& output_dir,
++                                   const fs::path& generated_root,
++                                   std::string_view namespace_pattern) {
++  const auto schema = ReadExtensionSchema(input);
++  if (schema.Size() != 1) {
++    throw std::invalid_argument(input.string() + ": expected one scalar extension namespace");
+   }
+   const auto& api = schema[0];
+   const auto name = Text(api, "namespace");
+@@ -1389,4 +1436,95 @@
+   WriteGeneratedFile(output_dir / (input.stem().string() + ".cc"), source.str());
+ }
+ 
++void GenerateExtensionSchemaBundle(const fs::path& output_dir,
++                                   const fs::path& generated_root,
++                                   std::string_view namespace_pattern,
++                                   std::string_view bundle,
++                                   std::span<char* const> inputs) {
++  constexpr std::string_view suffix = "::%(namespace)s";
++  if (!namespace_pattern.ends_with(suffix) || (!bundle.empty() && !Identifier(bundle))) {
++    throw std::invalid_argument("Invalid extension schema bundle namespace or name");
++  }
++  const auto cpp_namespace = namespace_pattern.substr(0, namespace_pattern.size() - suffix.size());
++  for (auto namespace_part = cpp_namespace;;) {
++    const auto separator = namespace_part.find("::");
++    if (!Identifier(namespace_part.substr(0, separator))) {
++      throw std::invalid_argument("Invalid extension schema bundle C++ namespace");
++    }
++    if (separator == namespace_part.npos) {
++      break;
++    }
++    namespace_part.remove_prefix(separator + 2);
++  }
++  const auto relative = output_dir.lexically_normal().lexically_relative(generated_root.lexically_normal());
++  if (relative.empty() || *relative.begin() == "..") {
++    throw std::invalid_argument("Invalid extension schema bundle output path");
++  }
++  std::map<std::string, std::string, std::less<>> schemas;
++  for (const auto* input : inputs) {
++    auto schema = ReadExtensionSchema(input);
++    auto& allocator = schema.GetAllocator();
++    for (auto& api : schema.GetArray()) {
++      const auto name = std::string(Text(api, "namespace"));
++      const auto prefix = name + '.';
++      PrepareBundledSchema(api, prefix, allocator);
++      if (auto types = api.FindMember("types"); types != api.MemberEnd()) {
++        if (!types->value.IsArray()) {
++          throw std::invalid_argument("Invalid extension schema types in " + name);
++        }
++        for (auto& type : types->value.GetArray()) {
++          if (!Find(type, "id")) {
++            throw std::invalid_argument("Missing extension schema type ID in " + name);
++          }
++          PrefixExtensionName(type, "id", prefix, allocator);
++          PrefixExtensionName(type, "customBindings", prefix, allocator);
++        }
++      }
++      rapidjson::StringBuffer text;
++      rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>, rapidjson::ASCII<>> writer(text);
++      if (!api.Accept(writer)) {
++        throw std::invalid_argument("Cannot serialize extension schema " + name);
++      }
++      if (!schemas.emplace(name, std::string(text.GetString(), text.GetSize())).second) {
++        throw std::invalid_argument("Repeated extension schema namespace " + name);
++      }
++    }
++  }
++  if (schemas.empty()) {
++    throw std::invalid_argument("The extension schema bundle is empty");
++  }
++  const auto class_name = std::string(bundle) + "GeneratedSchemas";
++  std::ostringstream header;
++  header << "// Generated by the Qt Fil-C extension schema compiler.\n"
++         << "#pragma once\n\n#include <string_view>\n\nnamespace " << cpp_namespace << " {\n"
++         << "class " << class_name << " {\n public:\n"
++         << "  static bool IsGenerated(std::string_view name);\n"
++         << "  static std::string_view Get(std::string_view name);\n"
++         << "};\n}  // namespace " << cpp_namespace << '\n';
++  std::ostringstream source;
++  source << "// Generated by the Qt Fil-C extension schema compiler.\n"
++         << "#include " << QuoteCString((relative / "generated_schemas.h").generic_string()) << "\n\n"
++         << "#include \"base/containers/fixed_flat_map.h\"\n\nnamespace " << cpp_namespace << " {\n"
++         << "bool " << class_name << "::IsGenerated(std::string_view name) {\n"
++         << "  return !Get(name).empty();\n}\n\n"
++         << "std::string_view " << class_name << "::Get(std::string_view name) {\n"
++         << "  static constexpr auto schemas = base::MakeFixedFlatMap<std::string_view, std::string_view>({\n";
++  for (const auto& [name, json] : schemas) {
++    source << "      {" << QuoteCString(name) << ",\n";
++    constexpr size_t chunk_size = 4096;
++    for (std::string_view remaining = json; !remaining.empty();) {
++      const auto chunk = remaining.substr(0, chunk_size);
++      source << "       " << QuoteCString(chunk) << '\n';
++      remaining.remove_prefix(chunk.size());
++    }
++    source << "      },\n";
++  }
++  source << "  });\n"
++         << "  const auto found = schemas.find(name);\n"
++         << "  return found != schemas.end() ? found->second : std::string_view();\n"
++         << "}\n}  // namespace " << cpp_namespace << '\n';
++  WriteGeneratedFile(output_dir / "generated_schemas.h", header.str());
++  WriteGeneratedFile(output_dir / "generated_schemas.cc", source.str());
++}
++
+ }  // namespace qt_filc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.h
+@@ -6,6 +6,7 @@
+ #define BUILD_TOOLCHAIN_QT_FILC_EXTENSION_SCHEMA_H_
+ 
+ #include <filesystem>
++#include <span>
+ #include <string_view>
+ 
+ namespace qt_filc {
+@@ -15,6 +16,12 @@
+                                    const std::filesystem::path& generated_root,
+                                    std::string_view namespace_pattern);
+ 
++void GenerateExtensionSchemaBundle(const std::filesystem::path& output_dir,
++                                   const std::filesystem::path& generated_root,
++                                   std::string_view namespace_pattern,
++                                   std::string_view bundle,
++                                   std::span<char* const> inputs);
++
+ }  // namespace qt_filc
+ 
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_EXTENSION_SCHEMA_H_
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1619,6 +1619,9 @@
+       GenerateSslErrorAssistant(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "scalar-extension-schema" && argc == 6) {
+       qt_filc::GenerateScalarExtensionSchema(argv[2], argv[3], argv[4], argv[5]);
++    } else if (command == "extension-schema-bundle" && argc >= 7) {
++      qt_filc::GenerateExtensionSchemaBundle(argv[2], argv[3], argv[4], argv[5],
++                                             std::span(argv + 6, argc - 6));
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1792,7 +1795,7 @@
+           "blink-runtime-features, blink-web-origin-trials, "
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
+-          "blink-web-idl-typedefs, extension-features, scalar-extension-schema, "
++          "blink-web-idl-typedefs, extension-features, scalar-extension-schema, extension-schema-bundle, "
+           "baked-domain-configs, ssl-error-assistant, "
+           "blink-web-idl-dictionaries, blink-web-idl-observable-arrays, blink-web-idl-object-unions, "
+           "blink-web-idl-scalar-unions, "
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+@@ -81,15 +81,8 @@
+   assert(!defined(invoker.root) || defined(invoker.target_prefix),
+          "\"target_prefix\" is required when \"root\" is specified")
+ 
+-  schema_include_rules = ""
+-  if (defined(invoker.schema_include_rules)) {
+-    schema_include_rules = invoker.schema_include_rules
+-  }
+-
+   include_dir = root_gen_dir
+-  destdir = rebase_path(root_gen_dir, root_build_dir)
+   if (defined(invoker.target_prefix)) {
+-    destdir += "/${invoker.target_prefix}"
+     include_dir += "/${invoker.target_prefix}"
+   }
+ 
+@@ -99,11 +92,6 @@
+   }
+ 
+   root_namespace = invoker.root_namespace
+-  if (defined(invoker.root)) {
+-    root_folder = invoker.root
+-  } else {
+-    root_folder = "//"
+-  }
+ 
+   # Save the target_name, since other targets (like the action() and
+   # action_foreach() below) need to reference them, but would have their own
+@@ -114,20 +102,42 @@
+ 
+   action(bundle_generator_schema_name) {
+     visibility = [ ":$root_target_name" ]
+-    script = compiler_script
+-    inputs = compiler_sources + invoker.sources
+     outputs = [
+       "$target_gen_dir/generated_schemas.cc",
+       "$target_gen_dir/generated_schemas.h",
+     ]
+-    args = [
+-             "--root=" + rebase_path(root_folder, root_build_dir),
+-             "--destdir=$destdir",
+-             "--namespace=$root_namespace",
+-             "--bundle-name=" + invoker.bundle_name,
+-             "--generator=cpp-bundle-schema",
+-             "--include-rules=$schema_include_rules",
+-           ] + rebase_path(invoker.sources, root_build_dir)
++    if (qt_filc_header_generators != "" && defined(invoker.filc_schema_bundle) &&
++        invoker.filc_schema_bundle) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs = invoker.sources
++      args = [
++               "extension-schema-bundle",
++               rebase_path(target_gen_dir, root_build_dir),
++               rebase_path(root_gen_dir, root_build_dir),
++               root_namespace,
++               invoker.bundle_name,
++             ] + rebase_path(invoker.sources, root_build_dir)
++    } else {
++      schema_include_rules = ""
++      if (defined(invoker.schema_include_rules)) {
++        schema_include_rules = invoker.schema_include_rules
++      }
++      root_folder = "//"
++      if (defined(invoker.root)) {
++        root_folder = invoker.root
++      }
++      script = compiler_script
++      inputs = compiler_sources + invoker.sources
++      args = [
++               "--root=" + rebase_path(root_folder, root_build_dir),
++               "--destdir=" + rebase_path(include_dir, root_build_dir),
++               "--namespace=$root_namespace",
++               "--bundle-name=" + invoker.bundle_name,
++               "--generator=cpp-bundle-schema",
++               "--include-rules=$schema_include_rules",
++             ] + rebase_path(invoker.sources, root_build_dir)
++    }
+   }
+ 
+   # Compute the contents of the library/source set.
+--- a/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
+@@ -22,6 +22,7 @@
+   sources = webengine_extensions_api_schema_files
+ 
+   bundle_name = "QtWebEngine"
++  filc_schema_bundle = true
+   root_namespace = webengine_extensions_api_root_namespace
+ 
+   deps = [ "//extensions/common/api" ]

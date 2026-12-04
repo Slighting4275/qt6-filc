@@ -8,7 +8,7 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Qt WebEngine and Qt WebView still need end-to-end browser verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog covers the initial import through the latest port checkpoint, with a dated summary and a complete commit index. [Changelog](CHANGELOG.md)
+The changelog records the December 4 checkpoint through WebEngine patch `0525` and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 
@@ -290,7 +290,9 @@ Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 a
 
 The opt-in stack-root integration has passed focused Oilpan collection tests. The V8 JavaScript heap still needs root integration. Qt WebView's C++ and Qt Quick libraries and QML plugin built, and a probe verified load-status metadata. Its Linux backend requires a working Qt WebEngine Core and Quick build. [Remaining module work](docs/qt-module-status.md#remaining-module-work)
 
-The full Qt WebEngine Core build through patch `0429` reported 139 failed actions, down from 165 through patch `0401`. Core and PDF compile the HTML, MathML, and SVG name tables, the DOM and animation Web IDL bindings, the stylesheet and speech observable arrays, and the Service Manager, frame diagnostics, permission, page-state, and storage Mojo bindings. Both profiles compile the generated computed-style base and pass syntax checks for the CSS property and Blink inspector implementations. Linked checks cover CSS keyword conversion, extension APIs and manifest handlers, and Address Input. Browser startup and the WebView backend still need end-to-end verification. [WebEngine checkpoint](docs/qt-port-resume.md#webengine)
+Fresh WebEngine source preparation passed through patch `0525`. The Core and PDF profiles compiled Dawn's generated wire implementation and produced matching DevTools frontend resource packs. Focused checks exercised Mojo message serialization, extension API schemas, and the bundled WebUI resources. The shared WebUI lint replay passed all 34 TypeScript inputs using the Fil-C C++ tool.
+
+The Core build through patch `0520` reported nine failed actions. Later checks reached the generated Safe Browsing reset-password resources. Full browser startup still depends on the Blink Web IDL database, V8 stack and snapshot integration, Crashpad context capture, and the Linux seccomp syscall path. [WebEngine checkpoint](docs/qt-port-resume.md#webengine)
 
 ## Vulkan loader
 

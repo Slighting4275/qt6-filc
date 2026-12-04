@@ -1,0 +1,319 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -11,6 +11,7 @@
+ #include <rapidjson/writer.h>
+ 
+ #include <algorithm>
++#include <charconv>
+ #include <map>
+ #include <optional>
+ #include <set>
+@@ -226,7 +227,7 @@
+     while (!Take("}")) {
+       if (Take("enum")) {
+         types.PushBack(ReadEnum(), allocator());
+-      } else if (Take("dictionary")) {
++      } else if (token_.text == "dictionary" || token_.text == "[") {
+         auto dictionary = ReadDictionary();
+         if (Text(dictionary, "id") == "ManifestKeys") {
+           if (api.HasMember("manifest_keys")) {
+@@ -241,8 +242,15 @@
+       } else {
+         Expect("interface");
+         const auto interface = Name();
++        if (interface == "Properties") {
++          if (api.HasMember("properties")) {
++            Error("Repeated legacy extension Properties interface");
++          }
++          api.AddMember("properties", ReadProperties(), allocator());
++          continue;
++        }
+         if (interface != "Functions" && interface != "Events") {
+-          Error("Expected Functions or Events in legacy extension IDL");
++          Error("Expected Functions, Events, or Properties in legacy extension IDL");
+         }
+         Expect("{");
+         const bool is_event = interface == "Events";
+@@ -309,6 +317,15 @@
+     return Value(text.data(), static_cast<rapidjson::SizeType>(text.size()), allocator());
+   }
+ 
++  std::string TypeName() {
++    std::string type(Name());
++    while (Take(".")) {
++      type += '.';
++      type += Name();
++    }
++    return type;
++  }
++
+   Value ReadEnum() {
+     Value type(rapidjson::kObjectType);
+     type.AddMember("id", String(Name()), allocator());
+@@ -329,6 +346,7 @@
+ 
+   struct ParameterAttributes {
+     bool nodoc = false;
++    bool nocompile = false;
+     std::string_view deprecated;
+     std::string_view instance_of;
+   };
+@@ -343,7 +361,7 @@
+     return text;
+   }
+ 
+-  ParameterAttributes ReadParameterAttributes() {
++  ParameterAttributes ReadParameterAttributes(bool dictionary_member = false) {
+     ParameterAttributes attributes;
+     if (!Take("[")) {
+       return attributes;
+@@ -352,6 +370,8 @@
+       const auto name = Name();
+       if (name == "nodoc" && !attributes.nodoc) {
+         attributes.nodoc = true;
++      } else if (dictionary_member && name == "nocompile" && !attributes.nocompile) {
++        attributes.nocompile = true;
+       } else if (name == "deprecated" && attributes.deprecated.empty()) {
+         attributes.deprecated = StringAttribute(name);
+       } else if (name == "instanceOf" && attributes.instance_of.empty()) {
+@@ -365,6 +385,18 @@
+     return attributes;
+   }
+ 
++  void WriteMemberAttributes(Value& value, const ParameterAttributes& attributes) {
++    if (attributes.nodoc) {
++      value.AddMember("nodoc", true, allocator());
++    }
++    if (attributes.nocompile) {
++      value.AddMember("nocompile", true, allocator());
++    }
++    if (!attributes.deprecated.empty()) {
++      value.AddMember("deprecated", String(attributes.deprecated), allocator());
++    }
++  }
++
+   Value Parameter(std::string_view type, std::string_view name, bool optional, bool array,
+                   const ParameterAttributes& attributes) {
+     if (!attributes.instance_of.empty() && type != "object") {
+@@ -372,12 +404,7 @@
+     }
+     Value value(rapidjson::kObjectType);
+     value.AddMember("name", String(name), allocator());
+-    if (attributes.nodoc) {
+-      value.AddMember("nodoc", true, allocator());
+-    }
+-    if (!attributes.deprecated.empty()) {
+-      value.AddMember("deprecated", String(attributes.deprecated), allocator());
+-    }
++    WriteMemberAttributes(value, attributes);
+     if (optional) {
+       value.AddMember("optional", true, allocator());
+     }
+@@ -396,6 +423,8 @@
+       value.AddMember("type", "boolean", allocator());
+     } else if (type == "DOMString") {
+       value.AddMember("type", "string", allocator());
++    } else if (type == "any") {
++      value.AddMember("type", "any", allocator());
+     } else if (type == "ArrayBuffer") {
+       value.AddMember("type", "binary", allocator());
+       value.AddMember("isInstanceOf", "ArrayBuffer", allocator());
+@@ -425,23 +454,48 @@
+ 
+   Value ReadDictionary() {
+     Value dictionary(rapidjson::kObjectType);
++    if (Take("[")) {
++      std::set<std::string_view> attributes;
++      do {
++        const auto attribute = Name();
++        if (!attributes.insert(attribute).second) {
++          Error("Repeated legacy extension dictionary attribute " + std::string(attribute));
++        }
++        if (attribute == "nodoc") {
++          dictionary.AddMember("nodoc", true, allocator());
++        } else if (attribute != "inline_doc") {
++          Error("Unsupported legacy extension dictionary attribute " + std::string(attribute));
++        }
++      } while (Take(","));
++      Expect("]");
++    }
++    Expect("dictionary");
+     dictionary.AddMember("id", String(Name()), allocator());
+     dictionary.AddMember("type", "object", allocator());
+     Expect("{");
+     Value properties(rapidjson::kObjectType);
+     while (!Take("}")) {
+-      const auto attributes = ReadParameterAttributes();
+-      const auto type = Name();
+-      const bool array = TakeArray();
+-      const bool optional = Take("?");
+-      const auto name = Name();
+-      auto parameter = Parameter(type, name, optional, array, attributes);
++      const auto attributes = ReadParameterAttributes(true);
++      Value parameter(rapidjson::kObjectType);
++      if (token_.text == "static") {
++        if (!attributes.instance_of.empty()) {
++          Error("instanceOf requires an object legacy extension parameter");
++        }
++        WriteMemberAttributes(parameter, attributes);
++        parameter = ReadFunctionBody(std::move(parameter), false);
++      } else {
++        const auto type = TypeName();
++        const bool array = TakeArray();
++        const bool optional = Take("?");
++        parameter = Parameter(type, Name(), optional, array, attributes);
++        Expect(";");
++      }
++      auto name = String(Text(parameter, "name"));
+       parameter.RemoveMember("name");
+-      if (properties.HasMember(String(name))) {
++      if (properties.HasMember(name)) {
+         Error("Repeated legacy extension dictionary field");
+       }
+-      properties.AddMember(String(name), std::move(parameter), allocator());
+-      Expect(";");
++      properties.AddMember(std::move(name), std::move(parameter), allocator());
+     }
+     Expect(";");
+     dictionary.AddMember("properties", properties, allocator());
+@@ -458,7 +512,7 @@
+       do {
+         const auto attributes = ReadParameterAttributes();
+         const bool optional = Take("optional");
+-        const auto type = Name();
++        const auto type = TypeName();
+         const bool array = TakeArray();
+         auto parameter = Parameter(type, Name(), optional, array, attributes);
+         parameters.PushBack(parameter, allocator());
+@@ -471,7 +525,7 @@
+     }
+   }
+ 
+-  void ReadAttributes(Value& declaration, bool is_member) {
++  void ReadAttributes(Value& declaration, bool is_member, bool is_property = false) {
+     if (!Take("[")) {
+       return;
+     }
+@@ -498,6 +552,22 @@
+         declaration.AddMember(String(attribute), Value(true), allocator());
+       } else if (attribute == "deprecated" || (is_member && attribute == "doesNotSupportPromises")) {
+         declaration.AddMember(String(attribute), String(StringAttribute(attribute)), allocator());
++      } else if (is_property && attribute == "value") {
++        Expect("=");
++        if (token_.kind == web_idl::TokenKind::kInteger) {
++          int value;
++          const auto token = token_.text;
++          const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), value);
++          if (error != std::errc{} || end != token.data() + token.size()) {
++            Error("Expected a decimal integer for a legacy extension property");
++          }
++          declaration.AddMember("value", value, allocator());
++        } else if (token_.kind == web_idl::TokenKind::kString) {
++          declaration.AddMember("value", String(token_.text), allocator());
++        } else {
++          Error("Expected an integer or string for a legacy extension property");
++        }
++        Advance();
+       } else if (!is_member && attribute == "implemented_in") {
+         Expect("=");
+         if (token_.kind != web_idl::TokenKind::kString || declaration.HasMember("compiler_options")) {
+@@ -514,12 +584,43 @@
+     Expect("]");
+   }
+ 
++  Value ReadProperties() {
++    Value properties(rapidjson::kObjectType);
++    Expect("{");
++    while (!Take("}")) {
++      Value property(rapidjson::kObjectType);
++      ReadAttributes(property, true, true);
++      Expect("static");
++      const auto type = Name();
++      const auto name = Name();
++      Expect("(");
++      Expect(")");
++      Expect(";");
++      const auto* value = Find(property, "value");
++      if (!value || !((type == "long" && value->IsInt()) ||
++                      (type == "DOMString" && value->IsString()))) {
++        Error("Legacy extension property requires a value matching its type");
++      }
++      if (properties.HasMember(String(name))) {
++        Error("Repeated legacy extension property " + std::string(name));
++      }
++      property.AddMember("type", String(type == "long" ? "integer" : "string"), allocator());
++      properties.AddMember(String(name), std::move(property), allocator());
++    }
++    Expect(";");
++    return properties;
++  }
++
+   Value ReadFunction(bool is_event) {
+     Value function(rapidjson::kObjectType);
+     ReadAttributes(function, true);
++    return ReadFunctionBody(std::move(function), is_event);
++  }
++
++  Value ReadFunctionBody(Value function, bool is_event) {
+     function.AddMember("type", "function", allocator());
+     Expect("static");
+-    const auto return_type = Name();
++    const auto return_type = TypeName();
+     const auto function_name = Name();
+     function.AddMember("name", String(function_name), allocator());
+     Expect("(");
+@@ -528,19 +629,27 @@
+       do {
+         const auto attributes = ReadParameterAttributes();
+         const bool optional = Take("optional");
+-        const auto type = Name();
++        const auto type = TypeName();
+         const bool array = TakeArray();
+         const auto name = Name();
+         if (const auto callback = callbacks_.find(type); callback != callbacks_.end()) {
+-          if (array || is_event || attributes.nodoc || !attributes.deprecated.empty() ||
++          if (array || attributes.nodoc || !attributes.deprecated.empty() ||
+               !attributes.instance_of.empty()) {
+             Error("Unsupported legacy extension callback declaration");
+           }
+-          Value returns_async(rapidjson::kObjectType);
+-          returns_async.AddMember("name", String(name), allocator());
+-          returns_async.AddMember("optional", optional, allocator());
+-          returns_async.AddMember("parameters", Value(callback->second, allocator()), allocator());
+-          function.AddMember("returns_async", returns_async, allocator());
++          Value callback_schema(rapidjson::kObjectType);
++          callback_schema.AddMember("name", String(name), allocator());
++          callback_schema.AddMember("parameters", Value(callback->second, allocator()), allocator());
++          if (is_event) {
++            callback_schema.AddMember("type", "function", allocator());
++            if (optional) {
++              callback_schema.AddMember("optional", true, allocator());
++            }
++            parameters.PushBack(callback_schema, allocator());
++            continue;
++          }
++          callback_schema.AddMember("optional", optional, allocator());
++          function.AddMember("returns_async", callback_schema, allocator());
+           break;
+         }
+         parameters.PushBack(Parameter(type, name, optional, array, attributes), allocator());
+@@ -1426,11 +1535,16 @@
+   for (const auto& property : properties.GetObject()) {
+     const auto name = Text(property.name);
+     const auto* value = Find(property.value, "value");
+-    if (!Identifier(name) || !value || !value->IsInt()) {
++    if (!Identifier(name) || !value || (!value->IsInt() && !value->IsString())) {
+       throw std::invalid_argument("Unsupported extension namespace property " + std::string(name));
+     }
+-    header << "extern const int " << name << ";\n";
+-    source << "const int " << name << " = " << value->GetInt() << ";\n";
++    if (value->IsInt()) {
++      header << "extern const int " << name << ";\n";
++      source << "const int " << name << " = " << value->GetInt() << ";\n";
++    } else {
++      header << "extern const char " << name << "[];\n";
++      source << "const char " << name << "[] = " << QuoteCString(Text(*value)) << ";\n";
++    }
+   }
+ }
+ 

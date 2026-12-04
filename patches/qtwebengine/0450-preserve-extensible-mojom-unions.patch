@@ -1,0 +1,196 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -89,6 +89,7 @@
+   std::optional<int32_t> minimum_version = std::nullopt;
+   std::optional<std::string> enum_default = std::nullopt;
+   std::optional<std::string> constant_default = std::nullopt;
++  bool union_default = false;
+ };
+ 
+ struct MojomStruct {
+@@ -110,6 +111,7 @@
+   std::optional<MojomCondition> condition;
+   std::optional<std::string> renamed_from = std::nullopt;
+   std::optional<std::string> uuid = std::nullopt;
++  bool extensible = false;
+ };
+ 
+ struct MojomEnumAttribute {
+@@ -673,6 +675,12 @@
+     for (auto& definition : module.unions) {
+       for (auto& field : definition.fields) {
+         ResolveStructField(module, definition.stable, field, true);
++        constexpr std::string_view integral_specs[]{
++            "b", "i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"};
++        if (field.union_default && !field.type.nullable &&
++            !std::ranges::contains(integral_specs, field.spec)) {
++          Error("A Mojom union Default field must be nullable or integral");
++        }
+         if (field.type.nullable && !field.reference) {
+           Error("Unsupported nullable Mojom union value field " + field.name);
+         }
+@@ -1250,7 +1258,7 @@
+   }
+ 
+   MojomUnion ParseUnion(DefinitionAttributes attributes) {
+-    if (attributes.native || attributes.extensible || attributes.custom_serializer ||
++    if (attributes.native || attributes.custom_serializer ||
+         attributes.require_context || attributes.service_sandbox) {
+       Error("Unsupported Mojom union attributes");
+     }
+@@ -1260,7 +1268,15 @@
+     definition.condition = std::move(attributes.condition);
+     definition.renamed_from = std::move(attributes.renamed_from);
+     definition.uuid = std::move(attributes.uuid);
++    definition.extensible = attributes.extensible;
+     definition.fields = ReadRecordFields(definition.condition, false);
++    const auto defaults = std::ranges::count(definition.fields, true, &StructField::union_default);
++    if (defaults > 1) {
++      Error("A Mojom union cannot have multiple Default fields");
++    }
++    if (Enabled(definition.condition) && definition.extensible && defaults == 0) {
++      Error("An extensible Mojom union must have a Default field");
++    }
+     return definition;
+   }
+ 
+@@ -1317,6 +1333,8 @@
+       ReadAttributes([&](const auto& attribute) {
+         if (attribute == "MinVersion") {
+           field.minimum_version = ReadMinimumVersion();
++        } else if (attribute == "Default" && !is_struct) {
++          field.union_default = true;
+         } else {
+           ReadDefinitionAttribute(attribute, attributes);
+         }
+@@ -1354,9 +1372,6 @@
+       }
+       field.condition = std::move(attributes.condition);
+       ReadFieldDeclaration(field);
+-      if (!is_struct && field.minimum_version) {
+-        Error("Versioned Mojom union fields are unsupported");
+-      }
+       if (is_struct && Consume("=")) {
+         constexpr std::string_view literal_types[]{
+             "string", "bool", "int8", "uint8", "int16", "uint16",
+@@ -2786,13 +2801,16 @@
+   } else {
+     writer.NoneProperty("default");
+   }
+-  if (field.condition || field.minimum_version) {
++  if (field.condition || field.minimum_version || field.union_default) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       WriteCondition(writer, field.condition);
+       if (field.minimum_version) {
+         writer.NumberProperty("MinVersion", *field.minimum_version);
+       }
++      if (field.union_default) {
++        writer.Property("Default", [&] { writer.Bool(true); });
++      }
+     });
+   } else {
+     writer.NoneProperty("attributes");
+@@ -2808,14 +2826,18 @@
+                            const std::optional<std::string>& uuid = std::nullopt,
+                            std::optional<ModuleWriter::Reference> require_context = std::nullopt,
+                            bool native_only = false,
+-                           std::optional<ModuleWriter::Reference> service_sandbox = std::nullopt) {
++                           std::optional<ModuleWriter::Reference> service_sandbox = std::nullopt,
++                           bool extensible = false) {
+   if (stable || condition || custom_serializer || renamed_from || uuid || require_context ||
+-      native_only || service_sandbox) {
++      native_only || service_sandbox || extensible) {
+     writer.Property("attributes", [&] {
+       writer.EmptyDict();
+       if (stable) {
+         writer.Property("Stable", [&] { writer.Bool(true); });
+       }
++      if (extensible) {
++        writer.Property("Extensible", [&] { writer.Bool(true); });
++      }
+       if (native_only) {
+         writer.Property("Native", [&] { writer.Bool(true); });
+       }
+@@ -2919,16 +2941,25 @@
+     }
+     writer.TextProperty("mojom_name", definition.name);
+     writer.NoneProperty("name");
++    std::optional<ModuleWriter::Reference> default_field;
+     writer.Property("fields", [&] {
+       writer.EmptyList();
+       for (const auto& field : definition.fields) {
+-        WriteRecordField(writer, field, "UnionField", kinds);
++        const auto reference = WriteRecordField(writer, field, "UnionField", kinds);
++        if (field.union_default) {
++          default_field = reference;
++        }
+         writer.Append();
+       }
+     });
+     WriteRecordAttributes(writer, definition.stable, definition.condition, false,
+-                          definition.renamed_from, definition.uuid);
+-    writer.NoneProperty("default_field");
++                          definition.renamed_from, definition.uuid, std::nullopt, false,
++                          std::nullopt, definition.extensible);
++    if (default_field) {
++      writer.ReferenceProperty("default_field", *default_field);
++    } else {
++      writer.NoneProperty("default_field");
++    }
+   });
+   writer.Build();
+ }
+@@ -4149,12 +4180,16 @@
+     WriteFieldValidation(out, field, index, cpp_namespace, true);
+     out << "      return true;\n";
+   }
+-  out << "    default:\n"
+-         "      mojo::internal::ReportValidationError(context,\n"
+-         "          mojo::internal::VALIDATION_ERROR_UNKNOWN_UNION_TAG, \"unknown tag in "
+-      << definition.name << "\");\n"
+-         "      return false;\n"
+-         "  }\n"
++  out << "    default:\n";
++  if (definition.extensible) {
++    out << "      return true;\n";
++  } else {
++    out << "      mojo::internal::ReportValidationError(context,\n"
++           "          mojo::internal::VALIDATION_ERROR_UNKNOWN_UNION_TAG, \"unknown tag in "
++        << definition.name << "\");\n"
++           "      return false;\n";
++  }
++  out << "  }\n"
+          "}\n";
+ }
+ 
+@@ -5175,7 +5210,16 @@
+            << ");\n    return true;\n  }\n";
+   }
+   header << "  static bool Read(" << type << "::DataView input, " << type << "Ptr* output);\n};\n";
+-  source << "  }\n  return false;\n}\n";
++  source << "  default:\n";
++  if (definition.extensible) {
++    const auto default_field =
++        std::ranges::find(definition.fields, true, &StructField::union_default);
++    source << "    *output = " << type << "::New" << MojomAccessorSuffix(default_field->name)
++           << "({});\n    return true;\n";
++  } else {
++    source << "    return false;\n";
++  }
++  source << "  }\n}\n";
+ }
+ 
+ bool IsAssociatedEndpoint(const MojomType& type) {
+--- a/src/3rdparty/chromium/services/on_device_model/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/on_device_model/public/mojom/BUILD.gn
+@@ -5,6 +5,9 @@
+ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("mojom") {
++  filc_struct_parser = true
++  filc_imports_from_metadata = true
++  filc_struct_variants = true
+   sources = [
+     "on_device_model.mojom",
+     "on_device_model_service.mojom",

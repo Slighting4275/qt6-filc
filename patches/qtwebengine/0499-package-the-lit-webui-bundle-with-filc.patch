@@ -1,0 +1,568 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1583,6 +1583,23 @@
+ #else
+       throw std::invalid_argument("WebUI libraries require the Fil-C TypeScript generator");
+ #endif
++    } else if (command == "webui-module-bundle" && argc > 5) {
++      const auto separator = std::find_if(
++          argv + 5, argv + argc,
++          [](const char* argument) { return std::string_view(argument) == "--aliases"; });
++      if (separator == argv + argc) {
++        throw std::invalid_argument("WebUI bundle requires --aliases after the module inputs");
++      }
++      qt_filc::GenerateDevToolsNamespaceBundle(
++          argv[2], argv[3], std::span(argv + 5, separator),
++          qt_filc::DevToolsBundleMode::kGenerateMaps, argv[4],
++          std::span(separator + 1, argv + argc));
++    } else if (command == "webui-minify") {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++      qt_filc::MinifyWebUiFiles(std::span(argv + 2, argc - 2));
++#else
++      throw std::invalid_argument("WebUI minification requires the Fil-C TypeScript generator");
++#endif
+     } else if (command == "blink-make-names" && argc >= 5) {
+       qt_filc::GenerateBlinkNames(argv[2], argv[3],
+                                   std::span(argv + 4, argc - 4));
+@@ -1796,7 +1813,8 @@
+           "devtools-minify-json, "
+           "devtools-image-css, "
+           "devtools-locales, devtools-collect-strings, devtools-css, devtools-easter-egg, "
+-          "webui-css-wrapper, webui-html-wrapper, webui-ts-library, grit-preprocess, blink-make-names, "
++          "webui-css-wrapper, webui-html-wrapper, webui-ts-library, webui-module-bundle, webui-minify, "
++          "grit-preprocess, blink-make-names, "
+           "blink-qualified-attribute-names, blink-element-factory, blink-element-type-helpers, "
+           "blink-event-factory, json-struct-table, "
+           "blink-sanitizer-names, blink-sanitizer-config, "
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -15,6 +15,7 @@
+ #include <array>
+ #include <ctime>
+ #include <initializer_list>
++#include <map>
+ #include <optional>
+ #include <set>
+ #include <stdexcept>
+@@ -652,7 +653,9 @@
+ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                                      const fs::path& output,
+                                      std::span<char* const> modules,
+-                                     DevToolsBundleMode mode) {
++                                     DevToolsBundleMode mode,
++                                     const fs::path& request_list,
++                                     std::span<char* const> aliases) {
+ #if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+   const bool stylesheets = mode == DevToolsBundleMode::kStylesheets;
+   const bool generate_maps = mode != DevToolsBundleMode::kExistingMaps;
+@@ -662,7 +665,8 @@
+   const auto output_path = fs::absolute(output).lexically_normal();
+   const auto output_dir = output_path.parent_path();
+   if (entry_path == output_path ||
+-      (stylesheets && entry_path.parent_path() != output_dir)) {
++      (stylesheets && entry_path.parent_path() != output_dir) ||
++      (!request_list.empty() && mode != DevToolsBundleMode::kGenerateMaps)) {
+     throw std::invalid_argument("Invalid DevTools bundle entrypoint: " +
+                                 entry_path.string());
+   }
+@@ -672,7 +676,8 @@
+     auto path = fs::absolute(input).lexically_normal();
+     const auto relative = path.lexically_relative(output_dir);
+     if (relative.empty() || path == output_path ||
+-        (format == DevToolsScriptFormat::kModule && *relative.begin() == "..")) {
++        (request_list.empty() && format == DevToolsScriptFormat::kModule &&
++         *relative.begin() == "..")) {
+       throw std::invalid_argument("Invalid DevTools bundle module path: " +
+                                   path.string());
+     }
+@@ -684,12 +689,31 @@
+     auto contents = ReadBinaryFile(path);
+     sources.push_back({std::move(path), std::move(contents)});
+   }
++  std::map<std::string_view, fs::path, std::less<>> module_paths;
++  for (const std::string_view alias : aliases) {
++    const auto separator = alias.find('|');
++    if (separator == alias.npos || separator == 0 || separator + 1 == alias.size()) {
++      throw std::invalid_argument("Invalid WebUI bundle module alias");
++    }
++    const auto path = fs::absolute(fs::path(alias.substr(separator + 1))).lexically_normal();
++    if (std::ranges::find(sources, path, &DevToolsBundleModule::path) == sources.end() ||
++        !module_paths.emplace(alias.substr(0, separator), path).second) {
++      throw std::invalid_argument("Unknown or repeated WebUI bundle module alias " + std::string(alias));
++    }
++  }
++  DevToolsBundleAlias resolve_alias;
++  if (!request_list.empty()) {
++    resolve_alias = [&](std::string_view name) {
++      const auto found = module_paths.find(name);
++      return found == module_paths.end() ? fs::path{} : found->second;
++    };
++  }
+   const auto entrypoint_source = ReadBinaryFile(entry_path);
+   auto bundle = stylesheets
+                     ? EmitDevToolsStylesheetBundle(entry_path, entrypoint_source, sources)
+                     : EmitDevToolsNamespaceBundle(entry_path, output_dir,
+                                                  entrypoint_source, sources,
+-                                                 generate_maps, format);
++                                                 generate_maps, format, resolve_alias);
+   auto map = output_path;
+   map += ".map";
+   rapidjson::StringBuffer buffer;
+@@ -732,6 +756,21 @@
+   }
+   writer.EndArray();
+   writer.EndObject();
++  if (!request_list.empty()) {
++    rapidjson::StringBuffer requests;
++    rapidjson::Writer<rapidjson::StringBuffer> request_writer(requests);
++    request_writer.StartObject();
++    const auto filename = output_path.filename().generic_string();
++    request_writer.Key(filename.data(), filename.size());
++    request_writer.StartArray();
++    for (const auto& section : bundle.sections) {
++      WriteJsonPath(request_writer,
++                    sources[section.source_index].path.lexically_relative(output_dir).generic_string());
++    }
++    request_writer.EndArray();
++    request_writer.EndObject();
++    WriteGeneratedFile(request_list, std::string(requests.GetString(), requests.GetSize()));
++  }
+   bundle.script += "//# sourceMappingURL=" +
+                    SourceMapUrl(map.filename().generic_string()) + '\n';
+   WriteGeneratedFile(map, std::string(buffer.GetString(), buffer.GetSize()));
+@@ -740,6 +779,8 @@
+   (void)entrypoint;
+   (void)output;
+   (void)modules;
++  (void)request_list;
++  (void)aliases;
+   (void)mode;
+   throw std::runtime_error("The Fil-C TypeScript grammar is unavailable");
+ #endif
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -35,7 +35,9 @@
+ void GenerateDevToolsNamespaceBundle(const std::filesystem::path& entrypoint,
+                                      const std::filesystem::path& output,
+                                      std::span<char* const> modules,
+-                                     DevToolsBundleMode mode);
++                                     DevToolsBundleMode mode,
++                                     const std::filesystem::path& request_list = {},
++                                     std::span<char* const> aliases = {});
+ void GenerateDevToolsStandaloneBundle(const std::filesystem::path& entrypoint,
+                                       const std::filesystem::path& output);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -3110,13 +3110,20 @@
+ fs::path ResolveBundleModule(const fs::path& entrypoint,
+                              std::string_view source,
+                              TSNode statement,
+-                             bool allow_parent = false) {
++                             bool allow_parent = false,
++                             const DevToolsBundleAlias& alias = {}) {
+   const auto node = Field(statement, "source");
+   if (Kind(node) != "string") {
+     Unsupported(entrypoint, statement);
+   }
+   const auto literal = NodeText(source, node);
+   const auto specifier = literal.substr(1, literal.size() - 2);
++  if (alias) {
++    auto target = alias(specifier);
++    if (!target.empty()) {
++      return target;
++    }
++  }
+   const auto relative = fs::path(specifier).lexically_normal();
+   if ((!specifier.starts_with("./") &&
+        !(allow_parent && specifier.starts_with("../"))) ||
+@@ -3500,7 +3507,8 @@
+ 
+ NamespaceModule ReadNamespaceModule(const DevToolsBundleModule& input,
+                                     const fs::path& output_directory,
+-                                    DevToolsScriptFormat format) {
++                                    DevToolsScriptFormat format,
++                                    const DevToolsBundleAlias& module_alias) {
+   const auto& path = input.path;
+   const std::string_view source = input.source;
+   const auto tree = ParseSource(path, source);
+@@ -3514,13 +3522,15 @@
+     const auto statement = ts_node_named_child(root, i);
+     const auto kind = Kind(statement);
+     if (kind == "import_statement") {
+-      const auto binding = CheckRuntimeImport(path, statement);
++      const auto binding = CheckRuntimeImport(path, statement, true);
+       if (std::ranges::any_of(NodeText(source, statement),
+                               [](unsigned char c) { return c >= 0x80; })) {
+         Unsupported(path, statement);
+       }
+-      const auto module = ResolveBundleModule(path, source, statement, true);
+-      if (Kind(binding) == "namespace_import") {
++      const auto module = ResolveBundleModule(path, source, statement, true, module_alias);
++      if (ts_node_is_null(binding)) {
++        result.dependencies.push_back({module, {}, {}});
++      } else if (Kind(binding) == "namespace_import") {
+         result.dependencies.push_back(
+             {module, {}, NodeText(source, ts_node_named_child(binding, 0))});
+       } else if (Kind(binding) == "identifier") {
+@@ -3564,7 +3574,7 @@
+     if (reexport && HasToken(statement, "*")) {
+       ModuleClause(path, statement, {});
+       result.dependencies.push_back(
+-          {ResolveBundleModule(path, source, statement, true), {}, {}, true});
++          {ResolveBundleModule(path, source, statement, true, module_alias), {}, {}, true});
+       BlankMappedText(result.script, statement);
+       continue;
+     }
+@@ -3585,7 +3595,8 @@
+         Unsupported(path, clause);
+       }
+       result.dependencies.push_back(
+-          {ResolveBundleModule(path, source, statement, true), {}, NodeText(source, name), true});
++          {ResolveBundleModule(path, source, statement, true, module_alias),
++           {}, NodeText(source, name), true});
+       BlankMappedText(result.script, statement);
+       continue;
+     }
+@@ -3623,7 +3634,7 @@
+             Unsupported(path, specifier);
+           }
+           result.dependencies.push_back(
+-              {ResolveBundleModule(path, source, statement, true),
++              {ResolveBundleModule(path, source, statement, true, module_alias),
+                NodeText(source, name),
+                NodeText(source, ts_node_is_null(alias) ? name : alias), true});
+         } else {
+@@ -3842,7 +3853,8 @@
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+     bool generate_maps,
+-    DevToolsScriptFormat format) {
++    DevToolsScriptFormat format,
++    const DevToolsBundleAlias& alias) {
+   const bool classic = format == DevToolsScriptFormat::kClassic;
+   NamespaceLinks links;
+   const auto implementation =
+@@ -3895,7 +3907,7 @@
+       module.exports.emplace("default", binding);
+       modules.push_back(std::move(module));
+     } else {
+-      modules.push_back(ReadNamespaceModule(source, output_directory, format));
++      modules.push_back(ReadNamespaceModule(source, output_directory, format, alias));
+     }
+   }
+   const auto root = entrypoint.parent_path();
+@@ -3926,7 +3938,7 @@
+         continue;
+       }
+       const auto specifier = ExternalBundleSpecifier(link.module, root);
+-      if (link.reexport || !link.member.empty() || specifier.empty()) {
++      if (alias || link.reexport || !link.member.empty() || specifier.empty()) {
+         throw std::invalid_argument("Unresolved DevTools bundle dependency: " +
+                                     link.module.string());
+       }
+@@ -3997,7 +4009,7 @@
+               "MakeNamespace((() => {\n";
+     ++line;
+     for (const auto& link : module.dependencies) {
+-      if (link.reexport) {
++      if (link.reexport || link.binding.empty()) {
+         continue;
+       }
+       const auto local = module_paths.find(link.module);
+@@ -4752,6 +4764,60 @@
+   ParseSource(path, source);
+ }
+ 
++std::string MinifyWebUiJavaScript(const fs::path& path, std::string_view source) {
++  const auto tree = ParseSource(path, source);
++  std::string result;
++  size_t offset = 0;
++  char separator = 0;
++  const auto has_linebreak = [](std::string_view text) {
++    return text.find_first_of("\r\n") != text.npos ||
++           text.contains("\xe2\x80\xa8") || text.contains("\xe2\x80\xa9");
++  };
++  const auto flush_separator = [&] {
++    if (separator && !result.empty()) {
++      result += separator;
++    }
++    separator = 0;
++  };
++  const auto visit = [&](auto&& self, TSNode token) -> void {
++    const auto kind = Kind(token);
++    if (kind != "string" && kind != "template_string" && kind != "regex" &&
++        kind != "comment" && ts_node_child_count(token) != 0) {
++      for (uint32_t i = 0; i < ts_node_child_count(token); ++i) {
++        self(self, ts_node_child(token, i));
++      }
++      return;
++    }
++    const auto start = ts_node_start_byte(token);
++    const auto gap = source.substr(offset, start - offset);
++    if (!gap.empty()) {
++      if (gap.find_first_not_of(" \t\n\r\f\v") == gap.npos) {
++        if (has_linebreak(gap) || !separator) {
++          separator = has_linebreak(gap) ? '\n' : ' ';
++        }
++      } else {
++        flush_separator();
++        result += gap;
++      }
++    }
++    const auto text = NodeText(source, token);
++    offset = ts_node_end_byte(token);
++    if (kind == "comment" && !text.starts_with("/*!") &&
++        !text.contains("@license") && !text.contains("@preserve")) {
++      if (has_linebreak(text) || !separator) {
++        separator = has_linebreak(text) ? '\n' : ' ';
++      }
++      return;
++    }
++    flush_separator();
++    result += text;
++  };
++  visit(visit, ts_tree_root_node(tree.get()));
++  result += '\n';
++  VerifyTypeScriptSyntax(path, result);
++  return result;
++}
++
+ TypeScriptSymbolKind ResolveTypeScriptExport(
+     const fs::path& path,
+     std::string_view source,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -41,6 +41,9 @@
+ void VerifyTypeScriptSyntax(const std::filesystem::path& path,
+                             std::string_view source);
+ 
++std::string MinifyWebUiJavaScript(const std::filesystem::path& path,
++                                  std::string_view source);
++
+ enum class TypeScriptSymbolKind { kMissing, kType, kValue };
+ using TypeScriptModuleSymbol =
+     std::function<TypeScriptSymbolKind(std::string_view module,
+@@ -85,6 +88,8 @@
+ };
+ 
+ enum class DevToolsScriptFormat { kModule, kClassic };
++using DevToolsBundleAlias =
++    std::function<std::filesystem::path(std::string_view specifier)>;
+ 
+ DevToolsNamespaceBundle EmitDevToolsNamespaceBundle(
+     const std::filesystem::path& entrypoint,
+@@ -92,7 +97,8 @@
+     std::string_view entrypoint_source,
+     std::span<const DevToolsBundleModule> sources,
+     bool generate_maps = false,
+-    DevToolsScriptFormat format = DevToolsScriptFormat::kModule);
++    DevToolsScriptFormat format = DevToolsScriptFormat::kModule,
++    const DevToolsBundleAlias& alias = {});
+ 
+ DevToolsNamespaceBundle EmitDevToolsStylesheetBundle(
+     const std::filesystem::path& entrypoint,
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -56,6 +56,8 @@
+                           key == "--root_dir" || key == "--gen_dir" ||
+                           key == "--out_dir" || key == "--output_suffix" ||
+                           key == "--tsconfig_base" || key == "--path_mappings_file" ||
++                          key == "--in_folder" || key == "--out_folder" ||
++                          key == "--out_manifest" ||
+                           key == "--platform";
+       if (list) {
+         while (i < arguments.size() && !std::string_view(arguments[i]).starts_with("--")) {
+@@ -439,4 +441,37 @@
+   }
+ }
+ 
++void MinifyWebUiFiles(std::span<char*> arguments) {
++  const Options options(arguments);
++  const auto in = Absolute(options.Required("--in_folder"));
++  const auto out_arg = options.Required("--out_folder");
++  const auto out = Absolute(out_arg);
++  const auto manifest = options.Required("--out_manifest");
++  const auto& sources = options.List("--in_files");
++  if (sources.empty() || in == out) {
++    throw std::invalid_argument("WebUI minification requires source files and a distinct output directory");
++  }
++  std::vector<std::pair<fs::path, std::string>> generated;
++  for (const auto& source : sources) {
++    const auto file = Absolute(in / source);
++    if (!IsWithin(file, in) || file.extension() != ".js") {
++      throw std::runtime_error("Invalid WebUI JavaScript input " + source);
++    }
++    generated.emplace_back(out / file.lexically_relative(in),
++                           MinifyWebUiJavaScript(file, ReadNormalizedText(file)));
++  }
++  rapidjson::StringBuffer data;
++  Writer writer(data);
++  writer.StartObject();
++  writer.Key("base_dir");
++  WriteString(writer, out_arg);
++  writer.Key("files");
++  WriteStrings(writer, sources);
++  writer.EndObject();
++  for (const auto& [file, contents] : generated) {
++    WriteGeneratedFile(file, contents);
++  }
++  WriteGeneratedFile(manifest, data.GetString());
++}
++
+ }  // namespace qt_filc
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.h
+@@ -10,6 +10,7 @@
+ namespace qt_filc {
+ 
+ void GenerateWebUiTsLibrary(std::span<char*> arguments);
++void MinifyWebUiFiles(std::span<char*> arguments);
+ 
+ }  // namespace qt_filc
+ 
+diff --git a/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn b/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/lit/v3_0/BUILD.gn
+@@ -2,6 +2,7 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//tools/typescript/ts_library.gni")
+ import("//ui/webui/resources/tools/bundle_js.gni")
+ import("//ui/webui/resources/tools/generate_code_cache.gni")
+@@ -217,18 +218,64 @@
+   ]
+ }
+ 
+-bundle_js("build_bundle") {
+-  # Using a dummy value for`host` which is ignored anyway since the code being
+-  # bundled below is using a custom config and plugin.
+-  host = "_ignored_"
+-  input = rebase_path(target_gen_dir, root_build_dir)
+-  js_module_in_files = [ "lit.js" ]
+-  rollup_config = "rollup.config.mjs"
+-  out_folder = "$target_gen_dir/bundled"
+-  deps = [ ":build_ts" ]
++if (qt_filc_devtools_type_declarations && qt_filc_header_generators != "") {
++  action("build_bundle") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    node_modules = "//third_party/node/node_modules"
++    entry = "$target_gen_dir/lit.js"
++    bundle = "$target_gen_dir/bundled/lit.rollup.js"
++    request_list = "$target_gen_dir/bundled/build_bundle_requestlist.txt"
++    inputs = [
++      entry,
++      "$target_gen_dir/cr_lit_element.js",
++      "$node_modules/@lit/reactive-element/css-tag.js",
++      "$node_modules/@lit/reactive-element/reactive-element.js",
++      "$node_modules/lit-element/lit-element.js",
++      "$node_modules/lit-html/async-directive.js",
++      "$node_modules/lit-html/directive-helpers.js",
++      "$node_modules/lit-html/directive.js",
++      "$node_modules/lit-html/is-server.js",
++      "$node_modules/lit-html/lit-html.js",
++      "$node_modules/lit/index.js",
++    ]
++    outputs = [
++      bundle,
++      "$bundle.map",
++      request_list,
++    ]
++    deps = [ ":build_ts" ]
++    args = [ "webui-module-bundle" ] +
++           rebase_path([ entry, bundle, request_list ] + inputs, root_build_dir) +
++           [ "--aliases" ]
++    foreach(module, [
++              "lit-element/lit-element.js",
++              "lit-html/async-directive.js",
++              "lit-html/directive.js",
++              "lit-html/is-server.js",
++              "lit/index.js",
++            ]) {
++      args += [ "$module|" + rebase_path("$node_modules/$module", root_build_dir) ]
++    }
++    args += [
++      "@lit/reactive-element|" +
++          rebase_path("$node_modules/@lit/reactive-element/reactive-element.js", root_build_dir),
++      "lit-html|" + rebase_path("$node_modules/lit-html/lit-html.js", root_build_dir),
++    ]
++  }
++} else {
++  bundle_js("build_bundle") {
++    host = "_ignored_"
++    input = rebase_path(target_gen_dir, root_build_dir)
++    js_module_in_files = [ "lit.js" ]
++    rollup_config = "rollup.config.mjs"
++    out_folder = "$target_gen_dir/bundled"
++    deps = [ ":build_ts" ]
++  }
+ }
+ 
+ minify_js("build_min_js") {
++  filc_native = true
+   visibility = [
+     ":build_grdp",
+ 
+diff --git a/src/3rdparty/chromium/ui/webui/resources/tools/minify_js.gni b/src/3rdparty/chromium/ui/webui/resources/tools/minify_js.gni
+--- a/src/3rdparty/chromium/ui/webui/resources/tools/minify_js.gni
++++ b/src/3rdparty/chromium/ui/webui/resources/tools/minify_js.gni
+@@ -2,11 +2,30 @@
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+ 
++import("//build/config/filc.gni")
+ import("//third_party/node/node.gni")
+ 
+ template("minify_js") {
+-  node(target_name) {
+-    script = "//ui/webui/resources/tools/minify_js.py"
++  _native = defined(invoker.filc_native) && invoker.filc_native &&
++            qt_filc_devtools_type_declarations &&
++            qt_filc_header_generators != ""
++  _action_type = "node"
++  if (_native) {
++    _action_type = "action"
++  }
++  target(_action_type, target_name) {
++    inputs = []
++    args = []
++    if (_native) {
++      assert(!defined(invoker.ascii_only) || !invoker.ascii_only)
++      script = qt_filc_header_generators
++      run_script_directly = true
++      args += [ "webui-minify" ]
++    } else {
++      script = "//ui/webui/resources/tools/minify_js.py"
++      inputs += [ "//ui/webui/resources/tools/minify_js.mjs" ]
++    }
++    not_needed(invoker, [ "filc_native" ])
+     forward_variables_from(invoker,
+                            [
+                              "visibility",
+@@ -15,7 +34,6 @@
+                              "out_folder",
+                            ])
+ 
+-    inputs = [ "//ui/webui/resources/tools/minify_js.mjs" ]
+     outputs = []
+     foreach(f, invoker.in_files) {
+       assert(get_path_info(f, "extension") == "js")
+@@ -30,7 +48,7 @@
+ 
+     outputs += [ out_manifest ]
+ 
+-    args = [
++    args += [
+              "--in_folder",
+              rebase_path(in_folder, root_build_dir),
+              "--out_folder",

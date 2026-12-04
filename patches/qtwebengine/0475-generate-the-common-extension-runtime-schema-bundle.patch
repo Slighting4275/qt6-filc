@@ -1,0 +1,145 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -452,6 +452,33 @@
+     return true;
+   }
+ 
++  Value ReadDictionaryChoice(const ParameterAttributes& attributes) {
++    if (!attributes.instance_of.empty()) {
++      Error("instanceOf requires an object legacy extension parameter");
++    }
++    Value alternatives(rapidjson::kArrayType);
++    do {
++      const auto type = TypeName();
++      Value alternative = Parameter(type, "", false, TakeArray(), {});
++      alternative.RemoveMember("name");
++      alternatives.PushBack(std::move(alternative), allocator());
++    } while (Take("or"));
++    Expect(")");
++    if (alternatives.Size() < 2) {
++      Error("Expected at least two legacy extension choices");
++    }
++    const bool optional = Take("?");
++    Value value(rapidjson::kObjectType);
++    value.AddMember("name", String(Name()), allocator());
++    WriteMemberAttributes(value, attributes);
++    if (optional) {
++      value.AddMember("optional", true, allocator());
++    }
++    value.AddMember("choices", std::move(alternatives), allocator());
++    Expect(";");
++    return value;
++  }
++
+   Value ReadDictionary() {
+     Value dictionary(rapidjson::kObjectType);
+     if (Take("[")) {
+@@ -461,9 +488,10 @@
+         if (!attributes.insert(attribute).second) {
+           Error("Repeated legacy extension dictionary attribute " + std::string(attribute));
+         }
+-        if (attribute == "nodoc") {
+-          dictionary.AddMember("nodoc", true, allocator());
+-        } else if (attribute != "inline_doc") {
++        if (attribute == "nodoc" || attribute == "ignoreAdditionalProperties") {
++          dictionary.AddMember(String(attribute), Value(true), allocator());
++        } else if (attribute != "inline_doc" && attribute != "noinline_doc" &&
++                   attribute != "nocompile" && attribute != "additionalProperties") {
+           Error("Unsupported legacy extension dictionary attribute " + std::string(attribute));
+         }
+       } while (Take(","));
+@@ -483,6 +511,8 @@
+         }
+         WriteMemberAttributes(parameter, attributes);
+         parameter = ReadFunctionBody(std::move(parameter), false);
++      } else if (Take("(")) {
++        parameter = ReadDictionaryChoice(attributes);
+       } else {
+         const auto type = TypeName();
+         const bool array = TakeArray();
+@@ -547,7 +577,8 @@
+         } while (Take(","));
+         Expect(")");
+         declaration.AddMember("platforms", platforms, allocator());
+-      } else if (attribute == "nodoc" || (is_member && attribute == "nocompile") ||
++      } else if (attribute == "nodoc" || attribute == "nocompile" ||
++                 (is_member && attribute == "trailingCallbackIsFunctionParameter") ||
+                  (!is_member && attribute == "generate_error_messages")) {
+         declaration.AddMember(String(attribute), Value(true), allocator());
+       } else if (attribute == "deprecated" || (is_member && attribute == "doesNotSupportPromises")) {
+@@ -618,9 +649,15 @@
+   }
+ 
+   Value ReadFunctionBody(Value function, bool is_event) {
++    const bool trailing_callback_is_parameter = Flag(function, "trailingCallbackIsFunctionParameter");
++    function.RemoveMember("trailingCallbackIsFunctionParameter");
+     function.AddMember("type", "function", allocator());
+-    Expect("static");
++    Take("static");
+     const auto return_type = TypeName();
++    const bool return_array = TakeArray();
++    if (return_array && return_type == "void") {
++      Error("A legacy extension function cannot return an array of void");
++    }
+     const auto function_name = Name();
+     function.AddMember("name", String(function_name), allocator());
+     Expect("(");
+@@ -640,7 +677,7 @@
+           Value callback_schema(rapidjson::kObjectType);
+           callback_schema.AddMember("name", String(name), allocator());
+           callback_schema.AddMember("parameters", Value(callback->second, allocator()), allocator());
+-          if (is_event) {
++          if (is_event || trailing_callback_is_parameter || token_.text != ")") {
+             callback_schema.AddMember("type", "function", allocator());
+             if (optional) {
+               callback_schema.AddMember("optional", true, allocator());
+@@ -671,7 +708,11 @@
+       if (is_event || (function.HasMember("returns_async") && !synchronous_callback)) {
+         Error("A legacy extension event or promise function cannot have a synchronous return");
+       }
+-      function.AddMember("returns", Parameter(return_type, function_name, false, false, {}), allocator());
++      auto result = Parameter(return_type, function_name, false, return_array, {});
++      if (result.HasMember("$ref") || Text(result, "type") == "object") {
++        result.AddMember("optional", true, allocator());
++      }
++      function.AddMember("returns", result, allocator());
+     }
+     return function;
+   }
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -45,6 +45,7 @@
+ generated_json_strings("generated_api_json_strings") {
+   sources = extensions_api_schema_files + extensions_api_uncompiled_sources +
+             extensions_api_uncompiled_bundle_schema_sources
++  filc_schema_bundle = true
+   bundle_name = ""
+   root_namespace = extensions_api_root_namespace
+   deps = [
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1620,7 +1620,12 @@
+     } else if (command == "scalar-extension-schema" && argc == 6) {
+       qt_filc::GenerateScalarExtensionSchema(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "extension-schema-bundle" && argc >= 7) {
+-      qt_filc::GenerateExtensionSchemaBundle(argv[2], argv[3], argv[4], argv[5],
++      std::string_view bundle_name = argv[5];
++      constexpr std::string_view bundle_option = "--bundle-name=";
++      if (bundle_name.starts_with(bundle_option)) {
++        bundle_name.remove_prefix(bundle_option.size());
++      }
++      qt_filc::GenerateExtensionSchemaBundle(argv[2], argv[3], argv[4], bundle_name,
+                                              std::span(argv + 6, argc - 6));
+     } else if (command == "extension-schema-registration" && argc >= 7) {
+       qt_filc::GenerateExtensionRegistration(argv[2], argv[3], argv[4], argv[5],
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+@@ -117,7 +117,7 @@
+                rebase_path(target_gen_dir, root_build_dir),
+                rebase_path(root_gen_dir, root_build_dir),
+                root_namespace,
+-               invoker.bundle_name,
++               "--bundle-name=" + invoker.bundle_name,
+              ] + rebase_path(invoker.sources, root_build_dir)
+     } else {
+       schema_include_rules = ""

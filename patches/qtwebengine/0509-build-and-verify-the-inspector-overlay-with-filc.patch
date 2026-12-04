@@ -1,0 +1,1004 @@
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1550,6 +1550,9 @@
+           mode);
+     } else if (command == "devtools-standalone-bundle" && argc == 4) {
+       qt_filc::GenerateDevToolsStandaloneBundle(argv[2], argv[3]);
++    } else if (command == "devtools-inspector-overlay" && argc >= 5) {
++      qt_filc::GenerateDevToolsInspectorOverlay(
++          argv[2], argv[3], std::span(argv + 4, argc - 4));
+     } else if (command == "devtools-minify-json" && argc >= 4) {
+       MinifyDevToolsJson(argv[2], std::span(argv + 3, argc - 3));
+     } else if (command == "v8-build-config" && argc >= 4) {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.cc
+@@ -650,6 +650,37 @@
+ }  // namespace
+ #endif  // defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
+ 
++void GenerateDevToolsInspectorOverlay(const fs::path& entrypoint,
++                                      const fs::path& output,
++                                      std::span<char* const> modules) {
++#if defined(QT_FILC_DEVTOOLS_TYPE_DECLARATIONS)
++  const auto entry = fs::absolute(entrypoint).lexically_normal();
++  std::vector<DevToolsBundleModule> sources;
++  sources.reserve(modules.size());
++  for (const auto* input : modules) {
++    auto path = fs::absolute(input).lexically_normal();
++    auto content = ReadNormalizedText(path);
++    if (path.extension() == ".css") {
++      content = EmitInspectorOverlayStylesheet(content);
++    }
++    sources.push_back({std::move(path), std::move(content)});
++  }
++  const auto bundle = EmitDevToolsNamespaceBundle(
++      entry, fs::absolute(output).parent_path(), ReadNormalizedText(entry),
++      sources, false, DevToolsScriptFormat::kCompactClassic);
++  const auto script = MinifyWebUiJavaScript(output, bundle.script, true);
++  constexpr size_t max_size = 82000;
++  if (script.size() >= max_size) {
++    throw std::runtime_error("Inspector Overlay must be smaller than " +
++                             std::to_string(max_size) + " bytes. Current size: " +
++                             std::to_string(script.size()));
++  }
++  WriteGeneratedFile(output, script);
++#else
++  throw std::invalid_argument("Inspector Overlay requires the Fil-C TypeScript generator");
++#endif
++}
++
+ void GenerateDevToolsNamespaceBundle(const fs::path& entrypoint,
+                                      const fs::path& output,
+                                      std::span<char* const> modules,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_entrypoints.h
+@@ -40,6 +40,9 @@
+                                      std::span<char* const> aliases = {});
+ void GenerateDevToolsStandaloneBundle(const std::filesystem::path& entrypoint,
+                                       const std::filesystem::path& output);
++void GenerateDevToolsInspectorOverlay(const std::filesystem::path& entrypoint,
++                                      const std::filesystem::path& output,
++                                      std::span<char* const> modules);
+ void GenerateDevToolsImageCss(std::time_t timestamp,
+                               const std::filesystem::path& output_dir,
+                               std::string_view target,
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -1949,6 +1949,8 @@
+ 
+ bool HasValueReturn(TSNode statement);
+ 
++std::string InferFunctionResult(std::string_view source, TSNode function);
++
+ void AppendClassDeclaration(const fs::path& path,
+                             std::string_view source,
+                             TSNode statement,
+@@ -2162,12 +2164,11 @@
+       const auto result = Field(member, "return_type");
+       const bool constructor = NodeText(source, member_name) == "constructor";
+       const bool setter = HasToken(member, "set");
+-      const bool infer_void =
+-          ts_node_is_null(result) && Kind(Field(member, "body")) == "statement_block" &&
+-          !HasToken(member, "async") && !HasToken(member, "*") &&
+-          !HasToken(member, "get") && !HasValueReturn(Field(member, "body"));
++      const auto inferred = !constructor && !setter && ts_node_is_null(result)
++                                ? InferFunctionResult(source, member)
++                                : std::string{};
+       if (Kind(parameters) != "formal_parameters" ||
+-          (!constructor && !setter && !infer_void && !IsTypeAnnotation(Kind(result))) ||
++          (!constructor && !setter && inferred.empty() && !IsTypeAnnotation(Kind(result))) ||
+           (constructor && HasToken(member, "static"))) {
+         Unsupported(path, member);
+       }
+@@ -2197,7 +2198,7 @@
+                                   constructor, namespaces);
+       if (!constructor && !setter) {
+         declarations += ": ";
+-        declarations += infer_void ? "void" : TypeText(source, result);
++        declarations += inferred.empty() ? TypeText(source, result) : std::string_view(inferred);
+       }
+     } else {
+       Unsupported(path, member);
+@@ -2345,6 +2346,278 @@
+   return false;
+ }
+ 
++bool IsFunctionScope(std::string_view kind);
++bool HasLocalBinding(std::string_view source, TSNode node, std::string_view name);
++bool PatternBinds(std::string_view source, TSNode pattern, std::string_view name);
++void ReadNamedImports(std::string_view source, TSNode statement,
++                      std::set<std::string_view>& types,
++                      std::set<std::string_view>& values);
++
++std::string MergeReturnTypes(std::string left, const std::string& right) {
++  if (left.empty() || right.empty() || left == right) {
++    return left.empty() || right.empty() ? std::string{} : left;
++  }
++  return left + " | " + right;
++}
++
++class FunctionResultInference {
++ public:
++  FunctionResultInference(std::string_view source, TSNode function)
++      : source_(source), function_(function) {
++    auto root = ts_node_parent(function_);
++    while (!ts_node_is_null(root) && Kind(root) != "program") {
++      root = ts_node_parent(root);
++    }
++    std::set<std::string_view> types;
++    for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
++      const auto statement = ts_node_named_child(root, i);
++      if (Kind(statement) == "import_statement") {
++        ReadNamedImports(source_, statement, types, imported_values_);
++      }
++    }
++  }
++
++  std::string ReturnType() const {
++    const auto body = Field(function_, "body");
++    const auto count = ts_node_named_child_count(body);
++    // A direct return at the end of the body rules out an implicit undefined.
++    if (Kind(body) != "statement_block" || count == 0 ||
++        Kind(ts_node_named_child(body, count - 1)) != "return_statement") {
++      return {};
++    }
++    std::set<std::string> types;
++    if (!CollectReturns(body, types) || types.empty()) {
++      return {};
++    }
++    std::string result = *types.begin();
++    for (auto type = std::next(types.begin()); type != types.end(); ++type) {
++      result = MergeReturnTypes(std::move(result), *type);
++    }
++    return result;
++  }
++
++ private:
++  bool CollectReturns(TSNode node, std::set<std::string>& types) const {
++    const auto kind = Kind(node);
++    if (IsFunctionScope(kind) || IsClassDeclaration(kind) || kind == "class") {
++      return true;
++    }
++    if (kind == "return_statement") {
++      for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++        const auto value = ts_node_named_child(node, i);
++        if (Kind(value) != "comment") {
++          auto type = ExpressionType(value, 0);
++          if (type.empty()) {
++            return false;
++          }
++          types.insert(std::move(type));
++          return true;
++        }
++      }
++      types.insert("undefined");
++      return true;
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++      if (!CollectReturns(ts_node_named_child(node, i), types)) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  std::string IdentifierType(TSNode identifier, size_t depth) const {
++    const auto name = NodeText(source_, identifier);
++    for (auto scope = ts_node_parent(identifier); !ts_node_is_null(scope) &&
++         !ts_node_eq(scope, function_); scope = ts_node_parent(scope)) {
++      if (Kind(scope) != "statement_block") {
++        continue;
++      }
++      for (uint32_t i = 0; i < ts_node_named_child_count(scope); ++i) {
++        const auto declaration = ts_node_named_child(scope, i);
++        if (Kind(declaration) != "lexical_declaration") {
++          continue;
++        }
++        for (uint32_t j = 0; j < ts_node_named_child_count(declaration); ++j) {
++          const auto variable = ts_node_named_child(declaration, j);
++          const auto binding = Field(variable, "name");
++          if (!PatternBinds(source_, binding, name)) {
++            continue;
++          }
++          if (ts_node_end_byte(variable) > ts_node_start_byte(identifier)) {
++            return {};
++          }
++          const auto annotation = Field(variable, "type");
++          const auto initializer = Field(variable, "value");
++          if (Kind(binding) == "identifier") {
++            return IsTypeAnnotation(Kind(annotation))
++                       ? std::string(TypeText(source_, annotation))
++                       : (HasToken(declaration, "const")
++                              ? ExpressionType(initializer, depth + 1)
++                              : std::string{});
++          }
++          if (Kind(binding) == "object_pattern" && Kind(initializer) == "identifier" &&
++              !HasToken(declaration, "let")) {
++            for (uint32_t member = 0; member < ts_node_named_child_count(binding); ++member) {
++              const auto field = ts_node_named_child(binding, member);
++              if (Kind(field) == "shorthand_property_identifier_pattern" &&
++                  NodeText(source_, field) == name) {
++                auto owner = ExpressionType(initializer, depth + 1);
++                return MemberType(std::move(owner), name);
++              }
++            }
++          }
++          return {};
++        }
++      }
++    }
++    const auto parameters = Field(function_, "parameters");
++    for (uint32_t i = 0; i < ts_node_named_child_count(parameters); ++i) {
++      const auto parameter = ts_node_named_child(parameters, i);
++      const auto pattern = Field(parameter, "pattern");
++      if (PatternBinds(source_, pattern, name)) {
++        const auto annotation = Field(parameter, "type");
++        return Kind(pattern) == "identifier" && Kind(parameter) == "required_parameter"
++                   ? std::string(TypeText(source_, annotation))
++                   : std::string{};
++      }
++    }
++    if (HasLocalBinding(source_, identifier, name)) {
++      return {};
++    }
++    const auto constant = TopLevelConstant(source_, identifier, name);
++    return ExpressionType(Field(constant, "value"), depth + 1);
++  }
++
++  static std::string MemberType(std::string owner, std::string_view name) {
++    return owner.empty() ? std::string{}
++                         : '(' + owner + ")[\"" + std::string(name) + "\"]";
++  }
++
++  std::string CallType(TSNode call, size_t depth) const {
++    if (HasToken(call, "optional_chain") ||
++        !ts_node_is_null(Field(call, "type_arguments"))) {
++      return {};
++    }
++    const auto callee = Field(call, "function");
++    const auto name = NodeText(source_, callee);
++    if (Kind(callee) == "member_expression" && !HasToken(callee, "optional_chain")) {
++      const auto receiver = Field(callee, "object");
++      const auto method = NodeText(source_, Field(callee, "property"));
++      if (Kind(receiver) == "identifier") {
++        const auto object = NodeText(source_, receiver);
++        if (IsGlobal(callee, object)) {
++          if (object == "Math" && (method == "round" || method == "sqrt")) {
++            return "number";
++          }
++          if (object == "document" && method == "createElement") {
++            return "ReturnType<typeof document.createElement>";
++          }
++        }
++        if (method == "substr" && IdentifierType(receiver, depth + 1) == "string") {
++          return "string";
++        }
++      }
++      return {};
++    }
++    if (Kind(callee) != "identifier" || HasLocalBinding(source_, callee, name)) {
++      return {};
++    }
++    if (const auto type = AnnotatedLocalCallType(source_, call); !type.empty()) {
++      return std::string(type);
++    }
++    if (imported_values_.contains(name)) {
++      return "ReturnType<typeof " + std::string(name) + '>';
++    }
++    return name == "String" && IsGlobal(callee, name) ? "string" : std::string{};
++  }
++
++  bool IsGlobal(TSNode use, std::string_view name) const {
++    return !imported_values_.contains(name) && !HasLocalBinding(source_, use, name) &&
++           ts_node_is_null(TopLevelConstant(source_, use, name)) &&
++           ts_node_is_null(TopLevelFunction(source_, use, name));
++  }
++
++  std::string ExpressionType(TSNode value, size_t depth) const {
++    if (depth == 24 || ts_node_is_null(value)) {
++      return {};
++    }
++    const auto kind = Kind(value);
++    if (kind == "object") {
++      std::string object = "{";
++      for (uint32_t i = 0; i < ts_node_named_child_count(value); ++i) {
++        const auto pair = ts_node_named_child(value, i);
++        if (Kind(pair) == "comment") {
++          continue;
++        }
++        const bool shorthand = Kind(pair) == "shorthand_property_identifier";
++        const auto name = shorthand ? pair : Field(pair, "key");
++        if (!shorthand && (Kind(pair) != "pair" || Kind(name) != "property_identifier")) {
++          return {};
++        }
++        auto type = ExpressionType(shorthand ? pair : Field(pair, "value"), depth + 1);
++        if (type.empty()) {
++          return {};
++        }
++        object += " " + std::string(NodeText(source_, name)) + ": " + type + ';';
++      }
++      return object + " }";
++    }
++    if (kind == "identifier" || kind == "shorthand_property_identifier") {
++      return IdentifierType(value, depth);
++    }
++    if (kind == "parenthesized_expression" && ts_node_named_child_count(value) == 1) {
++      return ExpressionType(ts_node_named_child(value, 0), depth + 1);
++    }
++    if (kind == "call_expression") {
++      return CallType(value, depth);
++    }
++    if (kind == "member_expression" && !HasToken(value, "optional_chain") &&
++        Kind(Field(value, "property")) == "property_identifier") {
++      return MemberType(ExpressionType(Field(value, "object"), depth + 1),
++                        NodeText(source_, Field(value, "property")));
++    }
++    if (kind == "unary_expression" && HasToken(value, "!")) {
++      return "boolean";
++    }
++    if (kind == "ternary_expression") {
++      return MergeReturnTypes(ExpressionType(Field(value, "consequence"), depth + 1),
++                              ExpressionType(Field(value, "alternative"), depth + 1));
++    }
++    if (kind == "binary_expression" && Kind(Field(value, "operator")) == "&&") {
++      return MergeReturnTypes(ExpressionType(Field(value, "left"), depth + 1),
++                              ExpressionType(Field(value, "right"), depth + 1));
++    }
++    if (kind == "binary_expression" && Kind(Field(value, "operator")) == "+" &&
++        (ExpressionType(Field(value, "left"), depth + 1) == "string" ||
++         ExpressionType(Field(value, "right"), depth + 1) == "string")) {
++      return "string";
++    }
++    if (kind == "null") {
++      return "null";
++    }
++    return std::string(DefaultParameterType(source_, value));
++  }
++
++  std::string_view source_;
++  TSNode function_;
++  std::set<std::string_view> imported_values_;
++};
++
++std::string InferFunctionResult(std::string_view source, TSNode function) {
++  const auto body = Field(function, "body");
++  if (Kind(body) != "statement_block" || HasToken(function, "*") ||
++      HasToken(function, "get")) {
++    return {};
++  }
++  if (!HasValueReturn(body)) {
++    return HasToken(function, "async") ? "Promise<void>" : "void";
++  }
++  if (HasToken(function, "async")) {
++    return {};
++  }
++  return FunctionResultInference(source, function).ReturnType();
++}
++
+ std::string InferredFunctionType(const fs::path& path,
+                                  std::string_view source,
+                                  TSNode function) {
+@@ -2438,10 +2711,8 @@
+       if (inferred_result.empty()) {
+         inferred_result = LocalClassReturnType(path, source, function);
+       }
+-      const auto body = Field(function, "body");
+-      if (inferred_result.empty() && Kind(function) == "function_declaration" &&
+-          Kind(body) == "statement_block" && !HasValueReturn(body)) {
+-        inferred_result = HasToken(function, "async") ? "Promise<void>" : "void";
++      if (inferred_result.empty() && Kind(function) == "function_declaration") {
++        inferred_result = InferFunctionResult(source, function);
+       }
+     } else if (Kind(function) == "arrow_function" &&
+                Kind(Field(function, "body")) == "arrow_function" &&
+@@ -4073,7 +4344,8 @@
+     bool generate_maps,
+     DevToolsScriptFormat format,
+     const DevToolsBundleAlias& alias) {
+-  const bool classic = format == DevToolsScriptFormat::kClassic;
++  const bool compact = format == DevToolsScriptFormat::kCompactClassic;
++  const bool classic = format != DevToolsScriptFormat::kModule;
+   NamespaceLinks links;
+   const auto implementation =
+       std::ranges::find(sources, entrypoint, &DevToolsBundleModule::path);
+@@ -4186,6 +4458,21 @@
+       throw std::invalid_argument("Classic DevTools bundles require a closed graph and a side-effect entrypoint");
+     }
+   }
++  // A closed graph with only named imports can transport stable exports in
++  // ordered arrays. Its unused exports are private to the individual module.
++  std::vector<std::set<std::string_view>> required_exports(modules.size());
++  if (compact) {
++    for (const auto& module : modules) {
++      for (const auto& link : module.dependencies) {
++        if (link.reexport || (link.member.empty() && !link.binding.empty())) {
++          throw std::invalid_argument("Compact classic bundles require named imports");
++        }
++        if (!link.member.empty()) {
++          required_exports[module_paths.at(link.module)].insert(link.member);
++        }
++      }
++    }
++  }
+   struct Binding {
+     std::pair<size_t, std::string_view> origin;
+     bool modified = false;
+@@ -4209,7 +4496,8 @@
+     AppendBundleSpecifier(script, external_paths[i]);
+     script += ";\n";
+   }
+-  script += "const " + prefix + R"(MakeNamespace = (bindings) => {
++  if (!compact) {
++    script += "const " + prefix + R"(MakeNamespace = (bindings) => {
+   const ns = Object.create(null);
+   for (const [name, get] of bindings) {
+     Object.defineProperty(ns, name, {enumerable: true, get});
+@@ -4218,13 +4506,14 @@
+   return Object.freeze(ns);
+ };
+ )";
++  }
+   size_t line = CountBundleLines(script);
+   for (const auto index : ordered) {
+     auto& module = modules[index];
+     auto& exports = module_exports[index];
+     Bindings imported;
+-    script += "const " + namespace_var(index) + " = " + prefix +
+-              "MakeNamespace((() => {\n";
++    script += "const " + namespace_var(index) + " = ";
++    script += compact ? "(() => {\n" : prefix + "MakeNamespace((() => {\n";
+     ++line;
+     for (const auto& link : module.dependencies) {
+       if (link.reexport || link.binding.empty()) {
+@@ -4241,9 +4530,15 @@
+               "Expected a stable imported DevTools binding " +
+               std::string(link.member) + " in " + link.module.string());
+         }
+-        reference += "[\"";
+-        reference += link.member;
+-        reference += "\"]";
++        if (compact) {
++          const auto& members = required_exports[local->second];
++          const auto member = members.find(link.member);
++          reference += '[' + std::to_string(std::distance(members.begin(), member)) + ']';
++        } else {
++          reference += "[\"";
++          reference += link.member;
++          reference += "\"]";
++        }
+         imported.emplace(link.binding, Binding{binding->origin, false, {}});
+       } else {
+         const auto origin = external
+@@ -4328,24 +4623,32 @@
+       script += '\n';
+     }
+     script += "return [\n";
+-    for (const auto& [name, binding] : exports) {
+-      script += "  [\"";
+-      script += name;
+-      script += "\", () => ";
+-      if (binding.reference) {
+-        const auto& [dependency, member] = *binding.reference;
+-        script += namespace_var(dependency);
+-        if (!member.empty()) {
+-          script += "[\"";
+-          script += member;
+-          script += "\"]";
+-        }
+-      } else {
++    if (compact) {
++      for (const auto name : required_exports[index]) {
+         script += module.exports.at(name);
++        script += ",\n";
+       }
+-      script += "],\n";
++      script += "];\n})();\n";
++    } else {
++      for (const auto& [name, binding] : exports) {
++        script += "  [\"";
++        script += name;
++        script += "\", () => ";
++        if (binding.reference) {
++          const auto& [dependency, member] = *binding.reference;
++          script += namespace_var(dependency);
++          if (!member.empty()) {
++            script += "[\"";
++            script += member;
++            script += "\"]";
++          }
++        } else {
++          script += module.exports.at(name);
++        }
++        script += "],\n";
++      }
++      script += "];\n})());\n";
+     }
+-    script += "];\n})());\n";
+     line += CountBundleLines(std::string_view(script).substr(start));
+   }
+   if (classic) {
+@@ -4982,17 +5285,201 @@
+   ParseSource(path, source);
+ }
+ 
+-std::string MinifyWebUiJavaScript(const fs::path& path, std::string_view source) {
++std::string RemoveUnusedClassicFunctions(const fs::path& path, std::string_view source) {
++  const auto tree = ParseSource(path, source);
++  std::map<std::string_view, size_t> references;
++  std::vector<TSNode> functions;
++  const auto visit = [&](auto&& self, TSNode node) -> void {
++    const auto kind = Kind(node);
++    if (kind == "identifier" || kind == "type_identifier" ||
++        kind == "shorthand_property_identifier" ||
++        kind == "shorthand_property_identifier_pattern") {
++      const auto name = NodeText(source, node);
++      if (name == "eval") {
++        throw std::invalid_argument("Cannot optimize a classic script using eval");
++      }
++      ++references[name];
++    }
++    if (kind == "function_declaration" && Kind(Field(node, "name")) == "identifier") {
++      functions.push_back(node);
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++      self(self, ts_node_named_child(node, i));
++    }
++  };
++  visit(visit, ts_tree_root_node(tree.get()));
++  std::vector<SourceEdit> edits;
++  size_t discarded_end = 0;
++  for (const auto function : functions) {
++    const auto name = NodeText(source, Field(function, "name"));
++    if (references.at(name) == 1 && ts_node_start_byte(function) >= discarded_end) {
++      edits.push_back(RemoveNode(function));
++      discarded_end = ts_node_end_byte(function);
++    }
++  }
++  DevToolsTypeScriptOutput output;
++  RenderErasedSource(source, edits, output);
++  return output.script;
++}
++
++std::string MangleClassicIdentifiers(const fs::path& path, std::string_view source) {
++  const auto tree = ParseSource(path, source);
++  struct References {
++    std::vector<TSNode> bindings;
++    size_t shorthand = 0;
++    bool has_free_reference = false;
++  };
++  std::map<std::string_view, References> names;
++  const auto visit = [&](auto&& self, TSNode node) -> void {
++    const auto kind = Kind(node);
++    const bool shorthand = kind == "shorthand_property_identifier" ||
++                           kind == "shorthand_property_identifier_pattern";
++    if (kind == "identifier" || kind == "type_identifier" || shorthand) {
++      const auto name = NodeText(source, node);
++      auto& references = names[name];
++      if (HasLocalBinding(source, node, name)) {
++        references.bindings.push_back(node);
++        references.shorthand += shorthand;
++      } else {
++        references.has_free_reference = true;
++      }
++      return;
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
++      self(self, ts_node_named_child(node, i));
++    }
++  };
++  visit(visit, ts_tree_root_node(tree.get()));
++  struct Candidate {
++    std::string_view name;
++    const References* references;
++    ptrdiff_t savings;
++  };
++  const auto savings = [](std::string_view name, const References& refs, size_t width) {
++    return static_cast<ptrdiff_t>((refs.bindings.size() - refs.shorthand) * name.size()) -
++           static_cast<ptrdiff_t>(refs.bindings.size() * width + refs.shorthand);
++  };
++  std::vector<Candidate> candidates;
++  for (const auto& [name, refs] : names) {
++    const auto estimated = savings(name, refs, 1);
++    if (!refs.has_free_reference && estimated > 0) {
++      candidates.push_back({name, &refs, estimated});
++    }
++  }
++  std::ranges::stable_sort(candidates, std::greater{}, &Candidate::savings);
++  constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
++  constexpr std::string_view reserved =
++      " as async await break case catch class const continue debugger default delete do else enum "
++      "export extends false finally for from function get if implements import in instanceof "
++      "interface is let new null of package private protected public return satisfies set static super "
++      "switch this throw true try typeof using var void while with yield ";
++  const auto fresh_name = [&](size_t index) {
++    std::string name(1, alphabet[index % alphabet.size()]);
++    for (index /= alphabet.size(); index; index = (index - 1) / alphabet.size()) {
++      name += alphabet[(index - 1) % alphabet.size()];
++    }
++    return name;
++  };
++  std::vector<SourceEdit> edits;
++  size_t serial = 0;
++  auto next = fresh_name(serial++);
++  for (const auto& candidate : candidates) {
++    while (names.contains(next) || reserved.contains(' ' + next + ' ')) {
++      next = fresh_name(serial++);
++    }
++    if (savings(candidate.name, *candidate.references, next.size()) <= 0) {
++      continue;
++    }
++    for (const auto node : candidate.references->bindings) {
++      auto edit = RemoveNode(node);
++      const bool shorthand = Kind(node) == "shorthand_property_identifier" ||
++                             Kind(node) == "shorthand_property_identifier_pattern";
++      edit.replacement = shorthand ? std::string(candidate.name) + ':' + next : next;
++      edits.push_back(std::move(edit));
++    }
++    next = fresh_name(serial++);
++  }
++  DevToolsTypeScriptOutput output;
++  RenderErasedSource(source, edits, output);
++  return output.script;
++}
++
++bool NeedsClassicSeparator(char left, char right) {
++  const auto word = [](unsigned char c) {
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++           (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80;
++  };
++  const auto digit = [](unsigned char c) { return c >= '0' && c <= '9'; };
++  constexpr std::string_view operators = "+-=!*%/<>|&^?.";
++  return (word(left) && word(right)) ||
++         (digit(left) && right == '.') || (left == '.' && digit(right)) ||
++         (operators.contains(left) && operators.contains(right));
++}
++
++bool SameClassicSyntax(TSNode before, std::string_view source,
++                       TSNode after, std::string_view result) {
++  if (Kind(before) != Kind(after)) {
++    return false;
++  }
++  const auto before_count = ts_node_child_count(before);
++  const auto after_count = ts_node_child_count(after);
++  if (before_count == 0 && after_count == 0) {
++    return NodeText(source, before) == NodeText(result, after);
++  }
++  uint32_t source_index = 0;
++  uint32_t result_index = 0;
++  while (true) {
++    while (source_index < before_count &&
++           Kind(ts_node_child(before, source_index)) == "comment") {
++      ++source_index;
++    }
++    while (result_index < after_count &&
++           Kind(ts_node_child(after, result_index)) == "comment") {
++      ++result_index;
++    }
++    if (source_index == before_count || result_index == after_count) {
++      return source_index == before_count && result_index == after_count;
++    }
++    if (!SameClassicSyntax(ts_node_child(before, source_index++), source,
++                           ts_node_child(after, result_index++), result)) {
++      return false;
++    }
++  }
++}
++
++std::string MinifyWebUiJavaScript(const fs::path& path, std::string_view source,
++                                  bool compact_classic) {
++  std::string renamed;
++  if (compact_classic) {
++    if (!source.starts_with("(function() {\n'use strict';\n")) {
++      throw std::invalid_argument("Expected the isolated classic module wrapper");
++    }
++    renamed = RemoveUnusedClassicFunctions(path, source);
++    for (size_t size = source.size(); renamed.size() < size;) {
++      size = renamed.size();
++      renamed = RemoveUnusedClassicFunctions(path, renamed);
++    }
++    renamed = MangleClassicIdentifiers(path, renamed);
++    source = renamed;
++  }
+   const auto tree = ParseSource(path, source);
+   std::string result;
+   size_t offset = 0;
+   char separator = 0;
++  bool line_comment = false;
+   const auto has_linebreak = [](std::string_view text) {
+     return text.find_first_of("\r\n") != text.npos ||
+            text.contains("\xe2\x80\xa8") || text.contains("\xe2\x80\xa9");
+   };
+-  const auto flush_separator = [&] {
+-    if (separator && !result.empty()) {
++  const auto flush_separator = [&](std::string_view next) {
++    constexpr std::string_view before = ";{,:";
++    constexpr std::string_view after = ";}),]:";
++    const bool keep_linebreak = separator == '\n' && !result.empty() && !next.empty() &&
++                                (line_comment || (!before.contains(result.back()) &&
++                                                  !after.contains(next.front())));
++    if (separator && !result.empty() &&
++        (!compact_classic || keep_linebreak || next.empty() ||
++         NeedsClassicSeparator(result.back(), next.front()))) {
+       result += separator;
+     }
+     separator = 0;
+@@ -5014,7 +5501,7 @@
+           separator = has_linebreak(gap) ? '\n' : ' ';
+         }
+       } else {
+-        flush_separator();
++        flush_separator(gap);
+         result += gap;
+       }
+     }
+@@ -5027,12 +5514,17 @@
+       }
+       return;
+     }
+-    flush_separator();
++    flush_separator(text);
+     result += text;
++    line_comment = kind == "comment" && text.starts_with("//");
+   };
+   visit(visit, ts_tree_root_node(tree.get()));
+   result += '\n';
+-  VerifyTypeScriptSyntax(path, result);
++  const auto minified = ParseSource(path, result);
++  if (compact_classic && !SameClassicSyntax(ts_tree_root_node(tree.get()), source,
++                                           ts_tree_root_node(minified.get()), result)) {
++    throw std::invalid_argument("Inspector Overlay compaction changed JavaScript syntax");
++  }
+   return result;
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -42,7 +42,8 @@
+                             std::string_view source);
+ 
+ std::string MinifyWebUiJavaScript(const std::filesystem::path& path,
+-                                  std::string_view source);
++                                  std::string_view source,
++                                  bool compact_classic = false);
+ 
+ enum class TypeScriptSymbolKind { kMissing, kType, kValue };
+ using TypeScriptModuleSymbol =
+@@ -87,7 +88,7 @@
+   std::vector<DevToolsBundleSection> sections;
+ };
+ 
+-enum class DevToolsScriptFormat { kModule, kClassic };
++enum class DevToolsScriptFormat { kModule, kClassic, kCompactClassic };
+ using DevToolsBundleAlias =
+     std::function<std::filesystem::path(std::string_view specifier)>;
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "toolchain/qt_filc_stylesheets.h"
+ 
++#include "rapidjson/stringbuffer.h"
++#include "rapidjson/writer.h"
++
+ #include <algorithm>
+ #include <cctype>
+ #include <optional>
+@@ -106,7 +109,8 @@
+ 
+ }  // namespace
+ 
+-std::string CompactCss(std::string_view css) {
++static std::string CompactCssWhitespace(std::string_view css,
++                                        bool remove_delimiter_space) {
+   std::string output;
+   output.reserve(css.size());
+   bool pending_space = false;
+@@ -142,7 +146,11 @@
+       }
+     }
+     if (pending_space) {
+-      output += ' ';
++      constexpr std::string_view delimiters = "{};,";
++      if (!remove_delimiter_space ||
++          (!delimiters.contains(output.back()) && !delimiters.contains(chunk.front()))) {
++        output += ' ';
++      }
+       pending_space = false;
+     }
+     output += chunk;
+@@ -151,6 +159,67 @@
+   return output;
+ }
+ 
++std::string CompactCss(std::string_view css) {
++  return CompactCssWhitespace(css, false);
++}
++
++std::string EmitInspectorOverlayStylesheet(std::string_view css) {
++  const auto compact = CompactCssWhitespace(css, true);
++  const std::string_view text(compact);
++  constexpr std::string_view png = "data:image/png;base64,";
++  constexpr std::string_view base64 =
++      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
++  std::vector<std::string_view> images;
++  for (size_t start = text.find(png); start != text.npos;) {
++    const auto end = text.find_first_not_of(base64, start + png.size());
++    images.push_back(text.substr(start, end == text.npos ? end : end - start));
++    start = end == text.npos ? end : text.find(png, end);
++  }
++  std::ranges::sort(images);
++  std::string_view shared;
++  size_t best_savings = 0;
++  for (size_t i = 1; i < images.size(); ++i) {
++    const auto pair = std::ranges::mismatch(images[i - 1], images[i]);
++    const auto prefix = images[i].substr(0, pair.in2 - images[i].begin());
++    if (prefix.size() < 128) {
++      continue;
++    }
++    const auto uses = std::ranges::count_if(images, [&](auto image) {
++      return image.starts_with(prefix);
++    });
++    const auto savings = (prefix.size() - 24) * (uses - 1);
++    if (savings > best_savings) {
++      shared = prefix;
++      best_savings = savings;
++    }
++  }
++  std::string script;
++  const auto quote = [&](std::string_view value) {
++    rapidjson::StringBuffer buffer;
++    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
++    writer.String(value.data(), value.size());
++    script.append(buffer.GetString(), buffer.GetSize());
++  };
++  if (!shared.empty()) {
++    script += "const imagePrefix = ";
++    quote(shared);
++    script += ";\n";
++  }
++  script += "const sheet = new CSSStyleSheet();\nsheet.replaceSync(";
++  size_t start = 0;
++  if (!shared.empty()) {
++    for (size_t next = text.find(shared); next != text.npos;
++         next = text.find(shared, start)) {
++      quote(text.substr(start, next - start));
++      script += " + imagePrefix + ";
++      start = next + shared.size();
++    }
++  }
++  quote(text.substr(start));
++  script += ");\nexport {sheet as default};\n";
++  return script;
++}
++
+ namespace {
+ 
+ enum class WebUiStyleType { kPolymerStyle, kLitStyle, kVars, kLitVars };
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_stylesheets.h
+@@ -24,6 +24,7 @@
+ };
+ 
+ std::string CompactCss(std::string_view css);
++std::string EmitInspectorOverlayStylesheet(std::string_view css);
+ void GenerateWebUiCssWrappers(const std::filesystem::path& output_dir,
+                               WebUiCssOptions options,
+                               std::span<const WebUiStylesheet> sources);
+--- a/src/3rdparty/chromium/third_party/devtools-frontend/src/inspector_overlay/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/devtools-frontend/src/inspector_overlay/BUILD.gn
+@@ -7,9 +7,15 @@
+ 
+ resources_out_dir = "$root_out_dir/resources/inspector_overlay"
+ 
+-action("build_inspector_overlay") {
+-  script = "../scripts/build/build_inspector_overlay.py"
++_filc_overlay_tool = ""
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  if (qt_filc_devtools_type_declarations) {
++    _filc_overlay_tool = qt_filc_header_generators
++  }
++}
+ 
++action("build_inspector_overlay") {
+   inputs = [
+     "$target_gen_dir/common.css",
+     "$target_gen_dir/common.js",
+@@ -35,23 +41,36 @@
+     "$target_gen_dir/tool_window_controls.js",
+     "$target_gen_dir/tool_window_controls.css",
+     "$target_gen_dir/main.js",
+-    devtools_location_prepend + "inspector_overlay/loadCSS.rollup.js",
+-    devtools_location_prepend +
+-        "node_modules/@rollup/wasm-node/dist/bin/rollup",
+   ]
+ 
+   outputs = [ "$resources_out_dir/main.js" ]
+ 
+-  args = [
+-    "main.js",
+-    "82000",  # max_size in bytes
+-    "--input_path",
+-    rebase_path(target_gen_dir, root_build_dir),
+-    "--output_path",
+-    rebase_path(resources_out_dir, root_build_dir),
+-    "--rollup_plugin",
+-    rebase_path("loadCSS.rollup.js", root_build_dir),
+-  ]
++  if (_filc_overlay_tool != "") {
++    script = _filc_overlay_tool
++    run_script_directly = true
++    inputs += [ "$root_gen_dir/third_party/devtools-frontend/src/front_end/core/common/ColorUtils.js" ]
++    args = [
++             "devtools-inspector-overlay",
++             rebase_path("$target_gen_dir/main.js", root_build_dir),
++             rebase_path(outputs[0], root_build_dir),
++           ] + rebase_path(inputs, root_build_dir)
++  } else {
++    script = "../scripts/build/build_inspector_overlay.py"
++    inputs += [
++      devtools_location_prepend + "inspector_overlay/loadCSS.rollup.js",
++      devtools_location_prepend + "node_modules/@rollup/wasm-node/dist/bin/rollup",
++    ]
++    args = [
++      "main.js",
++      "82000",
++      "--input_path",
++      rebase_path(target_gen_dir, root_build_dir),
++      "--output_path",
++      rebase_path(resources_out_dir, root_build_dir),
++      "--rollup_plugin",
++      rebase_path("loadCSS.rollup.js", root_build_dir),
++    ]
++  }
+ 
+   public_deps = [
+     ":copy_css_to_gen",
+@@ -79,6 +98,9 @@
+ }
+ 
+ ts_library("inspector_overlay") {
++  native_annotated_functions = true
++  native_preserve_const_enums = true
++
+   sources = [
+     "common.ts",
+     "css_grid_label_helpers.ts",
+--- a/src/3rdparty/chromium/third_party/blink/public/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/BUILD.gn
+@@ -544,6 +544,9 @@
+ }
+ 
+ grit("devtools_inspector_resources") {
++  filc_binary_data_pack = true
++  filc_pack_generated_root = root_out_dir
++
+   # Required because the .grd is generated.
+   enable_input_discovery_for_gn_analyze = false
+ 
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -187,6 +187,7 @@
+     } else {
+       script = "//tools/grit/grit.py"
+       not_needed(invoker, [
++                   "filc_pack_generated_root",
+                    "filc_pack_source_root",
+                    "filc_pack_use_aura",
+                  ])
+@@ -369,9 +370,13 @@
+       if (_pack_mode == "--build-localized-data-pack") {
+         args += _extra_grit_flags + _localized_defines
+       } else {
++        _generated_root = root_gen_dir
++        if (defined(invoker.filc_pack_generated_root)) {
++          _generated_root = invoker.filc_pack_generated_root
++        }
+         args += [
+           "--generated-root",
+-          rebase_path(root_gen_dir, root_build_dir),
++          rebase_path(_generated_root, root_build_dir),
+         ]
+         if (defined(invoker.filc_pack_use_aura)) {
+           args += [ "--use-aura=${invoker.filc_pack_use_aura}" ]

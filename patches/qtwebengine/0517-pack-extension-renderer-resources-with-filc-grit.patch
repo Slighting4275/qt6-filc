@@ -1,0 +1,90 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -595,6 +595,7 @@
+   kLottie,
+   kPng,
+   kPreprocessedHtml,
++  kPreprocessedCss,
+   kStandaloneJson,
+   kFlattenedCss,
+   kFlattenedChromeCss
+@@ -738,12 +739,22 @@
+   // Chromium's checked-in GRD includes also use Windows path separators.
+   std::ranges::replace(file, '\\', '/');
+   const auto use_base_dir = Attribute(node, "use_base_dir");
+-  constexpr std::string_view prefix = "${root_gen_dir}/";
+-  if (file.starts_with(prefix) && use_base_dir == "false" &&
+-      !options.generated_root.empty()) {
+-    return (options.generated_root /
+-            LocalPackPath(std::string_view(file).substr(prefix.size())))
+-        .lexically_normal();
++  if (use_base_dir == "false" && !options.generated_root.empty() &&
++      file.starts_with("${")) {
++    const auto path_start = file.find("}/");
++    if (path_start != std::string::npos) {
++      const auto name = std::string_view(file).substr(2, path_start - 2);
++      const auto define = options.defines.find(name);
++      const auto* value = define == options.defines.end()
++          ? nullptr : std::get_if<std::string>(&define->second);
++      if (name == "root_gen_dir" ||
++          (value && fs::path(*value).lexically_normal() ==
++                        options.generated_root.lexically_normal())) {
++        return (options.generated_root /
++                LocalPackPath(std::string_view(file).substr(path_start + 2)))
++            .lexically_normal();
++      }
++    }
+   }
+   if (!use_base_dir.empty() && use_base_dir != "true") {
+     throw std::runtime_error(
+@@ -874,7 +885,7 @@
+ 
+ BinaryPackResource ReadPackChromeHtml(xmlNode* node, const fs::path& source_dir,
+                                       const BinaryPackOptions& options) {
+-  CheckAttributes(node, {"name", "file", "type", "compress", "flattenhtml"});
++  CheckAttributes(node, {"name", "file", "type", "compress", "flattenhtml", "preprocess"});
+   const auto file = PackSourcePath(Attribute(node, "file"), source_dir,
+                                   options.source_root);
+   if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_html" ||
+@@ -882,7 +893,16 @@
+     FileError("Expected a standalone GRIT chrome_html structure", file);
+   }
+   const bool flatten = PackBoolean(Attribute(node, "flattenhtml"), false);
++  const bool preprocess = PackBoolean(Attribute(node, "preprocess"), false);
+   const auto compression = Attribute(node, "compress");
++  if (file.extension() == ".css" && preprocess && !flatten &&
++      (compression.empty() || compression == "default" || compression == "gzip")) {
++    return {Attribute(node, "name"), file, {}, PackCompression::kGzip,
++            PackPayload::kPreprocessedCss};
++  }
++  if (preprocess) {
++    FileError("Unsupported preprocessing for GRIT chrome_html resource", file);
++  }
+   if (file.extension() == ".json" && !flatten && compression == "gzip") {
+     return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kStandaloneJson};
+   }
+@@ -1292,8 +1312,10 @@
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+   const bool chrome_css = resource.payload == PackPayload::kFlattenedChromeCss;
+   const bool flatten_css = resource.payload == PackPayload::kFlattenedCss || chrome_css;
++  const bool preprocess_text = resource.payload == PackPayload::kPreprocessedHtml ||
++                               resource.payload == PackPayload::kPreprocessedCss;
+   if (resource.payload == PackPayload::kLottie ||
+-      resource.payload == PackPayload::kPreprocessedHtml ||
++      preprocess_text ||
+       resource.payload == PackPayload::kStandaloneJson || flatten_css) {
+     if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+         bytes.contains('\0')) {
+@@ -1312,10 +1334,10 @@
+   if (resource.payload == PackPayload::kStandaloneJson && bytes.contains("url(")) {
+     FileError("GRIT JSON must not contain URLs requiring image rewriting", resource.file);
+   }
+-  if (resource.payload == PackPayload::kPreprocessedHtml) {
++  if (preprocess_text) {
+     bytes = qt_filc::PreprocessGrit(bytes, options.defines, "linux", {});
+     if (bytes.contains("<include")) {
+-      FileError("Unsupported nested include in GRIT HTML", resource.file);
++      FileError("Unsupported nested include in preprocessed GRIT resource", resource.file);
+     }
+   }
+   if (flatten_css) {

@@ -1,0 +1,628 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -173,6 +173,8 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kStructWebUi);
+     } else if (mode == "generate-legacy-control-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kLegacyControls);
++    } else if (mode == "generate-legacy-extension-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kLegacyExtensions);
+     } else if (mode == "generate-enum-message-ids") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kMessageIds);
+     } else if (mode == "generate-struct-message-ids") {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -7105,15 +7105,16 @@
+   const auto options = ReadOptions(argc, argv);
+   const bool structured_webui = output_kind == MojomOutput::kStructWebUi;
+   const bool legacy_controls = output_kind == MojomOutput::kLegacyControls;
++  const bool legacy_extensions = output_kind == MojomOutput::kLegacyExtensions;
+   if (!options.import_manifest.empty() && output_kind != MojomOutput::kStructModule &&
+       output_kind != MojomOutput::kSharedStructCpp && output_kind != MojomOutput::kVariantStructCpp &&
+-      !structured_webui && !legacy_controls) {
++      !structured_webui && !legacy_controls && !legacy_extensions) {
+     throw std::runtime_error("Only struct module and binding generators read Mojom build metadata");
+   }
+   std::optional<std::string> message_id_salt;
+   if (!options.message_id_salts.empty()) {
+-    if (output_kind != MojomOutput::kStructMessageIds && !structured_webui) {
+-      throw std::runtime_error("Only struct message IDs and structured WebUI bindings accept a Mojom salt");
++    if (output_kind != MojomOutput::kStructMessageIds && !structured_webui && !legacy_extensions) {
++      throw std::runtime_error("This Mojom output does not accept a message ID salt");
+     }
+     message_id_salt.emplace();
+     for (const auto& salt : options.message_id_salts) {
+@@ -7159,7 +7160,7 @@
+     return;
+   }
+   std::optional<ParsedMojomInputs> struct_modules;
+-  if (struct_variant || structured_webui || legacy_controls) {
++  if (struct_variant || structured_webui || legacy_controls || legacy_extensions) {
+     struct_modules.emplace(ReadStructModules(options, inputs));
+   }
+   std::map<fs::path, std::string> modules;
+@@ -7175,11 +7176,14 @@
+     };
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
+-      if (legacy_controls) {
+-        append(".js", LegacyControlCodecWriter(module).Write());
+-        append("-lite.js", LegacyLiteControlWriter(module, LegacyLiteOutput::kScript).Write());
+-        append("-lite-for-compile.js", LegacyLiteControlWriter(module, LegacyLiteOutput::kClosure).Write());
+-        append(".m.js", LegacyLiteControlWriter(module, LegacyLiteOutput::kModule).Write());
++      if (legacy_controls || legacy_extensions) {
++        append(".js", LegacyControlCodecWriter(module, message_id_salt).Write());
++        append("-lite.js", LegacyLiteControlWriter(
++            module, LegacyLiteOutput::kScript, legacy_controls, message_id_salt).Write());
++        append("-lite-for-compile.js", LegacyLiteControlWriter(
++            module, LegacyLiteOutput::kClosure, legacy_controls, message_id_salt).Write());
++        append(".m.js", LegacyLiteControlWriter(
++            module, LegacyLiteOutput::kModule, legacy_controls, message_id_salt).Write());
+         continue;
+       }
+       if (structured_webui) {
+@@ -7243,6 +7247,7 @@
+       case MojomOutput::kScalarStructWebUi:
+       case MojomOutput::kStructWebUi:
+       case MojomOutput::kLegacyControls:
++      case MojomOutput::kLegacyExtensions:
+       case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+       case MojomOutput::kEnumModule:
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -61,6 +61,7 @@
+   kScalarStructWebUi,
+   kStructWebUi,
+   kLegacyControls,
++  kLegacyExtensions,
+   kMessageIds,
+   kStructMessageIds,
+ };
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_legacy_codec.inc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_legacy_codec.inc
+@@ -4,12 +4,13 @@
+ 
+ class LegacyControlCodecWriter {
+  public:
+-  explicit LegacyControlCodecWriter(const StructModule& module) : module_(module) {}
++  explicit LegacyControlCodecWriter(const StructModule& module,
++                                    const std::optional<std::string>& salt = {})
++      : module_(module), salt_(salt) {}
+ 
+   std::string Write() {
+-    if (!module_.imports.empty() || !module_.interfaces.empty() ||
+-        !module_.nested_enums.empty() || !module_.features.empty()) {
+-      throw std::invalid_argument("Legacy Mojo control bindings require a self-contained module");
++    if (!module_.imports.empty() || !module_.nested_enums.empty() || !module_.features.empty()) {
++      throw std::invalid_argument("Legacy Mojo codec bindings require a self-contained module");
+     }
+     script_ << "'use strict';\n(function() {\n"
+             << "  const codec = mojo.internal;\n"
+@@ -36,6 +37,9 @@
+     for (const auto& definition : module_.unions) {
+       WriteUnion(definition);
+     }
++    for (const auto& interface : module_.interfaces) {
++      WriteInterface(interface);
++    }
+     script_ << "})();\n";
+     return std::move(script_).str();
+   }
+@@ -88,6 +92,15 @@
+               "null", "validateArrayPointer(@, " + codec + ".encodedSize, " + codec + ", " +
+                           nullable + ", [" + length + "], 0)"};
+     }
++    if (container != module_.containers.end() && container->object_type == "Map") {
++      const auto key = Type(container->key);
++      const auto value = Type(container->value);
++      const auto value_nullable = container->value.starts_with('?') ? "true" : "false";
++      return {std::string("new codec.") + (nullable == "true" ? "NullableMapOf(" : "MapOf(") +
++                  key.codec + ", " + value.codec + ')',
++              "null", "validateMapPointer(@, " + nullable + ", " + key.codec + ", " +
++                          value.codec + ", " + value_nullable + ')'};
++    }
+     const std::string name(LocalName(spec));
+     if (std::ranges::find(module_.enums, name, &MojomEnum::name) != module_.enums.end()) {
+       return {"new codec.Enum(" + name + ')', "0", "validateEnum(@, " + name + ')'};
+@@ -144,7 +157,7 @@
+             << "    if (err !== validator.validationError.NONE) return err;\n";
+   }
+ 
+-  void WriteStruct(const MojomStruct& structure) {
++  void WriteStruct(const MojomStruct& structure, bool exported = true) {
+     if (structure.native_only || !structure.constants.empty()) {
+       throw std::invalid_argument("Unsupported legacy Mojo control struct " + structure.name);
+     }
+@@ -187,7 +200,10 @@
+             << "    encoder.writeUint32(" << name << ".encodedSize);\n"
+             << "    encoder.writeUint32(" << layout.versions.back().version << ");\n";
+     WriteStructPayload(layout, true);
+-    script_ << "  };\n  exports." << name << " = " << name << ";\n";
++    script_ << "  };\n";
++    if (exported) {
++      script_ << "  exports." << name << " = " << name << ";\n";
++    }
+   }
+ 
+   void WriteStructPayload(const StructLayout& layout, bool encode) {
+@@ -298,6 +314,120 @@
+             << "  exports." << name << " = " << name << ";\n";
+   }
+ 
++  void WriteInterface(const MojomInterface& interface) {
++    if (!interface.constants.empty()) {
++      throw std::invalid_argument("Unsupported legacy Mojo interface constants in " + interface.name);
++    }
++    const auto ordinals = InterfaceMethodOrdinals(interface, salt_);
++    const auto& name = interface.name;
++    int32_t version = 0;
++    for (const auto& method : interface.methods) {
++      if (method.sync.value_or(false) || method.result_union) {
++        throw std::invalid_argument("Unsupported legacy Mojo interface method " + method.name);
++      }
++      version = std::max(version, method.minimum_version.value_or(0));
++      const auto prefix = name + '_' + method.name;
++      WriteStruct({.name = prefix + "_Params", .fields = method.parameters}, false);
++      if (method.response) {
++        WriteStruct({.name = prefix + "_ResponseParams", .fields = *method.response}, false);
++      }
++    }
++    script_ << "  {\n    const methods = [\n";
++    for (const auto& method : interface.methods) {
++      const auto prefix = name + '_' + method.name;
++      script_ << "      [" << ordinals.at(method.name) << ", '" << WebUiFieldName(method.name)
++              << "', " << prefix << "_Params, ";
++      script_ << (method.response ? prefix + "_ResponseParams" : "null") << ", [";
++      for (const auto& parameter : method.parameters) {
++        script_ << "'" << WebUiFieldName(parameter.name) << "', ";
++      }
++      script_ << "]],\n";
++    }
++    script_ << "    ];\n"
++            << "    function " << name << "Ptr(info) { this.ptr = new mojo.InterfacePtrController("
++            << name << ", info); }\n"
++            << "    function " << name << "AssociatedPtr(info) { this.ptr = new mojo.AssociatedInterfacePtrController("
++            << name << ", info); }\n"
++            << "    " << name << "AssociatedPtr.prototype = Object.create(" << name << "Ptr.prototype);\n"
++            << "    " << name << "AssociatedPtr.prototype.constructor = " << name << "AssociatedPtr;\n"
++            << "    function " << name << "Proxy(receiver) { this.receiver_ = receiver; }\n"
++            << "    function " << name << "Stub(delegate) { this.delegate_ = delegate; }\n"
++            << R"(
++    const byOrdinal = new Map(methods.map(method => [method[0], method]));
++    function accept(stub, message, responder) {
++      const reader = new codec.MessageReader(message);
++      const method = byOrdinal.get(reader.messageName);
++      if (!method) return false;
++      const [ordinal, methodName, Params, Response, keys] = method;
++      if (Boolean(Response) !== Boolean(responder)) return false;
++      const params = reader.decodeStruct(Params);
++      const result = stub[methodName](...keys.map(key => params[key]));
++      if (Response) {
++        result.then(value => {
++          const builder = new codec.MessageV1Builder(
++              ordinal, codec.align(Response.encodedSize), codec.kMessageIsResponse, reader.requestID);
++          builder.encodeStruct(Response, new Response(value));
++          responder.accept(builder.finish());
++        });
++      }
++      return true;
++    }
++    function validateRequest(messageValidator) {
++      const message = messageValidator.message;
++      const method = byOrdinal.get(message.getName());
++      if (!method || (!method[3] && message.isResponse()) ||
++          Boolean(method[3]) !== message.expectsResponse()) return validator.validationError.NONE;
++      return method[2].validate(messageValidator, message.getHeaderNumBytes());
++    }
++    function validateResponse(messageValidator) {
++      const message = messageValidator.message;
++      const method = byOrdinal.get(message.getName());
++      if (!method || !method[3] || !message.isResponse()) return validator.validationError.NONE;
++      return method[3].validate(messageValidator, message.getHeaderNumBytes());
++    }
++)";
++    script_ << "    " << name << "Stub.prototype.accept = function(message) { return accept(this, message, null); };\n"
++            << "    " << name << "Stub.prototype.acceptWithResponder = function(message, responder) { "
++            << "return accept(this, message, responder); };\n"
++            << "    " << name << "Stub.prototype.validator = validateRequest;\n"
++            << "    " << name << "Proxy.prototype.validator = methods.some(method => method[3]) ? "
++            << "validateResponse : null;\n"
++            << "    for (const [ordinal, methodName, Params, Response, keys] of methods) {\n"
++            << "      " << name << "Ptr.prototype[methodName] = function(...args) {\n"
++            << "        return " << name << "Proxy.prototype[methodName].apply(this.ptr.getProxy(), args);\n"
++            << "      };\n"
++            << "      " << name << "Stub.prototype[methodName] = function(...args) {\n"
++            << "        return this.delegate_ && this.delegate_[methodName] && this.delegate_[methodName](...args);\n"
++            << "      };\n"
++            << "      " << name << "Proxy.prototype[methodName] = function(...args) {\n"
++            << R"(
++        const params = new Params();
++        keys.forEach((key, i) => { params[key] = args[i]; });
++        const builder = Response
++            ? new codec.MessageV1Builder(ordinal, codec.align(Params.encodedSize), codec.kMessageExpectsResponse, 0)
++            : new codec.MessageV0Builder(ordinal, codec.align(Params.encodedSize));
++        builder.encodeStruct(Params, params);
++        const message = builder.finish();
++        if (!Response) {
++          this.receiver_.accept(message);
++          return;
++        }
++        return this.receiver_.acceptAndExpectResponse(message)
++            .then(response => new codec.MessageReader(response).decodeStruct(Response))
++            .catch(error => { throw Error('Connection error: ' + error); });
++      };
++    }
++)";
++    script_ << "    const " << name << " = {\n"
++            << "      name: '" << module_.namespace_name << '.' << name << "', kVersion: " << version << ",\n"
++            << "      ptrClass: " << name << "Ptr, proxyClass: " << name << "Proxy, stubClass: " << name << "Stub,\n"
++            << "      validateRequest, validateResponse: " << name << "Proxy.prototype.validator,\n"
++            << "    };\n    exports." << name << " = " << name << ";\n"
++            << "    exports." << name << "Ptr = " << name << "Ptr;\n"
++            << "    exports." << name << "AssociatedPtr = " << name << "AssociatedPtr;\n  }\n";
++  }
++
+   const StructModule& module_;
++  std::optional<std::string> salt_;
+   std::ostringstream script_;
+ };
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_legacy_lite.inc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_legacy_lite.inc
+@@ -16,16 +16,32 @@
+ 
+ class LegacyLiteControlWriter {
+  public:
+-  LegacyLiteControlWriter(const StructModule& module, LegacyLiteOutput output)
+-      : module_(module), output_(output), namespace_(LegacyJsNamespace(module.namespace_name)) {}
++  LegacyLiteControlWriter(const StructModule& module, LegacyLiteOutput output,
++                          bool internals = true, const std::optional<std::string>& salt = {})
++      : module_(module), output_(output), namespace_(LegacyJsNamespace(module.namespace_name)),
++        internals_(internals), salt_(salt) {}
+ 
+   std::string Write() {
+-    if (!module_.imports.empty() || !module_.interfaces.empty() ||
++    if (!module_.imports.empty() || (internals_ && !module_.interfaces.empty()) ||
+         !module_.nested_enums.empty() || !module_.features.empty()) {
+-      throw std::invalid_argument("Legacy Mojo control bindings require a self-contained module");
++      throw std::invalid_argument("Legacy Mojo Lite bindings require a self-contained module");
+     }
+     if (output_ == LegacyLiteOutput::kClosure) {
+       script_ << "goog.require('mojo.internal');\n";
++      if (!module_.interfaces.empty()) {
++        script_ << "goog.require('mojo.internal.interfaceSupport');\n";
++      }
++    } else if (!internals_) {
++      if (output_ == LegacyLiteOutput::kModule) {
++        auto relative = fs::path("mojo/public/js/bindings.js")
++                            .lexically_relative(module_.path.parent_path()).generic_string();
++        if (!relative.starts_with('.')) {
++          relative = "./" + relative;
++        }
++        script_ << "import {mojo} from '" << relative << "';\n";
++      } else {
++        script_ << "'use strict';\nmojo.internal.exportModule('" << namespace_ << "');\n";
++      }
+     }
+     for (const auto& constant : module_.constants) {
+       if (constant.enumeration || constant.literal.builtin) {
+@@ -58,12 +74,31 @@
+     for (const auto& definition : module_.unions) {
+       Forward(definition.name);
+     }
++    for (const auto& interface : module_.interfaces) {
++      for (const auto& method : interface.methods) {
++        const auto prefix = MethodPrefix(interface, method);
++        Forward(prefix + "_Params");
++        if (method.response) {
++          Forward(prefix + "_ResponseParams");
++        }
++      }
++    }
+     for (const auto& structure : module_.structs) {
+       WriteStruct(structure);
+     }
+     for (const auto& definition : module_.unions) {
+       WriteUnion(definition);
+     }
++    for (const auto& interface : module_.interfaces) {
++      for (const auto& method : interface.methods) {
++        const auto prefix = MethodPrefix(interface, method);
++        WriteStruct({.name = prefix + "_Params", .fields = method.parameters});
++        if (method.response) {
++          WriteStruct({.name = prefix + "_ResponseParams", .fields = *method.response});
++        }
++      }
++      WriteInterface(interface);
++    }
+     return std::move(script_).str();
+   }
+ 
+@@ -132,6 +167,14 @@
+               "mojo.internal.Array(" + element.wire + ", " + Boolean(element.nullable) + ')',
+               "null", nullable};
+     }
++    if (container != module_.containers.end() && container->object_type == "Map") {
++      const auto key = Type(container->key);
++      const auto value = Type(container->value);
++      return {"Map<" + FieldDoc(key) + ", " + FieldDoc(value) + '>',
++              "mojo.internal.Map(" + key.wire + ", " + value.wire + ", " +
++                  Boolean(value.nullable) + ')',
++              "null", nullable};
++    }
+     const std::string prefix = "x:" + module_.namespace_name + '.';
+     if (!spec.starts_with(prefix)) {
+       throw std::invalid_argument("Unsupported legacy Mojo control type " + std::string(spec));
+@@ -255,8 +298,111 @@
+     }
+   }
+ 
++  static std::string MethodPrefix(const MojomInterface& interface, const MojomMethod& method) {
++    return interface.name + '_' + method.name;
++  }
++
++  void BeginClass(std::string_view name) {
++    Provide(name);
++    if (output_ == LegacyLiteOutput::kModule) {
++      script_ << "export class " << name << " {\n";
++    } else {
++      script_ << Name(name) << " = class {\n";
++    }
++  }
++
++  void EndClass() {
++    script_ << (output_ == LegacyLiteOutput::kModule ? "}\n" : "};\n");
++  }
++
++  void WriteInterface(const MojomInterface& interface) {
++    if (!interface.constants.empty()) {
++      throw std::invalid_argument("Unsupported legacy Mojo Lite interface constants in " + interface.name);
++    }
++    const auto ordinals = InterfaceMethodOrdinals(interface, salt_);
++    const auto& name = interface.name;
++    const auto identifier = module_.namespace_name + '.' + name;
++    const auto pending = name + "PendingReceiver";
++    const auto remote = name + "Remote";
++    const auto receiver = name + "Receiver";
++    const auto callback = name + "CallbackRouter";
++    const auto support = "mojo.internal.interfaceSupport.";
++    const auto method_specs = [&](const MojomMethod& method) {
++      const auto prefix = MethodPrefix(interface, method);
++      return std::to_string(ordinals.at(method.name)) + ", " + Name(prefix + "_ParamsSpec") + ".$, " +
++             (method.response ? Name(prefix + "_ResponseParamsSpec") + ".$" : "null");
++    };
++
++    BeginClass(pending);
++    script_ << "  constructor(handle) { this.handle = " << support << "getEndpointForReceiver(handle); }\n"
++            << "  bindInBrowser(scope = 'context') { " << support << "bind(this.handle, '"
++            << identifier << "', scope); }\n";
++    EndClass();
++    script_ << "/** @interface */\n";
++    BeginClass(name + "Interface");
++    for (const auto& method : interface.methods) {
++      script_ << "  " << WebUiFieldName(method.name) << "(...args) {}\n";
++    }
++    EndClass();
++
++    BeginClass(remote);
++    script_ << "  constructor(handle = undefined) {\n"
++            << "    this.proxy = new " << support << "InterfaceRemoteBase(" << Name(pending)
++            << ", handle);\n"
++            << "    this.$ = new " << support << "InterfaceRemoteBaseWrapper(this.proxy);\n"
++            << "    this.onConnectionError = this.proxy.getConnectionErrorEventRouter();\n  }\n";
++    for (const auto& method : interface.methods) {
++      if (method.sync.value_or(false) || method.result_union) {
++        throw std::invalid_argument("Unsupported legacy Mojo Lite method " + method.name);
++      }
++      script_ << "  " << WebUiFieldName(method.name) << "(...args) {\n"
++              << (method.response ? "    return " : "    ")
++              << "this.proxy.sendMessage(" << method_specs(method) << ", args, false);\n  }\n";
++    }
++    EndClass();
++
++    for (const bool router : {false, true}) {
++      BeginClass(router ? callback : receiver);
++      script_ << "  constructor(" << (router ? "" : "impl") << ") {\n"
++              << "    this.helper_internal_ = new " << support << "InterfaceReceiverHelperInternal("
++              << Name(remote) << ");\n"
++              << "    this.$ = new " << support << "InterfaceReceiverHelper(this.helper_internal_);\n";
++      if (router) {
++        script_ << "    this.router_ = new " << support << "CallbackRouter();\n";
++      }
++      for (const auto& method : interface.methods) {
++        const auto binding = WebUiFieldName(method.name);
++        if (router) {
++          script_ << "    this." << binding << " = new " << support
++                  << "InterfaceCallbackReceiver(this.router_);\n";
++        }
++        script_ << "    this.helper_internal_.registerHandler(" << method_specs(method) << ", ";
++        if (router) {
++          script_ << "this." << binding << ".createReceiverHandler(" << Boolean(method.response.has_value())
++                  << ')';
++        } else {
++          script_ << "impl." << binding << ".bind(impl)";
++        }
++        script_ << ", false);\n";
++      }
++      script_ << "    this.onConnectionError = this.helper_internal_.getConnectionErrorEventRouter();\n  }\n";
++      if (router) {
++        script_ << "  removeListener(id) { return this.router_.removeListener(id); }\n";
++      }
++      EndClass();
++    }
++    BeginClass(name);
++    script_ << "  static get $interfaceName() { return '" << identifier << "'; }\n"
++            << "  static getRemote() {\n"
++            << "    const remote = new " << Name(remote) << "();\n"
++            << "    remote.$.bindNewPipeAndPassReceiver().bindInBrowser();\n    return remote;\n  }\n";
++    EndClass();
++  }
++
+   const StructModule& module_;
+   LegacyLiteOutput output_;
+   std::string namespace_;
++  bool internals_;
++  std::optional<std::string> salt_;
+   std::ostringstream script_;
+ };
+--- a/src/3rdparty/chromium/extensions/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/BUILD.gn
+@@ -10,6 +10,12 @@
+ import("//tools/grit/repack.gni")
+ import("//ui/base/ui_features.gni")
+ 
++_filc_extension_mojo = false
++if (path_exists("//build/config/filc.gni")) {
++  import("//build/config/filc.gni")
++  _filc_extension_mojo = qt_filc_mojo_files != ""
++}
++
+ assert(enable_extensions_core)
+ assert(!is_fuchsia)
+ 
+@@ -70,16 +76,26 @@
+     "grit/extensions_renderer_resources.h",
+     "extensions_renderer_resources.pak",
+   ]
+-  grit_flags = [
+-    "-E",
+-    "mojom_root=" + rebase_path(root_gen_dir, root_build_dir),
+-  ]
+-
+-  deps = [
+-    "//extensions/common:mojom_js",
+-    "//extensions/common/api:mojom_js",
+-    "//services/device/public/mojom:mojom_js",
+-  ]
++  if (_filc_extension_mojo) {
++    filc_binary_data_pack = true
++    filc_pack_source_root = "//"
++    defines = [ "mojom_root=" + rebase_path(root_gen_dir, root_build_dir) ]
++    # These two JavaScript files are the generated inputs named in the GRD.
++    deps = [
++      "//extensions/common:keep_alive_js__generator",
++      "//extensions/common/api:mojom_js__generator",
++    ]
++  } else {
++    grit_flags = [
++      "-E",
++      "mojom_root=" + rebase_path(root_gen_dir, root_build_dir),
++    ]
++    deps = [
++      "//extensions/common:mojom_js",
++      "//extensions/common/api:mojom_js",
++      "//services/device/public/mojom:mojom_js",
++    ]
++  }
+ }
+ 
+ jumbo_static_library("test_support") {
+--- a/src/3rdparty/chromium/extensions/common/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/BUILD.gn
+@@ -86,6 +86,14 @@
+ ]
+ 
+ if (qt_filc_mojo_files != "") {
++  mojom("keep_alive") {
++    filc_struct_parser = true
++    filc_struct_variants = true
++    filc_legacy_extensions = true
++    disable_variants = true
++    sources = [ "mojom/keep_alive.mojom" ]
++  }
++
+   mojom("feature_enums") {
+     filc_enum_parser = true
+     disable_variants = true
+@@ -152,10 +160,14 @@
+   ]
+ 
+   if (qt_filc_mojo_files != "") {
+-    sources -= extension_feature_enum_sources + [ "mojom/extra_response_data.mojom" ]
++    sources -= extension_feature_enum_sources + [
++                 "mojom/extra_response_data.mojom",
++                 "mojom/keep_alive.mojom",
++               ]
+     public_deps += [
+       ":extra_response_data",
+       ":feature_enums",
++      ":keep_alive",
+     ]
+   }
+ 
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -36,6 +36,7 @@
+   filc_struct_parser = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
++  filc_legacy_extensions = true
+   sources = [ "mime_handler.mojom" ]
+ }
+ 
+--- a/src/3rdparty/chromium/mojo/public/js/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/js/BUILD.gn
+@@ -201,8 +201,10 @@
+     ":bindings",
+     ":bindings_lite",
+     ":bindings_module",
+-    "//mojo/public/mojom/base:base_js",
+   ]
++  if (is_chromeos) {
++    deps += [ "//mojo/public/mojom/base:base_js" ]
++  }
+ }
+ 
+ if (enable_webui_generate_code_cache) {
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -2377,14 +2377,15 @@
+       generator_js_target_name = "${target_name}_js__generator"
+ 
+       action(generator_js_target_name) {
+-        _native_controls = qt_filc_mojo_files != "" &&
+-                           defined(invoker.filc_legacy_controls) &&
+-                           invoker.filc_legacy_controls && !generate_js_fuzzing &&
+-                           !defined(invoker.input_root_override) &&
+-                           (!defined(invoker.js_generate_struct_deserializers) ||
+-                            !invoker.js_generate_struct_deserializers)
++        _native_controls = defined(invoker.filc_legacy_controls) && invoker.filc_legacy_controls
++        _native_extensions = defined(invoker.filc_legacy_extensions) && invoker.filc_legacy_extensions
++        _native_legacy = qt_filc_mojo_files != "" &&
++                         (_native_controls || _native_extensions) &&
++                         !generate_js_fuzzing && !defined(invoker.input_root_override) &&
++                         (!defined(invoker.js_generate_struct_deserializers) ||
++                          !invoker.js_generate_struct_deserializers)
+         sources = sources_list
+-        if (_native_controls) {
++        if (_native_legacy) {
+           script = qt_filc_mojo_files
+           run_script_directly = true
+           inputs = []
+@@ -2414,15 +2415,24 @@
+           ]
+         }
+ 
+-        if (_native_controls) {
++        if (_native_legacy) {
+           rsp_file = "$target_gen_dir/${target_name}.rsp"
+           write_file(rsp_file, filelist)
+           inputs += [ rsp_file ]
+           foreach(base_path, output_file_base_paths) {
+             inputs += [ "$root_gen_dir/$base_path-module" ]
+           }
+-          args = [
+-            "generate-legacy-control-mojom",
++          if (_native_extensions) {
++            args = [ "generate-legacy-extension-mojom" ]
++            if (!defined(invoker.scramble_message_ids) ||
++                invoker.scramble_message_ids) {
++              inputs += message_scrambling_inputs
++              args += message_scrambling_args
++            }
++          } else {
++            args = [ "generate-legacy-control-mojom" ]
++          }
++          args += [
+             "--input-root",
+             rebase_path("//.", root_build_dir),
+             "--input-root",

@@ -1,0 +1,931 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc
+new file mode 100644
+index 0000000..566eacc
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc
+@@ -0,0 +1,584 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++std::string WebUiFieldName(std::string_view name) {
++  std::string field;
++  bool capitalize = false;
++  for (const char character : name) {
++    if (character == '_') {
++      capitalize = !field.empty();
++      continue;
++    }
++    if (field.empty() && character >= 'A' && character <= 'Z') {
++      field += static_cast<char>(character - 'A' + 'a');
++    } else if (capitalize && character >= 'a' && character <= 'z') {
++      field += static_cast<char>(character - 'a' + 'A');
++    } else {
++      field += character;
++    }
++    capitalize = false;
++  }
++  return field;
++}
++
++std::string WebUiQualifiedName(std::string_view namespace_name, std::string_view name) {
++  std::string identifier;
++  while (!namespace_name.empty()) {
++    const size_t separator = namespace_name.find('.');
++    identifier += WebUiFieldName(namespace_name.substr(0, separator));
++    identifier += '_';
++    if (separator == namespace_name.npos) {
++      break;
++    }
++    namespace_name.remove_prefix(separator + 1);
++  }
++  identifier += name;
++  return identifier;
++}
++
++std::string WebUiUnionTag(std::string_view name) {
++  const auto uppercase = [](char c) { return c >= 'A' && c <= 'Z'; };
++  const auto lowercase = [](char c) { return c >= 'a' && c <= 'z'; };
++  std::string tag;
++  for (size_t index = 0; index < name.size(); ++index) {
++    const auto c = name[index];
++    if (index != 0 && uppercase(c) &&
++        (lowercase(name[index - 1]) ||
++         (uppercase(name[index - 1]) && index + 1 < name.size() && lowercase(name[index + 1])))) {
++      tag += '_';
++    }
++    tag += lowercase(c) ? static_cast<char>(c - 'a' + 'A') : c;
++  }
++  if (tag.starts_with("K_") && tag.size() > 2) {
++    tag.erase(0, 2);
++  }
++  return tag;
++}
++
++std::string WebUiBasePath(const StructModule& module) {
++  const auto found = module.metadata.find("webui_module_path");
++  if (found == module.metadata.end()) {
++    throw std::invalid_argument("Missing WebUI module path for " + module.path.string());
++  }
++  std::string path = found->second;
++  if (path.starts_with("chrome://resources/")) {
++    path.erase(0, std::string_view("chrome:").size());
++  }
++  const bool chrome_resources = path.starts_with("//resources/");
++  const size_t start = chrome_resources ? 2 : path.find_first_not_of('/');
++  if (start == path.npos) {
++    return "/";
++  }
++  path.erase(path.find_last_not_of('/') + 1);
++  return (chrome_resources ? "//" : "/") + path.substr(start) + '/';
++}
++
++std::string WebUiImportPath(const StructModule& source, const StructModule& target) {
++  constexpr std::string_view shared = "//resources/mojo";
++  const auto base = WebUiBasePath(source);
++  const auto target_base = WebUiBasePath(target);
++  const auto target_file = target_base + target.path.filename().string() + "-webui.js";
++  const bool source_shared = base.starts_with(shared);
++  const bool target_shared = target_base.starts_with(shared);
++  if (source_shared && !target_shared) {
++    throw std::invalid_argument("Shared WebUI Mojom import depends on " + target.path.string());
++  }
++  if ((target_base.starts_with("//resources/") && !target_shared) || source_shared != target_shared) {
++    return target_file;
++  }
++  const auto relative = fs::path(target_shared ? target_file.substr(shared.size()) : target_file)
++      .lexically_relative(source_shared ? base.substr(shared.size()) : base).generic_string();
++  if (relative.empty()) {
++    throw std::invalid_argument("Cannot resolve WebUI Mojom import " + target_file);
++  }
++  return relative.front() == '.' ? relative : "./" + relative;
++}
++
++struct WebUiBindingType {
++  std::string declaration;
++  std::string wire;
++  std::string initial;
++  bool nullable = false;
++  bool numeric_map_key = false;
++  bool enum_map_key = false;
++
++  std::string OptionalDeclaration() const {
++    return nullable ? '(' + declaration + " | null)" : declaration;
++  }
++};
++
++class WebUiModuleWriter {
++ public:
++  WebUiModuleWriter(const StructModule& module, const std::optional<std::string>& salt)
++      : module_(module), salt_(salt) {
++    AddNamedKinds(module_);
++    for (const auto* imported : module_.imports) {
++      AddNamedKinds(*imported);
++    }
++  }
++
++  std::string Write() {
++    for (const auto& definition : module_.enums) {
++      WriteEnum(definition);
++    }
++    for (const auto& definition : module_.nested_enums) {
++      WriteEnum(definition);
++    }
++    WriteConstants(module_.constants);
++    for (const auto& structure : module_.structs) {
++      WriteForwardDeclaration(structure.name);
++    }
++    for (const auto& union_type : module_.unions) {
++      WriteForwardDeclaration(union_type.name);
++    }
++    for (const auto& interface : module_.interfaces) {
++      for (const auto& method : interface.methods) {
++        if (method.result_union) {
++          throw std::invalid_argument("Unsupported WebUI Mojom result method " + method.name);
++        }
++        const auto name = interface.name + '_' + method.name;
++        WriteForwardDeclaration(name + "_Params");
++        if (method.response) {
++          WriteForwardDeclaration(name + "_ResponseParams");
++        }
++      }
++      WriteConstants(interface.constants, interface.name);
++      WriteInterface(interface);
++    }
++    for (const auto& structure : module_.structs) {
++      if (structure.native_only || structure.custom_serializer) {
++        throw std::invalid_argument("Unsupported WebUI Mojom struct " + structure.name);
++      }
++      WriteConstants(structure.constants, structure.name);
++      WriteStruct(structure.name, structure.fields);
++    }
++    for (const auto& union_type : module_.unions) {
++      WriteUnion(union_type);
++    }
++    for (const auto& interface : module_.interfaces) {
++      for (const auto& method : interface.methods) {
++        const auto name = interface.name + '_' + method.name;
++        WriteStruct(name + "_Params", method.parameters);
++        if (method.response) {
++          WriteStruct(name + "_ResponseParams", *method.response);
++        }
++      }
++    }
++    std::ostringstream file;
++    file << "// Generated from Mojom. Do not edit.\n\n" << kWebUiMojoImport;
++    for (const auto& [path, bindings] : imported_) {
++      file << "import {\n";
++      for (const auto& [symbol, binding] : bindings) {
++        file << "  " << (binding.type_only ? "type " : "") << symbol
++             << " as " << binding.alias << ",\n";
++      }
++      file << "} from '" << path << "';\n";
++    }
++    file << body_.view();
++    return file.str();
++  }
++
++ private:
++  struct NamedKind {
++    const StructModule* owner;
++    std::string name;
++    const MojomEnum* enumeration = nullptr;
++    bool interface = false;
++  };
++
++  struct Import {
++    std::string alias;
++    bool type_only;
++  };
++
++  void AddNamedKinds(const StructModule& owner) {
++    for (const auto& structure : owner.structs) {
++      kinds_.try_emplace(StructSpec(owner, structure.name), NamedKind{&owner, structure.name, nullptr});
++    }
++    for (const auto& union_type : owner.unions) {
++      kinds_.try_emplace(StructSpec(owner, union_type.name), NamedKind{&owner, union_type.name, nullptr});
++    }
++    for (const auto& interface : owner.interfaces) {
++      kinds_.try_emplace(StructSpec(owner, interface.name), NamedKind{&owner, interface.name, nullptr, true});
++    }
++    for (const auto* enums : {&owner.enums, &owner.nested_enums}) {
++      for (const auto& enumeration : *enums) {
++        const auto name = enumeration.owner.empty() ? enumeration.name
++                                                    : enumeration.owner + '_' + enumeration.name;
++        kinds_.try_emplace(EnumSpec(owner.namespace_name, enumeration), NamedKind{&owner, name, &enumeration});
++      }
++    }
++  }
++
++  std::string Name(const NamedKind& named, std::string_view suffix = {}) {
++    auto identifier = named.name + std::string(suffix);
++    if (named.owner == &module_) {
++      return identifier;
++    }
++    auto& symbols = imported_[WebUiImportPath(module_, *named.owner)];
++    auto qualified = WebUiQualifiedName(named.owner->namespace_name, identifier);
++    const bool type_only = suffix.empty() && !named.enumeration && !named.interface;
++    symbols.emplace(identifier, Import{qualified, type_only});
++    return qualified;
++  }
++
++  WebUiBindingType Endpoint(const NamedKind& named, std::string_view kind, bool nullable) {
++    const bool associated = kind == "pending_associated_remote" || kind == "pending_associated_receiver";
++    const bool receiver = kind == "pending_receiver" || kind == "pending_associated_receiver";
++    auto name = Name(named, receiver ? "PendingReceiver" : "Remote");
++    std::string wire = associated ? "mojo.internal.AssociatedInterface" : "mojo.internal.Interface";
++    wire += receiver ? "Request(" : "Proxy(";
++    wire += name + ')';
++    return {associated ? "object" : std::move(name), std::move(wire), "null", nullable};
++  }
++
++  WebUiBindingType Type(std::string_view spec) {
++    const bool nullable = spec.starts_with('?');
++    if (nullable) {
++      spec.remove_prefix(1);
++    }
++    static constexpr WebUiScalar scalars[]{
++        {"b", "Bool", "boolean", "false"}, {"i8", "Int8"}, {"u8", "Uint8"},
++        {"i16", "Int16"}, {"u16", "Uint16"}, {"i32", "Int32"}, {"u32", "Uint32"},
++        {"i64", "Int64", "bigint", "BigInt(0)"}, {"u64", "Uint64", "bigint", "BigInt(0)"},
++        {"f", "Float"}, {"d", "Double"}, {"s", "String", "string", "null"},
++    };
++    if (const auto scalar = std::ranges::find(scalars, spec, &WebUiScalar::spec); scalar != std::end(scalars)) {
++      const bool index = scalar->value_type == "number" || scalar->value_type == "string";
++      return {std::string(scalar->value_type), "mojo.internal." + std::string(scalar->bindings_type),
++              nullable ? "null" : std::string(scalar->default_value), nullable, index};
++    }
++    if (spec == "h" || spec.starts_with("h:")) {
++      return {"MojoHandle", "mojo.internal.Handle", "null", nullable};
++    }
++    const auto container = std::ranges::find(module_.containers, spec, &StructModule::ContainerKind::spec);
++    if (container != module_.containers.end()) {
++      if (const auto endpoint = std::ranges::find(endpoint_kinds, container->object_type, &EndpointKind::object_type);
++          endpoint != std::end(endpoint_kinds)) {
++        return Endpoint(kinds_.at(container->value), endpoint->name, nullable);
++      }
++      const auto value = Type(container->value);
++      const auto nullable_element = value.nullable ? "true" : "false";
++      if (container->object_type == "Array") {
++        return {"Array<" + value.OptionalDeclaration() + '>',
++                "mojo.internal.Array(" + value.wire + ", " + nullable_element + ')', "null", nullable};
++      }
++      if (container->object_type == "Map") {
++        const auto key = Type(container->key);
++        const auto mapped = value.OptionalDeclaration();
++        auto declaration = "Map<" + key.OptionalDeclaration() + ", " + mapped + '>';
++        if (!key.nullable && key.enum_map_key) {
++          declaration = "{[key in " + key.declaration + "]?: " + mapped + '}';
++        } else if (!key.nullable && key.numeric_map_key) {
++          declaration = "{[key: " + key.declaration + "]: " + mapped + '}';
++        }
++        return {std::move(declaration),
++                "mojo.internal.Map(" + key.wire + ", " + value.wire + ", " + nullable_element + ')',
++                "null", nullable};
++      }
++    }
++    const auto named = kinds_.find(spec);
++    if (named == kinds_.end()) {
++      throw std::invalid_argument("Unsupported WebUI Mojom type " + std::string(spec));
++    }
++    if (named->second.interface) {
++      return Endpoint(named->second, "pending_remote", nullable);
++    }
++    const auto* enumeration = named->second.enumeration;
++    std::string initial = "null";
++    if (enumeration && !nullable) {
++      const auto first = std::ranges::min_element(enumeration->fields, {}, &EnumField::numeric_value);
++      initial = first == enumeration->fields.end() ? "0" : std::to_string(first->numeric_value);
++    }
++    return {Name(named->second), Name(named->second, "Spec") + ".$",
++            std::move(initial), nullable, false, enumeration != nullptr};
++  }
++
++  std::string Literal(const MojomLiteral& literal, const WebUiBindingType& kind) const {
++    if (literal.builtin) {
++      if (literal.text.ends_with(".NAN")) {
++        return "NaN";
++      }
++      return literal.text.ends_with(".NEGATIVE_INFINITY") ? "-Infinity" : "Infinity";
++    }
++    if (kind.declaration == "bigint") {
++      if (literal.text.starts_with("-0x") || literal.text.starts_with("-0X")) {
++        return "-BigInt('" + literal.text.substr(1) + "')";
++      }
++      return "BigInt('" + literal.text + "')";
++    }
++    return literal.text == "default" ? "null" : literal.text;
++  }
++
++  std::string Default(const StructField& field, const WebUiBindingType& kind) const {
++    if (field.union_default) {
++      return kind.initial;
++    }
++    if (field.enum_default) {
++      return kind.declaration + '.' + field.enum_default->substr(field.enum_default->rfind('.') + 1);
++    }
++    return field.default_value ? Literal(*field.default_value, kind) : kind.initial;
++  }
++
++  void WriteConstants(std::span<const MojomConstant> constants, std::string_view owner = {}) {
++    for (const auto& constant : constants) {
++      const auto name = (owner.empty() ? std::string() : std::string(owner) + '_') + WebUiUnionTag(constant.name);
++      if (constant.enumeration) {
++        const auto& enumeration = *constant.enumeration;
++        const auto type = Type(enumeration.type.resolved.spec).declaration;
++        body_ << "\nexport const " << name << ": " << type << " = "
++              << type << '.' << enumeration.value.substr(enumeration.value.rfind('.') + 1) << ";\n";
++      } else {
++        const auto kind = Type(constant.literal.spec);
++        body_ << "\nexport const " << name << ": " << kind.declaration << " = "
++              << Literal(constant.literal, kind) << ";\n";
++      }
++    }
++  }
++
++  void WriteEnum(const MojomEnum& enumeration) {
++    if (enumeration.native_only) {
++      throw std::invalid_argument("Native Mojom enum requires C++ serialization " + enumeration.name);
++    }
++    const auto name = enumeration.owner.empty() ? enumeration.name : enumeration.owner + '_' + enumeration.name;
++    body_ << "\nexport const " << name
++          << "Spec: { $: mojo.internal.MojomType } = { $: mojo.internal.Enum() };\n"
++          << "export enum " << name << " {\n";
++    if (!enumeration.fields.empty()) {
++      const auto [low, high] = std::ranges::minmax_element(enumeration.fields, {}, &EnumField::numeric_value);
++      body_ << "  MIN_VALUE = " << low->numeric_value << ",\n  MAX_VALUE = " << high->numeric_value << ",\n";
++    }
++    for (const auto& field : enumeration.fields) {
++      body_ << "  " << field.name << " = " << field.numeric_value << ",\n";
++    }
++    body_ << "}\n";
++  }
++
++  void WriteForwardDeclaration(std::string_view name) {
++    body_ << "\nexport const " << name << "Spec: { $: mojo.internal.MojomType } =\n"
++          << "    { $: {} as unknown as mojo.internal.MojomType };\n";
++  }
++
++  std::string WireFieldName(const StructField& original, WireField::Part part) const {
++    auto name = WebUiFieldName(original.name);
++    if (part == WireField::Part::kPresence) {
++      name += "_$flag";
++    } else if (part == WireField::Part::kValue) {
++      name += "_$value";
++    }
++    return name;
++  }
++
++  void WriteStruct(std::string_view name, const std::vector<StructField>& fields) {
++    const auto layout = PackFields(fields);
++    const auto type = std::string(name) + "MojoType";
++    body_ << "\nexport interface " << type << " {\n";
++    for (const auto index : layout.packed_order) {
++      const auto& wire = layout.wire_fields[index];
++      if (wire.part != WireField::Part::kValue) {
++        const auto& original = fields[wire.source_index];
++        body_ << "  " << WebUiFieldName(original.name) << ": "
++              << Type(original.spec).OptionalDeclaration() << ";\n";
++      }
++    }
++    body_ << "}\n\nexport type " << name << " = " << type << ";\n\n"
++          << "mojo.internal.Struct<" << type << ">(" << name << "Spec.$, '" << name << "', [\n";
++    for (size_t index = 0; index < layout.wire_fields.size(); ++index) {
++      const auto& wire = layout.wire_fields[index];
++      const auto& original = fields[wire.source_index];
++      const auto kind = Type(wire.field.spec);
++      const auto& placement = layout.placements[index];
++      body_ << "  mojo.internal.StructField<" << type << ", " << kind.declaration << ">(\n"
++            << "      '" << WireFieldName(original, wire.part) << "', " << placement.offset << ", "
++            << placement.bit << ", " << kind.wire << ", " << Default(wire.field, kind) << ", "
++            << (kind.nullable ? "true" : "false") << ", " << wire.field.minimum_version.value_or(0) << ", ";
++      if (wire.part == WireField::Part::kField) {
++        body_ << "undefined";
++      } else {
++        const bool presence = wire.part == WireField::Part::kPresence;
++        body_ << "{isPrimary: " << (presence ? "true" : "false")
++              << ", originalFieldName: '" << WebUiFieldName(original.name) << "'";
++        if (presence) {
++          body_ << ", linkedValueFieldName: '" << WireFieldName(original, WireField::Part::kValue) << "'";
++        }
++        body_ << '}';
++      }
++      body_ << ", undefined),\n";
++    }
++    body_ << "], [";
++    for (const auto& version : layout.versions) {
++      body_ << '[' << version.version << ", " << version.bytes << "],";
++    }
++    body_ << "]);\n";
++  }
++
++  void WriteUnion(const MojomUnion& definition) {
++    body_ << "\nmojo.internal.Union(" << definition.name << "Spec.$, '" << definition.name << "', {\n";
++    for (const auto& field : definition.fields) {
++      const auto type = Type(field.spec);
++      body_ << "  '" << WebUiFieldName(field.name) << "': {ordinal: " << field.ordinal << ", type: " << type.wire;
++      if (type.nullable) {
++        body_ << ", nullable: true";
++      }
++      body_ << "},\n";
++    }
++    body_ << "});\n\nexport interface " << definition.name << " {\n";
++    for (const auto& field : definition.fields) {
++      body_ << "  " << WebUiFieldName(field.name) << "?: " << Type(field.spec).OptionalDeclaration() << ";\n";
++    }
++    body_ << "}\n\nexport enum " << definition.name << "FieldTags {\n";
++    for (const auto& field : definition.fields) {
++      body_ << "  " << WebUiUnionTag(field.name) << ",\n";
++    }
++    body_ << "}\n\nexport function which" << definition.name << "(value: " << definition.name
++          << "): " << definition.name << "FieldTags {\n";
++    const StructField* fallback = nullptr;
++    for (const auto& field : definition.fields) {
++      const auto name = WebUiFieldName(field.name);
++      body_ << "  if (value." << name << " !== null && value." << name << " !== undefined) {\n"
++            << "    return " << definition.name << "FieldTags." << WebUiUnionTag(field.name) << ";\n  }\n";
++      if (field.union_default) {
++        fallback = &field;
++      }
++    }
++    if (definition.extensible && fallback) {
++      body_ << "  return " << definition.name << "FieldTags." << WebUiUnionTag(fallback->name) << ";\n";
++    } else {
++      body_ << "  throw new Error('no union field has been set, this is an illegal state');\n";
++    }
++    body_ << "}\n";
++  }
++
++  std::string ParameterName(const StructField& parameter) const {
++    auto name = WebUiFieldName(parameter.name);
++    static constexpr std::string_view keywords[]{
++        "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default",
++        "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function",
++        "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null",
++        "package", "private", "protected", "public", "return", "static", "super", "switch", "this",
++        "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
++    };
++    if (std::ranges::find(keywords, name) != std::end(keywords)) {
++      name += '_';
++    }
++    return name;
++  }
++
++  void WriteMethodSignature(const MojomMethod& method) {
++    body_ << "  " << WebUiFieldName(method.name) << '(';
++    std::string_view separator;
++    for (const auto& param : method.parameters) {
++      body_ << separator << ParameterName(param) << ": " << Type(param.spec).OptionalDeclaration();
++      separator = ", ";
++    }
++    body_ << "): ";
++    if (!method.response) {
++      body_ << "void";
++    } else if (method.response->empty()) {
++      body_ << "Promise<void>";
++    } else {
++      body_ << "Promise<{";
++      for (const auto& param : *method.response) {
++        body_ << ' ' << WebUiFieldName(param.name) << ": " << Type(param.spec).OptionalDeclaration() << ';';
++      }
++      body_ << " }>";
++    }
++  }
++
++  void WriteMessageTypes(std::string_view interface, const MojomMethod& method, uint32_t ordinal) {
++    const auto base = std::string(interface) + '_' + method.name;
++    body_ << ordinal << ", " << base << "_ParamsSpec.$, ";
++    if (method.response) {
++      body_ << base << "_ResponseParamsSpec.$";
++    } else {
++      body_ << "null";
++    }
++  }
++
++  void WriteInterface(const MojomInterface& interface) {
++    const auto& name = interface.name;
++    const auto ordinals = InterfaceMethodOrdinals(interface, salt_);
++    const auto endpoint = "mojo.internal.interfaceSupport.";
++    const auto qualified = module_.namespace_name + '.' + name;
++    body_ << "\nexport class " << name << "PendingReceiver implements " << endpoint << "PendingReceiver {\n"
++          << "  handle: " << endpoint << "Endpoint;\n"
++          << "  constructor(handle: MojoHandle | " << endpoint << "Endpoint) {\n"
++          << "    this.handle = " << endpoint << "getEndpointForReceiver(handle);\n  }\n"
++          << "  bindInBrowser(scope: string = 'context') {\n"
++          << "    " << endpoint << "bind(this.handle, '" << qualified << "', scope);\n"
++          << "  }\n}\n\nexport interface " << name << "Interface {\n";
++    for (const auto& method : interface.methods) {
++      WriteMethodSignature(method);
++      body_ << ";\n";
++    }
++    body_ << "}\n\nexport class " << name << "Remote implements " << name << "Interface {\n"
++          << "  private proxy: " << endpoint << "InterfaceRemoteBase<" << name << "PendingReceiver>;\n"
++          << "  $: " << endpoint << "InterfaceRemoteBaseWrapper<" << name << "PendingReceiver>;\n"
++          << "  onConnectionError: " << endpoint << "ConnectionErrorEventRouter;\n"
++          << "  constructor(handle?: MojoHandle | " << endpoint << "Endpoint) {\n"
++          << "    this.proxy = new " << endpoint << "InterfaceRemoteBase(" << name << "PendingReceiver, handle);\n"
++          << "    this.$ = new " << endpoint << "InterfaceRemoteBaseWrapper(this.proxy);\n"
++          << "    this.onConnectionError = this.proxy.getConnectionErrorEventRouter();\n  }\n";
++    for (const auto& method : interface.methods) {
++      WriteMethodSignature(method);
++      body_ << " {\n    " << (method.response ? "return " : "") << "this.proxy.sendMessage(";
++      WriteMessageTypes(name, method, ordinals.at(method.name));
++      body_ << ", [";
++      std::string_view separator;
++      for (const auto& param : method.parameters) {
++        body_ << separator << ParameterName(param);
++        separator = ", ";
++      }
++      body_ << "], false);\n  }\n";
++    }
++    body_ << "}\n\nexport class " << name << "Receiver {\n"
++          << "  private helper: " << endpoint << "InterfaceReceiverHelperInternal<" << name << "Remote>;\n"
++          << "  $: " << endpoint << "InterfaceReceiverHelper<" << name << "Remote>;\n"
++          << "  onConnectionError: " << endpoint << "ConnectionErrorEventRouter;\n"
++          << "  constructor(" << (interface.methods.empty() ? "_impl" : "impl") << ": " << name << "Interface) {\n"
++          << "    this.helper = new " << endpoint << "InterfaceReceiverHelperInternal(" << name << "Remote);\n"
++          << "    this.$ = new " << endpoint << "InterfaceReceiverHelper(this.helper);\n";
++    for (const auto& method : interface.methods) {
++      const auto field = WebUiFieldName(method.name);
++      body_ << "    this.helper.registerHandler(";
++      WriteMessageTypes(name, method, ordinals.at(method.name));
++      body_ << ", impl." << field << ".bind(impl), false);\n";
++    }
++    body_ << "    this.onConnectionError = this.helper.getConnectionErrorEventRouter();\n  }\n}\n"
++          << "\nexport class " << name << " {\n"
++          << "  static get $interfaceName(): string { return '" << qualified << "'; }\n"
++          << "  static getRemote(): " << name << "Remote {\n"
++          << "    const remote = new " << name << "Remote;\n"
++          << "    remote.$.bindNewPipeAndPassReceiver().bindInBrowser();\n"
++          << "    return remote;\n  }\n}\n\n"
++          << "export class " << name << "CallbackRouter {\n"
++          << "  private helper: " << endpoint << "InterfaceReceiverHelperInternal<" << name << "Remote>;\n"
++          << "  $: " << endpoint << "InterfaceReceiverHelper<" << name << "Remote>;\n"
++          << "  router_: " << endpoint << "CallbackRouter;\n"
++          << "  onConnectionError: " << endpoint << "ConnectionErrorEventRouter;\n";
++    for (const auto& method : interface.methods) {
++      body_ << "  " << WebUiFieldName(method.name) << ": " << endpoint << "InterfaceCallbackReceiver;\n";
++    }
++    body_ << "  constructor() {\n"
++          << "    this.helper = new " << endpoint << "InterfaceReceiverHelperInternal(" << name << "Remote);\n"
++          << "    this.$ = new " << endpoint << "InterfaceReceiverHelper(this.helper);\n"
++          << "    this.router_ = new " << endpoint << "CallbackRouter;\n";
++    for (const auto& method : interface.methods) {
++      const auto field = WebUiFieldName(method.name);
++      body_ << "    this." << field << " = new " << endpoint << "InterfaceCallbackReceiver(this.router_);\n"
++            << "    this.helper.registerHandler(";
++      WriteMessageTypes(name, method, ordinals.at(method.name));
++      body_ << ", this." << field << ".createReceiverHandler(" << (method.response ? "true" : "false") << "), false);\n";
++    }
++    body_ << "    this.onConnectionError = this.helper.getConnectionErrorEventRouter();\n  }\n"
++          << "  removeListener(id: number): boolean { return this.router_.removeListener(id); }\n"
++          << "}\n";
++  }
++
++  const StructModule& module_;
++  const std::optional<std::string>& salt_;
++  std::map<std::string, NamedKind, std::less<>> kinds_;
++  std::map<std::string, std::map<std::string, Import>> imported_;
++  std::ostringstream body_;
++};
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+old mode 100755
+new mode 100644
+index 324ecec..3d24280
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -7053,6 +7053,29 @@ uint32_t ScrambledMethodOrdinal(std::string_view input) {
+          (uint32_t{digest[2]} << 16) | (uint32_t{digest[3] & 0x7fu} << 24);
+ }
+ 
++std::map<std::string_view, uint32_t> InterfaceMethodOrdinals(
++    const MojomInterface& interface, const std::optional<std::string>& salt) {
++  std::map<std::string_view, uint32_t> ordinals;
++  std::set<uint32_t> assigned;
++  const std::string prefix = salt ? *salt + interface.name : std::string{};
++  uint32_t index = 0;
++  for (const auto& method : interface.methods) {
++    auto ordinal = static_cast<uint32_t>(method.ordinal);
++    if (salt && !method.explicit_ordinal) {
++      do {
++        if (++index == 1'000'000) {
++          throw std::runtime_error("Could not assign Mojom message IDs for " + interface.name);
++        }
++        ordinal = ScrambledMethodOrdinal(prefix + std::to_string(index));
++      } while (!assigned.insert(ordinal).second);
++    }
++    ordinals.emplace(method.name, ordinal);
++  }
++  return ordinals;
++}
++
++#include "qt_filc_mojom_webui.inc"
++
+ std::string WriteStructMessageIds(const StructModule& module, std::string_view path,
+                                   const std::optional<std::string>& salt) {
+   if (module.interfaces.empty()) {
+@@ -7064,20 +7087,9 @@ std::string WriteStructMessageIds(const StructModule& module, std::string_view p
+   out << "#include <stdint.h>\n\nnamespace " << name_space << " {\n";
+   for (const auto& interface : module.interfaces) {
+     out << "\nenum class " << interface.name << " : uint32_t {\n";
+-    std::set<uint32_t> assigned;
+-    const std::string prefix = salt ? *salt + interface.name : std::string{};
+-    uint32_t index = 0;
++    const auto ordinals = InterfaceMethodOrdinals(interface, salt);
+     for (const auto& method : interface.methods) {
+-      auto ordinal = static_cast<uint32_t>(method.ordinal);
+-      if (salt && !method.explicit_ordinal) {
+-        do {
+-          if (++index == 1'000'000) {
+-            throw std::runtime_error("Could not assign Mojom message IDs for " + interface.name);
+-          }
+-          ordinal = ScrambledMethodOrdinal(prefix + std::to_string(index));
+-        } while (!assigned.insert(ordinal).second);
+-      }
+-      out << "  k" << method.name << " = " << ordinal << ",\n";
++      out << "  k" << method.name << " = " << ordinals.at(method.name) << ",\n";
+     }
+     out << "};\n";
+   }
+@@ -7089,14 +7101,16 @@ std::string WriteStructMessageIds(const StructModule& module, std::string_view p
+ 
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
++  const bool structured_webui = output_kind == MojomOutput::kStructWebUi;
+   if (!options.import_manifest.empty() && output_kind != MojomOutput::kStructModule &&
+-      output_kind != MojomOutput::kSharedStructCpp && output_kind != MojomOutput::kVariantStructCpp) {
++      output_kind != MojomOutput::kSharedStructCpp && output_kind != MojomOutput::kVariantStructCpp &&
++      !structured_webui) {
+     throw std::runtime_error("Only struct module and binding generators read Mojom build metadata");
+   }
+   std::optional<std::string> message_id_salt;
+   if (!options.message_id_salts.empty()) {
+-    if (output_kind != MojomOutput::kStructMessageIds) {
+-      throw std::runtime_error("Only struct and interface message IDs accept a Mojom salt");
++    if (output_kind != MojomOutput::kStructMessageIds && !structured_webui) {
++      throw std::runtime_error("Only struct message IDs and structured WebUI bindings accept a Mojom salt");
+     }
+     message_id_salt.emplace();
+     for (const auto& salt : options.message_id_salts) {
+@@ -7111,7 +7125,8 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   if (!options.typemap.empty() && (!variant_bindings || geometry_variant)) {
+     throw std::runtime_error("Only enum and struct variants accept a C++ typemap");
+   }
+-  if ((output_kind == MojomOutput::kEnumWebUi || output_kind == MojomOutput::kScalarStructWebUi) &&
++  if ((output_kind == MojomOutput::kEnumWebUi || output_kind == MojomOutput::kScalarStructWebUi ||
++       structured_webui) &&
+       !options.metadata.contains("webui_module_path")) {
+     throw std::runtime_error("WebUI bindings require a Mojom WebUI module path");
+   }
+@@ -7140,7 +7155,7 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+     return;
+   }
+   std::optional<ParsedMojomInputs> struct_modules;
+-  if (struct_variant) {
++  if (struct_variant || structured_webui) {
+     struct_modules.emplace(ReadStructModules(options, inputs));
+   }
+   std::map<fs::path, std::string> modules;
+@@ -7156,6 +7171,12 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+     };
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
++      if (structured_webui) {
++        append("-webui.ts", WebUiModuleWriter(module, message_id_salt).Write());
++        append("-converters.ts", "// Generated from Mojom. Do not edit.\n" +
++                                    std::string(kWebUiMojoImport));
++        continue;
++      }
+       const auto includes = StructVariantHeaders(module, typemap, options.blink);
+       for (auto& [suffix, contents] :
+            WriteStructVariantBindings(module, relative, exports, options.blink,
+@@ -7209,6 +7230,7 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+       case MojomOutput::kVariantScalarStructCpp:
+       case MojomOutput::kVariantStructCpp:
+       case MojomOutput::kScalarStructWebUi:
++      case MojomOutput::kStructWebUi:
+       case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+       case MojomOutput::kEnumModule:
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+old mode 100755
+new mode 100644
+index fb30342..6243469
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -59,6 +59,7 @@ enum class MojomOutput {
+   kVariantStructCpp,
+   kEnumWebUi,
+   kScalarStructWebUi,
++  kStructWebUi,
+   kMessageIds,
+   kStructMessageIds,
+ };
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+old mode 100755
+new mode 100644
+index c347f50..4060440
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -169,6 +169,8 @@ int main(int argc, char* argv[]) {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kEnumWebUi);
+     } else if (mode == "generate-webui-scalar-struct-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kScalarStructWebUi);
++    } else if (mode == "generate-webui-struct-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kStructWebUi);
+     } else if (mode == "generate-enum-message-ids") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kMessageIds);
+     } else if (mode == "generate-struct-message-ids") {
+@@ -181,7 +183,7 @@ int main(int argc, char* argv[]) {
+           "generate-variant-enum-mojom, generate-variant-geometry-mojom, "
+           "generate-variant-scalar-struct-mojom, generate-variant-struct-mojom, "
+           "generate-webui-enum-mojom, "
+-          "generate-webui-scalar-struct-mojom, "
++          "generate-webui-scalar-struct-mojom, generate-webui-struct-mojom, "
+           "generate-enum-message-ids, or generate-struct-message-ids");
+     }
+   } catch (const std::exception& error) {
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index ffcd536..e1924f7 100755
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -570,6 +570,7 @@ template("mojom") {
+              [
+                "cpp_typemaps",
+                "blink_cpp_typemaps",
++               "filc_webui_structs",
+              ])
+ 
+   require_full_cpp_deps =
+@@ -2524,14 +2525,16 @@ template("mojom") {
+             defined(invoker.filc_enum_parser) && invoker.filc_enum_parser
+         _filc_ts_scalar_struct = defined(invoker.filc_webui_scalar_structs) &&
+                                  invoker.filc_webui_scalar_structs
++        _filc_ts_struct =
++            defined(invoker.filc_webui_structs) && invoker.filc_webui_structs
+         _filc_ts_native = qt_filc_mojo_files != "" &&
+-            (_filc_ts_enum || _filc_ts_scalar_struct) &&
++            (_filc_ts_enum || _filc_ts_scalar_struct || _filc_ts_struct) &&
+             !defined(invoker.ts_typemaps) &&
+             !defined(invoker.input_root_override) &&
+             (!defined(invoker.disallow_native_types) || !invoker.disallow_native_types) &&
+             (!defined(invoker.js_generate_struct_deserializers) ||
+              !invoker.js_generate_struct_deserializers)
+-        not_needed([ "_filc_ts_enum", "_filc_ts_scalar_struct" ])
++        not_needed([ "_filc_ts_enum", "_filc_ts_scalar_struct", "_filc_ts_struct" ])
+         outputs = []
+         foreach(base_path, output_file_base_paths) {
+           outputs += [
+@@ -2548,7 +2551,9 @@ template("mojom") {
+           write_file(rsp_file, source_filelist)
+           inputs = [ rsp_file ]
+           _filc_command = "generate-webui-enum-mojom"
+-          if (_filc_ts_scalar_struct) {
++          if (_filc_ts_struct) {
++            _filc_command = "generate-webui-struct-mojom"
++          } else if (_filc_ts_scalar_struct) {
+             _filc_command = "generate-webui-scalar-struct-mojom"
+           }
+           args = [
+@@ -2564,6 +2569,21 @@ template("mojom") {
+             "--add-module-metadata",
+             "webui_module_path=${invoker.webui_module_path}",
+           ]
++          if (_filc_ts_struct) {
++            inputs += [ build_metadata_filename ]
++            foreach(base_path, output_file_base_paths) {
++              inputs += [ "$root_gen_dir/$base_path-module" ]
++            }
++            args += [
++              "--check-imports",
++              rebase_path(build_metadata_filename, root_build_dir),
++            ]
++            if (!defined(invoker.scramble_message_ids) ||
++                invoker.scramble_message_ids) {
++              inputs += message_scrambling_inputs
++              args += message_scrambling_args
++            }
++          }
+           foreach(enabled_feature, enabled_features) {
+             args += [
+               "--enable-feature",
+diff --git a/src/3rdparty/chromium/content/browser/indexed_db/BUILD.gn b/src/3rdparty/chromium/content/browser/indexed_db/BUILD.gn
+old mode 100755
+new mode 100644
+index 612bf49..b8ed1eb
+--- a/src/3rdparty/chromium/content/browser/indexed_db/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/indexed_db/BUILD.gn
+@@ -185,6 +185,7 @@ source_set("unit_tests") {
+ 
+ mojom("internals_mojo_bindings") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   sources = [ "indexed_db_internals.mojom" ]
+diff --git a/src/3rdparty/chromium/components/services/storage/privileged/mojom/BUILD.gn b/src/3rdparty/chromium/components/services/storage/privileged/mojom/BUILD.gn
+old mode 100755
+new mode 100644
+index a111b0d..0aef1be
+--- a/src/3rdparty/chromium/components/services/storage/privileged/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/components/services/storage/privileged/mojom/BUILD.gn
+@@ -7,6 +7,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ # Privileged interfaces that are exposed to WebUI renderers.
+ mojom("mojom_webui") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   sources = [
+diff --git a/src/3rdparty/chromium/components/services/storage/public/mojom/buckets/BUILD.gn b/src/3rdparty/chromium/components/services/storage/public/mojom/buckets/BUILD.gn
+old mode 100755
+new mode 100644
+index dc0144f..7a798c8
+--- a/src/3rdparty/chromium/components/services/storage/public/mojom/buckets/BUILD.gn
++++ b/src/3rdparty/chromium/components/services/storage/public/mojom/buckets/BUILD.gn
+@@ -6,6 +6,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("buckets") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   sources = [
+diff --git a/src/3rdparty/chromium/third_party/blink/public/mojom/quota/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/mojom/quota/BUILD.gn
+old mode 100755
+new mode 100644
+index 80e4f33..aa8a317
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/quota/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/quota/BUILD.gn
+@@ -6,6 +6,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("quota") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_struct_variants = true
+   sources = [
+     "quota_manager_host.mojom",
+diff --git a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+old mode 100755
+new mode 100644
+index 0ce1b33..304caa4
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -1383,6 +1383,7 @@ mojom("url_loader_base") {
+ # Make this a separate target to avoid a circular dependency.
+ mojom("mojom_schemeful_site") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   generate_java = true
+diff --git a/src/3rdparty/chromium/third_party/blink/public/mojom/storage_key/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/mojom/storage_key/BUILD.gn
+old mode 100755
+new mode 100644
+index 00fb5fc..619cea1
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/storage_key/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/storage_key/BUILD.gn
+@@ -6,6 +6,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("storage_key") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   sources = [
+diff --git a/src/3rdparty/chromium/third_party/blink/public/mojom/tokens/BUILD.gn b/src/3rdparty/chromium/third_party/blink/public/mojom/tokens/BUILD.gn
+old mode 100755
+new mode 100644
+index 4e937df..15e0ab4
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/tokens/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/tokens/BUILD.gn
+@@ -7,6 +7,7 @@ import("//third_party/blink/public/public_features.gni")
+ 
+ mojom_component("tokens") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   output_prefix = "tokens_mojom"
+diff --git a/src/3rdparty/chromium/url/mojom/BUILD.gn b/src/3rdparty/chromium/url/mojom/BUILD.gn
+old mode 100755
+new mode 100644
+index 28da4cc..5f5cf32
+--- a/src/3rdparty/chromium/url/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/url/mojom/BUILD.gn
+@@ -6,6 +6,7 @@ import("//mojo/public/tools/bindings/mojom.gni")
+ 
+ mojom("url_mojom_gurl") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_struct_variants = true
+   generate_java = true
+   sources = [ "url.mojom" ]
+@@ -51,6 +52,7 @@ mojom("url_mojom_gurl") {
+ 
+ mojom("url_mojom_origin") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   filc_struct_variants = true
+   generate_java = true

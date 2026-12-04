@@ -12,6 +12,7 @@
 #include <future>
 #include <initializer_list>
 #include <iostream>
+#include <set>
 #include <span>
 #include <sstream>
 #include <string_view>
@@ -66,6 +67,8 @@ void require(bool condition, std::string message)
 
 struct TestRun
 {
+    TestRun() = default;
+
     const fs::path root = fs::read_symlink("/proc/self/exe").parent_path().parent_path();
     const fs::path fil = env("FILC_ROOT", "/opt/fil");
     const fs::path cc = fil / "bin/filcc";
@@ -2246,6 +2249,43 @@ void devToolsRecorder(const TestRun &test, const fs::path &gn)
             map.contains("PierceQuerySelector.js") && map.contains("TextQuerySelector.js") &&
             map.contains("RecordingClient.js"), "The Recorder must retain defaults and bundle source maps");
     std::cout << "DevTools Recorder classic script and source maps passed\n";
+}
+
+void devToolsRecorderModels(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/third_party/devtools-frontend/src/front_end/panels/recorder";
+    const auto actions = directory / "recorder-actions/recorder-actions.js";
+    const auto models = directory / "models/models.js";
+    const auto player = directory / "models/RecordingPlayer.js";
+    const auto meta = directory / "recorder-meta.js";
+    constexpr auto preserveEnums = "devtools-annotated-functions-with-const-enums";
+    for (const auto &[target, mode] : {std::pair{actions, preserveEnums},
+                                       std::pair{player, preserveEnums},
+                                       std::pair{models, "devtools-module-entrypoint"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "Recorder models and action IDs must use native TypeScript actions");
+    }
+    execute({"ninja", "-C", gn, "-j2", actions, models, player, meta});
+    const auto ids = readFile(gn / actions);
+    require(ids.contains("export const RecorderActions =") &&
+            ids.contains("chrome-recorder.create-recording") &&
+            ids.contains("chrome-recorder.start-recording") &&
+            ids.contains("chrome-recorder.replay-recording") &&
+            ids.contains("chrome-recorder.toggle-code-view") &&
+            ids.contains("chrome-recorder.copy-recording-or-step") &&
+            readFile(gn / directory / "recorder-actions/recorder-actions.d.ts")
+                    .contains("const enum RecorderActions") &&
+            readFile(gn / meta).contains("actionId: Actions.RecorderActions.START_RECORDING"),
+            "Recorder metadata must resolve the original action identifiers at runtime");
+    const auto playback = readFile(gn / player);
+    require(playback.contains("export const PlayRecordingSpeed =") &&
+            playback.contains("export const ReplayResult =") &&
+            playback.contains("export const Events =") &&
+            readFile(gn / directory / "models/RecordingSession.js").contains("recordingupdated") &&
+            readFile(gn / models).contains("from './RecordingPlayer.js'"),
+            "Recorder models must retain their player, event enums, and module exports");
+    std::cout << "DevTools Recorder model modules, playback enums, and action IDs passed\n";
 }
 
 void devToolsWebVitals(const TestRun &test, const fs::path &gn)
@@ -6125,14 +6165,19 @@ void mojomSyncMetadata(const TestRun &test, const fs::path &gn, const fs::path &
                         "--output-root", output, "--mojom-file-list", inputs};
     const std::string prefix = "module sync.test; "
                                "feature kSync { const string name = \"Sync\"; const bool default_state = true; }; "
-                               "interface SyncFixture {";
-    writeFile(schema, prefix + "[Sync, NoInterrupt, EstimateSize, RuntimeFeature=kSync] Run() => (bool accepted);"
-                               "[EstimateSize=false] Unestimated(); };");
+                               "[DispatchDebugAlias] interface SyncFixture {";
+    writeFile(schema, prefix + "[Sync, NoInterrupt, EstimateSize, SupportsUrgent, RuntimeFeature=kSync]"
+                               " Run() => (bool accepted);"
+                               "[EstimateSize=false, SupportsUrgent=false] Unestimated(); };"
+                               "[DispatchDebugAlias=false] interface NoDebugAlias {};");
     execute(generate, gn);
     const auto initial = readFile(generated);
     for (const std::string_view invalid : {"[Sync] Run(); };",
                                            "[NoInterrupt] Run() => (); };",
-                                           "[RuntimeFeature=kMissing] Run(); };"}) {
+                                           "[SupportsUrgent=invalid] Run(); };",
+                                           "[RuntimeFeature=kMissing] Run(); };",
+                                           "}; [DispatchDebugAlias=invalid] interface Other {};",
+                                           "}; [DispatchDebugAlias] struct WrongTarget {};"}) {
         writeFile(schema, prefix + std::string(invalid));
         require(test.capture(generate, gn, true).status != 0 &&
                 readFile(generated) == initial,
@@ -6166,22 +6211,30 @@ void mojomSyncProxies(const TestRun &test, const fs::path &gn, const fs::path &f
 
     const auto schema = test.out / "sync.mojom";
     const auto features = test.out / "features.mojom";
+    const auto sameNamespaceFeatures = test.out / "same-namespace-features.mojom";
     const auto inputs = test.out / "sync.rsp";
     const auto generated = test.out / "gen";
     writeFile(features, R"MOJOM(module qt_filc_features.test;
         feature kExchange { const string name = "Exchange"; const bool default_state = false; };
     )MOJOM");
+    writeFile(sameNamespaceFeatures, R"MOJOM(module qt_filc_sync.test;
+        feature kNotify { const string name = "Notify"; const bool default_state = false; };
+    )MOJOM");
     writeFile(schema, R"MOJOM(module qt_filc_sync.test;
         import "features.mojom";
-        interface SyncPort {
-          [Sync, NoInterrupt, EstimateSize, RuntimeFeature=qt_filc_features.test.kExchange]
+        import "same-namespace-features.mojom";
+        [DispatchDebugAlias] interface SyncPort {
+          [Sync, NoInterrupt, EstimateSize, SupportsUrgent, RuntimeFeature=qt_filc_features.test.kExchange]
           Exchange(uint32 key) => (string text, bool accepted);
           [Sync] Flush() => ();
           [EstimateSize, UnlimitedSize] Submit(array<uint8> frame);
-          [EstimateSize=false] Unestimated();
+          [EstimateSize=false, SupportsUrgent=false] Unestimated();
+        };
+        [DispatchDebugAlias=false] interface NoDebugAlias {
+          [RuntimeFeature=kNotify] Notify();
         };
     )MOJOM");
-    writeFile(inputs, schema.string() + '\n' + features.string() + '\n');
+    writeFile(inputs, schema.string() + '\n' + features.string() + '\n' + sameNamespaceFeatures.string() + '\n');
     for (auto mode : {"generate-shared-struct-mojom", "generate-struct-message-ids",
                       "generate-variant-struct-mojom"}) {
         execute({command[0], mode, "--input-root", test.out, "--output-root", generated,
@@ -6204,6 +6257,25 @@ void mojomSyncProxies(const TestRun &test, const fs::path &gn, const fs::path &f
         require(syncBegin != std::string::npos && asyncBegin != std::string::npos && syncBegin < asyncBegin,
                 "Expected both synchronous and asynchronous Exchange proxies");
         const std::string_view syncRequest(generatedSource.data() + syncBegin, asyncBegin - syncBegin);
+        const auto submitBegin = generatedSource.find("void SyncPortProxy::Submit", asyncBegin);
+        require(submitBegin != std::string::npos, "Expected the ordinary Submit proxy");
+        const std::string_view asyncRequest(generatedSource.data() + asyncBegin, submitBegin - asyncBegin);
+        constexpr std::string_view urgency =
+            "mojo::UrgentMessageScope::IsInUrgentScope() ? mojo::Message::kFlagIsUrgent : 0";
+        require(syncRequest.contains(urgency) && asyncRequest.contains(urgency) &&
+                generatedSource.find("kFlagIsUrgent", submitBegin) == std::string::npos,
+                "Only methods with urgency enabled must set the request flag inside an urgent scope");
+        const auto acceptBegin = generatedSource.find("bool SyncPortStubDispatch::Accept(");
+        const auto responderBegin = generatedSource.find("bool SyncPortStubDispatch::AcceptWithResponder(");
+        require(acceptBegin != std::string::npos && responderBegin != std::string::npos && acceptBegin < responderBegin,
+                "Expected both ordinary and responder dispatchers");
+        const std::string_view accept(generatedSource.data() + acceptBegin, responderBegin - acceptBegin);
+        require(accept.contains("kDebugAliasSentinel0 = 0xC0FFEE42") &&
+                accept.contains("kMessageName = message->header()->name") &&
+                accept.contains("kDebugAliasSentinel1 = 0xDECAFBAD") &&
+                accept.contains("base::debug::Alias(&kMessageName);") &&
+                generatedSource.find("kDebugAliasSentinel0", responderBegin) == std::string::npos,
+                "DispatchDebugAlias must preserve the message ID only on the opted-in Accept path");
         require(generatedSource.contains("base::FeatureList::IsEnabled(mojo::features::kMojoPredictiveAllocation)") &&
                 generatedSource.contains("EnablePredictiveAllocation(static_cast<uint32_t>(messages::SyncPort::kSubmit))") &&
                 generatedSource.contains("MOJO_CREATE_MESSAGE_FLAG_UNLIMITED_SIZE, size_estimator_.EstimatePayloadSize(") &&
@@ -6214,6 +6286,8 @@ void mojomSyncProxies(const TestRun &test, const fs::path &gn, const fs::path &f
                 "Predictive allocation must follow EstimateSize and apply to asynchronous proxies");
         constexpr std::string_view check = "CHECK(base::FeatureList::IsEnabled(::qt_filc_features::test::kExchange));";
         require(generatedSource.contains("#include \"features.mojom-features.h\"") &&
+                generatedSource.contains("#include \"same-namespace-features.mojom-features.h\"") &&
+                generatedSource.contains("CHECK(base::FeatureList::IsEnabled(::qt_filc_sync::test::kNotify));") &&
                 syncRequest.contains(check) && generatedSource.find(check, asyncBegin) != std::string::npos &&
                 generatedSource.contains("return base::FeatureList::IsEnabled(::qt_filc_features::test::kExchange) &&") &&
                 generatedSource.contains("{&ValidateWithRuntimeFeature_SyncPort_Exchange, &internal::"),
@@ -6705,20 +6779,31 @@ void mojomNestedEnums(const TestRun &test, const fs::path &gn, const fs::path &f
     const auto sources = test.out / "sources";
     const auto generated = test.out / "generated";
     const auto schema = sources / "example/nested.mojom";
+    const auto imported = sources / "example/defaults.mojom";
     const auto fileList = test.out / "inputs.rsp";
     const auto stem = (generated / "example/nested.mojom").string();
     const std::string fixture = R"MOJOM(module example.mojom;
+        import "example/defaults.mojom";
+        const float kUnavailable = float.NAN;
+        [Stable, Uuid="977807b3-17e0-4186-8398-deae1aeba2ec", JavaClassName="ReceiverRecord"]
         struct Record {
           [Stable, Extensible] enum Disposition {
             [Default] kDefault = 0, kStore = 2, kUseCached = kStore,
           };
           Disposition disposition = Disposition.kStore;
+          double timeout = double.INFINITY;
+          double lower_bound = double.NEGATIVE_INFINITY;
+          float reading = kUnavailable;
+          int64 version_id = kInvalidVersionId;
         };
         struct Envelope { array<Record.Disposition> dispositions; };
+        [Stable, Uuid="8bc56bf8-a206-42b2-970f-60347a23e7fa"]
+        union TreeId { uint8 unknown; };
     )MOJOM";
     fs::create_directories(schema.parent_path());
     writeFile(schema, fixture);
-    writeFile(fileList, schema.string() + '\n');
+    writeFile(imported, "module example.mojom; const int64 kInvalidVersionId = -1;\n");
+    writeFile(fileList, schema.string() + '\n' + imported.string() + '\n');
     Args generate{command[0], "parse-struct-mojom", "--input-root", sources, "--output-root", generated,
                   "--mojom-file-list", fileList};
     execute(generate);
@@ -6742,8 +6827,15 @@ void mojomNestedEnums(const TestRun &test, const fs::path &gn, const fs::path &f
                                    gn / (integrity + "-shared.cc"),
                                    chromium / "services/network/public/cpp/integrity_policy_mojom_traits.cc"});
     execute(compile);
-    require(readFile(stem + ".cc").contains("disposition{::example::mojom::Record_Disposition::kStore}"),
-            "The C++ wrapper must initialize the field from the resolved enum default");
+    for (const auto *suffix : {".cc", "-blink.cc"}) {
+        const auto wrapper = readFile(stem + suffix);
+        require(wrapper.contains("disposition{::example::mojom::Record_Disposition::kStore}") &&
+                wrapper.contains("timeout{std::numeric_limits<double>::infinity()}") &&
+                wrapper.contains("lower_bound{-std::numeric_limits<double>::infinity()}") &&
+                wrapper.contains("reading{std::numeric_limits<float>::quiet_NaN()}") &&
+                wrapper.contains("version_id{-1LL}"),
+                "The C++ wrapper must initialize enum, floating-point, and imported scalar defaults");
+    }
 
     const auto valid = readFile(stem + "-module");
     writeFile(schema, replace(fixture, "Disposition.kStore", "Disposition.kMissing"));
@@ -6753,7 +6845,30 @@ void mojomNestedEnums(const TestRun &test, const fs::path &gn, const fs::path &f
     require(rejected.status != 0 && rejected.text.contains("Invalid Mojom enum default") &&
             readFile(stem + "-module") == valid,
             "An unknown nested enum default must fail before replacing the module");
+    writeFile(schema, replace(fixture, "977807b3-17e0-4186-8398-deae1aeba2ec",
+                              "977807b3-17e0-4186-8398-deae1aeba2ez"));
+    const auto invalidUuid = test.capture(generate, {}, true);
+    require(invalidUuid.status != 0 && invalidUuid.text.contains("Invalid Mojom UUID") &&
+            readFile(stem + "-module") == valid,
+            "A malformed record UUID must fail before replacing the module");
+    writeFile(schema, replace(fixture, "double.INFINITY", "float.INFINITY"));
+    const auto invalidDefault = test.capture(generate, {}, true);
+    require(invalidDefault.status != 0 && invalidDefault.text.contains("Invalid Mojom constant default") &&
+            readFile(stem + "-module") == valid,
+            "A floating-point default of a different type must leave the previous module intact");
+    writeFile(schema, fixture);
+    writeFile(imported, "module other.mojom; const int64 kInvalidVersionId = -1;\n");
+    const auto invalidScope = test.capture(generate, {}, true);
+    require(invalidScope.status != 0 && invalidScope.text.contains("Invalid Mojom constant default") &&
+            readFile(stem + "-module") == valid,
+            "An unqualified default must resolve in its own namespace");
+    writeFile(schema, "module example.mojom; [JavaClassName=\"ReceiverRecord\"] enum Invalid { kValue };\n");
+    const auto invalidJavaName = test.capture(generate, {}, true);
+    require(invalidJavaName.status != 0 && invalidJavaName.text.contains("Unsupported Mojom enum attributes") &&
+            readFile(stem + "-module") == valid,
+            "The alternate Java class name belongs to a Mojom struct");
 
+    writeFile(fileList, schema.string() + '\n');
     const std::string published = R"MOJOM(module media_session.mojom;
         [Stable, Extensible] enum AudioFocusType { kGain, kAmbient };
         [Stable] struct MediaSessionInfo {
@@ -7032,7 +7147,7 @@ void mojomUnionVariants(const TestRun &test, const fs::path &gn, const fs::path 
     const auto schema = sources / "choice.mojom";
     const auto list = test.out / "choice.rsp";
     fs::create_directories(sources);
-    writeFile(schema, R"MOJOM(module example.mojom;
+    const std::string fixture = R"MOJOM(module example.mojom;
         union Choice {
           string label@3;
           int32 number@7;
@@ -7040,7 +7155,19 @@ void mojomUnionVariants(const TestRun &test, const fs::path &gn, const fs::path 
         };
         union Counter { uint32 left@0; uint32 right@4; };
         struct Options { Choice? choice; Counter counter; };
-    )MOJOM");
+        [Stable, Extensible]
+        union VersionedChoice {
+          uint32 number@0;
+          [Default] bool unknown@4;
+          [MinVersion=1] string text@9;
+        };
+        interface Delivery {
+          Fetch() => result<Choice, int32>;
+          [Sync] FetchSync() => result<bool, uint32>;
+          Open() => result<pending_associated_remote<Delivery>, uint32>;
+        };
+    )MOJOM";
+    writeFile(schema, fixture);
     writeFile(list, schema.string() + '\n');
     Args generate{command[0], "parse-struct-mojom", "--input-root", sources, "--output-root", generated,
                   "--mojom-file-list", list};
@@ -7052,6 +7179,85 @@ void mojomUnionVariants(const TestRun &test, const fs::path &gn, const fs::path 
     generate.insert(generate.end(), {"--variant", "blink"});
     execute(generate);
 
+    for (const std::string_view suffix : {".cc", "-blink.cc"}) {
+        const auto source = readFile(generated / ("choice.mojom" + std::string(suffix)));
+        const auto endpoint = suffix == "-blink.cc" ? "blink::Delivery" : "Delivery";
+        require(source.contains("VersionedChoice::NewUnknown({})"),
+                "An unknown extensible union tag must select its default-initialized arm");
+        require(source.contains("TakeSuccess<::mojo::PendingAssociatedRemote<::example::mojom::" +
+                                std::string(endpoint) + ">>()"),
+                "A result union must use its fully qualified local endpoint outside the interface namespace");
+    }
+    const auto shared = readFile(generated / "choice.mojom-shared.cc");
+    const auto versionedValidation = shared.find("bool VersionedChoice_Data::Validate");
+    require(versionedValidation != std::string::npos &&
+            shared.substr(versionedValidation).contains("default:\n      return true;") &&
+            shared.contains("unknown tag in Counter"),
+            "Shared validation must accept future extensible tags and reject unknown closed-union tags");
+
+    const auto module = generated / "choice.mojom-module";
+    const auto original = readFile(module);
+    mojom_module_test::ModuleReader reader(original);
+    const auto root = reader.read();
+    const auto versioned = reader.value(root, "unions").items.at(2);
+    const auto definition = reader.property(versioned, "shared_definition");
+    const auto &fields = reader.value(definition, "fields").items;
+    const auto defaultField = reader.property(definition, "default_field");
+    const auto extensible = reader.property(definition, "attributes");
+    require(defaultField == fields.at(1) &&
+            reader.value(defaultField, "ordinal").number == 4 &&
+            reader.value(reader.property(defaultField, "attributes"), "Default").number == 1 &&
+            reader.value(extensible, "Extensible").number == 1 &&
+            reader.value(reader.property(fields.at(2), "attributes"), "MinVersion").number == 1,
+            "The serialized extensible union must retain its default field and versioned arm");
+    const auto delivery = reader.value(root, "interfaces").items.at(0);
+    const auto deliveryDefinition = reader.property(delivery, "shared_definition");
+    const auto fetch = reader.value(deliveryDefinition, "methods").items.at(0);
+    const auto result = reader.property(fetch, "result_response");
+    const auto response = reader.value(fetch, "response_parameters").items.at(0);
+    const auto wireUnion = reader.property(response, "kind");
+    const auto &arms = reader.value(reader.property(wireUnion, "shared_definition"), "fields").items;
+    require(reader.property(result, "method") == fetch &&
+            reader.value(reader.property(result, "success_kind"), "spec").text == "x:example.mojom.Choice" &&
+            reader.value(reader.property(result, "failure_kind"), "spec").text == "i32" &&
+            reader.value(wireUnion, "spec").text == "x:example.mojom.Delivery_Fetch_ResponseParam_Result" &&
+            reader.value(arms.at(0), "mojom_name").text == "success" &&
+            reader.value(arms.at(0), "ordinal").number == 0 &&
+            reader.value(arms.at(1), "mojom_name").text == "failure" &&
+            reader.value(arms.at(1), "ordinal").number == 1,
+            "A result reply must retain the original result metadata and wire union ordinals");
+    generate[1] = "parse-struct-mojom";
+    generate.resize(generate.size() - 2);
+    const std::pair<std::string_view, std::string_view> rejectedSchemas[]{
+        {"[Extensible] union Invalid { bool missing; };", "must have a Default field"},
+        {"[Extensible] union Invalid { [Default] bool first; [Default] bool second; };",
+         "multiple Default fields"},
+        {"[Extensible] union Invalid { [Default] string name; };", "must be nullable or integral"},
+        {"interface Invalid { Fetch() => result<int32>; };", "Expected ','"},
+    };
+    for (const auto &[declaration, diagnostic] : rejectedSchemas) {
+        writeFile(schema, std::string("module example.mojom;\n") + std::string(declaration));
+        const auto rejected = test.capture(generate, gn, true);
+        require(rejected.status != 0 && rejected.text.contains(diagnostic) && readFile(module) == original,
+                "Invalid default arms must be rejected before replacing the module");
+    }
+    writeFile(schema, fixture + "struct Lookup { map<Choice, int32> values; };");
+    execute(generate);
+    const auto lookupBytes = readFile(module);
+    mojom_module_test::ModuleReader lookup(lookupBytes);
+    const auto lookupKinds = lookup.property(lookup.read(), "kinds");
+    const auto lookupKind = lookup.property(lookupKinds, "x:example.mojom.Lookup");
+    const auto lookupDefinition = lookup.property(lookupKind, "shared_definition");
+    const auto lookupField = lookup.value(lookupDefinition, "fields").items.at(0);
+    require(lookup.value(lookup.property(lookupField, "kind"), "spec").text == "m[x:example.mojom.Choice][i32]",
+            "The Mojom module must preserve a non-nullable union map key");
+    writeFile(schema, fixture + "struct Lookup { map<Choice?, int32> values; };");
+    const auto nullableKey = test.capture(generate, gn, true);
+    require(nullableKey.status != 0 && nullableKey.text.contains("Expected ','") &&
+            readFile(module) == lookupBytes,
+            "A nullable union cannot become a Mojom map key");
+    writeFile(schema, fixture);
+
     auto compile = mojomBindingsCompiler(test, chromium, flags, {generated, gn / "gen"});
     std::erase(compile, "-Wl,--gc-sections");
     compile.insert(compile.end(), {"-fsyntax-only", "-DBLINK_MOJO_IMPL=1", "-DQT_FILC_UNION_SYNTAX_ONLY",
@@ -7059,6 +7265,14 @@ void mojomUnionVariants(const TestRun &test, const fs::path &gn, const fs::path 
                                    generated / "choice.mojom.cc", generated / "choice.mojom-blink.cc",
                                    generated / "choice.mojom-shared.cc"});
     execute(compile);
+    const std::string cacheStorage = "gen/third_party/blink/public/mojom/cache_storage/cache_storage.mojom";
+    execute({"ninja", "-C", gn, "-j2", cacheStorage + ".cc", cacheStorage + "-blink.cc"});
+    const auto rendererCacheStorage = readFile(gn / (cacheStorage + "-blink.cc"));
+    require(rendererCacheStorage.contains(
+                "#include \"third_party/blink/renderer/platform/loader/fetch/fetch_api_request_body_mojom_traits.h\"") &&
+            rendererCacheStorage.contains(
+                "TakeSuccess<::mojo::PendingAssociatedRemote<::blink::mojom::blink::CacheStorageCache>>()"),
+            "Cache Storage must use the transitive request body traits and fully qualified result endpoint");
     std::cout << "Ordinary and Blink Mojo union wrappers passed C++ compilation\n";
 }
 
@@ -8412,25 +8626,991 @@ void webEngineBrowserResources(const TestRun &test, const fs::path &chromium, co
     std::cout << "All domain configurations and the validated SSL assistant resource passed\n";
 }
 
+void chromiumAboutCredits(const TestRun &test, const fs::path &gn)
+{
+    const fs::path target = "gen/components/resources/about_credits.html";
+    execute({"ninja", "-C", gn, "-j2", target});
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+    require(command.size() >= 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "about-credits", "The official credits page must use the native generator");
+    const auto full = readFile(gn / target);
+    for (const auto *name : {"The Chromium Project", "WebKit", "Dawn", "V8 JavaScript Engine", "PDFium"}) {
+        require(full.contains(std::string("class=\"title\">") + name + "</span>"),
+                "The official credits must retain " + std::string(name));
+    }
+
+    const auto source = test.out / "credits-source";
+    const auto page = test.out / "fixture-credits.html";
+    const auto depfile = test.out / "fixture-credits.d";
+    const auto vendor = source / "third_party/vendor";
+    fs::create_directories(vendor / "nested");
+    writeFile(source / "LICENSE", "Chromium fixture license");
+    writeFile(vendor / "additional_readme_paths.json", R"JSON(["nested"])JSON");
+    writeFile(vendor / "README.chromium",
+              "Name: Sample & Vendor\nURL: https://example.test/\nLicense: BSD\n"
+              "License File: License One, License Two\n"
+              "-------------------- DEPENDENCY DIVIDER --------------------\n"
+              "Name: Tests only\nURL: https://example.test/\nLicense: MIT\nShipped in Chromium: no\n");
+    writeFile(vendor / "License One", "rights <one> & \"two\" */");
+    writeFile(vendor / "License Two", "rights three\xff");
+    writeFile(vendor / "nested/README.chromium",
+              "Name: Nested fixture\nURL: https://example.test/\nLicense: MIT\n");
+    writeFile(vendor / "nested/COPYING", "Nested fixture license");
+    const Args generate{command[0], command[1], source, page, depfile, fs::absolute(gn / command[5])};
+    execute(generate, gn);
+    const auto previous = readFile(page);
+    const auto dependencies = readFile(depfile);
+    require(previous.contains("Sample &amp; Vendor") && previous.contains("rights &lt;one&gt; &amp; &quot;two&quot; * /") &&
+            previous.contains("rights three\xef\xbf\xbd") && previous.contains("Nested fixture license") &&
+            !previous.contains("Tests only") && dependencies.contains("License\\ One") &&
+            dependencies.contains("additional_readme_paths.json") && dependencies.contains("nested/COPYING"),
+            "Credits must retain shipped licenses and track their metadata and license inputs");
+    const auto timestamp = fs::last_write_time(page);
+    execute(generate, gn);
+    require(fs::last_write_time(page) == timestamp, "Unchanged credits must retain their timestamp");
+    writeFile(vendor / "additional_readme_paths.json", R"JSON({"unexpected":true})JSON");
+    const auto failure = test.capture(generate, gn, true);
+    require(failure.status != 0 && readFile(page) == previous && readFile(depfile) == dependencies,
+            "Invalid credits metadata must preserve the previous generated outputs");
+    std::cout << "Chromium's Fil-C credits and license dependencies passed\n";
+}
+
+void dawnProcDispatch(const TestRun &test, const fs::path &gn)
+{
+    const fs::path output = "gen/third_party/dawn/src/dawn";
+    const auto direct = output / "dawn_proc.cpp";
+    const auto threaded = output / "dawn_thread_dispatch_proc.cpp";
+    execute({"ninja", "-C", gn, "-j2", direct, threaded});
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", direct}, gn));
+    require(command.size() == 5 && fs::path(command[0]).filename() == "qt_filc_dawn_extract" &&
+            command[1] == "--generate-procs",
+            "Dawn's procedure dispatch sources must use the native generator");
+    const auto dawn = (gn / fs::path(command[2])).lexically_normal().parent_path().parent_path().parent_path();
+    const auto wrappers = readFile(gn / direct);
+    const auto dispatchers = readFile(gn / threaded);
+    require(wrappers.contains("WGPUInstance wgpuCreateInstance(WGPUInstanceDescriptor const * descriptor)") &&
+            wrappers.contains("WGPUProc wgpuGetProcAddress(WGPUStringView procName)") &&
+            wrappers.contains("void wgpuDeviceAddRef(WGPUDevice device)") &&
+            wrappers.contains("void wgpuAdapterInfoFreeMembers(WGPUAdapterInfo adapterInfo)") &&
+            dispatchers.contains("ThreadDispatchGetProcAddress,") &&
+            dispatchers.contains("ThreadDispatchDeviceAddRef,"),
+            "The production Dawn schema must retain the original function, object, and output structure entries");
+
+    const auto fixture = test.root / "tests/webengine/dawn-procs";
+    const auto fixtureDirect = test.out / "dawn_proc.cpp";
+    const auto fixtureThreaded = test.out / "dawn_thread_dispatch_proc.cpp";
+    execute({command[0], command[1], fixture / "fixture.json", fixtureDirect, fixtureThreaded}, gn);
+    require(!readFile(fixtureDirect).contains("BrowserOnly"),
+            "The Chromium Dawn profile must exclude procedures tagged for Emscripten only");
+    const auto executable = test.out / "verify-dawn-procs";
+    execute({test.fil / "bin/fil++", "-std=c++20", "-pthread",
+             "-I" + (fixture / "fixture-include").string(), "-I" + (dawn / "include").string(),
+             "-I" + (dawn / "src").string(), "-I" + dawn.string(), fixture / "fixture.cpp",
+             fixtureDirect, fixtureThreaded, dawn / "src/dawn/common/Log.cpp", "-o", executable});
+    execute({executable});
+
+    const auto publicHeader = fs::path("gen/third_party/dawn/include/dawn/webgpu.h");
+    const auto wireHeader = publicHeader.parent_path() / "wire/client/webgpu.h";
+    const auto procTable = publicHeader.parent_path() / "dawn_proc_table.h";
+    execute({"ninja", "-C", gn, "-j2", publicHeader, wireHeader, procTable});
+    const auto headerAction = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", publicHeader}, gn));
+    require(headerAction.size() == 6 && headerAction[0] == command[0] &&
+            headerAction[1] == "--generate-headers" && headerAction[2] == command[2] &&
+            fs::path(headerAction[3]) == publicHeader && fs::path(headerAction[4]) == wireHeader &&
+            fs::path(headerAction[5]) == procTable,
+            "Dawn's public C headers, wire C API, and proc table must use the native generator");
+    const auto generatedIncludes = "-I" + (gn / "gen/third_party/dawn/include").string();
+    const auto dawnIncludes = "-I" + (dawn / "include").string();
+    const auto abiObject = test.out / "dawn-c-headers.o";
+    execute({test.fil / "bin/filcc", "-std=c17", "-Werror", generatedIncludes, dawnIncludes,
+             "-c", test.root / "tests/webengine/dawn-c-headers.c", "-o", abiObject});
+    const auto abiCheck = test.out / "verify-dawn-c-headers";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-pthread", generatedIncludes, dawnIncludes,
+             "-I" + (dawn / "src").string(), "-I" + dawn.string(), abiObject, gn / direct,
+             gn / threaded, dawn / "src/dawn/common/Log.cpp", "-o", abiCheck});
+    execute({abiCheck});
+
+    const fs::path includeRoot = "gen/third_party/dawn/include";
+    const auto cppHeader = includeRoot / "dawn/webgpu_cpp.h";
+    const auto printHeader = includeRoot / "dawn/webgpu_cpp_print.h";
+    const auto chainHeader = includeRoot / "webgpu/webgpu_cpp_chained_struct.h";
+    const auto cppWireHeader = includeRoot / "dawn/wire/client/webgpu_cpp.h";
+    execute({"ninja", "-C", gn, "-j2", cppHeader, printHeader, chainHeader, cppWireHeader});
+    const auto cppAction = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", cppHeader}, gn));
+    require(cppAction.size() == 7 && cppAction[0] == command[0] &&
+            cppAction[1] == "--generate-cpp-headers" && cppAction[2] == command[2] &&
+            fs::path(cppAction[3]) == cppHeader && fs::path(cppAction[4]) == printHeader &&
+            fs::path(cppAction[5]) == chainHeader && fs::path(cppAction[6]) == cppWireHeader,
+            "Dawn's public and wire C++ headers must use the native generator");
+    for (const bool wire : {false, true}) {
+        const auto cppCheck = test.out / (wire ? "verify-dawn-wire-cpp" : "verify-dawn-public-cpp");
+        Args compile{test.fil / "bin/fil++", "-std=c++20", "-Werror", generatedIncludes, dawnIncludes};
+        if (wire)
+            compile.emplace_back("-DQT_FILC_TEST_DAWN_WIRE");
+        compile.insert(compile.end(), {test.root / "tests/webengine/dawn-cpp-headers.cpp", "-o", cppCheck});
+        execute(compile);
+        execute({cppCheck});
+    }
+    std::cout << "Dawn's public and wire C++ bindings, C ABI, and procedure dispatch passed\n";
+}
+
+void dawnWireBindings(const TestRun &test, const fs::path &gn)
+{
+    const fs::path dawn = "third_party/dawn/src/dawn";
+    const auto generated = fs::path("gen") / dawn / "wire";
+    const auto wire = fs::path("obj") / dawn / "wire";
+    const auto objects = wire / "sources";
+    const auto common = fs::path("obj") / dawn / "common/common";
+    const auto archive = wire / "libdawn_wire_static.a";
+    const auto serializer = objects / "WireCmd_autogen.o";
+    const auto handles = objects / "ObjectHandle.o";
+    const auto log = common / "Log.o";
+    const auto assertion = common / "Assert.o";
+    execute({"ninja", "-C", gn, "-j2", archive, log, assertion});
+
+    const auto action = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", generated / "WireCmd_autogen.cpp"}, gn));
+    require(action.size() == 5 && fs::path(action[0]).filename() == "qt_filc_dawn_extract" &&
+            action[1] == "--generate-wire" && fs::path(action[2]).filename() == "dawn.json" &&
+            fs::path(action[3]).filename() == "dawn_wire.json" &&
+            fs::path(action[4]) == "gen/third_party/dawn",
+            "Dawn's wire archive must use the native wire generator");
+
+    auto compile = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", objects / "Client.o"}, gn));
+    for (const auto *flag : {"-MF", "-o", "-c"}) {
+        const auto first = option(compile, flag);
+        compile.erase(first, first + 2);
+    }
+    std::erase(compile, "-MMD");
+    std::erase(compile, "-MD");
+    const auto executable = test.out / "verify-dawn-wire";
+    compile.insert(compile.end(), {test.root / "tests/webengine/dawn-wire-roundtrip.cpp",
+                                   serializer, handles, log, assertion, "-o", executable});
+    execute(compile, gn);
+    execute({executable});
+}
+
+void webUiTypeScriptLibraries(const TestRun &test, const fs::path &gn)
+{
+    const fs::path definitions = "gen/tools/typescript/definitions/tsconfig_build_ts.json";
+    const fs::path polymer = "gen/third_party/polymer/v3_0/tsconfig_library.json";
+    const fs::path lit = "gen/third_party/lit/v3_0";
+    const auto litConfig = lit / "tsconfig_build_ts.json";
+    const auto litManifest = lit / "build_ts_manifest.json";
+    execute({"ninja", "-C", gn, "-j2", definitions, polymer, litConfig, litManifest,
+             lit / "lit.js", lit / "lit.d.ts", lit / "cr_lit_element.js", lit / "cr_lit_element.d.ts"});
+    for (const auto &target : {definitions, polymer, litConfig}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() >= 12 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == "webui-ts-library",
+                "The normal WebUI project action must use the Fil-C TypeScript generator");
+        const auto config = readFile(gn / target);
+        require(config.contains("\"extends\"") && config.contains("\"composite\": true") &&
+                config.contains("\"declaration\": true") && config.contains("\"rootDir\"") &&
+                config.contains("\"outDir\"") && config.contains("\"paths\""),
+                "The WebUI project must retain its inherited configuration and declaration settings");
+    }
+    require(readFile(gn / definitions).contains("accessibility_features.d.ts") &&
+            readFile(gn / definitions).contains("webview_tag.d.ts") &&
+            readFile(gn / polymer).contains("polymer.d.ts") &&
+            readFile(gn / polymer).contains("iron-list.d.ts"),
+            "The shared definition projects must retain their original declaration inputs");
+    const auto manifest = readFile(gn / litManifest);
+    require(manifest.contains("\"lit.js\"") && manifest.contains("\"cr_lit_element.js\""),
+            "Lit must publish both runtime modules in its resource manifest");
+    const auto script = readFile(gn / lit / "lit.js");
+    const auto declarations = readFile(gn / lit / "lit.d.ts");
+    for (const auto *name : {"CSSResultGroup", "PropertyValues", "TemplateResult", "PartInfo"}) {
+        require(declarations.contains(name) && !script.contains(name),
+                std::string("Lit must export this type through the declaration file only: ") + name);
+    }
+    require(script.contains("LitElement") && script.contains("PartType") &&
+            script.contains("AsyncDirective") && script.contains("CrLitElement"),
+            "Lit must retain its runtime reexports");
+    const auto element = readFile(gn / lit / "cr_lit_element.js");
+    const auto elementTypes = readFile(gn / lit / "cr_lit_element.d.ts");
+    require(element.contains("class CrLitElement extends LitElement") &&
+            element.contains("new Proxy") && element.contains("this.performUpdate()") &&
+            element.contains("new CustomEvent") && !element.contains("PropertyValues") &&
+            elementTypes.contains("shadowRoot: ShadowRoot") &&
+            elementTypes.contains("PropertyValues<this>"),
+            "CrLitElement must retain its initial rendering, events, and public types");
+    std::cout << "Chromium's WebUI definitions, Polymer definitions, and Lit library checks passed\n";
+}
+
+void webUiSharedResources(const TestRun &test, const fs::path &gn, const fs::path &browser)
+{
+    const fs::path webui = "gen/ui/webui/resources";
+    const auto project = webui / "js/tsconfig_build_ts.json";
+    const auto lint = webui / "js/lint.stamp";
+    const auto resources = webui / "js/resources.grdp";
+    execute({"ninja", "-C", gn, "-j2", resources, lint});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", lint}, gn));
+    require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "webui-lint", "The shared WebUI lint target must run the Fil-C generator");
+    const auto registrations = readFile(gn / resources);
+    const auto scripts = gn / webui / "tsc/js";
+    require(registrations.contains("js/platform.js") &&
+            registrations.contains("js/load_time_data_deprecated.js") &&
+            readFile(scripts / "platform.d.ts").contains("isLinux: boolean") &&
+            readFile(scripts / "load_time_data_deprecated.d.ts")
+                    .contains("getBoolean(id: string): boolean") &&
+            readFile(scripts / "load_time_data_deprecated.js") ==
+                    readFile(gn / webui / "js/preprocessed/load_time_data_deprecated.js"),
+            "Shared WebUI resources must include platform declarations and the original legacy script");
+
+    const auto generator = gn / action[0];
+    const auto config = test.out / "tsconfig-base.json";
+    writeFile(config, R"({"compilerOptions":{"useDefineForClassFields":true}})");
+    const auto fixture = test.out / "fixture.ts";
+    writeFile(fixture, R"(
+export class Base {
+  accessor amount: number = 2;
+}
+export class Child extends Base {
+  override accessor amount: number = 7;
+  accessor optional: string | undefined;
+  snapshot: number = this.amount;
+}
+const child = new Child();
+const another = new Child();
+const initial = child.amount;
+child.amount = 11;
+const descriptor = Object.getOwnPropertyDescriptor(Child.prototype, 'amount');
+if (initial === 7 && child.snapshot === 7 && child.amount === 11 &&
+    child.optional === undefined && another.amount === 7 &&
+    new Base().amount === 2 && !Object.hasOwn(child, 'amount') &&
+    descriptor?.enumerable === false && descriptor.configurable &&
+    typeof descriptor.set === 'function' && typeof descriptor.get === 'function') {
+  document.body.dataset.accessorRegression = 'pass';
+}
+)");
+    const auto output = test.out / "tsc";
+    execute({generator, "webui-ts-library", "--root_gen_dir", ".", "--root_src_dir", ".",
+             "--root_dir", test.out, "--gen_dir", test.out, "--out_dir", output,
+             "--output_suffix", "fixture", "--tsconfig_base", config, "--composite",
+             "--in_files", fixture.filename()});
+    const auto declarations = readFile(output / "fixture.d.ts");
+    require(declarations.contains("get amount(): number") &&
+            declarations.contains("set amount(") && declarations.contains("#private;"),
+            "Auto-accessors must retain their typed getter, setter, and private brand");
+    const auto page = test.out / "accessors.html";
+    writeFile(page, "<!doctype html><body><script type=\"module\">\n" +
+              readFile(output / "fixture.js") + "\n</script>");
+    const auto rendered = test.capture({
+        browser, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+        "--virtual-time-budget=2000", "--user-data-dir=" + (test.out / "browser").string(),
+        "--dump-dom", "file://" + page.string(),
+    }, {}, true);
+    require(rendered.status == 0 && rendered.text.contains("data-accessor-regression=\"pass\""),
+            "Auto-accessors must keep initialization order and isolate each instance\n" + rendered.text);
+
+    const auto lintInput = test.out / "lint.ts";
+    const auto stamp = test.out / "lint.stamp";
+    const Args check{generator, "webui-lint", "--in_folder", test.out, "--tsconfig_base",
+                     config, "--out_manifest", stamp, "--in_files", lintInput.filename()};
+    constexpr std::string_view litClass = R"(
+import {LitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+class Counter extends LitElement {
+  static get properties() { return { amount: {type: Number} }; }
+  accessor amount: number = 0;
+}
+)";
+    writeFile(lintInput, replace(litClass, "accessor amount", "amount"));
+    const auto invalid = test.capture(check, {}, true);
+    require(invalid.status != 0 && invalid.text.contains("@webui-eslint/lit-property-accessor") &&
+            !fs::exists(stamp), "The native lint action must reject a reactive Lit field without accessor");
+    writeFile(lintInput, litClass);
+    execute(check);
+    require(fs::is_regular_file(stamp) && fs::is_regular_file(gn / project),
+            "Passing TypeScript lint must publish its stamp after checking the original source");
+    std::cout << "Shared WebUI resources, Lit lint, and auto-accessor behavior passed\n";
+}
+
+void webUiLitBundle(const TestRun &test, const fs::path &gn)
+{
+    const fs::path lit = "gen/third_party/lit/v3_0";
+    const auto bundle = lit / "bundled/lit.rollup.js";
+    const auto map = lit / "bundled/lit.rollup.js.map";
+    const auto requests = lit / "bundled/build_bundle_requestlist.txt";
+    const auto minified = lit / "minified/lit.rollup.js";
+    const auto manifest = lit / "build_min_js_manifest.json";
+    const auto resources = lit / "resources.grdp";
+    execute({"ninja", "-C", gn, "-j2", bundle, map, requests, minified, manifest, resources});
+    for (const auto &[target, mode] : {std::pair{bundle, "webui-module-bundle"},
+                                       std::pair{minified, "webui-minify"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "Lit must use the native WebUI bundling and minification actions");
+    }
+    const auto source = readFile(gn / bundle);
+    const auto script = readFile(gn / minified);
+    const auto requested = readFile(gn / requests);
+    const auto sourceMap = readFile(gn / map);
+    require(source.contains("sourceMappingURL=lit.rollup.js.map") &&
+            sourceMap.contains("\"sections\"") && sourceMap.contains("cr_lit_element.js") &&
+            sourceMap.contains("directive-helpers.js") && sourceMap.contains("reactive-element.js") &&
+            requested.contains("\"lit.rollup.js\"") && requested.contains("lit-html/lit-html.js") &&
+            requested.find("lit-html/lit-html.js") == requested.rfind("lit-html/lit-html.js"),
+            "Lit must retain the cross-package source map and link its Lit HTML module once");
+    require(script.size() < source.size() && !script.contains("sourceMappingURL") &&
+            script.contains("CrLitElement") && script.contains("AsyncDirective") &&
+            script.contains("PartType") && script.contains("new Proxy") &&
+            script.contains("@license") && readFile(gn / manifest).contains("\"lit.rollup.js\"") &&
+            readFile(gn / resources).contains("lit/v3_0/lit.rollup.js"),
+            "The packaged Lit resource must retain runtime bindings, licensing, and its resource path");
+    std::cout << "Bundled and minified Lit, source maps, and Chromium resource registration passed\n";
+}
+
+void perfettoWebUiConfig(const TestRun &test, const fs::path &gn)
+{
+    const fs::path config =
+            "gen/tsproto/third_party/perfetto/protos/perfetto/config/perfetto_config.ts";
+    const fs::path resources = "gen/bufbuild.grdp";
+    execute({"ninja", "-C", gn, "-j2", config, resources});
+    const auto codec = splitCommand(test.output({"ninja", "-t", "commands", "-s", config}, gn));
+    require(codec.size() >= 9 && fs::path(codec[0]).filename() == "qt_filc_protoc_wrapper" &&
+            fs::path(codec.back()).filename() == "qt_filc_ts_proto_plugin",
+            "The Perfetto configuration must use the native protoc plugin");
+    const auto script = readFile(gn / config);
+    require(script.contains("from '/@bufbuild/protobuf/wire/index.js'") &&
+            script.contains("export const TraceConfig: MessageFns<TraceConfig>") &&
+            script.contains("export enum TraceConfig_BufferConfig_FillPolicy") &&
+            script.contains("dataSources?: TraceConfig_DataSource[] | undefined") &&
+            script.contains("message.maxFileSizeBytes = longToNumber(reader.uint64())") &&
+            script.contains("reader.skip(tag & 7, tag >>> 3)"),
+            "Perfetto must retain the browser import, trace configuration types, and binary codecs");
+    const auto registrations = readFile(gn / resources);
+    constexpr std::array<std::string_view, 20> modules{
+        "create.js", "descriptors.js", "from-binary.js", "is-message.js", "proto-int64.js",
+        "reflect/error.js", "reflect/guard.js", "reflect/reflect-check.js", "reflect/reflect.js",
+        "reflect/scalar.js", "reflect/unsafe.js", "to-binary.js", "wire/base64-encoding.js",
+        "wire/binary-encoding.js", "wire/index.js", "wire/size-delimited.js", "wire/text-encoding.js",
+        "wire/text-format.js", "wire/varint.js", "wkt/wrappers.js",
+    };
+    for (const auto module : modules) {
+        const auto path = "resource_path=\"@bufbuild/protobuf/" + std::string(module) + '"';
+        const auto offset = registrations.find(path);
+        require(offset != registrations.npos && offset == registrations.rfind(path),
+                "The trace recorder needs this single Bufbuild module resource: " + std::string(module));
+    }
+    std::cout << "Perfetto's native protoc output and all 20 Bufbuild module resources passed\n";
+}
+
+void perfettoWireRoundtrip(const TestRun &test, const fs::path &gn,
+                          const fs::path &qt, const fs::path &moc)
+{
+    perfettoWebUiConfig(test, gn);
+    const auto input = gn / "gen/tsproto/third_party/perfetto/protos/perfetto/config/perfetto_config.ts";
+    auto action = splitCommand(test.output(
+            {"ninja", "-t", "commands", "-s", input.lexically_relative(gn)}, gn));
+    const auto protocRoot = *std::next(option(action, "--proto-in-dir"));
+    const auto chromium = (gn / protocRoot / "../..").lexically_normal();
+    const auto generator = fs::path(action.front()).parent_path() / "qt_filc_header_generators";
+    execute({generator, "devtools-annotated-functions",
+             chromium / "third_party/devtools-frontend/src/config/typescript/tsconfig.base.json",
+             "--tsconfig_output_location", test.out / "tsconfig.json",
+             "--front_end_directory", input.parent_path(), "--sources", input});
+    auto script = readFile(test.out / "perfetto_config.js");
+    constexpr std::string_view enumStart = "\nexport var ";
+    constexpr std::string_view initializer = "; (function(";
+    for (auto offset = script.find(enumStart); offset != script.npos;
+         offset = script.find(enumStart, offset + enumStart.size())) {
+        const auto separator = script.find(initializer, offset);
+        require(separator < script.find('\n', offset + 1),
+                "A runtime enum must emit its initializer after its declaration");
+        // QV4 requires a newline before the initializer following an exported var.
+        script[separator + 1] = '\n';
+    }
+    const auto module = test.out / "perfetto_config.mjs";
+    writeFile(module, script);
+    const auto fixture = test.root / "tests/webengine/perfetto-wire-roundtrip.cpp";
+    execute({moc, fixture, "-o", test.out / "perfetto-wire-roundtrip.moc"});
+    const auto executable = test.out / "verify-perfetto-wire";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O0", "-fPIC",
+             "-I", qt / "include", "-I", qt / "include/QtCore", "-I", qt / "include/QtQml",
+             "-I", test.out, fixture, "-L", qt / "lib", "-lQt6Qml", "-lQt6Core",
+             "-Wl,-rpath," + (qt / "lib").string(), "-o", executable});
+    const auto wire =
+            chromium / "third_party/node/node_modules/@bufbuild/protobuf/dist/esm/wire";
+    execute({executable, wire / "binary-encoding.js", wire / "text-encoding.js", module});
+}
+
+void tracingViewerResources(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/content/browser/tracing";
+    const auto html = directory / "about_tracing.html";
+    const auto script = directory / "about_tracing.js";
+    const auto pack = directory / "tracing_resources.pak";
+    execute({"ninja", "-C", gn, "-j2", pack});
+    const auto generator = splitCommand(test.output({"ninja", "-t", "commands", "-s", script}, gn));
+    const auto packer = splitCommand(test.output({"ninja", "-t", "commands", "-s", pack}, gn));
+    require(generator.size() == 5 &&
+            fs::path(generator[0]).filename() == "qt_filc_header_generators" &&
+            generator[1] == "about-tracing" && fs::path(generator[4]).filename() == "about_tracing.d" &&
+            packer.size() > 4 && fs::path(packer[0]).filename() == "qt_filc_grit_resource_ids" &&
+            packer[1] == "--build-data-pack",
+            "The tracing page and resource pack must use the native build actions");
+    const auto page = readFile(gn / html);
+    const auto javascript = readFile(gn / script);
+    require(page.contains("<title>chrome://tracing</title>") &&
+            page.contains("<script src=\"tracing.js\"></script>") &&
+            page.contains("<template id=\"profiling-view-template\">") &&
+            page.contains("data:image/png;base64,") &&
+            !page.contains("rel=\"import\"") &&
+            javascript.contains("tr.ui.e.about_tracing") &&
+            javascript.contains("window.profilingView"),
+            "The tracing page must retain the profiling component, embedded assets, and viewer startup");
+    const auto header = readFile(gn / directory / "grit/tracing_resources.h");
+    constexpr uint16_t pageId = 43620;
+    constexpr uint16_t scriptId = 43621;
+    require(header.contains("IDR_TRACING_ABOUT_TRACING_HTML " + std::to_string(pageId)) &&
+            header.contains("IDR_TRACING_ABOUT_TRACING_JS " + std::to_string(scriptId)),
+            "The profiling page and script must retain their Chromium resource IDs");
+    const auto data = readFile(gn / pack);
+    for (const auto &[id, original] : {std::pair{pageId, std::string_view(page)},
+                                      std::pair{scriptId, std::string_view(javascript)}}) {
+        const auto bytes = readDataPackResource(data, id);
+        require(bytes.has_value(), "Tracing resource " + std::to_string(id) + " is missing");
+        if (bytes->starts_with("\x1f\x8b")) {
+            const auto compressed = test.out / "trace.gz";
+            writeFile(compressed, *bytes);
+            const auto output = test.capture({"gzip", "-dc", compressed});
+            require(output.status == 0 && output.text == original,
+                    "The tracing resource must decompress to the generated content");
+        } else {
+            require(*bytes == original, "The tracing resource must match the generated content");
+        }
+    }
+    std::cout << "The Catapult tracing page, assets, and packed Chromium resources passed\n";
+}
+
+void devToolsAutofill(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/third_party/devtools-frontend/src/front_end/panels/autofill";
+    const auto module = directory / "AutofillView.js";
+    const auto declarations = directory / "AutofillView.d.ts";
+    const auto entry = directory / "autofill.js";
+    const auto meta = directory / "autofill-meta.js";
+    const auto style = directory / "autofillView.css.js";
+    execute({"ninja", "-C", gn, "-j2", module, declarations, entry, meta, style});
+    for (const auto &[target, mode] : {std::pair{module, "devtools-annotated-functions"},
+                                       std::pair{meta, "devtools-annotated-functions"},
+                                       std::pair{entry, "devtools-module-entrypoint"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "DevTools Autofill must use the native TypeScript actions");
+    }
+    const auto definitions = readFile(gn / declarations);
+    require(definitions.contains("constructor(autofillManager?: ReturnType<typeof "
+                                 "AutofillManager.AutofillManager.AutofillManager.instance>, view?: View)") &&
+            definitions.contains("export declare class AutofillView extends UI.Widget.VBox"),
+            "Autofill's declaration must retain typed optional constructor overrides");
+    const auto implementation = readFile(gn / module);
+    require(implementation.contains("autofillManager = AutofillManager.AutofillManager.AutofillManager.instance()") &&
+            implementation.contains("view = DEFAULT_VIEW") &&
+            implementation.contains("this.#autofillManager.highlightFilledField(") &&
+            implementation.contains("from './autofillView.css.js'") &&
+            readFile(gn / entry).contains("from './AutofillView.js'") &&
+            readFile(gn / meta).contains("await import('./autofill.js')") &&
+            readFile(gn / style).contains("export default"),
+            "Autofill must retain the runtime defaults, lazy panel registration, highlighting, and styles");
+    std::cout << "DevTools Autofill constructor, runtime module, and styles passed\n";
+}
+
+void devToolsSuggestionInput(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory =
+            "gen/third_party/devtools-frontend/src/front_end/ui/components/suggestion_input";
+    const auto module = directory / "SuggestionInput.js";
+    const auto declarations = directory / "SuggestionInput.d.ts";
+    const auto entry = directory / "suggestion_input.js";
+    const auto style = directory / "suggestionInput.css.js";
+    execute({"ninja", "-C", gn, "-j2", module, declarations, entry, style});
+    for (const auto &[target, mode] : {std::pair{module, "devtools-annotated-functions"},
+                                       std::pair{entry, "devtools-module-entrypoint"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "The suggestion component must use the native TypeScript actions");
+    }
+    const auto types = readFile(gn / declarations);
+    require(types.contains("declare const LitElement: typeof Lit.LitElement;") &&
+            types.contains("declare class SuggestionBox extends LitElement") &&
+            types.contains("declare class EditableContent extends HTMLElement") &&
+            types.contains("Omit<typeof LitElement.shadowRootOptions, \"delegatesFocus\">") &&
+            types.contains("readonly delegatesFocus: true;"),
+            "The suggestion declaration must retain global element types and inherited shadow-root options");
+    const auto runtime = readFile(gn / module);
+    const auto properties = runtime.find("SuggestionInput.prototype, \"options\", void 0)");
+    const auto element = runtime.find("SuggestionInput = __qtFilcDecorate([customElement(");
+    require(properties < element && element != runtime.npos &&
+            runtime.contains("SuggestionBox.prototype, \"cursor\", void 0)") &&
+            runtime.contains("EditableContent = __qtFilcDecorate([customElement(") &&
+            runtime.contains("delegatesFocus: true") &&
+            !runtime.contains("@customElement") && !runtime.contains("@property(") &&
+            readFile(gn / entry).contains("from './SuggestionInput.js'") &&
+            readFile(gn / style).contains("export default"),
+            "The suggestion module must register Lit properties before the custom element");
+    std::cout << "DevTools suggestion registration, global element types, and styles passed\n";
+}
+
+void devToolsTimelineComponents(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory =
+            "gen/third_party/devtools-frontend/src/front_end/panels/timeline/components";
+    const auto sidebar = directory / "Sidebar.js";
+    const auto entry = directory / "components.js";
+    const auto style = directory / "sidebarInsightsTab.css.js";
+    for (const auto &[target, mode] : {
+             std::pair{sidebar, "devtools-annotated-functions-with-const-enums"},
+             std::pair{entry, "devtools-module-entrypoint"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "Timeline components must use the Fil-C TypeScript actions");
+    }
+    execute({"ninja", "-C", gn, "-j2", sidebar, entry, style});
+    const auto declarations = readFile(gn / directory / "Sidebar.d.ts");
+    const auto runtime = readFile(gn / sidebar);
+    require(declarations.contains("export declare const DEFAULT_SIDEBAR_TAB: SidebarTabs.INSIGHTS;") &&
+            declarations.contains("[RevealAnnotation.eventName]: RevealAnnotation;") &&
+            runtime.contains("export const SidebarTabs =") &&
+            runtime.contains("export const DEFAULT_SIDEBAR_TAB = SidebarTabs.INSIGHTS;") &&
+            runtime.contains("this.#tabbedPane.selectTab(SidebarTabs.INSIGHTS)") &&
+            readFile(gn / entry).contains("from './Sidebar.js'") &&
+            readFile(gn / style).contains("export default"),
+            "Timeline must expose the sidebar and preserve its default tab value and member type");
+    std::cout << "DevTools Timeline component resources and sidebar enum passed\n";
+}
+
+void devToolsTimelinePanel(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/third_party/devtools-frontend/src/front_end/panels/timeline";
+    const auto history = directory / "TimelineHistoryManager.js";
+    const auto entry = directory / "timeline.js";
+    const auto meta = directory / "timeline-meta.js";
+    for (const auto &[target, mode] : {
+             std::pair{history, "devtools-annotated-functions-with-const-enums"},
+             std::pair{entry, "devtools-module-entrypoint"},
+             std::pair{meta, "devtools-annotated-functions"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "The Timeline panel and lazy loader must use native TypeScript actions");
+    }
+    const auto easterEgg = directory / "EasterEgg.js";
+    const auto style = directory / "timelinePanel.css.js";
+    execute({"ninja", "-C", gn, "-j2", history, entry, meta, easterEgg, style});
+    const auto shiftType = readFile(gn / directory / "LayoutShiftsTrackAppender.d.ts");
+    const auto flameChartType = readFile(gn / directory / "TimelineFlameChartDataProvider.d.ts");
+    require(shiftType.contains("LAYOUT_SHIFT_SYNTHETIC_DURATION: ReturnType<typeof Trace.Types.Timing.Micro>") &&
+            flameChartType.contains("InstantEventVisibleDurationMs: ReturnType<typeof Trace.Types.Timing.Milli>") &&
+            readFile(gn / history).contains("LANDING_PAGE_INDEX_DROPDOWN_CHOICE = Infinity") &&
+            readFile(gn / meta).contains("await import('./timeline.js')") &&
+            readFile(gn / entry).contains("from './TimelinePanel.js'") &&
+            readFile(gn / style).contains("export default"),
+            "Timeline must preserve timing brands, history sentinel, and lazy panel resources");
+    std::cout << "DevTools Timeline panel, trace durations, and lazy entry point passed\n";
+}
+
+void devToolsFrontendPack(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/content/browser/devtools";
+    const auto package = directory / "devtools_resources.pak";
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", package}, gn));
+    require(action.size() > 7 && fs::path(action[0]).filename() == "qt_filc_grit_resource_ids" &&
+            action[1] == "--build-data-pack", "DevTools must use the native GRIT action");
+    execute({"ninja", "-C", gn, "-j3", package});
+
+    const auto header = readFile(gn / directory / "grit/devtools_resources.h");
+    const auto map = readFile(gn / directory / "grit/devtools_resources_map.cc");
+    const auto data = readFile(gn / package);
+    const auto inspectorId = header.find("#define INSPECTOR_HTML ");
+    require(header.contains("#define COMPRESSED_PROTOCOL_JSON 50190\n") &&
+            inspectorId != header.npos && !map.contains("COMPRESSED_PROTOCOL_JSON") &&
+            map.contains("{\"inspector.html\", INSPECTOR_HTML}") &&
+            map.contains("{\"entrypoints/devtools_app/devtools_app.js\", ENTRYPOINTS_DEVTOOLS_APP_DEVTOOLS_APP_JS}"),
+            "DevTools must keep the reserved protocol ID and expose the frontend resources in its path map");
+    std::istringstream idText(header.substr(inspectorId + std::string_view("#define INSPECTOR_HTML ").size()));
+    uint16_t inspector = 0;
+    require(bool(idText >> inspector), "The inspector must have a numeric resource ID");
+    const auto inspectorBytes = readDataPackResource(data, inspector);
+    const auto generated = gn / fs::path(action[2]).parent_path();
+    require(inspectorBytes && *inspectorBytes == readFile(generated / "inspector.html.compressed"),
+            "The packed inspector page must match the precompressed frontend resource");
+
+    const auto protocol = readDataPackResource(data, 50190);
+    require(protocol && protocol->size() > 8 && readDataPackInteger(*protocol, 0, 2) == 0x9b1e,
+            "The DevTools protocol must retain the Chromium Brotli header");
+    const auto compressed = test.out / "protocol.br";
+    writeFile(compressed, protocol->substr(8));
+    const auto decoded = test.capture({"brotli", "-dc", compressed});
+    const auto expected = readFile(gn / "gen/third_party/blink/public/devtools_protocol/protocol.json");
+    require(decoded.status == 0 && decoded.text == expected &&
+            readDataPackInteger(*protocol, 2, 4) == expected.size() &&
+            readDataPackInteger(*protocol, 6, 2) == 0,
+            "The packed protocol must decompress to the generated Chromium schema");
+    std::cout << "DevTools frontend path map and compressed protocol passed\n";
+}
+
+void devToolsInspectorOverlay(const TestRun &test, const fs::path &gn,
+                              const fs::path &chromium, const fs::path &browser)
+{
+    const fs::path bundle = "resources/inspector_overlay/main.js";
+    const fs::path resources = "gen/third_party/blink/public/resources";
+    const auto pack = resources / "inspector_overlay_resources.pak";
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", bundle}, gn));
+    require(action.size() > 4 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "devtools-inspector-overlay",
+            "Inspector Overlay must use the native TypeScript bundle action");
+    execute({"ninja", "-C", gn, "-j2", bundle, pack});
+    const auto script = readFile(gn / bundle);
+    require(script.size() < 82000 && script.contains("(window).dispatch=") &&
+            script.contains("new CSSStyleSheet") && script.contains("data:image/png;base64,"),
+            "The Inspector Overlay must ship a classic script, styles, and images within its size limit");
+    const auto header = readFile(gn / resources / "grit/inspector_overlay_resources_map.h");
+    constexpr std::string_view identifier = "#define IDR_INSPECT_TOOL_MAIN_JS ";
+    const auto position = header.find(identifier);
+    require(position != header.npos, "The inspector script must keep Chromium's resource identifier");
+    const auto id = std::stoul(header.substr(position + identifier.size()));
+    require(id > 0 && id <= 65535, "The inspector script must have a data pack resource ID");
+    const auto data = readFile(gn / pack);
+    const auto packed = readDataPackResource(data, static_cast<uint16_t>(id));
+    require(packed.has_value(), "The Blink resource pack must include the inspector script");
+    if (packed->starts_with("\x1f\x8b")) {
+        const auto archive = test.out / "inspector-overlay.gz";
+        writeFile(archive, *packed);
+        const auto unpacked = test.capture({"gzip", "-dc", archive});
+        require(unpacked.status == 0 && unpacked.text == script,
+                "The inspector resource must decompress to the native bundle");
+    } else {
+        require(*packed == script, "The inspector resource must match the native bundle");
+    }
+
+    const auto source = chromium / "third_party/devtools-frontend/src/inspector_overlay";
+    auto fixture = readFile(source / "debug/tool_highlight_top_arrow.html");
+    fixture = replace(fixture, "type=\"module\" src=\"/out/Default/resources/inspector_overlay/main.js\"",
+                      "src=\"main.js\"");
+    fixture = replace(fixture, "<script type=\"module\">", "<script>");
+    const auto page = test.out / "overlay.html";
+    writeFile(page, fixture);
+    writeFile(test.out / "main.js", script);
+    const auto result = test.capture({browser, "--headless", "--no-sandbox", "--disable-gpu",
+                                     "--disable-dev-shm-usage", "--enable-logging=stderr",
+                                     "--virtual-time-budget=2000",
+                                     "--user-data-dir=" + (test.out / "chromium-profile").string(),
+                                     "--dump-dom", "file://" + page.string()}, {}, true);
+    require(result.status == 0 && !result.text.contains("Uncaught ") &&
+            result.text.contains("<canvas id=\"canvas\"") &&
+            result.text.contains("<span class=\"material-node-id\">#download-hero</span>"),
+            "The Inspector Overlay must draw the original highlight fixture\n" + result.text);
+    std::cout << "Inspector Overlay browser rendering and packed " << script.size()
+              << "-byte bundle passed\n";
+}
+
+void webUiMojoBindings(const TestRun &test, const fs::path &gn, bool includeQtExtensions)
+{
+    constexpr std::string_view qtExtensions = "qtwebengine/browser/extensions/webui/extensions_ui_qt";
+    constexpr std::array schemas{
+        "chrome/browser/ui/webui/usb_internals/usb_internals",
+        "components/attribution_reporting/registration",
+        "components/commerce/core/mojom/shopping_service",
+        "components/omnibox/browser/searchbox",
+        "components/webui/chrome_urls/mojom/chrome_urls",
+        "content/browser/attribution_reporting/attribution_internals",
+        "content/browser/private_aggregation/private_aggregation_internals",
+        "content/browser/process_internals/process_internals",
+        "content/browser/tracing/traces_internals/traces_internals",
+        "qtwebengine/browser/extensions/webui/extensions_ui_qt",
+        "services/device/public/mojom/usb_manager",
+        "services/device/public/mojom/usb_manager_test",
+        "skia/public/mojom/bitmap",
+        "storage/browser/quota/quota_internals",
+        "ui/base/mojom/themes",
+        "ui/gfx/geometry/mojom/geometry",
+        "ui/gfx/image/mojom/image",
+        "ui/webui/resources/cr_components/app_management/app_management",
+        "ui/webui/resources/cr_components/customize_color_scheme_mode/customize_color_scheme_mode",
+        "ui/webui/resources/cr_components/help_bubble/help_bubble",
+        "ui/webui/resources/cr_components/most_visited/most_visited",
+        "ui/webui/resources/cr_components/theme_color_picker/theme_color_picker",
+        "ui/webui/resources/js/browser_command/browser_command",
+        "ui/webui/resources/js/metrics_reporter/metrics_reporter",
+    };
+    const auto file = [](std::string_view schema, std::string_view suffix) {
+        return "gen/" + std::string(schema) + ".mojom-" + std::string(suffix) + ".ts";
+    };
+    Args inspect{"ninja", "-t", "commands", "-s"};
+    Args build{"ninja", "-C", gn, "-j4"};
+    for (const auto schema : schemas) {
+        if (!includeQtExtensions && schema == qtExtensions)
+            continue;
+        inspect.push_back(file(schema, "webui"));
+        build.push_back(file(schema, "webui"));
+        build.push_back(file(schema, "converters"));
+    }
+    std::istringstream commands(test.output(inspect, gn));
+    size_t nativeCount = 0;
+    for (std::string line; std::getline(commands, line);) {
+        const auto command = splitCommand(line);
+        require(command.size() > 4 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+                command[1] == "generate-webui-struct-mojom" &&
+                std::ranges::contains(command, "--check-imports"),
+                "WebUI bindings must use the native Mojo generator and actual import manifests");
+        ++nativeCount;
+    }
+    const size_t expected = schemas.size() - (includeQtExtensions ? 0 : 1);
+    require(nativeCount == expected, "Expected a native action for every WebUI Mojo target");
+    execute(build);
+    for (const auto schema : schemas) {
+        if (!includeQtExtensions && schema == qtExtensions)
+            continue;
+        const auto code = readFile(gn / file(schema, "webui"));
+        require(code.starts_with("// Generated from Mojom.") && code.contains("export ") &&
+                code.contains("//resources/mojo/mojo/public/js/bindings.js") &&
+                fs::is_regular_file(gn / file(schema, "converters")),
+                "WebUI Mojo bindings must preserve their runtime imports and converter module");
+    }
+    const auto usb = readFile(gn / file(schemas[0], "webui"));
+    const auto metrics = readFile(gn / file(schemas.back(), "webui"));
+    require(usb.contains("export class UsbInternalsPageHandlerRemote") &&
+            usb.contains("usb_manager.mojom-webui.js") &&
+            metrics.contains("export class PageMetricsHostPendingReceiver") &&
+            metrics.contains("time.mojom-webui.js"),
+            "USB and metrics must preserve typed endpoints and their imports");
+    if (includeQtExtensions) {
+        const auto extensions = readFile(gn / file(qtExtensions, "webui"));
+        require(extensions.contains("export class ExtensionsUIHandlerFactoryRemote"),
+                "Qt Extensions must preserve its typed handler factory");
+    }
+    std::cout << nativeCount << " native WebUI Mojo binding actions passed\n";
+}
+
+void mojomLegacyControls(const TestRun &test, const fs::path &gn, const fs::path &browser)
+{
+    const fs::path control = "gen/mojo/public/interfaces/bindings";
+    const fs::path library = "gen/mojo/public/js";
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s",
+            control / "interface_control_messages.mojom-lite.js"}, gn));
+    require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_mojo_files" &&
+            action[1] == "generate-legacy-control-mojom",
+            "The normal JavaScript Mojo runtime must generate its control messages with Fil-C");
+    const auto classic = library / "mojo_bindings.js";
+    const auto lite = library / "bindings.js";
+    const auto closure = library / "mojo_bindings_lite.js";
+    execute({"ninja", "-C", gn, "-j3", classic, lite, closure});
+    require(readFile(gn / closure).contains("mojo.internal.exportModule('mojo.interfaceControl.RunInputSpec')") &&
+            readFile(gn / control / "pipe_control_messages.mojom.m.js").contains("export const RunOrClosePipeInputSpec"),
+            "Legacy control generation must preserve the Closure and ES module outputs");
+    const auto fixture = test.out / "mojo-controls";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O2",
+             test.root / "tests/webengine/mojom-legacy-controls.cpp", "-o", fixture});
+    for (const auto &[mode, bundle] : {std::pair{"classic", classic}, std::pair{"lite", lite}}) {
+        const auto page = test.out / (std::string(mode) + ".html");
+        execute({fixture, mode, gn / bundle, page});
+        const auto result = test.capture({browser, "--headless", "--no-sandbox", "--disable-gpu",
+                                         "--disable-dev-shm-usage", "--enable-logging=stderr",
+                                         "--user-data-dir=" + (test.out / mode).string(),
+                                         "--dump-dom", "file://" + page.string()}, {}, true);
+        require(result.status == 0 && !result.text.contains("Uncaught ") &&
+                result.text.contains("<output id=\"result\">Mojo control wire checks passed</output>"),
+                std::string(mode) + " control messages must preserve their Mojo wire format\n" + result.text);
+    }
+    std::cout << "Classic and Lite Mojo control messages passed in Chromium\n";
+}
+
+void mojomExtensionResources(const TestRun &test, const fs::path &gn, const fs::path &browser)
+{
+    const fs::path classic = "gen/mojo/public/js/mojo_bindings.js";
+    const fs::path package = "gen/extensions/extensions_renderer_resources.pak";
+    const fs::path keepAlive = "gen/extensions/common/mojom/keep_alive.mojom.js";
+    const fs::path mimeHandler = "gen/extensions/common/api/mime_handler.mojom.js";
+    const auto packing = splitCommand(test.output({"ninja", "-t", "commands", "-s", package}, gn));
+    require(packing.size() > 4 && fs::path(packing[0]).filename() == "qt_filc_grit_resource_ids" &&
+            packing[1] == "--build-data-pack", "The extension resource pack must use native GRIT");
+    for (const auto &script : {keepAlive, mimeHandler}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", script}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_mojo_files" &&
+                action[1] == "generate-legacy-extension-mojom",
+                "The extension resource bindings must use the native Mojo generator");
+    }
+    execute({"ninja", "-C", gn, "-j3", package, classic});
+
+    const auto data = readFile(gn / package);
+    const auto compressed = test.out / "extension-resource.gz";
+    const auto unpack = [&](uint16_t id) {
+        const auto bytes = readDataPackResource(data, id);
+        require(bytes && bytes->starts_with("\x1f\x8b"), "Missing compressed extension resource " +
+                std::to_string(id));
+        writeFile(compressed, *bytes);
+        const auto decoded = test.capture({"gzip", "-dc", compressed});
+        require(decoded.status == 0, "Cannot decompress the extension resource");
+        return decoded.text;
+    };
+    const auto keepAliveJs = test.out / keepAlive.filename();
+    const auto mimeHandlerJs = test.out / mimeHandler.filename();
+    writeFile(keepAliveJs, unpack(44611));
+    writeFile(mimeHandlerJs, unpack(44613));
+    require(readFile(keepAliveJs) == readFile(gn / keepAlive) &&
+            readFile(mimeHandlerJs) == readFile(gn / mimeHandler),
+            "The extension pack must preserve the generated JS under the original resource IDs");
+    const auto appCss = unpack(44660);
+    const auto extensionCss = unpack(44661);
+    require(appCss.contains("font-family: $FONTFAMILY;") && appCss.contains("webview, appview") &&
+            extensionCss.contains("data:image/png;base64,") && !extensionCss.contains("<if "),
+            "The renderer pack must preserve app stylesheet substitution and flatten extension image URLs");
+
+    const auto fixture = test.out / "extension-mojo";
+    const auto page = test.out / "extension-mojo.html";
+    execute({test.fil / "bin/fil++", "-std=c++23", "-O2",
+             test.root / "tests/webengine/mojom-extension-resources.cpp", "-o", fixture});
+    execute({fixture, gn / classic, keepAliveJs, mimeHandlerJs, page});
+    const auto result = test.capture({browser, "--headless", "--no-sandbox", "--disable-gpu",
+                                     "--disable-dev-shm-usage", "--enable-logging=stderr",
+                                     "--user-data-dir=" + (test.out / "chromium").string(),
+                                     "--dump-dom", "file://" + page.string()}, {}, true);
+    require(result.status == 0 && !result.text.contains("Uncaught ") &&
+            result.text.contains("<output id=\"result\">extension Mojo wire checks passed</output>"),
+            "The packed extension bindings must preserve requests and responses in Chromium\n" + result.text);
+    std::cout << "Extension renderer pack, styles, and classic Mojo wire format passed\n";
+}
+
+void devToolsConsoleInsights(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/third_party/devtools-frontend/src/front_end/panels/explain";
+    const auto panel = directory / "components/ConsoleInsight.js";
+    const auto entry = directory / "explain.js";
+    const auto meta = directory / "explain-meta.js";
+    const auto style = directory / "components/consoleInsight.css.js";
+    for (const auto &[target, mode] : {
+             std::pair{panel, "devtools-annotated-functions-with-const-enums"},
+             std::pair{entry, "devtools-module-entrypoint"},
+             std::pair{meta, "devtools-annotated-functions"}}) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == mode, "Console Insights must use the native TypeScript actions");
+    }
+    execute({"ninja", "-C", gn, "-j2", panel, entry, meta, style});
+    require(readFile(gn / directory / "components/ConsoleInsight.d.ts")
+                    .contains("export declare class ConsoleInsight extends HTMLElement") &&
+            readFile(gn / directory / "PromptBuilder.d.ts").contains("export declare class PromptBuilder") &&
+            readFile(gn / entry).contains("from './components/ConsoleInsight.js'") &&
+            readFile(gn / meta).contains("await import('./explain.js')") &&
+            readFile(gn / style).contains("export default"),
+            "Console Insights must retain its element, prompt builder, lazy loader, and styles");
+    std::cout << "DevTools Console Insights and its lazy loader passed\n";
+}
+
 void extensionScalarSchemas(const TestRun &test, const fs::path &gn)
 {
     const std::string executable = "generated_api_types_native_scalar_schema_smoke";
-    execute({"ninja", "-C", gn, "-j2", executable});
-    for (const auto *source : {"audio", "cec_private", "clipboard", "cross_origin_isolation", "dns", "extension_options_internal",
-                               "file_handlers", "i18n", "idle", "incognito", "mojo_private", "oauth2", "offscreen",
-                               "power", "protocol_handlers", "shared_module", "system_cpu", "system_memory",
-                               "system_network", "system_storage", "web_accessible_resources",
-                               "web_accessible_resources_mv2"}) {
-        const auto output = fs::path("gen/extensions/common/api") / (std::string(source) + ".cc");
-        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", output}, gn));
-        require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+    const fs::path bundle = "gen/extensions/common/api/generated_schemas.cc";
+    execute({"ninja", "-C", gn, "-j2", executable, bundle});
+    std::set<std::string> expected{"alarms", "app_runtime", "app_window", "audio", "automation", "automation_internal", "cec_private", "clipboard", "content_scripts", "cross_origin_isolation", "declarative_net_request", "dns", "events", "extension_options_internal",
+                               "extension_types", "extensions_manifest_types", "file_handlers", "file_system", "guest_view_internal", "hid",
+                               "i18n", "icon_variants", "idle", "incognito", "metrics_private", "printer_provider", "printer_provider_internal",
+                               "mime_handler_private", "mojo_private", "networking_private", "oauth2", "offscreen", "requirements", "runtime",
+                               "power", "protocol_handlers", "scripts_internal", "shared_module", "socket", "sockets_tcp", "storage",
+                               "sockets_tcp_server", "sockets_udp", "system_cpu", "system_display", "system_memory",
+                               "system_network", "system_storage", "test", "types", "usb", "user_scripts", "virtual_keyboard", "virtual_keyboard_private", "web_accessible_resources",
+                               "web_accessible_resources_mv2", "web_request", "web_view_internal"};
+    Args commands{"ninja", "-t", "commands", "-s"};
+    for (const auto &source : expected)
+        commands.push_back(fs::path("gen/extensions/common/api") / (source + ".cc"));
+    std::istringstream recipes(test.output(commands, gn));
+    for (std::string line; std::getline(recipes, line);) {
+        const auto command = splitCommand(line);
+        require(command.size() == 9 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                fs::path(command[6]).filename() == "extension_types.json" &&
+                fs::path(command[7]).filename() == "printer_provider.idl" &&
+                fs::path(command[8]).filename() == "usb.idl" &&
                 command[1] == "scalar-extension-schema",
                 "The extension C++ APIs must use the native GN schema compiler");
+        const auto source = fs::path(command[2]).stem().string();
+        require(expected.erase(source) == 1,
+                "Unexpected native extension schema command for " + source);
     }
-    require(!readFile(gn / "gen/extensions/common/api/mojo_private.h").contains("RequireAsync"),
-            "The legacy nocompile operation must remain outside the C++ bindings");
+    require(expected.empty(), "The build graph is missing a native extension schema action");
+    require(!readFile(gn / "gen/extensions/common/api/mojo_private.h").contains("RequireAsync") &&
+            !readFile(gn / "gen/extensions/common/api/automation.h").contains("struct AutomationNode"),
+            "Legacy nocompile operations and dictionaries must remain outside the C++ bindings");
     execute({gn / executable});
-    std::cout << "Native extension functions, events, and manifest bindings passed the linked C++ checks\n";
+
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", bundle}, gn));
+    require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+            command[1] == "extension-schema-bundle",
+            "The common extension runtime must use the native GN schema bundle");
+    const auto api = (gn / fs::path(command[6])).lexically_normal().parent_path();
+    const auto chromium = api.parent_path().parent_path().parent_path();
+    auto compile = mojomBindingsCompiler(test, chromium, gn, {gn / "gen"});
+    const auto check = test.out / "verify-common-extension-bundle";
+    compile.insert(compile.end(), {"-DOFFICIAL_BUILD", test.root / "tests/webengine/common-extension-bundle.cpp",
+                                   gn / bundle, "-o", check});
+    execute(compile);
+    execute({check});
+    std::cout << "Native extension functions, events, manifest bindings, and runtime schemas passed the linked C++ checks\n";
+}
+
+void qtExtensionApi(const TestRun &test, const fs::path &gn, const fs::path &flags)
+{
+    const std::string prefix = "gen/qtwebengine/common/extensions/api/";
+    const auto resources = prefix + "resources_private.cc";
+    const auto capture = prefix + "webrtc_desktop_capture_private.cc";
+    const auto tabs = prefix + "tabs.cc";
+    const auto bundle = prefix + "generated_schemas.cc";
+    const std::string registration = "gen/qtwebengine/browser/extensions/api/generated_api_registration.cc";
+    const std::string logging = "gen/chrome/common/extensions/api/webrtc_logging_private.cc";
+    const std::string chromeBundle = "gen/chrome/common/extensions/api/generated_schemas.cc";
+    const std::string chromeRegistration = "gen/chrome/browser/extensions/api/generated_api_registration.cc";
+    execute({"ninja", "-C", gn, "-j2", resources, capture, tabs, bundle, registration,
+             logging, chromeBundle, chromeRegistration,
+             "gen/extensions/common/mojom/extra_response_data.mojom.h",
+             "gen/extensions/common/mojom/extra_response_data.mojom-shared.cc",
+             "gen/third_party/blink/public/mojom/service_worker/service_worker_object.mojom.h",
+             "gen/third_party/blink/public/mojom/service_worker/service_worker_object.mojom-shared.cc"});
+
+    fs::path chromium;
+    for (const auto &source : {resources, capture, tabs, logging}) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", source}, gn));
+        require(command.size() == 6 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == "scalar-extension-schema",
+                "Qt WebEngine's extension API must use the native GN schema compiler");
+        chromium = (gn / fs::path(command[2]).parent_path() / "../../../..").lexically_normal();
+    }
+    for (const auto &[target, mode] : {std::pair{bundle, "extension-schema-bundle"},
+                                      std::pair{chromeBundle, "extension-schema-bundle"},
+                                      std::pair{registration, "extension-schema-registration"},
+                                      std::pair{chromeRegistration, "extension-schema-registration"}}) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", target}, gn));
+        require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_header_generators" &&
+                command[1] == mode,
+                "The extension bundle must use its native GN generator");
+    }
+    const auto registry = readFile(gn / registration);
+    for (const auto *function : {"ResourcesPrivateGetStringsFunction", "TabsUpdateFunction",
+                                 "WebrtcDesktopCapturePrivateChooseDesktopMediaFunction"}) {
+        require(registry.contains("RegisterFunction<" + std::string(function) + ">();"),
+                "The registry must bind the extension implementation to its schema function");
+    }
+    require(!registry.contains("pdf_viewer_private_api.h"),
+            "A schema that declares only types must omit function registration");
+    const auto chromeRegistry = readFile(gn / chromeRegistration);
+    require(chromeRegistry.contains("RegisterFunction<WebrtcLoggingPrivateGetLogsDirectoryFunction>();") &&
+            chromeRegistry.contains("RegisterFunction<EnterpriseHardwarePlatformGetHardwarePlatformInfoFunction>();"),
+            "The Chrome registry must retain the logging and hardware-platform implementations");
+    auto compile = mojomBindingsCompiler(test, chromium, flags, {gn / "gen"});
+    std::erase(compile, "-Wl,--gc-sections");
+    compile.insert(compile.end(), {"-fsyntax-only", "-DTOOLKIT_QT", "-DUSE_AURA=1", "-DUSE_OZONE=1",
+                                   "-I" + (chromium / "third_party/boringssl/src/include").string(),
+                                   "-I" + (chromium / "third_party/skia").string(),
+                                   test.root / "tests/webengine/qt-extension-api.cpp",
+                                   test.root / "tests/webengine/qt-extension-bundle.cpp",
+                                   test.root / "tests/webengine/chrome-extension-bundle.cpp",
+                                   gn / resources, gn / capture, gn / tabs, gn / bundle, gn / registration,
+                                   gn / logging, gn / chromeBundle, gn / chromeRegistration});
+    execute(compile);
+    std::cout << "Qt WebEngine's extension bindings, runtime schemas, and registration compile\n";
 }
 
 void extensionFeatures(const TestRun &test, const fs::path &chromium, const fs::path &gn,
@@ -9677,6 +10857,92 @@ void mojomWebUiRange(const TestRun &test, const fs::path &gn)
             readFile(gn / converters).contains("mojo/public/js/bindings.js"),
             "Range WebUI bindings must retain their scalar kinds, wire layout and version");
     std::cout << "WebUI range bindings preserved both wire layouts and field types\n";
+}
+
+void mojomWebUiIndexedDb(const TestRun &test, const fs::path &gn)
+{
+    const fs::path internals = "gen/content/browser/indexed_db/indexed_db_internals.mojom-webui.ts";
+    const fs::path messageIds = "gen/content/browser/indexed_db/indexed_db_internals.mojom-shared-message-ids.h";
+    const fs::path metadata =
+            "gen/components/services/storage/privileged/mojom/indexed_db_internals_types.mojom-webui.ts";
+    const fs::path clients =
+            "gen/components/services/storage/privileged/mojom/bucket_client_info.mojom-webui.ts";
+    const fs::path tokens = "gen/third_party/blink/public/mojom/tokens/tokens.mojom-webui.ts";
+    const std::vector<fs::path> bindings{
+        internals, metadata, clients, tokens,
+        "gen/components/services/storage/public/mojom/buckets/bucket_id.mojom-webui.ts",
+        "gen/components/services/storage/public/mojom/buckets/bucket_locator.mojom-webui.ts",
+        "gen/third_party/blink/public/mojom/quota/quota_types.mojom-webui.ts",
+        "gen/services/network/public/mojom/schemeful_site.mojom-webui.ts",
+        "gen/third_party/blink/public/mojom/storage_key/ancestor_chain_bit.mojom-webui.ts",
+        "gen/third_party/blink/public/mojom/storage_key/storage_key.mojom-webui.ts",
+        "gen/url/mojom/origin.mojom-webui.ts",
+        "gen/url/mojom/url.mojom-webui.ts",
+        "gen/mojo/public/mojom/base/file_path.mojom-webui.ts",
+        "gen/mojo/public/mojom/base/time.mojom-webui.ts",
+        "gen/mojo/public/mojom/base/jserror.mojom-webui.ts",
+        "gen/mojo/public/mojom/base/unguessable_token.mojom-webui.ts",
+        "gen/mojo/public/mojom/base/proto_wrapper.mojom-webui.ts",
+    };
+    Args build{"ninja", "-C", gn, "-j2", messageIds};
+    build.insert(build.end(), bindings.begin(), bindings.end());
+    execute(build);
+    for (const auto &binding : bindings) {
+        const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", binding}, gn));
+        require(command.size() >= 2 && fs::path(command[0]).filename() == "qt_filc_mojo_files" &&
+                command[1] == "generate-webui-struct-mojom",
+                "IndexedDB WebUI dependency must use native generation: " + binding.string());
+    }
+
+    const auto interface = readFile(gn / internals);
+    require(interface.contains("export class IdbInternalsHandlerRemote") &&
+            interface.contains("export class IdbInternalsHandlerReceiver") &&
+            interface.contains("export class IdbInternalsHandlerCallbackRouter") &&
+            interface.contains("storage.mojom.IdbInternalsHandler") &&
+            interface.contains("mojo.internal.Array(IdbPartitionMetadataSpec.$, false)") &&
+            interface.contains("'error', 0, 0, mojo.internal.String, null, true"),
+            "IndexedDB WebUI bindings must preserve response fields and endpoint classes");
+    const auto ids = readFile(gn / messageIds);
+    for (const std::string_view name : {"GetAllBucketsAcrossAllStorageKeys", "DownloadBucketData",
+                                       "ForceClose", "StartMetadataRecording",
+                                       "StopMetadataRecording", "InspectClient"}) {
+        const auto prefix = "\n  k" + std::string(name) + " = ";
+        const auto start = ids.find(prefix);
+        require(start != ids.npos, "Missing C++ IndexedDB message ID for " + std::string(name));
+        const auto number = start + prefix.size();
+        const auto end = ids.find(',', number);
+        require(end != ids.npos, "Invalid C++ IndexedDB message ID for " + std::string(name));
+        const auto call = "(" + ids.substr(number, end - number) + ", IdbInternalsHandler_" +
+                std::string(name) + "_ParamsSpec.$, ";
+        require(interface.contains("sendMessage" + call) &&
+                interface.find("registerHandler" + call) != interface.rfind("registerHandler" + call),
+                "IndexedDB remote, receiver and callback router must share the C++ message ID for " +
+                        std::string(name));
+    }
+    require(readFile(gn / metadata).contains("mojo.internal.Array(IdbBucketMetadataSpec.$, false)") &&
+            readFile(gn / clients).contains("blink_mojom_ExecutionContextTokenSpec.$") &&
+            readFile(gn / clients).contains("blink_mojom_DocumentToken | null") &&
+            readFile(gn / tokens).contains("export function whichExecutionContextToken("),
+            "IndexedDB bindings must preserve nested arrays, imported nullable tokens, and union tag helpers");
+    const auto base = gn / "gen/mojo/public/mojom/base";
+    const auto verifyTypemap = [&](std::string_view file, std::string_view name, std::string_view type,
+                                   std::string_view field, std::string_view converter) {
+        const auto path = base / (std::string(file) + ".mojom");
+        const auto module = readFile(path.string() + "-webui.ts");
+        const auto declarations = readFile(path.string() + "-converters.ts");
+        const auto symbol = std::string(name);
+        require(module.contains("export type " + symbol + " = " + std::string(type)) &&
+                module.contains("new " + std::string(converter) + "()") &&
+                module.contains("converterFor" + symbol + "." + std::string(field) + "(value)") &&
+                declarations.contains("export class " + symbol + "DataView") &&
+                declarations.contains("export interface " + symbol + "TypeMapper<T>") &&
+                declarations.contains("decodeStructField(this.decoder_, field, this.version_)"),
+                "WebUI typemap must retain both converter directions for " + symbol);
+    };
+    verifyTypemap("time", "JSTime", "Date", "msec", "JsTimeConverter");
+    verifyTypemap("jserror", "JsError", "Object", "message", "JsErrorConverter");
+    verifyTypemap("unguessable_token", "UnguessableToken", "string", "high", "UnguessableTokenConverter");
+    std::cout << "IndexedDB WebUI bindings matched C++ message IDs and imported wire types\n";
 }
 
 void mojomUiEnums(const TestRun &test, const fs::path &gn, const fs::path &flags)
@@ -11938,6 +13204,7 @@ constexpr auto usage =
     "       build/qt-filc-test devtools-text-editor GN_DIR\n"
     "       build/qt-filc-test devtools-trace-network GN_DIR\n"
     "       build/qt-filc-test devtools-recorder GN_DIR\n"
+    "       build/qt-filc-test devtools-recorder-models GN_DIR\n"
     "       build/qt-filc-test devtools-web-vitals GN_DIR\n"
     "       build/qt-filc-test devtools-color-utils GN_DIR\n"
     "       build/qt-filc-test devtools-common GN_DIR\n"
@@ -12115,7 +13382,27 @@ constexpr auto usage =
     "       build/qt-filc-test mojom-service-manager-and-cors GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-renderer-services GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test extension-features CHROMIUM_SOURCE_DIR GN_DIR FLAGS_GN_DIR\n"
+    "       build/qt-filc-test chromium-about-credits GN_DIR\n"
+    "       build/qt-filc-test dawn-proc-dispatch GN_DIR\n"
+    "       build/qt-filc-test dawn-wire-bindings GN_DIR\n"
+    "       build/qt-filc-test webui-typescript-libraries GN_DIR\n"
+    "       build/qt-filc-test webui-shared-resources GN_DIR CHROMIUM_EXECUTABLE\n"
+    "       build/qt-filc-test webui-lit-bundle GN_DIR\n"
+    "       build/qt-filc-test perfetto-webui-config GN_DIR\n"
+    "       build/qt-filc-test perfetto-wire-roundtrip GN_DIR QT_PREFIX MOC\n"
+    "       build/qt-filc-test tracing-viewer-resources GN_DIR\n"
+    "       build/qt-filc-test devtools-autofill GN_DIR\n"
+    "       build/qt-filc-test devtools-suggestion-input GN_DIR\n"
+    "       build/qt-filc-test devtools-timeline-components GN_DIR\n"
+    "       build/qt-filc-test devtools-timeline-panel GN_DIR\n"
+    "       build/qt-filc-test devtools-inspector-overlay GN_DIR CHROMIUM_SOURCE_DIR CHROMIUM_EXECUTABLE\n"
+    "       build/qt-filc-test devtools-frontend-pack GN_DIR\n"
+    "       build/qt-filc-test webui-mojo-bindings GN_DIR [core|pdf]\n"
+    "       build/qt-filc-test mojom-legacy-controls GN_DIR CHROMIUM_EXECUTABLE\n"
+    "       build/qt-filc-test mojom-extension-resources GN_DIR CHROMIUM_EXECUTABLE\n"
+    "       build/qt-filc-test devtools-console-insights GN_DIR\n"
     "       build/qt-filc-test extension-scalar-schemas GN_DIR\n"
+    "       build/qt-filc-test qt-extension-api GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test webengine-browser-resources CHROMIUM_SOURCE_DIR GN_DIR\n"
     "       build/qt-filc-test mojom-render-frame-metadata GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-attribution-host GN_DIR FLAGS_GN_DIR\n"
@@ -12127,6 +13414,7 @@ constexpr auto usage =
     "       build/qt-filc-test mojom-enum-variants GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-platform-enums GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-webui-range GN_DIR\n"
+    "       build/qt-filc-test mojom-webui-indexed-db GN_DIR\n"
     "       build/qt-filc-test mojom-ui-enums GN_DIR FLAGS_GN_DIR\n"
     "       build/qt-filc-test mojom-ax-enums GN_DIR\n"
     "       build/qt-filc-test mojom-ax-bindings SHARED_GN_DIR ORDINARY_GN_DIR BLINK_GN_DIR FLAGS_GN_DIR\n"
@@ -12250,6 +13538,8 @@ int main(int argc, char *argv[])
             devToolsTraceNetwork(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-recorder") {
             devToolsRecorder(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-recorder-models") {
+            devToolsRecorderModels(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-web-vitals") {
             devToolsWebVitals(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "devtools-color-utils") {
@@ -12648,8 +13938,53 @@ int main(int argc, char *argv[])
         } else if (argc == 5 && command == "extension-features") {
             extensionFeatures(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
+        } else if (argc == 3 && command == "chromium-about-credits") {
+            chromiumAboutCredits(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "dawn-proc-dispatch") {
+            dawnProcDispatch(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "dawn-wire-bindings") {
+            dawnWireBindings(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "webui-typescript-libraries") {
+            webUiTypeScriptLibraries(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "webui-shared-resources") {
+            webUiSharedResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 3 && command == "webui-lit-bundle") {
+            webUiLitBundle(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "perfetto-webui-config") {
+            perfettoWebUiConfig(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 5 && command == "perfetto-wire-roundtrip") {
+            perfettoWireRoundtrip(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                 fs::absolute(arguments[4]));
+        } else if (argc == 3 && command == "tracing-viewer-resources") {
+            tracingViewerResources(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-autofill") {
+            devToolsAutofill(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-suggestion-input") {
+            devToolsSuggestionInput(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-timeline-components") {
+            devToolsTimelineComponents(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "devtools-timeline-panel") {
+            devToolsTimelinePanel(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 5 && command == "devtools-inspector-overlay") {
+            devToolsInspectorOverlay(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
+                                     fs::absolute(arguments[4]));
+        } else if (argc == 3 && command == "devtools-frontend-pack") {
+            devToolsFrontendPack(TestRun{}, fs::absolute(arguments[2]));
+        } else if ((argc == 3 || argc == 4) && command == "webui-mojo-bindings") {
+            const std::string_view profile = argc == 3 ? "core" : arguments[3];
+            require(profile == "core" || profile == "pdf",
+                    "Expected the Core or PDF WebUI build profile");
+            webUiMojoBindings(TestRun{}, fs::absolute(arguments[2]), profile == "core");
+        } else if (argc == 4 && command == "mojom-legacy-controls") {
+            mojomLegacyControls(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "mojom-extension-resources") {
+            mojomExtensionResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 3 && command == "devtools-console-insights") {
+            devToolsConsoleInsights(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "extension-scalar-schemas") {
             extensionScalarSchemas(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "qt-extension-api") {
+            qtExtensionApi(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "webengine-browser-resources") {
             webEngineBrowserResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 4 && command == "mojom-render-frame-metadata") {
@@ -12672,6 +14007,8 @@ int main(int argc, char *argv[])
             mojomPlatformEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "mojom-webui-range") {
             mojomWebUiRange(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "mojom-webui-indexed-db") {
+            mojomWebUiIndexedDb(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "mojom-ui-enums") {
             mojomUiEnums(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "mojom-ax-enums") {

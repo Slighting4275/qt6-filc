@@ -1,0 +1,227 @@
+--- a/libpas/src/libpas/filc_runtime.h
++++ b/libpas/src/libpas/filc_runtime.h
+@@ -111,6 +111,7 @@
+ typedef struct filc_signal_handler filc_signal_handler;
+ typedef struct filc_signal_queue_chunk filc_signal_queue_chunk;
+ typedef struct filc_signal_queue_chunk_header filc_signal_queue_chunk_header;
++typedef struct filc_queued_signal filc_queued_signal;
+ typedef struct filc_stack_aux filc_stack_aux;
+ typedef struct filc_stack_limit filc_stack_limit;
+ typedef struct filc_thread filc_thread;
+@@ -264,10 +265,16 @@
+ #define FILC_CC_INLINE_SIZE               256u
+ #define FILC_CC_ALIGNMENT                 64u
+ 
++#if PAS_GLIBC && PAS_OS(LINUX) && PAS_X86_64
++#define FILC_HAS_SIGNAL_GREGS 1
++#define FILC_INLINE_SIGNAL_QUEUE_SIZE     4u
++#else
++#define FILC_HAS_SIGNAL_GREGS 0
+ #define FILC_INLINE_SIGNAL_QUEUE_SIZE     10u
++#endif
+ #define FILC_SIGNAL_QUEUE_CHUNK_SIZE      ((PAS_SYSTEM_PAGE_SIZE \
+                                             - sizeof(filc_signal_queue_chunk_header)) \
+-                                           / sizeof(siginfo_t))
++                                           / sizeof(filc_queued_signal))
+ 
+ #define FILC_DEFINE_RUNTIME_ORIGIN_IMPL(origin_name, function_name, passed_num_lowers, passed_can_catch) \
+     static const filc_function_origin function_ ## origin_name = { \
+@@ -720,9 +727,17 @@
+     filc_signal_queue_chunk* next;
+ };
+ 
++struct filc_queued_signal {
++    siginfo_t info;
++#if FILC_HAS_SIGNAL_GREGS
++    gregset_t gregs;
++    bool has_gregs;
++#endif
++};
++
+ struct filc_signal_queue_chunk {
+     filc_signal_queue_chunk_header header;
+-    siginfo_t infos[FILC_SIGNAL_QUEUE_CHUNK_SIZE];
++    filc_queued_signal signals[FILC_SIGNAL_QUEUE_CHUNK_SIZE];
+ };
+ 
+ struct filc_stack_limit {
+@@ -844,7 +859,7 @@
+     bool have_deferred_signal_special;
+     
+     size_t num_deferred_signals;
+-    siginfo_t inline_signal_queue[FILC_INLINE_SIGNAL_QUEUE_SIZE];
++    filc_queued_signal inline_signal_queue[FILC_INLINE_SIGNAL_QUEUE_SIZE];
+     filc_signal_queue_chunk* first_signal_queue_chunk;
+     filc_signal_queue_chunk* last_signal_queue_chunk;
+ 
+@@ -1767,7 +1782,7 @@
+ PAS_API void filc_increase_special_signal_deferral_depth(filc_thread* my_thread);
+ PAS_API void filc_decrease_special_signal_deferral_depth(filc_thread* my_thread);
+ 
+-PAS_API void filc_defer_signal(filc_thread* my_thread, siginfo_t* info);
++PAS_API void filc_defer_signal(filc_thread* my_thread, const filc_queued_signal* signal);
+ PAS_API void filc_consume_deferred_signals(filc_thread* my_thread);
+ 
+ /* It's hilarious that these are outline function calls right now. It's also hilarious that pop_frame
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -1097,9 +1097,11 @@
+ 
+ static uintptr_t heap_dump_count = 0;
+ 
+-static void call_signal_handler(filc_thread* my_thread, filc_signal_handler* handler, siginfo_t* info)
++static void call_signal_handler(
++    filc_thread* my_thread, filc_signal_handler* handler, const filc_queued_signal* signal)
+ {
+     static const bool verbose = false;
++    const siginfo_t* info = &signal->info;
+     
+     PAS_ASSERT(handler);
+     PAS_ASSERT(handler->user_signum == info->si_signo);
+@@ -1159,9 +1161,24 @@
+             my_thread,
+             filc_allocate_with_alignment(my_thread, sizeof(siginfo_t), alignof(siginfo_t)));
+         memcpy(filc_ptr_ptr(info_ptr), info, sizeof(siginfo_t));
++
++        filc_ptr context_ptr = filc_ptr_forge_null();
++#if FILC_HAS_SIGNAL_GREGS
++        if (signal->has_gregs) {
++            /* The user ucontext_t adds a fiber pointer to the native layout.
++               Only its general register array is meaningful for a deferred signal.
++               The original kernel frame and its pointers never enter user memory. */
++            const size_t size = sizeof(ucontext_t) + sizeof(void*);
++            context_ptr = filc_ptr_create_with_object(
++                my_thread, filc_allocate_with_alignment(my_thread, size, alignof(ucontext_t)));
++            ucontext_t* copy = filc_ptr_ptr(context_ptr);
++            memset(copy, 0, size);
++            memcpy(copy->uc_mcontext.gregs, signal->gregs, sizeof(signal->gregs));
++        }
++#endif
+         
+         filc_call_user_void_int_ptr_ptr(
+-            my_thread, function_ptr, info->si_signo, info_ptr, filc_ptr_forge_null());
++            my_thread, function_ptr, info->si_signo, info_ptr, context_ptr);
+     }
+ 
+     filc_pop_native_frame(my_thread, &native_frame);
+@@ -1171,9 +1188,11 @@
+         filc_unlock_top_native_frame(my_thread);
+ }
+ 
+-static void lookup_and_call_signal_handler_with_mask(filc_thread* my_thread, siginfo_t* info)
++static void lookup_and_call_signal_handler_with_mask(
++    filc_thread* my_thread, const filc_queued_signal* signal)
+ {
+     static const bool verbose = false;
++    const siginfo_t* info = &signal->info;
+     PAS_ASSERT(info->si_signo);
+     PAS_ASSERT((unsigned)info->si_signo <= FILC_MAX_USER_SIGNUM);
+     filc_signal_handler* handler = filc_signal_table[info->si_signo];
+@@ -1182,7 +1201,7 @@
+     if (verbose)
+         pas_log("%s: blocking signals\n", __PRETTY_FUNCTION__);
+     PAS_ASSERT(!pthread_sigmask(SIG_BLOCK, &handler->mask, &oldset));
+-    call_signal_handler(my_thread, handler, info);
++    call_signal_handler(my_thread, handler, signal);
+     if (verbose)
+         pas_log("%s: unblocking signals\n", __PRETTY_FUNCTION__);
+     PAS_ASSERT(!pthread_sigmask(SIG_SETMASK, &oldset, NULL));
+@@ -1312,12 +1331,12 @@
+     handle_special_signal_deferral_depth_decrease(my_thread);
+ }
+ 
+-void filc_defer_signal(filc_thread* my_thread, siginfo_t* info)
++void filc_defer_signal(filc_thread* my_thread, const filc_queued_signal* signal)
+ {
+     static const bool verbose = false;
+ 
+-    PAS_ASSERT(info);
+-    PAS_ASSERT(info->si_signo);
++    PAS_ASSERT(signal);
++    PAS_ASSERT(signal->info.si_signo);
+     
+     sigset_t fullset;
+     sigset_t oldset;
+@@ -1329,7 +1348,7 @@
+     size_t index = my_thread->num_deferred_signals++;
+ 
+     if (index < FILC_INLINE_SIGNAL_QUEUE_SIZE)
+-        my_thread->inline_signal_queue[index] = *info;
++        my_thread->inline_signal_queue[index] = *signal;
+     else {
+         index -= FILC_INLINE_SIGNAL_QUEUE_SIZE;
+         index %= FILC_SIGNAL_QUEUE_CHUNK_SIZE;
+@@ -1359,7 +1378,7 @@
+         }
+ 
+         PAS_ASSERT(index < FILC_SIGNAL_QUEUE_CHUNK_SIZE);
+-        chunk->infos[index] = *info;
++        chunk->signals[index] = *signal;
+     }
+     
+     if (verbose)
+@@ -1385,10 +1404,10 @@
+ 
+     size_t num_deferred_signals = my_thread->num_deferred_signals;
+     size_t num_inline_signals = pas_min_uintptr(FILC_INLINE_SIGNAL_QUEUE_SIZE, num_deferred_signals);
+-    siginfo_t* inline_signals = (siginfo_t*)bmalloc_allocate(
+-        filc_mul_size(sizeof(siginfo_t), num_inline_signals));
++    filc_queued_signal* inline_signals = (filc_queued_signal*)bmalloc_allocate(
++        filc_mul_size(sizeof(filc_queued_signal), num_inline_signals));
+     memcpy(inline_signals, my_thread->inline_signal_queue,
+-           filc_mul_size(sizeof(siginfo_t), num_inline_signals));
++           filc_mul_size(sizeof(filc_queued_signal), num_inline_signals));
+     filc_signal_queue_chunk* signal_queue_chunk = my_thread->first_signal_queue_chunk;
+ 
+     my_thread->num_deferred_signals = 0;
+@@ -1436,7 +1455,7 @@
+         for (index = 0;
+              index < pas_min_uintptr(num_deferred_signals, FILC_SIGNAL_QUEUE_CHUNK_SIZE);
+              ++index)
+-            lookup_and_call_signal_handler_with_mask(my_thread, signal_queue_chunk->infos + index);
++            lookup_and_call_signal_handler_with_mask(my_thread, signal_queue_chunk->signals + index);
+         
+         filc_signal_queue_chunk* next = signal_queue_chunk->header.next;
+         pas_page_malloc_deallocate(
+@@ -1794,8 +1813,6 @@
+ 
+ static void signal_pizlonator(int signum, siginfo_t* info, void* context)
+ {
+-    PAS_UNUSED_PARAM(context);
+-    
+     static const bool verbose = false;
+ 
+     if (verbose)
+@@ -1825,10 +1842,21 @@
+         dump_signals_mask();
+     }
+     PAS_ASSERT(thread);
+-    
++
++    filc_queued_signal snapshot = { .info = *info };
++#if FILC_HAS_SIGNAL_GREGS
++    if (context) {
++        const ucontext_t* frame = context;
++        memcpy(snapshot.gregs, frame->uc_mcontext.gregs, sizeof(snapshot.gregs));
++        snapshot.has_gregs = true;
++    }
++#else
++    PAS_UNUSED_PARAM(context);
++#endif
++
+     if ((thread->state & FILC_THREAD_STATE_ENTERED) || thread->special_signal_deferral_depth) {
+         /* For all we know the user asked for a mask that allows us to recurse, hence the lock-freedom. */
+-        filc_defer_signal(thread, info);
++        filc_defer_signal(thread, &snapshot);
+         if (thread->special_signal_deferral_depth) {
+             thread->have_deferred_signal_special = true;
+             return;
+@@ -1862,7 +1890,7 @@
+     if (verbose)
+         pas_log("calling signal handler from pizlonator\n");
+     
+-    call_signal_handler(thread, filc_signal_table[signum], info);
++    call_signal_handler(thread, filc_signal_table[signum], &snapshot);
+ 
+     filc_exit(thread);
+ }

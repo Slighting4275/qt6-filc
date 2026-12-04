@@ -1,0 +1,144 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index df92b58..9af4066 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -528,10 +528,11 @@ class LegacyIdlParser {
+         if (!attributes.insert(attribute).second) {
+           Error("Repeated legacy extension dictionary attribute " + std::string(attribute));
+         }
+-        if (attribute == "nodoc" || attribute == "ignoreAdditionalProperties") {
++        if (attribute == "nodoc" || attribute == "nocompile" ||
++            attribute == "ignoreAdditionalProperties") {
+           dictionary.AddMember(String(attribute), Value(true), allocator());
+         } else if (attribute != "inline_doc" && attribute != "noinline_doc" &&
+-                   attribute != "nocompile" && attribute != "additionalProperties") {
++                   attribute != "additionalProperties") {
+           Error("Unsupported legacy extension dictionary attribute " + std::string(attribute));
+         }
+       } while (Take(","));
+@@ -1268,16 +1269,60 @@ bool HasCompiledMethods(const Value& type) {
+   });
+ }
+ 
+-DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const ScalarAliases& aliases) {
++std::set<std::string_view> ReferencedUncompiledDictionaries(const Value& schema) {
++  std::map<std::string_view, const Value*, std::less<>> uncompiled;
++  for (const auto& type : Array(schema, "types")) {
++    if (Flag(type, "nocompile") && Text(type, "type") == "object") {
++      uncompiled.emplace(Text(type, "id"), &type);
++    }
++  }
++  std::set<std::string_view> referenced;
++  if (uncompiled.empty()) {
++    return referenced;
++  }
++  const auto prefix = std::string(Text(schema, "namespace")) + '.';
++  const auto visit = [&](const auto& recurse, const Value& value, bool through_reference = false) -> void {
++    if (value.IsArray()) {
++      for (const auto& item : value.GetArray()) {
++        recurse(recurse, item);
++      }
++    } else if (value.IsObject() && (through_reference || !Flag(value, "nocompile"))) {
++      if (const auto* reference = Find(value, "$ref")) {
++        auto target = Text(*reference);
++        if (target.starts_with(prefix)) {
++          target.remove_prefix(prefix.size());
++        }
++        if (const auto found = uncompiled.find(target);
++            found != uncompiled.end() && referenced.insert(found->first).second) {
++          recurse(recurse, *found->second, true);
++        }
++      }
++      for (const auto& member : value.GetObject()) {
++        recurse(recurse, member.value);
++      }
++    }
++  };
++  for (const auto& member : schema.GetObject()) {
++    visit(visit, member.value);
++  }
++  return referenced;
++}
++
++DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const ScalarAliases& aliases,
++                                 bool legacy_idl) {
+   static const Value empty_properties(rapidjson::kObjectType);
++  // Legacy IDL annotations also mark dictionaries that are passed through
++  // compiled event bindings, such as Automation Internal's AXEventParams.
++  const auto referenced = legacy_idl ? ReferencedUncompiledDictionaries(schema)
++                                     : std::set<std::string_view>();
+   DictionaryTypes records;
+   for (const auto& type : Array(schema, "types")) {
+-    if (Flag(type, "nocompile") || HasCompiledMethods(type)) {
++    const auto id = Text(type, "id");
++    if ((Flag(type, "nocompile") && !referenced.contains(id)) || HasCompiledMethods(type)) {
+       continue;
+     }
+     const auto* choices = Find(type, "choices");
+     const auto category = choices ? std::string_view() : Text(type, "type");
+-    const auto id = Text(type, "id");
+     if (!choices && category != "object" && (category != "array" || aliases.contains(id))) {
+       continue;
+     }
+@@ -2371,7 +2416,8 @@ std::set<std::string> ImportExtensionTypes(const Value& api, std::span<char* con
+       }
+       const auto aliases = ReadScalarAliases(imported_api);
+       auto imported_enums = ReadEnums(imported_api, aliases);
+-      auto imported_dictionaries = ReadDictionaries(imported_api, imported_enums, aliases);
++      auto imported_dictionaries = ReadDictionaries(imported_api, imported_enums, aliases,
++                                                     path.extension() == ".idl");
+       const auto cpp_namespace = "::" + ExtensionCppNamespace(namespace_pattern, name) + "::";
+       const auto import_types = [&](auto& from, auto& to) {
+         for (auto& [id, type] : from) {
+@@ -2494,7 +2540,7 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+   guard += '_';
+   const auto aliases = ReadScalarAliases(api);
+   auto enums = ReadEnums(api, aliases);
+-  auto dictionaries = ReadDictionaries(api, enums, aliases);
++  auto dictionaries = ReadDictionaries(api, enums, aliases, input.extension() == ".idl");
+   const auto external_headers =
+       ImportExtensionTypes(api, imports, namespace_pattern, relative, enums, dictionaries);
+   std::ostringstream header;
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index 3ec37be..116a291 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -104,6 +104,7 @@ generated_types("generated_api_types") {
+                                           "app_runtime.idl",
+                                           "app_view_guest_internal.json",
+                                           "app_window.idl",
++                                          "automation.idl",
+                                           "automation_internal.idl",
+                                           "file_system.idl",
+                                           "guest_view_internal.json",
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index 877a2d6..4787d9d 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -42,6 +42,7 @@
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "extensions/common/api/app_runtime.h"
+ #include "extensions/common/api/app_window.h"
++#include "extensions/common/api/automation.h"
+ #include "extensions/common/api/file_system.h"
+ #include "extensions/common/api/icon_variants.h"
+ #include "extensions/common/api/printer_provider.h"
+@@ -743,6 +744,18 @@ int main()
+             styled_frame->Clone().ToValue() != frame_options)
+             return 83;
+     }
++
++    {
++        namespace automation = extensions::api::automation;
++        const auto bounds = base::Value::Dict().Set("left", -5).Set("top", 15).Set("width", 300).Set("height", 200);
++        const auto rect = automation::Rect::FromValue(bounds);
++        if (!rect || rect->left != -5 || rect->Clone().ToValue() != bounds ||
++            automation::ParseTreeChangeObserverFilter("textMarkerChanges") !=
++                    automation::TreeChangeObserverFilter::kTextMarkerChanges ||
++            automation::ParseTreeChangeType("unknown") != automation::TreeChangeType::kNone ||
++            std::string_view(automation::ToString(automation::TreeChangeType::kNodeCreated)) != "nodeCreated")
++            return 91;
++    }
+ #endif
+ 
+     {

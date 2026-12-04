@@ -1,0 +1,125 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -778,6 +778,9 @@
+   if (parameter.kind == ParameterKind::kArray) {
+     return "json_schema_compiler::util::CreateValueFromArray(" + variable + ')';
+   }
++  if (parameter.getter == "GetBlob") {
++    return "base::Value(" + variable + ')';
++  }
+   return variable;
+ }
+ 
+@@ -1118,7 +1121,8 @@
+       throw std::invalid_argument("Optional extension result is unsupported: " + param.name);
+     }
+     signature << delimiter;
+-    if (param.getter == "GetString" || param.kind != ParameterKind::kScalar) {
++    if (param.getter == "GetString" || param.getter == "GetBlob" ||
++        param.kind != ParameterKind::kScalar) {
+       signature << "const " << param.type << '&';
+     } else {
+       signature << param.type;
+--- a/src/3rdparty/chromium/chrome/common/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/chrome/common/extensions/api/BUILD.gn
+@@ -77,6 +77,8 @@
+   sources = chrome_extensions_api_schema_sources +
+             chrome_extensions_types_only_schema_sources +
+             chrome_extensions_manifest_only_schema_sources
++  filc_scalar_sources =
++      get_path_info([ "enterprise_hardware_platform.idl" ], "abspath")
+   configs = [ "//build/config:precompiled_headers" ]
+   schema_include_rules = chrome_extensions_api_schema_include_rules
+ 
+--- a/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
+@@ -31,6 +31,7 @@
+ 
+ generated_types("generated_api_types") {
+   sources = webengine_extensions_api_schema_files
++  filc_scalar_sources = get_path_info([ "pdf_viewer_private.idl" ], "abspath")
+ 
+   root_namespace = webengine_extensions_api_root_namespace
+ 
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -67,6 +67,7 @@
+                                        "i18n.json",
+                                        "idle.json",
+                                        "incognito.json",
++                                       "management.json",
+                                        "mojo_private.idl",
+                                        "oauth2.idl",
+                                        "offscreen.idl",
+@@ -81,6 +82,15 @@
+                                        "web_accessible_resources_mv2.idl",
+                                      ],
+                                      "abspath")
++  if (enable_extensions) {
++    filc_scalar_sources += get_path_info([
++                                          "app_current_window_internal.idl",
++                                          "app_view_guest_internal.json",
++                                          "mime_handler_view_guest_internal.json",
++                                          "serial.idl",
++                                        ],
++                                        "abspath")
++  }
+   filc_scalar_smoke_sources = [ "qt_filc_scalar_schema_smoke.cc" ]
+   root_namespace = extensions_api_root_namespace
+   deps = [
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -23,6 +23,11 @@
+ #include "extensions/common/api/system_storage.h"
+ #include "extensions/common/api/web_accessible_resources.h"
+ #include "extensions/common/api/web_accessible_resources_mv2.h"
++#include "extensions/buildflags/buildflags.h"
++
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++#include "extensions/common/api/serial.h"
++#endif
+ 
+ #include <string_view>
+ #include <type_traits>
+@@ -394,4 +399,28 @@
+     if (!web_resources_mv2::ManifestKeys::ParseFromDictionary(accessible, mv2, error) || !error.empty() ||
+         mv2.web_accessible_resources != std::vector<std::string>{"styles/example.css"})
+         return 40;
++
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++    namespace serial = extensions::api::serial;
++    serial::ReceiveInfo reception;
++    reception.connection_id = 7;
++    reception.data = {0, 0x80, 0xff};
++    const auto payload = serial::OnReceive::Create(reception);
++    if (payload.size() != 1 || !payload[0].is_dict() ||
++        payload[0].GetDict().FindInt("connectionId") != 7)
++        return 41;
++    const auto* bytes = payload[0].GetDict().Find("data");
++    if (!bytes || !bytes->is_blob() || bytes->GetBlob() != reception.data)
++        return 42;
++
++    base::Value::List send_arguments;
++    send_arguments.Append(7);
++    send_arguments.Append(bytes->Clone());
++    const auto send = serial::Send::Params::Create(send_arguments);
++    if (!send || send->connection_id != 7 || send->data != reception.data)
++        return 43;
++    send_arguments[1] = base::Value(base::Value::List().Append(0).Append(0x80).Append(0xff));
++    if (serial::Send::Params::Create(send_arguments))
++        return 44;
++#endif
+ }
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+@@ -325,7 +325,9 @@
+   if (qt_filc_header_generators != "" && defined(invoker.filc_scalar_sources)) {
+     legacy_sources -= invoker.filc_scalar_sources
+     native_generator_name = target_name + "_native_scalar_schema_generator"
+-    smoke_name = target_name + "_native_scalar_schema_smoke"
++    if (defined(invoker.filc_scalar_smoke_sources)) {
++      smoke_name = target_name + "_native_scalar_schema_smoke"
++    }
+     action_foreach(native_generator_name) {
+       visibility = [ ":$root_target_name" ]
+       if (defined(invoker.filc_scalar_smoke_sources)) {

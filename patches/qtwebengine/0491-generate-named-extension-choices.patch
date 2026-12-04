@@ -1,0 +1,377 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index 8a59250..846e3ff 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -981,15 +981,16 @@ struct EnumType {
+   EnumValues values;
+ };
+ using Enums = std::map<std::string, EnumType, std::less<>>;
++enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue, kFunction, kChoice };
++
+ struct DictionaryType {
+   std::string cpp_name;
+-  const Value* properties;
++  const Value* definition;
++  ParameterKind kind = ParameterKind::kDictionary;
+   bool imported = false;
+ };
+ using DictionaryTypes = std::map<std::string, DictionaryType, std::less<>>;
+ 
+-enum class ParameterKind { kScalar, kEnum, kDictionary, kArray, kValue, kFunction, kChoice };
+-
+ struct Parameter {
+   std::string name;
+   std::string type;
+@@ -1041,7 +1042,7 @@ Parameter ArrayParameter(const Parameter& item, std::string name, bool optional)
+   }
+   Parameter array{std::move(name), "std::vector<" + item.type + '>', "GetList", "is_list", optional,
+                   ParameterKind::kArray, item.kind == ParameterKind::kEnum ? item.type : std::string(),
+-                  item.kind == ParameterKind::kDictionary};
++                  item.kind == ParameterKind::kDictionary || item.kind == ParameterKind::kChoice};
+   if (item.inline_dictionary) {
+     array.inline_dictionary = true;
+     array.inline_properties = item.inline_properties;
+@@ -1054,7 +1055,7 @@ Parameter ArrayParameter(const Parameter& item, std::string name, bool optional)
+ ScalarAliases ReadScalarAliases(const Value& schema) {
+   ScalarAliases aliases;
+   for (const auto& type : Array(schema, "types")) {
+-    if (Flag(type, "nocompile") || Find(type, "enum")) {
++    if (Flag(type, "nocompile") || Find(type, "enum") || Find(type, "choices")) {
+       continue;
+     }
+     const auto scalar = Text(type, "type");
+@@ -1081,14 +1082,14 @@ ScalarAliases ReadScalarAliases(const Value& schema) {
+ Enums ReadEnums(const Value& schema, const ScalarAliases& aliases) {
+   Enums enums;
+   for (const auto& type : Array(schema, "types")) {
+-    if (Flag(type, "nocompile")) {
++    if (Flag(type, "nocompile") || Find(type, "choices")) {
+       continue;
+     }
+     if (Text(type, "type") == "object") {
+       continue;
+     }
+     const auto id = std::string(Text(type, "id"));
+-    if (aliases.contains(id) && !Find(type, "enum")) {
++    if ((aliases.contains(id) || Text(type, "type") == "array") && !Find(type, "enum")) {
+       continue;
+     }
+     const auto literals = Array(type, "enum");
+@@ -1137,6 +1138,23 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+               ParameterKind::kEnum};
+     }
+     if (const auto dictionary = dictionaries.find(target); dictionary != dictionaries.end()) {
++      if (dictionary->second.kind == ParameterKind::kChoice) {
++        return {std::move(name), dictionary->second.cpp_name, {}, {}, optional, ParameterKind::kChoice};
++      }
++      if (dictionary->second.kind == ParameterKind::kArray) {
++        if (!dictionary->second.definition || in_array) {
++          throw std::invalid_argument("Unsupported extension array reference " + std::string(target));
++        }
++        auto array = ReadParameter(*dictionary->second.definition, field_name, enums, dictionaries,
++                                   aliases, false, true);
++        array.type = dictionary->second.cpp_name;
++        array.optional = optional;
++        array.inline_dictionary = false;
++        array.inline_properties = nullptr;
++        array.inline_additional = nullptr;
++        array.inline_array_element.clear();
++        return array;
++      }
+       return {std::move(name), dictionary->second.cpp_name, {}, "is_dict", optional,
+               ParameterKind::kDictionary};
+     }
+@@ -1164,7 +1182,8 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+     const auto* additional = Find(param, "additionalProperties");
+     const auto* additional_type = additional && additional->IsObject() ? Find(*additional, "type") : nullptr;
+     const bool arbitrary_values = additional_type && Text(*additional_type) == "any";
+-    if (!properties && additional && additional->IsObject()) {
++    if ((!properties || (properties->IsObject() && properties->ObjectEmpty())) &&
++        additional && additional->IsObject()) {
+       auto class_name = ClassName(name);
+       return {std::move(name), std::move(class_name), {}, "is_dict", optional,
+               ParameterKind::kDictionary, {}, false, true, nullptr,
+@@ -1220,10 +1239,29 @@ DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const
+   static const Value empty_properties(rapidjson::kObjectType);
+   DictionaryTypes records;
+   for (const auto& type : Array(schema, "types")) {
+-    if (Flag(type, "nocompile") || Text(type, "type") != "object" || HasCompiledMethods(type)) {
++    if (Flag(type, "nocompile") || HasCompiledMethods(type)) {
+       continue;
+     }
++    const auto* choices = Find(type, "choices");
++    const auto category = choices ? std::string_view() : Text(type, "type");
+     const auto id = Text(type, "id");
++    if (!choices && category != "object" && (category != "array" || aliases.contains(id))) {
++      continue;
++    }
++    if (!Identifier(id) || enums.contains(id) || aliases.contains(id) || records.contains(id)) {
++      throw std::invalid_argument("Unsupported or repeated extension type " + std::string(id));
++    }
++    if (choices) {
++      if (!choices->IsArray() || choices->Empty()) {
++        throw std::invalid_argument("Invalid named extension choice " + std::string(id));
++      }
++      records.emplace(id, DictionaryType{ClassName(id), choices, ParameterKind::kChoice});
++      continue;
++    }
++    if (category == "array") {
++      records.emplace(id, DictionaryType{ClassName(id), &type, ParameterKind::kArray});
++      continue;
++    }
+     const auto* properties = Find(type, "properties");
+     const auto* additional = Find(type, "additionalProperties");
+     if (!properties && !additional && !Array(type, "events").empty()) {
+@@ -1232,10 +1270,10 @@ DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const
+     const bool open = (!properties || (properties->IsObject() && properties->ObjectEmpty())) &&
+         additional && additional->IsObject() && Text(*additional, "type") == "any";
+     const bool closed = properties && properties->IsObject() && !additional;
+-    if (!Identifier(id) || enums.contains(id) || aliases.contains(id) || (!open && !closed) ||
+-        !records.emplace(id, DictionaryType{ClassName(id), open ? nullptr : properties}).second) {
++    if (!open && !closed) {
+       throw std::invalid_argument("Unsupported or repeated extension dictionary " + std::string(id));
+     }
++    records.emplace(id, DictionaryType{ClassName(id), open ? nullptr : properties});
+   }
+   return records;
+ }
+@@ -1473,7 +1511,17 @@ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+            << "    return std::nullopt;\n  return out;\n}\n\n";
+   }
+   source << qualified << ' ' << qualified << "::Clone() const {\n";
+-  if (element && (element->kind == ParameterKind::kDictionary || element->kind == ParameterKind::kValue)) {
++  if (element && element->array_of_dictionaries) {
++    source << "  " << type << " copy;\n"
++           << "  for (const auto& [key, items] : additional_properties) {\n"
++           << "    auto& entries = copy.additional_properties[key];\n"
++           << "    entries.reserve(items.size());\n"
++           << "    for (const auto& item : items)\n"
++           << "      entries.push_back(item.Clone());\n"
++           << "  }\n"
++           << "  return copy;\n";
++  } else if (element && (element->kind == ParameterKind::kDictionary || element->kind == ParameterKind::kValue ||
++                         element->kind == ParameterKind::kChoice)) {
+     source << "  " << type << " copy;\n"
+            << "  for (const auto& [key, item] : additional_properties)\n"
+            << "    copy.additional_properties.emplace(key, item.Clone());\n"
+@@ -1500,7 +1548,7 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+ 
+ void RenderChoices(std::ostream& header, std::ostream& source, const Parameter& parameter,
+                    std::string_view owner, const Enums& enums, const DictionaryTypes& dictionaries,
+-                   const ScalarAliases& aliases, bool with_errors);
++                   const ScalarAliases& aliases, bool with_errors, bool used_in_manifest = false);
+ 
+ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
+                             std::string_view owner, const Enums& enums,
+@@ -1517,7 +1565,7 @@ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Par
+     std::optional<Parameter> element;
+     if (parameter.inline_additional) {
+       element = ReadParameter(*parameter.inline_additional, "entry", enums, dictionaries, aliases);
+-      if (element->optional || element->inline_dictionary || element->array_of_dictionaries) {
++      if (element->optional || element->inline_dictionary) {
+         throw std::invalid_argument("Unsupported dictionary entry type for " + parameter.name);
+       }
+     }
+@@ -1565,7 +1613,7 @@ std::string ChoiceName(const Value& type) {
+ 
+ void RenderChoices(std::ostream& header, std::ostream& source, const Parameter& parameter,
+                    std::string_view owner, const Enums& enums, const DictionaryTypes& dictionaries,
+-                   const ScalarAliases& aliases, bool with_errors) {
++                   const ScalarAliases& aliases, bool with_errors, bool used_in_manifest) {
+   const auto& type = parameter.type;
+   const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+@@ -1580,6 +1628,14 @@ void RenderChoices(std::ostream& header, std::ostream& source, const Parameter&
+          << "  static std::optional<" << type << "> FromValue(const base::Value&" << error_parameter << ");\n"
+          << "  " << type << " Clone() const;\n"
+          << "  base::Value ToValue() const;\n\n";
++  if (used_in_manifest) {
++    if (!with_errors) {
++      throw std::invalid_argument("A manifest choice requires error reporting");
++    }
++    header << "  static bool ParseFromDictionary(const base::Value::Dict& root_dict, std::string_view key,\n"
++           << "                                  " << type << "& out, std::u16string& error,\n"
++           << "                                  std::vector<std::string_view>& error_path_reversed);\n";
++  }
+   std::ostringstream nested;
+   std::ostringstream clone;
+   std::ostringstream serialize;
+@@ -1641,6 +1697,14 @@ void RenderChoices(std::ostream& header, std::ostream& source, const Parameter&
+          << clone.str() << "  return copy;\n}\n\n"
+          << serialize.str() << "  DCHECK(!result.is_none());\n  return result;\n}\n\n"
+          << nested.str();
++  if (used_in_manifest) {
++    source << "bool " << qualified << "::ParseFromDictionary(const base::Value::Dict& root_dict,\n"
++           << "                                  std::string_view key, " << type << "& out,\n"
++           << "                                  std::u16string& error,\n"
++           << "                                  std::vector<std::string_view>& error_path_reversed) {\n"
++           << "  return json_schema_compiler::manifest_parse_util::ParseChoicesFromDictionary(\n"
++           << "      root_dict, key, out, error, error_path_reversed);\n}\n\n";
++  }
+ }
+ 
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+@@ -1782,10 +1846,12 @@ void CollectManifestDictionaries(const Value& properties, const DictionaryTypes&
+       const auto type = dictionaries.find(Text(*reference));
+       if (type != dictionaries.end() && !type->second.imported &&
+           referenced.insert(type->first).second) {
+-        if (!type->second.properties) {
++        if (!type->second.definition) {
+           throw std::invalid_argument("An open extension dictionary cannot be a named manifest key");
+         }
+-        CollectManifestDictionaries(*type->second.properties, dictionaries, referenced);
++        if (type->second.kind == ParameterKind::kDictionary) {
++          CollectManifestDictionaries(*type->second.definition, dictionaries, referenced);
++        }
+       }
+     }
+   }
+@@ -1800,14 +1866,14 @@ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums&
+   }
+   std::set<std::string_view> active;
+   std::set<std::string_view> complete;
+-  const auto visit = [&](const auto& recurse, std::string_view id, const Value* properties) -> void {
++  const auto visit = [&](const auto& recurse, std::string_view id, const DictionaryType& type) -> void {
+     if (complete.contains(id)) {
+       return;
+     }
+     if (!active.insert(id).second) {
+       throw std::invalid_argument("Recursive extension dictionary " + std::string(id));
+     }
+-    if (!properties) {
++    if (!type.definition) {
+       RenderOpenDictionary(header, source, {}, ClassName(id), with_errors);
+       active.erase(id);
+       complete.insert(id);
+@@ -1820,7 +1886,7 @@ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums&
+       if (const auto* reference = Find(member, "$ref")) {
+         const auto dependency = dictionaries.find(Text(*reference));
+         if (dependency != dictionaries.end() && !dependency->second.imported) {
+-          recurse(recurse, dependency->first, dependency->second.properties);
++          recurse(recurse, dependency->first, dependency->second);
+         }
+       }
+       if (const auto* items = Find(member, "items"); items && items->IsObject()) {
+@@ -1838,17 +1904,32 @@ void RenderDictionaries(std::ostream& header, std::ostream& source, const Enums&
+         }
+       }
+     };
+-    for (const auto& property : properties->GetObject()) {
+-      visit_members(visit_members, property.value);
++    if (type.kind == ParameterKind::kChoice) {
++      for (const auto& choice : type.definition->GetArray()) {
++        visit_members(visit_members, choice);
++      }
++      Parameter parameter{std::string(id), type.cpp_name, {}, {}, false, ParameterKind::kChoice};
++      parameter.inline_choices = type.definition;
++      RenderChoices(header, source, parameter, {}, enums, dictionaries, aliases,
++                    with_errors, manifest_dictionaries.contains(id));
++    } else if (type.kind == ParameterKind::kArray) {
++      visit_members(visit_members, *type.definition);
++      const auto array = ReadParameter(*type.definition, id, enums, dictionaries, aliases, false, true);
++      RenderInlineParameter(header, source, array, {}, enums, dictionaries, aliases, with_errors);
++      header << "using " << type.cpp_name << " = " << array.type << ";\n\n";
++    } else {
++      for (const auto& property : type.definition->GetObject()) {
++        visit_members(visit_members, property.value);
++      }
++      RenderDictionary(header, source, id, *type.definition, enums, dictionaries, aliases,
++                       with_errors, manifest_dictionaries.contains(id));
+     }
+-    RenderDictionary(header, source, id, *properties, enums, dictionaries, aliases,
+-                     with_errors, manifest_dictionaries.contains(id));
+     active.erase(id);
+     complete.insert(id);
+   };
+   for (const auto& [id, dictionary] : dictionaries) {
+     if (!dictionary.imported) {
+-      visit(visit, id, dictionary.properties);
++      visit(visit, id, dictionary);
+     }
+   }
+ }
+@@ -2253,7 +2334,7 @@ std::set<std::string> ImportExtensionTypes(const Value& api, std::span<char* con
+         }
+       };
+       for (auto& [id, dictionary] : imported_dictionaries) {
+-        dictionary.properties = nullptr;
++        dictionary.definition = nullptr;
+         dictionary.imported = true;
+       }
+       import_types(imported_enums, enums);
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index ae6fa42..0cb3cd6 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -69,6 +69,7 @@ generated_types("generated_api_types") {
+                                        "events.json",
+                                        "extension_options_internal.idl",
+                                        "extension_types.json",
++                                       "extensions_manifest_types.json",
+                                        "file_handlers.idl",
+                                        "i18n.json",
+                                        "idle.json",
+@@ -92,6 +93,7 @@ generated_types("generated_api_types") {
+                                        "user_scripts.idl",
+                                        "web_accessible_resources.idl",
+                                        "web_accessible_resources_mv2.idl",
++                                       "web_request.json",
+                                      ],
+                                      "abspath")
+   filc_scalar_import_sources = [ "extension_types.json" ]
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index bff1982..d7b547c 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -13,6 +13,7 @@
+ #include "extensions/common/api/events.h"
+ #include "extensions/common/api/extension_options_internal.h"
+ #include "extensions/common/api/extension_types.h"
++#include "extensions/common/api/extensions_manifest_types.h"
+ #include "extensions/common/api/file_handlers.h"
+ #include "extensions/common/api/i18n.h"
+ #include "extensions/common/api/idle.h"
+@@ -34,6 +35,7 @@
+ #include "extensions/common/api/user_scripts.h"
+ #include "extensions/common/api/web_accessible_resources.h"
+ #include "extensions/common/api/web_accessible_resources_mv2.h"
++#include "extensions/common/api/web_request.h"
+ #include "extensions/buildflags/buildflags.h"
+ 
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+@@ -741,4 +743,35 @@ int main()
+             return 83;
+     }
+ #endif
++
++    {
++        using RequestBody = extensions::api::web_request::OnBeforeRequest::Details::RequestBody;
++        const base::Value::BlobStorage bytes{0x00, 0x80, 0xff};
++        const auto form = base::Value::Dict().Set("upload",
++                base::Value::List().Append("name").Append(base::Value::BlobStorage(bytes)));
++        auto parsed = RequestBody::FormData::FromValue(form);
++        if (!parsed || !parsed->additional_properties.contains("upload"))
++            return 84;
++        const auto& entries = parsed->additional_properties.at("upload");
++        if (entries.size() != 2 || entries[0].as_string != "name" || entries[1].as_binary != bytes ||
++            parsed->Clone().ToValue() != form)
++            return 85;
++        const auto invalid = base::Value::Dict().Set("upload", base::Value::List().Append(2));
++        if (RequestBody::FormData::Populate(invalid, *parsed) || parsed->ToValue() != form)
++            return 86;
++
++        namespace manifest = extensions::api::extensions_manifest_types;
++        std::u16string error;
++        auto app = manifest::KioskSecondaryAppsType::FromValue(
++                base::Value::Dict().Set("id", "companion").Set("enabled_on_launch", true), error);
++        manifest::KioskSecondaryApps apps;
++        if (!app || !error.empty())
++            return 87;
++        apps.push_back(app->Clone());
++        const auto hosts = manifest::SocketHostPatterns::FromValue(
++                base::Value(base::Value::List().Append("localhost:1234")), error);
++        if (apps.front().id != "companion" || apps.front().enabled_on_launch != true ||
++            !hosts || hosts->Clone().as_strings != std::vector<std::string>{"localhost:1234"})
++            return 88;
++    }
+ }

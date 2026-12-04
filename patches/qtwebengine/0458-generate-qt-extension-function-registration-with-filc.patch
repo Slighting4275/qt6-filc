@@ -1,0 +1,318 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -1296,6 +1296,80 @@
+   }
+ }
+ 
++std::string_view ExtensionBundleNamespace(std::string_view pattern, std::string_view bundle) {
++  constexpr std::string_view suffix = "::%(namespace)s";
++  if (!pattern.ends_with(suffix) || (!bundle.empty() && !Identifier(bundle))) {
++    throw std::invalid_argument("Invalid extension schema bundle namespace or name");
++  }
++  const auto cpp_namespace = pattern.substr(0, pattern.size() - suffix.size());
++  for (auto component = cpp_namespace;;) {
++    const auto separator = component.find("::");
++    if (!Identifier(component.substr(0, separator))) {
++      throw std::invalid_argument("Invalid extension schema bundle C++ namespace");
++    }
++    if (separator == component.npos) {
++      return cpp_namespace;
++    }
++    component.remove_prefix(separator + 2);
++  }
++}
++
++std::string ExtensionPlatformCondition(const Value& declaration) {
++  const auto* platforms = Find(declaration, "platforms");
++  if (!platforms || platforms->IsNull()) {
++    return {};
++  }
++  if (!platforms->IsArray() || platforms->Empty()) {
++    throw std::invalid_argument("Expected an extension platform list");
++  }
++  constexpr std::pair<std::string_view, std::string_view> flags[]{
++      {"chromeos", "IS_CHROMEOS"}, {"desktop_android", "IS_DESKTOP_ANDROID"},
++      {"linux", "IS_LINUX"}, {"mac", "IS_MAC"}, {"win", "IS_WIN"}};
++  std::string condition;
++  for (const auto& platform : platforms->GetArray()) {
++    const auto name = Text(platform);
++    const auto flag = std::ranges::find_if(flags, [name](const auto& item) { return item.first == name; });
++    if (flag == std::end(flags)) {
++      throw std::invalid_argument("Unsupported extension platform " + std::string(name));
++    }
++    if (!condition.empty()) {
++      condition += " || ";
++    }
++    condition += "BUILDFLAG(" + std::string(flag->second) + ')';
++  }
++  return condition;
++}
++
++void WritePlatformBlock(std::ostream& output, std::string_view condition, std::string_view body) {
++  if (!condition.empty()) {
++    output << "#if " << condition << '\n';
++  }
++  output << body;
++  if (!condition.empty()) {
++    output << "#endif\n";
++  }
++}
++
++std::string ExtensionFunctionClass(std::string_view name) {
++  if (name.starts_with("experimental.")) {
++    name.remove_prefix(std::string_view("experimental.").size());
++  }
++  std::string result;
++  for (;;) {
++    const auto separator = name.find('.');
++    const auto part = name.substr(0, separator);
++    if (!Identifier(part)) {
++      throw std::invalid_argument("Invalid extension function name " + std::string(name));
++    }
++    result += Upper(part.front());
++    result += part.substr(1);
++    if (separator == name.npos) {
++      return result + "Function";
++    }
++    name.remove_prefix(separator + 1);
++  }
++}
++
+ }  // namespace
+ 
+ void GenerateScalarExtensionSchema(const fs::path& input,
+@@ -1441,21 +1515,7 @@
+                                    std::string_view namespace_pattern,
+                                    std::string_view bundle,
+                                    std::span<char* const> inputs) {
+-  constexpr std::string_view suffix = "::%(namespace)s";
+-  if (!namespace_pattern.ends_with(suffix) || (!bundle.empty() && !Identifier(bundle))) {
+-    throw std::invalid_argument("Invalid extension schema bundle namespace or name");
+-  }
+-  const auto cpp_namespace = namespace_pattern.substr(0, namespace_pattern.size() - suffix.size());
+-  for (auto namespace_part = cpp_namespace;;) {
+-    const auto separator = namespace_part.find("::");
+-    if (!Identifier(namespace_part.substr(0, separator))) {
+-      throw std::invalid_argument("Invalid extension schema bundle C++ namespace");
+-    }
+-    if (separator == namespace_part.npos) {
+-      break;
+-    }
+-    namespace_part.remove_prefix(separator + 2);
+-  }
++  const auto cpp_namespace = ExtensionBundleNamespace(namespace_pattern, bundle);
+   const auto relative = output_dir.lexically_normal().lexically_relative(generated_root.lexically_normal());
+   if (relative.empty() || *relative.begin() == "..") {
+     throw std::invalid_argument("Invalid extension schema bundle output path");
+@@ -1527,4 +1587,79 @@
+   WriteGeneratedFile(output_dir / "generated_schemas.cc", source.str());
+ }
+ 
++void GenerateExtensionRegistration(const fs::path& output_dir,
++                                    const fs::path& implementation_dir,
++                                    std::string_view namespace_pattern,
++                                    std::string_view bundle,
++                                    std::span<char* const> inputs) {
++  const auto cpp_namespace = ExtensionBundleNamespace(namespace_pattern, bundle);
++  const auto class_name = std::string(bundle) + "GeneratedFunctionRegistry";
++  std::ostringstream includes;
++  std::ostringstream entries;
++  std::set<std::string, std::less<>> namespaces;
++  for (const auto* input : inputs) {
++    const auto schema = ReadExtensionSchema(input);
++    for (const auto& api : schema.GetArray()) {
++      const auto name = Text(api, "namespace");
++      if (!namespaces.emplace(name).second) {
++        throw std::invalid_argument("Repeated extension registration namespace " + std::string(name));
++      }
++      std::ostringstream functions;
++      const auto add_functions = [&](const Value& owner, const std::string& qualified) {
++        for (const auto& function : Array(owner, "functions")) {
++          if (!Flag(function, "nocompile")) {
++            const auto full_name = qualified + '.' + std::string(Text(function, "name"));
++            const auto entry =
++                "  registry->RegisterFunction<" + ExtensionFunctionClass(full_name) + ">();\n";
++            WritePlatformBlock(functions, ExtensionPlatformCondition(function), entry);
++          }
++        }
++      };
++      add_functions(api, std::string(name));
++      for (const auto& type : Array(api, "types")) {
++        if (!Array(type, "functions").empty()) {
++          add_functions(type, std::string(name) + '.' + std::string(Text(type, "id")));
++        }
++      }
++      if (functions.view().empty()) {
++        continue;
++      }
++      const auto condition = ExtensionPlatformCondition(api);
++      auto unix_name = NamespaceName(name);
++      if (unix_name.starts_with("experimental_")) {
++        unix_name.erase(0, std::string_view("experimental_").size());
++      }
++      auto header = implementation_dir / unix_name / (unix_name + "_api.h");
++      if (const auto* options = Find(api, "compiler_options")) {
++        if (const auto* implemented_in = Find(*options, "implemented_in")) {
++          header = Text(*implemented_in);
++        }
++      }
++      header = header.lexically_normal();
++      if (header.empty() || header.is_absolute() || *header.begin() == "..") {
++        throw std::invalid_argument("Invalid extension implementation header " + header.string());
++      }
++      WritePlatformBlock(includes, condition, "#include " + QuoteCString(header.generic_string()) + '\n');
++      WritePlatformBlock(entries, condition, functions.view());
++    }
++  }
++  const std::string_view file = "generated_api_registration";
++  std::ostringstream header;
++  header << "// Generated by the Qt Fil-C extension schema compiler.\n#pragma once\n\n"
++         << "class ExtensionFunctionRegistry;\n\nnamespace " << cpp_namespace << " {\n"
++         << "class " << class_name << " {\n public:\n"
++         << "  static void RegisterAll(ExtensionFunctionRegistry* registry);\n"
++         << "};\n}  // namespace " << cpp_namespace << '\n';
++  std::ostringstream source;
++  source << "// Generated by the Qt Fil-C extension schema compiler.\n"
++         << "#include " << QuoteCString((implementation_dir / (std::string(file) + ".h")).generic_string())
++         << "\n\n#include \"build/android_buildflags.h\"\n#include \"build/build_config.h\"\n"
++         << "#include \"extensions/browser/extension_function_registry.h\"\n"
++         << includes.view() << "\nnamespace " << cpp_namespace << " {\n"
++         << "void " << class_name << "::RegisterAll(ExtensionFunctionRegistry* registry) {\n"
++         << entries.view() << "}\n}  // namespace " << cpp_namespace << '\n';
++  WriteGeneratedFile(output_dir / (std::string(file) + ".h"), header.str());
++  WriteGeneratedFile(output_dir / (std::string(file) + ".cc"), source.str());
++}
++
+ }  // namespace qt_filc
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.h
+@@ -22,6 +22,12 @@
+                                    std::string_view bundle,
+                                    std::span<char* const> inputs);
+ 
++void GenerateExtensionRegistration(const std::filesystem::path& output_dir,
++                                    const std::filesystem::path& implementation_dir,
++                                    std::string_view namespace_pattern,
++                                    std::string_view bundle,
++                                    std::span<char* const> inputs);
++
+ }  // namespace qt_filc
+ 
+ #endif  // BUILD_TOOLCHAIN_QT_FILC_EXTENSION_SCHEMA_H_
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -1622,6 +1622,9 @@
+     } else if (command == "extension-schema-bundle" && argc >= 7) {
+       qt_filc::GenerateExtensionSchemaBundle(argv[2], argv[3], argv[4], argv[5],
+                                              std::span(argv + 6, argc - 6));
++    } else if (command == "extension-schema-registration" && argc >= 7) {
++      qt_filc::GenerateExtensionRegistration(argv[2], argv[3], argv[4], argv[5],
++                                             std::span(argv + 6, argc - 6));
+     } else if ((command == "blink-media-feature-names" ||
+                 command == "blink-media-features") && argc == 5) {
+       qt_filc::GenerateBlinkMediaFeatures(argv[2], argv[3], argv[4],
+@@ -1796,6 +1799,7 @@
+           "blink-internal-settings, blink-settings-base, "
+           "blink-document-policy-features, blink-policy-helper, blink-web-idl-enumerations, "
+           "blink-web-idl-typedefs, extension-features, scalar-extension-schema, extension-schema-bundle, "
++          "extension-schema-registration, "
+           "baked-domain-configs, ssl-error-assistant, "
+           "blink-web-idl-dictionaries, blink-web-idl-observable-arrays, blink-web-idl-object-unions, "
+           "blink-web-idl-scalar-unions, "
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+@@ -201,15 +201,8 @@
+   assert(!defined(invoker.root) || defined(invoker.target_prefix),
+          "\"target_prefix\" is required when \"root\" is specified")
+ 
+-  schema_include_rules = ""
+-  if (defined(invoker.schema_include_rules)) {
+-    schema_include_rules = invoker.schema_include_rules
+-  }
+-
+   include_dir = root_gen_dir
+-  destdir = rebase_path(root_gen_dir, root_build_dir)
+   if (defined(invoker.target_prefix)) {
+-    destdir += "/${invoker.target_prefix}"
+     include_dir += "/${invoker.target_prefix}"
+   }
+ 
+@@ -225,12 +218,6 @@
+   # target_name variable.
+   root_target_name = target_name
+ 
+-  if (defined(invoker.root)) {
+-    root_folder = invoker.root
+-  } else {
+-    root_folder = "//"
+-  }
+-
+   # Child directory inside the generated file tree.
+   gen_child_dir = get_path_info(invoker.impl_dir + "/", "gen_dir")
+ 
+@@ -239,21 +226,44 @@
+ 
+   action(bundle_generator_registration_name) {
+     visibility = [ ":$root_target_name" ]
+-    script = compiler_script
+-    inputs = compiler_sources + invoker.sources
+     outputs = [
+       "$gen_child_dir/generated_api_registration.cc",
+       "$gen_child_dir/generated_api_registration.h",
+     ]
+-    args = [
+-             "--root=" + rebase_path(root_folder, root_build_dir),
+-             "--destdir=$destdir",
+-             "--namespace=$root_namespace",
+-             "--bundle-name=" + invoker.bundle_name,
+-             "--generator=cpp-bundle-registration",
+-             "--impl-dir=" + rebase_path(invoker.impl_dir, root_folder),
+-             "--include-rules=$schema_include_rules",
+-           ] + rebase_path(invoker.sources, root_build_dir)
++    if (qt_filc_header_generators != "" &&
++        defined(invoker.filc_schema_registration) &&
++        invoker.filc_schema_registration) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++      inputs = invoker.sources
++      args = [
++               "extension-schema-registration",
++               rebase_path(gen_child_dir, root_build_dir),
++               rebase_path(invoker.impl_dir, "//"),
++               root_namespace,
++               invoker.bundle_name,
++             ] + rebase_path(invoker.sources, root_build_dir)
++    } else {
++      schema_include_rules = ""
++      if (defined(invoker.schema_include_rules)) {
++        schema_include_rules = invoker.schema_include_rules
++      }
++      root_folder = "//"
++      if (defined(invoker.root)) {
++        root_folder = invoker.root
++      }
++      script = compiler_script
++      inputs = compiler_sources + invoker.sources
++      args = [
++               "--root=" + rebase_path(root_folder, root_build_dir),
++               "--destdir=" + rebase_path(include_dir, root_build_dir),
++               "--namespace=$root_namespace",
++               "--bundle-name=" + invoker.bundle_name,
++               "--generator=cpp-bundle-registration",
++               "--impl-dir=" + rebase_path(invoker.impl_dir, root_folder),
++               "--include-rules=$schema_include_rules",
++             ] + rebase_path(invoker.sources, root_build_dir)
++    }
+   }
+ 
+   # Compute the contents of the library/source set.
+--- a/src/3rdparty/chromium/qtwebengine/browser/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/browser/extensions/api/BUILD.gn
+@@ -50,6 +50,7 @@
+ 
+ function_registration("api_registration") {
+   sources = webengine_extensions_api_schema_files
++  filc_schema_registration = true
+ 
+   impl_dir = "//qtwebengine/browser/extensions/api"
+   bundle_name = "QtWebEngine"

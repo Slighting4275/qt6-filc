@@ -1,0 +1,311 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+old mode 100755
+new mode 100644
+index 3d24280..3f67d07
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -7122,8 +7122,8 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const bool geometry_variant = output_kind == MojomOutput::kVariantGeometryCpp;
+   const bool variant_bindings = output_kind == MojomOutput::kVariantCpp ||
+                                 scalar_struct_variant || struct_variant || geometry_variant;
+-  if (!options.typemap.empty() && (!variant_bindings || geometry_variant)) {
+-    throw std::runtime_error("Only enum and struct variants accept a C++ typemap");
++  if (!options.typemap.empty() && (!variant_bindings || geometry_variant) && !structured_webui) {
++    throw std::runtime_error("Only enum and struct variants or structured WebUI bindings accept a typemap");
+   }
+   if ((output_kind == MojomOutput::kEnumWebUi || output_kind == MojomOutput::kScalarStructWebUi ||
+        structured_webui) &&
+@@ -7131,6 +7131,7 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+     throw std::runtime_error("WebUI bindings require a Mojom WebUI module path");
+   }
+   const auto typemap = ReadTypemap(options.typemap);
++  const auto webui_typemaps = structured_webui ? ReadWebUiTypemaps(typemap) : WebUiTypemaps{};
+   if (options.blink && !variant_bindings) {
+     throw std::runtime_error("Only variant bindings accept the Blink option");
+   }
+@@ -7172,9 +7173,9 @@ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
+       if (structured_webui) {
+-        append("-webui.ts", WebUiModuleWriter(module, message_id_salt).Write());
+-        append("-converters.ts", "// Generated from Mojom. Do not edit.\n" +
+-                                    std::string(kWebUiMojoImport));
++        WebUiModuleWriter writer(module, message_id_salt, webui_typemaps);
++        append("-webui.ts", writer.Write());
++        append("-converters.ts", writer.WriteConverters());
+         continue;
+       }
+       const auto includes = StructVariantHeaders(module, typemap, options.blink);
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc
+old mode 100755
+new mode 100644
+index 566eacc..99cb9f3
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_webui.inc
+@@ -108,10 +108,69 @@ struct WebUiBindingType {
+   }
+ };
+ 
++struct WebUiTypemap {
++  std::string type;
++  std::string converter;
++  std::string converter_module;
++  std::optional<std::string> type_module;
++};
++
++using WebUiTypemaps = std::map<std::string, WebUiTypemap, std::less<>>;
++
++WebUiTypemaps ReadWebUiTypemaps(const rapidjson::Document& document) {
++  WebUiTypemaps mappings;
++  if (document.IsNull()) {
++    return mappings;
++  }
++  const auto section = document.FindMember("typescript");
++  if (section == document.MemberEnd() || !section->value.IsObject()) {
++    throw std::invalid_argument("Expected a TypeScript Mojom typemap object");
++  }
++  for (const auto& item : section->value.GetObject()) {
++    const auto name = std::string(item.name.GetString(), item.name.GetStringLength());
++    if (name.empty() || !item.value.IsObject()) {
++      throw std::invalid_argument("Invalid TypeScript Mojom typemap " + name);
++    }
++    const auto text = [&](const char* key) {
++      const auto member = item.value.FindMember(key);
++      if (member == item.value.MemberEnd() || !member->value.IsString() ||
++          member->value.GetStringLength() == 0) {
++        throw std::invalid_argument("Missing " + std::string(key) + " in TypeScript Mojom typemap " + name);
++      }
++      return std::string(member->value.GetString(), member->value.GetStringLength());
++    };
++    const auto type = text("typename");
++    const auto converter = text("converter");
++    const auto source = fs::path(text("converter_import")).filename();
++    if (!IsIdentifierStart(converter.front()) || !std::ranges::all_of(converter, IsIdentifierCharacter) ||
++        source.extension() != ".ts" || source.string().find_first_of("'\r\n") != std::string::npos ||
++        type.find_first_of(";{}\r\n") != std::string::npos) {
++      throw std::invalid_argument("Invalid TypeScript Mojom typemap " + name);
++    }
++    std::optional<std::string> type_module;
++    if (const auto member = item.value.FindMember("type_import");
++        member != item.value.MemberEnd() && !member->value.IsNull()) {
++      type_module = text("type_import");
++      if (type_module->find_first_of("'\r\n") != std::string::npos ||
++          !IsIdentifierStart(type.front()) || !std::ranges::all_of(type, IsIdentifierCharacter)) {
++        throw std::invalid_argument("Invalid TypeScript Mojom type import " + name);
++      }
++    }
++    auto converter_module = source;
++    converter_module.replace_extension(".js");
++    if (!mappings.emplace(name, WebUiTypemap{type, converter, "./" + converter_module.string(),
++                                              std::move(type_module)}).second) {
++      throw std::invalid_argument("Repeated TypeScript Mojom typemap " + name);
++    }
++  }
++  return mappings;
++}
++
+ class WebUiModuleWriter {
+  public:
+-  WebUiModuleWriter(const StructModule& module, const std::optional<std::string>& salt)
+-      : module_(module), salt_(salt) {
++  WebUiModuleWriter(const StructModule& module, const std::optional<std::string>& salt,
++                    const WebUiTypemaps& typemaps)
++      : module_(module), salt_(salt), typemaps_(typemaps) {
+     AddNamedKinds(module_);
+     for (const auto* imported : module_.imports) {
+       AddNamedKinds(*imported);
+@@ -151,7 +210,8 @@ class WebUiModuleWriter {
+         throw std::invalid_argument("Unsupported WebUI Mojom struct " + structure.name);
+       }
+       WriteConstants(structure.constants, structure.name);
+-      WriteStruct(structure.name, structure.fields);
++      const auto mapping = typemaps_.find(module_.namespace_name + '.' + structure.name);
++      WriteStruct(structure.name, structure.fields, mapping == typemaps_.end() ? nullptr : &mapping->second);
+     }
+     for (const auto& union_type : module_.unions) {
+       WriteUnion(union_type);
+@@ -179,6 +239,10 @@ class WebUiModuleWriter {
+     return file.str();
+   }
+ 
++  std::string WriteConverters() const {
++    return "// Generated from Mojom. Do not edit.\n" + std::string(kWebUiMojoImport) + converters_.str();
++  }
++
+  private:
+   struct NamedKind {
+     const StructModule* owner;
+@@ -370,9 +434,49 @@ class WebUiModuleWriter {
+     return name;
+   }
+ 
+-  void WriteStruct(std::string_view name, const std::vector<StructField>& fields) {
++  void WriteConverter(std::string_view name, std::string_view type, const WebUiTypemap& mapping,
++                      const std::vector<StructField>& fields, const StructLayout& layout) {
++    const auto source = "./" + module_.path.filename().string();
++    auto& declarations = imported_[source + "-converters.js"];
++    declarations.emplace(std::string(name) + "DataView", Import{std::string(name) + "DataView", false});
++    declarations.emplace(std::string(name) + "TypeMapper", Import{std::string(name) + "TypeMapper", true});
++    imported_[mapping.converter_module].emplace(mapping.converter, Import{mapping.converter, false});
++    if (mapping.type_module) {
++      imported_[*mapping.type_module].emplace(mapping.type, Import{mapping.type, true});
++    }
++    converters_ << "\nimport type {" << type << "} from '" << source << "-webui.js';\n\n"
++                << "export class " << name << "DataView {\n"
++                << "  constructor(\n"
++                << "      private readonly decoder_: mojo.internal.Decoder,\n"
++                << "      private readonly version_: number,\n"
++                << "      private readonly fieldSpecs_: Array<mojo.internal.StructFieldSpec<any, any>>) {}\n";
++    std::ostringstream mapper;
++    mapper << "export interface " << name << "TypeMapper<T> {\n";
++    for (size_t index = 0; index < layout.wire_fields.size(); ++index) {
++      const auto& wire = layout.wire_fields[index];
++      if (wire.part == WireField::Part::kValue) {
++        continue;
++      }
++      const auto key = WebUiFieldName(fields[wire.source_index].name);
++      const auto field_type = std::string(type) + "['" + key + "']";
++      converters_ << "  get " << key << "(): " << field_type << " {\n"
++                  << "    const field = this.fieldSpecs_[" << index << "]!;\n";
++      if (wire.part == WireField::Part::kPresence) {
++        converters_ << "    return mojo.internal.decodeStructNullableValueField("
++                    << "this.decoder_, field, this.fieldSpecs_, this.version_);\n";
++      } else {
++        converters_ << "    return mojo.internal.decodeStructField(this.decoder_, field, this.version_);\n";
++      }
++      converters_ << "  }\n";
++      mapper << "  " << key << "(value: T): " << field_type << ";\n";
++    }
++    converters_ << "}\n\n" << mapper.view() << "  convert(dataView: " << name << "DataView): T;\n}\n";
++  }
++
++  void WriteStruct(std::string_view name, const std::vector<StructField>& fields, const WebUiTypemap* mapping = nullptr) {
+     const auto layout = PackFields(fields);
+     const auto type = std::string(name) + "MojoType";
++    const auto mapped_type = mapping ? mapping->type : type;
+     body_ << "\nexport interface " << type << " {\n";
+     for (const auto index : layout.packed_order) {
+       const auto& wire = layout.wire_fields[index];
+@@ -382,14 +486,23 @@ class WebUiModuleWriter {
+               << Type(original.spec).OptionalDeclaration() << ";\n";
+       }
+     }
+-    body_ << "}\n\nexport type " << name << " = " << type << ";\n\n"
+-          << "mojo.internal.Struct<" << type << ">(" << name << "Spec.$, '" << name << "', [\n";
++    body_ << "}\n\nexport type " << name << " = " << mapped_type << ";\n\n";
++    const auto converter = "converterFor" + std::string(name);
++    if (mapping) {
++      WriteConverter(name, type, *mapping, fields, layout);
++      body_ << "const " << converter << ": " << name << "TypeMapper<" << mapped_type
++            << "> = new " << mapping->converter << "();\n"
++            << "mojo.internal.TypemappedStruct<" << mapped_type << ", " << type << ">("
++            << name << "Spec.$, '" << name << "', " << name << "DataView, " << converter << ", [\n";
++    } else {
++      body_ << "mojo.internal.Struct<" << type << ">(" << name << "Spec.$, '" << name << "', [\n";
++    }
+     for (size_t index = 0; index < layout.wire_fields.size(); ++index) {
+       const auto& wire = layout.wire_fields[index];
+       const auto& original = fields[wire.source_index];
+       const auto kind = Type(wire.field.spec);
+       const auto& placement = layout.placements[index];
+-      body_ << "  mojo.internal.StructField<" << type << ", " << kind.declaration << ">(\n"
++      body_ << "  mojo.internal.StructField<" << mapped_type << ", " << kind.declaration << ">(\n"
+             << "      '" << WireFieldName(original, wire.part) << "', " << placement.offset << ", "
+             << placement.bit << ", " << kind.wire << ", " << Default(wire.field, kind) << ", "
+             << (kind.nullable ? "true" : "false") << ", " << wire.field.minimum_version.value_or(0) << ", ";
+@@ -404,7 +517,17 @@ class WebUiModuleWriter {
+         }
+         body_ << '}';
+       }
+-      body_ << ", undefined),\n";
++      body_ << ", ";
++      if (mapping) {
++        body_ << "(value: " << mapped_type << ") => " << converter << '.'
++              << WebUiFieldName(original.name) << "(value)";
++        if (wire.part == WireField::Part::kPresence) {
++          body_ << " !== null";
++        }
++      } else {
++        body_ << "undefined";
++      }
++      body_ << "),\n";
+     }
+     body_ << "], [";
+     for (const auto& version : layout.versions) {
+@@ -578,7 +701,9 @@ class WebUiModuleWriter {
+ 
+   const StructModule& module_;
+   const std::optional<std::string>& salt_;
++  const WebUiTypemaps& typemaps_;
+   std::map<std::string, NamedKind, std::less<>> kinds_;
+   std::map<std::string, std::map<std::string, Import>> imported_;
+   std::ostringstream body_;
++  std::ostringstream converters_;
+ };
+diff --git a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+index e1924f7..81c792f 100755
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -2510,11 +2510,12 @@ template("mojom") {
+       generator_ts_target_name = "${target_name}_ts__generator"
+ 
+       if (defined(invoker.ts_typemaps)) {
++        converter_target_name = "${target_name}_ts__copy_converters"
+         converter_sources = []
+         foreach(typemap, invoker.ts_typemaps) {
+           converter_sources += [ typemap.source ]
+         }
+-        copy("${target_name}_ts__copy_converters") {
++        copy(converter_target_name) {
+           sources = converter_sources
+           outputs = [ "{{source_gen_dir}}/{{source_file_part}}" ]
+         }
+@@ -2529,7 +2530,7 @@ template("mojom") {
+             defined(invoker.filc_webui_structs) && invoker.filc_webui_structs
+         _filc_ts_native = qt_filc_mojo_files != "" &&
+             (_filc_ts_enum || _filc_ts_scalar_struct || _filc_ts_struct) &&
+-            !defined(invoker.ts_typemaps) &&
++            (_filc_ts_struct || !defined(invoker.ts_typemaps)) &&
+             !defined(invoker.input_root_override) &&
+             (!defined(invoker.disallow_native_types) || !invoker.disallow_native_types) &&
+             (!defined(invoker.js_generate_struct_deserializers) ||
+@@ -2578,6 +2579,17 @@ template("mojom") {
+               "--check-imports",
+               rebase_path(build_metadata_filename, root_build_dir),
+             ]
++            if (defined(invoker.ts_typemaps)) {
++              deps += [
++                ":$converter_target_name",
++                ":$type_mappings_target_name",
++              ]
++              inputs += [ type_mappings_path ]
++              args += [
++                "--typemap",
++                rebase_path(type_mappings_path, root_build_dir),
++              ]
++            }
+             if (!defined(invoker.scramble_message_ids) ||
+                 invoker.scramble_message_ids) {
+               inputs += message_scrambling_inputs
+diff --git a/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn b/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
+old mode 100755
+new mode 100644
+index b83a033..a432f08
+--- a/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/mojom/base/BUILD.gn
+@@ -7,6 +7,7 @@ import("//third_party/protobuf/proto_library.gni")
+ 
+ mojom_component("base") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_struct_variants = true
+   generate_java = true
+   generate_rust = true
+@@ -702,6 +703,7 @@ mojom_component("base") {
+ 
+ mojom_component("protobuf_support") {
+   filc_struct_parser = true
++  filc_webui_structs = true
+   filc_imports_from_metadata = true
+   sources = [ "proto_wrapper.mojom" ]
+   generate_java = true

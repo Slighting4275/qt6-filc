@@ -1,0 +1,766 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
+index 92eaef6..5c01d9e 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_procs.h
+@@ -56,14 +56,15 @@ inline void ReadArray(const Value& object, const char* key, auto item) {
+   }
+ }
+ 
+-inline bool Enabled(const Value& object) {
++inline bool Enabled(const Value& object, bool include_emscripten = false) {
+   if (!Find(object, "tags")) {
+     return true;
+   }
+   bool enabled = false;
+   ReadArray(object, "tags", [&](const Value& value) {
+     const auto tag = Text(value);
+-    if (tag == "compat" || tag == "dawn" || tag == "native" || tag == "deprecated") {
++    if (tag == "compat" || tag == "dawn" || tag == "native" || tag == "deprecated" ||
++        (include_emscripten && tag == "emscripten")) {
+       enabled = true;
+     } else if (tag != "emscripten" && tag != "art") {
+       throw std::invalid_argument("Unknown Dawn tag " + std::string(tag));
+@@ -115,6 +116,7 @@ inline std::string SortKey(std::string_view name) {
+ struct Parameter {
+   std::string type;
+   std::string name;
++  bool nullable = false;
+ };
+ 
+ struct Proc {
+@@ -122,11 +124,13 @@ struct Proc {
+   std::string field;
+   std::string result;
+   std::vector<Parameter> parameters;
++  bool nullable_result = false;
+ };
+ 
+ class Module {
+  public:
+-  explicit Module(const Value& schema) {
++  explicit Module(const Value& schema, bool include_emscripten = false)
++      : include_emscripten_(include_emscripten) {
+     const auto* metadata = Find(schema, "_metadata");
+     if (!metadata || Text(*metadata, "api") != "WebGPU" ||
+         Text(*metadata, "namespace") != "wgpu" || Text(*metadata, "c_prefix") != "WGPU" ||
+@@ -135,7 +139,7 @@ class Module {
+     }
+     for (const auto& member : schema.GetObject()) {
+       const auto name = Text(member.name);
+-      if (name.starts_with('_') || !Enabled(member.value)) {
++      if (name.starts_with('_') || !Includes(member.value)) {
+         continue;
+       }
+       if (!declarations_.emplace(name, &member.value).second) {
+@@ -175,7 +179,7 @@ class Module {
+       if (Text(*declaration, "category") == "object") {
+         std::vector<std::pair<std::string_view, const Value*>> methods;
+         ReadArray(*declaration, "methods", [&](const Value& method) {
+-          if (Enabled(method)) {
++          if (Includes(method)) {
+             methods.emplace_back(Text(method, "name"), &method);
+           }
+         });
+@@ -198,6 +202,35 @@ class Module {
+ 
+   std::vector<Proc> procs;
+ 
++  bool Includes(const Value& declaration) const {
++    return Enabled(declaration, include_emscripten_);
++  }
++
++  const auto& declarations() const { return declarations_; }
++
++  const Value& Declaration(std::string_view name) const {
++    const auto type = declarations_.find(name);
++    if (type == declarations_.end()) {
++      throw std::invalid_argument("Unknown Dawn API type " + std::string(name));
++    }
++    return *type->second;
++  }
++
++  bool Nullable(const Value& value) const {
++    const auto* optional = Find(value, "optional");
++    if (!optional) {
++      return false;
++    }
++    const auto& type = Declaration(Text(value, "type"));
++    const auto* nullable_pointer = Find(type, "is nullable pointer");
++    if (!optional->IsBool() || (nullable_pointer && !nullable_pointer->IsBool())) {
++      throw std::invalid_argument("Expected a boolean Dawn nullability flag");
++    }
++    return optional->GetBool() &&
++           (Text(value, "annotation", "value") != "value" ||
++            (nullable_pointer ? nullable_pointer->GetBool() : Text(type, "category") == "object"));
++  }
++
+  private:
+   bool NeedsFreeMembers(const Value& structure) const {
+     const auto* out = Find(structure, "out");
+@@ -220,7 +253,7 @@ class Module {
+     }
+     bool needs_free = false;
+     ReadArray(structure, "members", [&](const Value& member) {
+-      if (Enabled(member) && (Text(member, "annotation", "value") != "value" ||
++      if (Includes(member) && (Text(member, "annotation", "value") != "value" ||
+                               Text(member, "type") == "string view")) {
+         needs_free = true;
+       }
+@@ -228,13 +261,11 @@ class Module {
+     return needs_free;
+   }
+ 
++ public:
+   std::string CType(std::string_view name, std::string_view annotation = "value") const {
+-    const auto type = declarations_.find(name);
+-    if (type == declarations_.end()) {
+-      throw std::invalid_argument("Unknown Dawn API type " + std::string(name));
+-    }
++    const auto& type = Declaration(name);
+     std::string spelling;
+-    if (Text(*type->second, "category") == "native" && name != "bool") {
++    if (Text(type, "category") == "native" && name != "bool") {
+       if (name.empty() || !std::ranges::all_of(name, [](char character) {
+             return NameCharacter(character) || character == ' ' || character == '*';
+           })) {
+@@ -259,6 +290,7 @@ class Module {
+     return spelling;
+   }
+ 
++ private:
+   Proc ReadProc(std::string_view owner, std::string_view name,
+                 const Value* declaration) const {
+     Proc proc{Camel(name), Camel(name, false), "void", {}};
+@@ -272,17 +304,20 @@ class Module {
+         proc.result = result->IsString()
+             ? CType(Text(*result))
+             : CType(Text(*result, "type"), Text(*result, "annotation", "value"));
++        proc.nullable_result = result->IsObject() && Nullable(*result);
+       }
+       ReadArray(*declaration, "args", [&](const Value& argument) {
+         proc.parameters.push_back({
+             CType(Text(argument, "type"), Text(argument, "annotation", "value")),
+             Camel(Text(argument, "name"), false),
++            Nullable(argument),
+         });
+       });
+     }
+     return proc;
+   }
+ 
++  bool include_emscripten_;
+   std::map<std::string_view, const Value*, std::less<>> declarations_;
+ };
+ 
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+index 6e7cf83..84ff330 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_extract.cc
+@@ -42,6 +42,7 @@
+ 
+ #include "qt_filc_write_generated_file.h"
+ #include "qt_filc_dawn_gpu_info.h"
++#include "qt_filc_dawn_headers.h"
+ #include "qt_filc_dawn_procs.h"
+ 
+ #ifndef __FILC__
+@@ -171,6 +172,10 @@ int main(int argc, char* argv[]) {
+       qt_filc::dawn_procs::Generate(ReadArchive(argv[2]), argv[3], argv[4]);
+       return 0;
+     }
++    if (argc == 6 && std::string_view(argv[1]) == "--generate-headers") {
++      qt_filc::dawn_headers::Generate(ReadArchive(argv[2]), argv[3], argv[4], argv[5]);
++      return 0;
++    }
+     if (argc == 5 && std::string_view(argv[1]) == "--gpu-info") {
+       qt_filc::GenerateDawnGpuInfo(ReadArchive(argv[2]), argv[3], argv[4]);
+       return 0;
+@@ -178,7 +183,8 @@ int main(int argc, char* argv[]) {
+     if (argc != 4 || std::string_view(argv[2]).empty() || std::string_view(argv[3]).empty()) {
+       throw std::invalid_argument(
+           "Expected ARCHIVE OUTPUT_DIR EXPECTED_OUTPUTS, --version-header TEMPLATE HEADER, "
+-          "--gpu-info JSON HEADER SOURCE, or --generate-procs JSON PROCS THREAD_PROCS");
++          "--gpu-info JSON HEADER SOURCE, --generate-procs JSON PROCS THREAD_PROCS, or "
++          "--generate-headers JSON PUBLIC WIRE PROC_TABLE");
+     }
+     if (std::string_view(argv[1]) == "--version-header") {
+       WriteVersionHeader(argv[2], argv[3]);
+diff --git a/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn b/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn
+index e73c9b9..42d5610 100644
+--- a/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/include/dawn/BUILD.gn
+@@ -34,13 +34,27 @@ import("${dawn_root}/scripts/dawn_component.gni")
+ # Dawn headers
+ ###############################################################################
+ 
+-dawn_json_generator("headers_gen") {
+-  target = "headers"
+-  outputs = [
+-    "include/dawn/dawn_proc_table.h",
+-    "include/dawn/webgpu.h",
+-    "include/dawn/wire/client/webgpu.h",
+-  ]
++if (defined(qt_filc_dawn_extract) && qt_filc_dawn_extract != "") {
++  action("headers_gen") {
++    script = qt_filc_dawn_extract
++    run_script_directly = true
++    inputs = [ "${dawn_root}/src/dawn/dawn.json" ]
++    outputs = [
++      "${dawn_gen_root}/include/dawn/webgpu.h",
++      "${dawn_gen_root}/include/dawn/wire/client/webgpu.h",
++      "${dawn_gen_root}/include/dawn/dawn_proc_table.h",
++    ]
++    args = [ "--generate-headers" ] + rebase_path(inputs + outputs, root_build_dir)
++  }
++} else {
++  dawn_json_generator("headers_gen") {
++    target = "headers"
++    outputs = [
++      "include/dawn/dawn_proc_table.h",
++      "include/dawn/webgpu.h",
++      "include/dawn/wire/client/webgpu.h",
++    ]
++  }
+ }
+ 
+ source_set("headers") {
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h
+new file mode 100644
+index 0000000..d6ca1b6
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_headers.h
+@@ -0,0 +1,534 @@
++// Copyright 2026 The Qt WebEngine Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_HEADERS_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_HEADERS_H_
++
++#include <array>
++#include <cstdint>
++#include <iomanip>
++
++#include "qt_filc_dawn_procs.h"
++
++namespace qt_filc::dawn_headers {
++
++using dawn_procs::Camel;
++using dawn_procs::Find;
++using dawn_procs::Module;
++using dawn_procs::Proc;
++using dawn_procs::ReadArray;
++using dawn_procs::Text;
++using rapidjson::Value;
++
++using Declaration = std::pair<std::string_view, const Value*>;
++
++inline std::string MacroName(std::string_view name) {
++  std::string macro = "WGPU_";
++  for (const char character : name) {
++    if (character == ' ') {
++      macro += '_';
++    } else if (character >= 'a' && character <= 'z') {
++      macro += character - ('a' - 'A');
++    } else if (dawn_procs::NameCharacter(character)) {
++      macro += character;
++    } else {
++      throw std::invalid_argument("Invalid Dawn macro name " + std::string(name));
++    }
++  }
++  return macro;
++}
++
++inline bool Flag(const Value& object, const char* key) {
++  const auto* value = Find(object, key);
++  if (value && !value->IsBool()) {
++    throw std::invalid_argument("Expected a Dawn boolean " + std::string(key));
++  }
++  return value && value->GetBool();
++}
++
++inline bool Chain(const Value& object, const char* key) {
++  const auto* value = Find(object, key);
++  if (!value || (value->IsBool() && !value->GetBool())) {
++    return false;
++  }
++  const auto direction = Text(*value);
++  if (direction != "in" && direction != "out") {
++    throw std::invalid_argument("Invalid Dawn chain direction " + std::string(direction));
++  }
++  return true;
++}
++
++inline std::vector<Declaration> Declarations(const Module& module, std::string_view category) {
++  std::vector<Declaration> declarations;
++  for (const auto& [name, type] : module.declarations()) {
++    if (Text(*type, "category") == category) {
++      declarations.emplace_back(name, type);
++    }
++  }
++  std::ranges::stable_sort(declarations, {}, [](const auto& declaration) {
++    return dawn_procs::SortKey(declaration.first);
++  });
++  return declarations;
++}
++
++inline std::string EnumConstant(std::string_view owner, std::string_view name) {
++  return "WGPU" + Camel(owner) + '_' + Camel(name);
++}
++
++inline uint64_t EnumValue(const Value& value) {
++  const auto* number = Find(value, "value");
++  if (!number || !number->IsUint()) {
++    throw std::invalid_argument("Expected a Dawn enumeration value");
++  }
++  std::set<std::string_view> tags;
++  ReadArray(value, "tags", [&](const Value& tag) { tags.insert(Text(tag)); });
++  uint32_t prefix = 0;
++  if (tags.contains("compat")) {
++    prefix = 0x20000;
++  }
++  if (tags.contains("dawn") || tags.contains("emscripten")) {
++    if (prefix) {
++      throw std::invalid_argument("Conflicting Dawn enumeration value tags");
++    }
++    prefix = tags.contains("dawn") ? 0x50000 : 0x40000;
++  }
++  if (!prefix && tags.contains("native")) {
++    prefix = 0x10000;
++  }
++  return number->GetUint() + uint64_t{prefix};
++}
++
++inline std::string Literal(const Value& value) {
++  if (value.IsInt64()) {
++    return std::to_string(value.GetInt64());
++  }
++  if (value.IsUint64()) {
++    return std::to_string(value.GetUint64());
++  }
++  const auto text = Text(value);
++  if (text.empty() || !std::ranges::all_of(text, [](const char character) {
++        return dawn_procs::NameCharacter(character) || character == '.' || character == '-';
++      })) {
++    throw std::invalid_argument("Invalid Dawn C literal " + std::string(text));
++  }
++  return std::string(text);
++}
++
++inline std::string DefaultValue(const Module& module, const Value& member) {
++  const auto name = Text(member, "type");
++  const auto& type = module.Declaration(name);
++  const auto category = Text(type, "category");
++  const auto* initial = Find(member, "default");
++  const auto default_name = initial && initial->IsString() ? Text(*initial) : std::string_view();
++  if (Text(member, "annotation", "value") != "value" || category == "object" ||
++      category == "function pointer" || category == "callback function") {
++    return "NULL";
++  }
++  if (category == "enum") {
++    bool undefined = false;
++    ReadArray(type, "values", [&](const Value& value) {
++      undefined |= module.Includes(value) && Text(value, "name") == "undefined";
++    });
++    if (undefined) {
++      return EnumConstant(name, "undefined");
++    }
++    if (initial) {
++      return EnumConstant(name, default_name);
++    }
++    return "_wgpu_ENUM_ZERO_INIT(" + module.CType(name) + ')';
++  }
++  if (category == "bitmask") {
++    return EnumConstant(name, initial ? default_name : "none");
++  }
++  if (category == "structure" || category == "callback info") {
++    return default_name == "zero" ? "_wgpu_STRUCT_ZERO_INIT" : MacroName(name) + "_INIT";
++  }
++  if (category != "native") {
++    throw std::invalid_argument("Unsupported Dawn C initializer type " + std::string(name));
++  }
++  if (name == "bool") {
++    return default_name == "true" ? "WGPU_TRUE" : "WGPU_FALSE";
++  }
++  if (initial) {
++    if (default_name == "nullptr" && name.contains('*')) {
++      return "NULL";
++    }
++    const auto constant = module.declarations().find(default_name);
++    if (constant != module.declarations().end() && Text(*constant->second, "category") == "constant") {
++      return MacroName(default_name);
++    }
++    return Literal(*initial);
++  }
++  if (name.find("int") != name.npos || name == "size_t") {
++    return "0";
++  }
++  if (name == "float") {
++    return "0.f";
++  }
++  if (name == "double") {
++    return "0.";
++  }
++  if (name.find("void") != name.npos) {
++    return "NULL";
++  }
++  throw std::invalid_argument("Missing Dawn C initializer for " + std::string(name));
++}
++
++inline std::vector<Declaration> OrderedStructures(const Module& module) {
++  auto structures = Declarations(module, "structure");
++  std::map<std::string_view, std::vector<std::string_view>> extensions;
++  for (const auto& [name, type] : structures) {
++    ReadArray(*type, "chain roots", [&](const Value& root) {
++      const auto target = Text(root);
++      if (Text(module.Declaration(target), "category") != "structure") {
++        throw std::invalid_argument("A Dawn chain root must be a structure");
++      }
++      extensions[target].push_back(name);
++    });
++  }
++  std::map<std::string_view, int> depth{{"string view", -1}};
++  std::set<std::string_view> active;
++  const auto compute = [&](const auto& visit, std::string_view name) -> int {
++    if (const auto found = depth.find(name); found != depth.end()) {
++      return found->second;
++    }
++    if (!active.insert(name).second) {
++      throw std::invalid_argument("Recursive Dawn structure dependency " + std::string(name));
++    }
++    int result = 0;
++    ReadArray(module.Declaration(name), "members", [&](const Value& member) {
++      if (!module.Includes(member)) {
++        return;
++      }
++      const auto target = Text(member, "type");
++      if (Text(module.Declaration(target), "category") == "structure") {
++        result = std::max(result, visit(visit, target) + 1);
++      }
++    });
++    for (const auto child : extensions[name]) {
++      result = std::max(result, visit(visit, child) + 1);
++    }
++    active.erase(name);
++    depth.emplace(name, result);
++    return result;
++  };
++  for (const auto& [name, type] : structures) {
++    compute(compute, name);
++  }
++  std::ranges::stable_sort(structures, {}, [&](const auto& declaration) { return depth.at(declaration.first); });
++  return structures;
++}
++
++inline std::string TypedMember(const Module& module, const Value& member, bool annotate_nullability) {
++  const auto name = Text(member, "type");
++  return std::string(annotate_nullability && module.Nullable(member) ? "WGPU_NULLABLE " : "") +
++         module.CType(name, Text(member, "annotation", "value"));
++}
++
++inline void WriteStructure(std::ostream& out, const Module& module, const Declaration& declaration,
++                           bool callback_info = false) {
++  const auto& [name, type] = declaration;
++  const bool chained = Chain(*type, "chained");
++  const bool extensible = callback_info || Chain(*type, "extensible");
++  if (chained && extensible) {
++    throw std::invalid_argument("A Dawn structure cannot be both chained and extensible");
++  }
++  ReadArray(*type, "chain roots", [&](const Value& root) {
++    out << "// Can be chained in " << module.CType(Text(root)) << '\n';
++  });
++  const auto spelling = module.CType(name);
++  std::ostringstream init;
++  init << "#define " << MacroName(name) << "_INIT _wgpu_MAKE_INIT_STRUCT(" << spelling << ", { \\\n";
++  const auto field = [&](std::string_view type_name, std::string_view field_name,
++                         std::string_view value) {
++    out << "    " << type_name << ' ' << field_name << ";\n";
++    init << "    /*." << field_name << "=*/" << value << " _wgpu_COMMA \\\n";
++  };
++  out << "typedef struct " << spelling << " {\n";
++  if (extensible) {
++    field("WGPUChainedStruct *", "nextInChain", "NULL");
++  }
++  if (chained) {
++    field("WGPUChainedStruct", "chain",
++          "_wgpu_MAKE_INIT_STRUCT(WGPUChainedStruct, { NULL _wgpu_COMMA " +
++              EnumConstant("s type", name) + " _wgpu_COMMA })");
++  }
++  ReadArray(*type, "members", [&](const Value& member) {
++    if (module.Includes(member)) {
++      field(TypedMember(module, member, true), Camel(Text(member, "name"), false),
++            DefaultValue(module, member));
++    }
++  });
++  if (callback_info) {
++    field("WGPU_NULLABLE void*", "userdata1", "NULL");
++    field("WGPU_NULLABLE void*", "userdata2", "NULL");
++  }
++  out << "} " << spelling << " WGPU_STRUCTURE_ATTRIBUTE;\n\n" << init.str() << "})\n\n";
++}
++
++inline void WriteEnumerations(std::ostream& out, const Module& module) {
++  for (const auto& [name, type] : Declarations(module, "enum")) {
++    const auto spelling = module.CType(name);
++    out << "typedef enum " << spelling << " {\n";
++    std::set<uint64_t> seen;
++    ReadArray(*type, "values", [&](const Value& value) {
++      if (module.Includes(value)) {
++        const auto number = EnumValue(value);
++        if (!seen.insert(number).second && !Flag(value, "enum_value_conflict")) {
++          throw std::invalid_argument("Duplicate Dawn enumeration value in " + std::string(name));
++        }
++        out << "    " << EnumConstant(name, Text(value, "name")) << " = 0x"
++            << std::hex << std::uppercase << std::setfill('0') << std::setw(8) << number << ",\n";
++      }
++    });
++    out << "    " << EnumConstant(name, "force32") << " = 0x7FFFFFFF\n"
++        << "} " << spelling << " WGPU_ENUM_ATTRIBUTE;\n\n";
++  }
++  for (const auto& [name, type] : Declarations(module, "bitmask")) {
++    const auto spelling = module.CType(name);
++    out << "typedef WGPUFlags " << spelling << ";\n";
++    ReadArray(*type, "values", [&](const Value& value) {
++      if (module.Includes(value)) {
++        const auto* number = Find(value, "value");
++        if (!number || !number->IsUint64()) {
++          throw std::invalid_argument("Expected a Dawn bitmask value");
++        }
++        out << "static const " << spelling << ' ' << EnumConstant(name, Text(value, "name"))
++            << " = 0x" << std::hex << std::uppercase << std::setfill('0') << std::setw(16)
++            << number->GetUint64() << ";\n";
++      }
++    });
++    out << '\n';
++  }
++}
++
++inline void WriteFunctionPointers(std::ostream& out, const Module& module,
++                                  std::string_view category, bool callback) {
++  for (const auto& [name, type] : Declarations(module, category)) {
++    std::string result = "void";
++    if (const auto* returns = Find(*type, "returns")) {
++      result = returns->IsString() ? module.CType(Text(*returns)) : TypedMember(module, *returns, !callback);
++    }
++    out << "typedef " << result << " (*" << module.CType(name) << ")(";
++    std::string_view separator;
++    ReadArray(*type, "args", [&](const Value& argument) {
++      const auto target = Text(argument, "type");
++      out << separator;
++      if (callback && target != "string view" && Text(module.Declaration(target), "category") == "structure") {
++        out << "struct ";
++      }
++      out << TypedMember(module, argument, !callback) << ' ' << Camel(Text(argument, "name"), false);
++      separator = ", ";
++    });
++    if (callback) {
++      out << separator << "WGPU_NULLABLE void* userdata1, WGPU_NULLABLE void* userdata2";
++    } else if (separator.empty()) {
++      out << "void";
++    }
++    out << ") WGPU_FUNCTION_ATTRIBUTE;\n";
++  }
++  out << '\n';
++}
++
++inline void WriteSignature(std::ostream& out, const Proc& proc, std::string_view name_prefix,
++                           bool pointer = false) {
++  out << (proc.nullable_result ? "WGPU_NULLABLE " : "") << proc.result << ' ';
++  if (pointer) {
++    out << "(*" << name_prefix << proc.suffix << ')';
++  } else {
++    out << name_prefix << proc.suffix;
++  }
++  out << '(';
++  std::string_view separator;
++  for (const auto& argument : proc.parameters) {
++    out << separator << (argument.nullable ? "WGPU_NULLABLE " : "") << argument.type << ' ' << argument.name;
++    separator = ", ";
++  }
++  out << ") WGPU_FUNCTION_ATTRIBUTE;\n";
++}
++
++inline void WritePublicHeader(std::ostream& out, const Module& module) {
++  out << R"HEADER(#ifdef __EMSCRIPTEN__
++#error "Do not include this header. Emscripten already provides headers needed for WebGPU."
++#endif
++
++#ifndef WEBGPU_H_
++#define WEBGPU_H_
++
++#if defined(WGPU_SHARED_LIBRARY)
++#    if defined(_WIN32)
++#        if defined(WGPU_IMPLEMENTATION)
++#            define WGPU_EXPORT __declspec(dllexport)
++#        else
++#            define WGPU_EXPORT __declspec(dllimport)
++#        endif
++#    else
++#        if defined(WGPU_IMPLEMENTATION)
++#            define WGPU_EXPORT __attribute__((visibility("default")))
++#        else
++#            define WGPU_EXPORT
++#        endif
++#    endif
++#else
++#    define WGPU_EXPORT
++#endif
++
++#if !defined(WGPU_OBJECT_ATTRIBUTE)
++#define WGPU_OBJECT_ATTRIBUTE
++#endif
++#if !defined(WGPU_ENUM_ATTRIBUTE)
++#define WGPU_ENUM_ATTRIBUTE
++#endif
++#if !defined(WGPU_STRUCTURE_ATTRIBUTE)
++#define WGPU_STRUCTURE_ATTRIBUTE
++#endif
++#if !defined(WGPU_FUNCTION_ATTRIBUTE)
++#define WGPU_FUNCTION_ATTRIBUTE
++#endif
++#if !defined(WGPU_NULLABLE)
++#define WGPU_NULLABLE
++#endif
++
++#include <stdint.h>
++#include <stddef.h>
++#include <math.h>
++
++#define _wgpu_COMMA ,
++#if defined(__cplusplus)
++#  define _wgpu_ENUM_ZERO_INIT(type) type(0)
++#  define _wgpu_STRUCT_ZERO_INIT {}
++#  if __cplusplus >= 201103L
++#    define _wgpu_MAKE_INIT_STRUCT(type, value) (type value)
++#  else
++#    define _wgpu_MAKE_INIT_STRUCT(type, value) value
++#  endif
++#else
++#  define _wgpu_ENUM_ZERO_INIT(type) (type)0
++#  define _wgpu_STRUCT_ZERO_INIT {0}
++#  if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
++#    define _wgpu_MAKE_INIT_STRUCT(type, value) ((type) value)
++#  else
++#    define _wgpu_MAKE_INIT_STRUCT(type, value) value
++#  endif
++#endif
++
++#define WGPU_TRUE (UINT32_C(1))
++#define WGPU_FALSE (UINT32_C(0))
++)HEADER";
++  for (const auto& [name, type] : Declarations(module, "constant")) {
++    const auto* value = Find(*type, "value");
++    if (!value) {
++      throw std::invalid_argument("Missing Dawn constant value " + std::string(name));
++    }
++    out << "#define " << MacroName(name) << " (" << Literal(*value) << ")\n";
++  }
++  out << '\n';
++  WriteStructure(out, module, {"string view", &module.Declaration("string view")});
++  out << "typedef uint64_t WGPUFlags;\ntypedef uint32_t WGPUBool;\n\n";
++  for (const auto& [name, type] : Declarations(module, "object")) {
++    const auto spelling = module.CType(name);
++    out << "typedef struct " << spelling << "Impl* " << spelling << " WGPU_OBJECT_ATTRIBUTE;\n";
++  }
++  out << '\n';
++  for (const auto category : {"structure", "callback info"}) {
++    for (const auto& [name, type] : Declarations(module, category)) {
++      if (name != "string view") {
++        out << "struct " << module.CType(name) << ";\n";
++      }
++    }
++  }
++  out << '\n';
++  WriteEnumerations(out, module);
++  WriteFunctionPointers(out, module, "function pointer", false);
++  WriteFunctionPointers(out, module, "callback function", true);
++  out << "typedef struct WGPUChainedStruct {\n"
++      << "    struct WGPUChainedStruct * next;\n"
++      << "    WGPUSType sType;\n"
++      << "} WGPUChainedStruct WGPU_STRUCTURE_ATTRIBUTE;\n\n";
++  for (const auto& item : Declarations(module, "callback info")) {
++    WriteStructure(out, module, item, true);
++  }
++  for (const auto& item : OrderedStructures(module)) {
++    if (item.first != "string view") {
++      WriteStructure(out, module, item);
++    }
++  }
++  for (const auto& [name, type] : Declarations(module, "typedef")) {
++    out << "typedef " << module.CType(Text(*type, "type")) << ' ' << module.CType(name) << ";\n";
++  }
++  out << R"HEADER(
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#if !defined(WGPU_SKIP_PROCS)
++WGPU_EXPORT WGPUDevice emscripten_webgpu_get_device(void);
++)HEADER";
++  for (const auto& proc : module.procs) {
++    out << "typedef ";
++    WriteSignature(out, proc, "WGPUProc", true);
++  }
++  out << "#endif  // !defined(WGPU_SKIP_PROCS)\n\n#if !defined(WGPU_SKIP_DECLARATIONS)\n";
++  for (const auto& proc : module.procs) {
++    out << "WGPU_EXPORT ";
++    WriteSignature(out, proc, "wgpu");
++  }
++  out << "#endif  // !defined(WGPU_SKIP_DECLARATIONS)\n\n"
++      << "#ifdef __cplusplus\n}  // extern \"C\"\n#endif\n\n#endif  // WEBGPU_H_\n";
++}
++
++inline void WriteWireHeader(std::ostream& out, const Module& module) {
++  out << "#ifndef DAWN_WIRE_CLIENT_WEBGPU_H_\n#define DAWN_WIRE_CLIENT_WEBGPU_H_\n\n"
++      << "#include \"webgpu/webgpu.h\"\n#include \"dawn/wire/dawn_wire_export.h\"\n\n"
++      << "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n";
++  for (const auto& proc : module.procs) {
++    out << "DAWN_WIRE_EXPORT ";
++    WriteSignature(out, proc, "wgpuDawnWireClient");
++  }
++  out << "\n#ifdef __cplusplus\n}  // extern \"C\"\n#endif\n\n#endif  // DAWN_WIRE_CLIENT_WEBGPU_H_\n";
++}
++
++inline void WriteProcTable(std::ostream& out, const Module& module) {
++  out << "#ifndef DAWN_DAWN_PROC_TABLE_H_\n#define DAWN_DAWN_PROC_TABLE_H_\n\n"
++      << "#include \"dawn/webgpu.h\"\n\n"
++      << "// Often allocated as a static global. Keep the type trivial.\n"
++      << "typedef struct DawnProcTable {\n";
++  for (const auto& proc : module.procs) {
++    out << "    WGPUProc" << proc.suffix << ' ' << proc.field << ";\n";
++  }
++  out << "} DawnProcTable;\n\n#endif  // DAWN_DAWN_PROC_TABLE_H_\n";
++}
++
++inline void Generate(const Value& schema, const std::filesystem::path& public_path,
++                     const std::filesystem::path& wire_path, const std::filesystem::path& proc_path) {
++  const Module full(schema, true);
++  const Module dawn(schema);
++  const std::array paths{public_path.lexically_normal(), wire_path.lexically_normal(), proc_path.lexically_normal()};
++  if (std::set(paths.begin(), paths.end()).size() != paths.size()) {
++    throw std::invalid_argument("Dawn headers need distinct output paths");
++  }
++  std::array<std::ostringstream, 3> headers;
++  ReadArray(schema, "_comment", [&](const Value& value) {
++    const auto line = Text(value);
++    if (line.find_first_of("\r\n") != line.npos) {
++      throw std::invalid_argument("Expected a single Dawn copyright comment line");
++    }
++    for (auto& header : headers) {
++      header << "// " << line << '\n';
++    }
++  });
++  for (auto& header : headers) {
++    header << "\n// Generated from dawn.json. Do not edit.\n\n";
++  }
++  WritePublicHeader(headers[0], full);
++  WriteWireHeader(headers[1], dawn);
++  WriteProcTable(headers[2], dawn);
++  for (size_t index = 0; index < headers.size(); ++index) {
++    WriteGeneratedFile(paths[index], headers[index].str());
++  }
++}
++
++}  // namespace qt_filc::dawn_headers
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_HEADERS_H_

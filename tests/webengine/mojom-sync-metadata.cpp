@@ -53,6 +53,13 @@ void verify(const char *gamepadPath, const char *fixturePath)
     ModuleReader fixture(fixtureBytes);
     const auto fixtureKinds = fixture.property(fixture.read(), "kinds");
     const auto interface = fixture.property(fixtureKinds, "x:sync.test.SyncFixture");
+    const auto disabledInterface = fixture.property(fixtureKinds, "x:sync.test.NoDebugAlias");
+    const auto debugAttributes = fixture.property(fixture.property(interface, "shared_definition"), "attributes");
+    const auto disabledDebugAttributes =
+            fixture.property(fixture.property(disabledInterface, "shared_definition"), "attributes");
+    require(fixture.value(debugAttributes, "DispatchDebugAlias").number == 1 &&
+            fixture.value(disabledDebugAttributes, "DispatchDebugAlias").number == 0,
+            "Interface metadata must preserve both DispatchDebugAlias values");
     const auto call = findMethod(fixture, interface, "Run");
     const auto attributes = fixture.property(call, "attributes");
     const auto unestimated = findMethod(fixture, interface, "Unestimated");
@@ -61,9 +68,11 @@ void verify(const char *gamepadPath, const char *fixturePath)
     require(fixture.value(attributes, "Sync").number == 1 &&
             fixture.value(attributes, "NoInterrupt").number == 1 &&
             fixture.value(attributes, "EstimateSize").number == 1 &&
+            fixture.value(attributes, "SupportsUrgent").number == 1 &&
+            fixture.value(unestimatedAttributes, "SupportsUrgent").number == 0 &&
             fixture.property(attributes, "RuntimeFeature") == fixture.property(fixtureKinds, "x:sync.test.kSync") &&
             disabledEstimate.type == Type::Boolean && disabledEstimate.number == 0,
-            "The method metadata must keep the NoInterrupt, EstimateSize, and RuntimeFeature attributes");
+            "The method metadata must keep NoInterrupt, EstimateSize, SupportsUrgent, and RuntimeFeature");
 }
 
 } // namespace

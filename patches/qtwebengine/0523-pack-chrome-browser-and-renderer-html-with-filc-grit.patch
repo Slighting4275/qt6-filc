@@ -1,0 +1,275 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -31,6 +31,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <regex>
+ #include <set>
+ #include <sstream>
+ #include <stdexcept>
+@@ -597,6 +598,7 @@
+   kPreprocessedHtml,
+   kPreprocessedCss,
+   kStandaloneJson,
++  kFlattenedHtml,
+   kFlattenedCss,
+   kFlattenedChromeCss
+ };
+@@ -805,8 +807,9 @@
+     FileError("Unsupported GRIT include preprocessing", file);
+   }
+   const bool flatten = PackBoolean(Attribute(node, "flattenhtml"), false);
+-  if (flatten && (extension != ".css" || preprocess_html || options.source_root.empty())) {
+-    FileError("Expected a GRIT stylesheet under the configured source root", file);
++  if (flatten && ((extension != ".css" && extension != ".html") ||
++                  preprocess_html || options.source_root.empty())) {
++    FileError("Expected a GRIT stylesheet or page under the configured source root", file);
+   }
+   auto coding = PackCompression::kNone;
+   if (compression == "brotli") {
+@@ -816,7 +819,8 @@
+   }
+   auto payload = PackPayload::kRaw;
+   if (flatten) {
+-    payload = PackPayload::kFlattenedCss;
++    payload = extension == ".html" ? PackPayload::kFlattenedHtml
++                                    : PackPayload::kFlattenedCss;
+   } else if (preprocess_html) {
+     payload = PackPayload::kPreprocessedHtml;
+   }
+@@ -885,21 +889,23 @@
+ 
+ BinaryPackResource ReadLottieResource(xmlNode* node,
+                                      const fs::path& source_dir) {
++  const auto compression = Attribute(node, "compress");
+   if (Tag(node) != "structure" || Attribute(node, "type") != "lottie" ||
+-      Attribute(node, "compress") != "gzip" || xmlFirstElementChild(node)) {
+-    throw std::runtime_error("Expected a gzip-compressed GRIT Lottie structure");
++      (compression != "gzip" && compression != "brotli") || xmlFirstElementChild(node)) {
++    throw std::runtime_error("Expected a compressed GRIT Lottie structure");
+   }
+   CheckAttributes(node, {"name", "file", "type", "compress"});
+   const auto file = (source_dir / LocalPackPath(Attribute(node, "file")))
+                         .lexically_normal();
+-  return {Attribute(node, "name"), file, {}, PackCompression::kGzip, PackPayload::kLottie};
++  return {Attribute(node, "name"), file, {},
++          compression == "brotli" ? PackCompression::kBrotli : PackCompression::kGzip,
++          PackPayload::kLottie};
+ }
+ 
+ BinaryPackResource ReadPackChromeHtml(xmlNode* node, const fs::path& source_dir,
+                                       const BinaryPackOptions& options) {
+   CheckAttributes(node, {"name", "file", "type", "compress", "flattenhtml", "preprocess"});
+-  const auto file = PackSourcePath(Attribute(node, "file"), source_dir,
+-                                  options.source_root);
++  const auto file = PackAssetPath(node, source_dir, options);
+   if (Tag(node) != "structure" || Attribute(node, "type") != "chrome_html" ||
+       xmlFirstElementChild(node)) {
+     FileError("Expected a standalone GRIT chrome_html structure", file);
+@@ -923,6 +929,11 @@
+     return {Attribute(node, "name"), file, {}, PackCompression::kGzip,
+             PackPayload::kFlattenedChromeCss};
+   }
++  if (file.extension() == ".html" && flatten && !options.source_root.empty() &&
++      (compression.empty() || compression == "default" || compression == "gzip")) {
++    return {Attribute(node, "name"), file, {}, PackCompression::kGzip,
++            PackPayload::kFlattenedHtml};
++  }
+   FileError("Unsupported GRIT chrome_html resource", file);
+ }
+ 
+@@ -1324,6 +1335,88 @@
+   return output;
+ }
+ 
++std::string ReplacePackHtml(
++    const std::string& page, const std::regex& pattern,
++    const auto& replacement) {
++  std::string result;
++  size_t copied = 0;
++  for (std::sregex_iterator it(page.begin(), page.end(), pattern), end; it != end; ++it) {
++    const auto start = static_cast<size_t>(it->position());
++    result.append(page, copied, start - copied);
++    result += replacement(*it);
++    copied = start + it->length();
++  }
++  result.append(page, copied);
++  return result;
++}
++
++std::string FlattenPackHtml(
++    std::string page, const fs::path& file, const BinaryPackOptions& options,
++    std::set<fs::path>& dependencies) {
++  const auto external = [](std::string_view url) {
++    return url.empty() || url.starts_with('#') || url.starts_with('/') || url.contains(':') ||
++           url.contains('$') || url.starts_with("[[") || url.starts_with("{{");
++  };
++  const auto local_path = [&](std::string_view name) {
++    const auto path = PackSourcePath(name, file.parent_path(), options.source_root);
++    dependencies.insert(path);
++    return path;
++  };
++  const auto text_file = [&](const fs::path& path) {
++    auto contents = ReadFile(path);
++    if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(contents.c_str())) ||
++        contents.contains('\0')) {
++      FileError("Expected UTF-8 GRIT page input", path);
++    }
++    return qt_filc::PreprocessGrit(NormalizeNewlines(std::move(contents)),
++                                  options.defines, "linux", {});
++  };
++
++  const auto flags = std::regex::ECMAScript | std::regex::icase | std::regex::optimize;
++  static const std::regex script(R"tag(<script\b([^>]*)\bsrc="([^"]+)"([^>]*)>\s*</script>)tag", flags);
++  static const std::regex stylesheet(
++      R"tag(<link\b(?=[^>]*\brel="stylesheet")[^>]*\bhref="([^"]+)"[^>]*>(?:</link>)?)tag", flags);
++  static const std::regex image(
++      R"tag((<img\b[^>]*\bsrc="|<link\b(?=[^>]*\brel="icon")[^>]*\bhref=")([^"]+)("))tag", flags);
++  page = qt_filc::PreprocessGrit(page, options.defines, "linux", {});
++  if (page.contains("<include") || page.contains("srcset=")) {
++    FileError("Unsupported nested resource in a preprocessed GRIT page", file);
++  }
++  page = ReplacePackHtml(page, script, [&](const std::smatch& match) {
++    const auto url = match[2].str();
++    if (external(url)) {
++      return match.str();
++    }
++    const auto path = local_path(url);
++    const auto contents = text_file(path);
++    if (contents.contains("</script") || contents.contains("<include")) {
++      FileError("Cannot inline the GRIT page script", path);
++    }
++    auto attributes = match[1].str() + match[3].str();
++    const auto start = attributes.find_first_not_of(kMessageWhitespace);
++    if (start == attributes.npos) {
++      attributes.clear();
++    } else {
++      attributes = ' ' + attributes.substr(start, attributes.find_last_not_of(kMessageWhitespace) + 1 - start);
++    }
++    return "<script" + attributes + '>' + contents + "</script>";
++  });
++  page = ReplacePackHtml(page, stylesheet, [&](const std::smatch& match) {
++    const auto url = match[1].str();
++    if (external(url)) {
++      return match.str();
++    }
++    const auto path = local_path(url);
++    return "<style>" + FlattenPackCss(text_file(path), path, options.source_root,
++                                     dependencies, false) + "</style>";
++  });
++  return ReplacePackHtml(page, image, [&](const std::smatch& match) {
++    const auto url = match[2].str();
++    return external(url) ? match.str()
++                         : match[1].str() + CssImageDataUrl(local_path(url)) + match[3].str();
++  });
++}
++
+ std::string ReadPackPayload(const BinaryPackResource& resource,
+                             const BinaryPackOptions& options = {},
+                             std::set<fs::path>* dependencies = nullptr) {
+@@ -1331,10 +1424,11 @@
+       resource.file.empty() ? resource.plaintext : ReadFile(resource.file);
+   const bool chrome_css = resource.payload == PackPayload::kFlattenedChromeCss;
+   const bool flatten_css = resource.payload == PackPayload::kFlattenedCss || chrome_css;
++  const bool flatten_html = resource.payload == PackPayload::kFlattenedHtml;
+   const bool preprocess_text = resource.payload == PackPayload::kPreprocessedHtml ||
+                                resource.payload == PackPayload::kPreprocessedCss;
+   if (resource.payload == PackPayload::kLottie ||
+-      preprocess_text ||
++      preprocess_text || flatten_html ||
+       resource.payload == PackPayload::kStandaloneJson || flatten_css) {
+     if (!xmlCheckUTF8(reinterpret_cast<const xmlChar*>(bytes.c_str())) ||
+         bytes.contains('\0')) {
+@@ -1348,7 +1442,9 @@
+         bytes.contains("image-set(")) {
+       FileError("Expected a standalone GRIT Lottie asset", resource.file);
+     }
+-    return "LOTTIE" + GzipPackEntry(bytes);
++    return "LOTTIE" + (resource.compression == PackCompression::kBrotli
++                           ? qt_filc::EncodeGritBrotli(bytes)
++                           : GzipPackEntry(bytes));
+   }
+   if (resource.payload == PackPayload::kStandaloneJson && bytes.contains("url(")) {
+     FileError("GRIT JSON must not contain URLs requiring image rewriting", resource.file);
+@@ -1366,6 +1462,12 @@
+     bytes = qt_filc::PreprocessGrit(bytes, options.defines, "linux", {});
+     bytes = FlattenPackCss(bytes, resource.file, options.source_root, *dependencies, chrome_css);
+   }
++  if (flatten_html) {
++    if (!dependencies) {
++      FileError("Missing GRIT page dependency output", resource.file);
++    }
++    bytes = FlattenPackHtml(std::move(bytes), resource.file, options, *dependencies);
++  }
+   if (resource.compression == PackCompression::kBrotli) {
+     return qt_filc::EncodeGritBrotli(bytes);
+   }
+--- a/src/3rdparty/chromium/chrome/browser/BUILD.gn
++++ b/src/3rdparty/chromium/chrome/browser/BUILD.gn
+@@ -9,6 +9,7 @@
+ import("//build/config/chromebox_for_meetings/buildflags.gni")
+ import("//build/config/compiler/pgo/pgo.gni")
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//build/config/ml.gni")
+ import("//build/config/python.gni")
+ import("//build/config/ui.gni")
+@@ -8996,11 +8997,22 @@
+     "browser_resources.pak",
+   ]
+ 
+-  grit_flags = [
+-    "-E",
+-    "additional_modules_list_file=" +
+-        rebase_path(additional_modules_list_file, root_build_dir),
+-  ]
++  if (qt_filc_grit_data_pack != "" && is_linux && !is_chromeos &&
++      !is_chrome_branded) {
++    filc_binary_data_pack = true
++    filc_pack_source_root = "//"
++    defines += [
++      "_google_chrome=false",
++      "additional_modules_list_file=" +
++          rebase_path(additional_modules_list_file, root_build_dir),
++    ]
++  } else {
++    grit_flags = [
++      "-E",
++      "additional_modules_list_file=" +
++          rebase_path(additional_modules_list_file, root_build_dir),
++    ]
++  }
+ 
+   deps = [ ":chrome_internal_resources_gen" ]
+ 
+--- a/src/3rdparty/chromium/chrome/renderer/BUILD.gn
++++ b/src/3rdparty/chromium/chrome/renderer/BUILD.gn
+@@ -4,6 +4,7 @@
+ 
+ import("//build/config/buildflags_paint_preview.gni")
+ import("//build/config/features.gni")
++import("//build/config/filc.gni")
+ import("//chrome/common/features.gni")
+ import("//chrome/common/request_header_integrity/buildflags.gni")
+ import("//components/offline_pages/buildflags/features.gni")
+@@ -31,10 +32,15 @@
+     "renderer_resources_200_percent.pak",
+     "renderer_resources_300_percent.pak",
+   ]
+-  grit_flags = [
+-    "-E",
+-    "mojom_root=" + rebase_path(root_gen_dir, root_build_dir),
+-  ]
++  if (qt_filc_grit_data_pack != "" && is_linux && !is_chromeos) {
++    filc_binary_data_pack = true
++    filc_pack_source_root = "//"
++  } else {
++    grit_flags = [
++      "-E",
++      "mojom_root=" + rebase_path(root_gen_dir, root_build_dir),
++    ]
++  }
+   if (is_chromeos) {
+     deps = [
+       "//services/network/public/mojom:mojom_js",

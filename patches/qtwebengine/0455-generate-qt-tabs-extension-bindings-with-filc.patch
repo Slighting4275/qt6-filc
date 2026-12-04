@@ -1,0 +1,367 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -538,6 +538,7 @@
+   std::string enum_element{};
+   bool array_of_dictionaries = false;
+   bool inline_dictionary = false;
++  const Value* inline_properties = nullptr;
+ 
+   std::string DeclarationType() const {
+     return optional && kind != ParameterKind::kEnum ? "std::optional<" + type + '>' : type;
+@@ -616,7 +617,8 @@
+ 
+ Parameter ReadParameter(const Value& param, std::string_view field_name,
+                         const Enums& enums, const DictionaryTypes& dictionaries,
+-                        const ScalarAliases& aliases, bool in_array = false) {
++                        const ScalarAliases& aliases, bool in_array = false,
++                        bool allow_inline_parameters = false) {
+   auto name = FieldName(field_name);
+   const auto optional = Flag(param, "optional");
+   if (Find(param, "choices") || Find(param, "enum") || Find(param, "default")) {
+@@ -642,13 +644,19 @@
+   if (auto scalar = ScalarParameter(type, name, optional)) {
+     return std::move(*scalar);
+   }
+-  if (type == "object" && !in_array && !Find(param, "properties")) {
++  if (type == "object" && !in_array) {
++    const auto* properties = Find(param, "properties");
+     const auto* additional = Find(param, "additionalProperties");
+-    if (additional && additional->IsObject() && Text(*additional, "type") == "any") {
++    if (!properties && additional && additional->IsObject() && Text(*additional, "type") == "any") {
+       auto class_name = ClassName(name);
+       return {std::move(name), std::move(class_name), {}, "is_dict", optional,
+               ParameterKind::kDictionary, {}, false, true};
+     }
++    if (allow_inline_parameters && properties && properties->IsObject() && !additional) {
++      auto class_name = ClassName(name);
++      return {std::move(name), std::move(class_name), {}, "is_dict", optional,
++              ParameterKind::kDictionary, {}, false, true, properties};
++    }
+   }
+   if (type == "array" && !in_array) {
+     const auto* items = Find(param, "items");
+@@ -667,15 +675,12 @@
+ }
+ 
+ std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums,
+-                                      const DictionaryTypes& dictionaries, const ScalarAliases& aliases,
+-                                      bool allow_open_results = false) {
++                                      const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
+   std::vector<Parameter> parameters;
+   std::set<std::string, std::less<>> names;
+   for (const auto& param : Array(function, "parameters")) {
+-    auto parameter = ReadParameter(param, Text(param, "name"), enums, dictionaries, aliases);
+-    if (parameter.inline_dictionary && !allow_open_results) {
+-      throw std::invalid_argument("Inline extension objects must be declared within a dictionary");
+-    }
++    auto parameter = ReadParameter(param, Text(param, "name"), enums, dictionaries, aliases,
++                                   false, true);
+     const auto& name = parameter.name;
+     if (!names.insert(name).second) {
+       throw std::invalid_argument("Duplicate extension parameter " + name);
+@@ -873,8 +878,10 @@
+ 
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+-                      const ScalarAliases& aliases, bool with_errors, bool used_in_manifest) {
++                      const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
++                      std::string_view owner = {}) {
+   const auto type = ClassName(id);
++  const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+   const auto error_argument = with_errors ? ", error" : "";
+   header << "struct " << type << " {\n"
+@@ -889,11 +896,11 @@
+          << "  static std::optional<" << type << "> FromValue(const base::Value& value" << error_parameter << ");\n"
+          << "  " << type << " Clone() const;\n"
+          << "  base::Value::Dict ToValue() const;\n\n";
+-  source << type << "::" << type << "() = default;\n"
+-         << type << "::~" << type << "() = default;\n"
+-         << type << "::" << type << '(' << type << "&&) noexcept = default;\n"
+-         << type << "& " << type << "::operator=(" << type << "&&) noexcept = default;\n\n"
+-         << "bool " << type << "::Populate(const base::Value::Dict& value, " << type << "& out" << error_parameter << ") {\n"
++  source << qualified << "::" << type << "() = default;\n"
++         << qualified << "::~" << type << "() = default;\n"
++         << qualified << "::" << type << '(' << type << "&&) noexcept = default;\n"
++         << qualified << "& " << qualified << "::operator=(" << type << "&&) noexcept = default;\n\n"
++         << "bool " << qualified << "::Populate(const base::Value::Dict& value, " << type << "& out" << error_parameter << ") {\n"
+          << "  " << type << " parsed;\n";
+   std::ostringstream clone;
+   std::ostringstream serialize;
+@@ -903,7 +910,7 @@
+     header << "  static bool ParseFromDictionary(const base::Value::Dict& root_dict, std::string_view key,\n"
+            << "                                  " << type << "& out, std::u16string& error,\n"
+            << "                                  std::vector<std::string_view>& error_path_reversed);\n";
+-    parse_manifest << "bool " << type << "::ParseFromDictionary(const base::Value::Dict& root_dict,\n"
++    parse_manifest << "bool " << qualified << "::ParseFromDictionary(const base::Value::Dict& root_dict,\n"
+                    << "                                  std::string_view key, " << type << "& out,\n"
+                    << "                                  std::u16string& error,\n"
+                    << "                                  std::vector<std::string_view>& error_path_reversed) {\n"
+@@ -915,8 +922,8 @@
+       parse_manifest << "  const auto& dict = value->GetDict();\n";
+     }
+   }
+-  clone << type << ' ' << type << "::Clone() const {\n  " << type << " copy;\n";
+-  serialize << "base::Value::Dict " << type << "::ToValue() const {\n  base::Value::Dict value;\n";
++  clone << qualified << ' ' << qualified << "::Clone() const {\n  " << type << " copy;\n";
++  serialize << "base::Value::Dict " << qualified << "::ToValue() const {\n  base::Value::Dict value;\n";
+   std::set<std::string> names;
+   for (const auto& property : properties.GetObject()) {
+     const auto key = Text(property.name);
+@@ -925,7 +932,7 @@
+       throw std::invalid_argument("Repeated extension dictionary field " + member.name);
+     }
+     if (member.inline_dictionary) {
+-      RenderOpenDictionary(header, nested, type, member.type, with_errors);
++      RenderOpenDictionary(header, nested, qualified, member.type, with_errors);
+     }
+     if (used_in_manifest) {
+       if (member.inline_dictionary || (member.array_of_dictionaries && !with_errors)) {
+@@ -990,7 +997,7 @@
+   }
+   header << "};\n\n";
+   source << "  out = std::move(parsed);\n  return true;\n}\n\n"
+-         << "bool " << type << "::Populate(const base::Value& value, " << type << "& out" << error_parameter << ") {\n";
++         << "bool " << qualified << "::Populate(const base::Value& value, " << type << "& out" << error_parameter << ") {\n";
+   if (with_errors) {
+     source << "  if (!value.is_dict()) {\n"
+            << "    error = u\"expected dictionary, got \" + base::ASCIIToUTF16(base::Value::GetTypeName(value.type()));\n"
+@@ -998,10 +1005,10 @@
+   } else {
+     source << "  return value.is_dict() && Populate(value.GetDict(), out);\n}\n\n";
+   }
+-  source << "std::optional<" << type << "> " << type << "::FromValue(const base::Value::Dict& value" << error_parameter << ") {\n"
++  source << "std::optional<" << qualified << "> " << qualified << "::FromValue(const base::Value::Dict& value" << error_parameter << ") {\n"
+          << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+          << "  return result;\n}\n\n"
+-         << "std::optional<" << type << "> " << type << "::FromValue(const base::Value& value" << error_parameter << ") {\n"
++         << "std::optional<" << qualified << "> " << qualified << "::FromValue(const base::Value& value" << error_parameter << ") {\n"
+          << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+          << "  return result;\n}\n\n"
+          << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n"
+@@ -1097,8 +1104,34 @@
+          << "}\n\n";
+ }
+ 
+-void RenderParams(std::ostream& header, std::ostream& source,
+-                  const std::vector<Parameter>& params) {
++void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
++                            std::string_view owner, const Enums& enums,
++                            const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
++  if (parameter.inline_properties) {
++    RenderDictionary(header, source, parameter.type, *parameter.inline_properties,
++                     enums, dictionaries, aliases, false, false, owner);
++  } else if (parameter.inline_dictionary) {
++    RenderOpenDictionary(header, source, owner, parameter.type, false);
++  }
++}
++
++void RenderNamespaceConstants(std::ostream& header, std::ostream& source, const Value& properties) {
++  if (!properties.IsObject()) {
++    throw std::invalid_argument("Invalid extension namespace properties");
++  }
++  for (const auto& property : properties.GetObject()) {
++    const auto name = Text(property.name);
++    const auto* value = Find(property.value, "value");
++    if (!Identifier(name) || !value || !value->IsInt()) {
++      throw std::invalid_argument("Unsupported extension namespace property " + std::string(name));
++    }
++    header << "extern const int " << name << ";\n";
++    source << "const int " << name << " = " << value->GetInt() << ";\n";
++  }
++}
++
++void RenderParams(std::ostream& header, std::ostream& source, const std::vector<Parameter>& params,
++                  const Enums& enums, const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
+   if (params.empty()) {
+     return;
+   }
+@@ -1107,6 +1140,7 @@
+          << "  Params(const Params&) = delete;\n  Params& operator=(const Params&) = delete;\n"
+          << "  Params(Params&&) noexcept;\n  Params& operator=(Params&&) noexcept;\n  ~Params();\n";
+   for (const auto& param : params) {
++    RenderInlineParameter(header, source, param, "Params", enums, dictionaries, aliases);
+     header << "  " << param.DeclarationType() << ' ' << param.name << "{};\n";
+   }
+   header << " private:\n  Params();\n};\n\n";
+@@ -1133,18 +1167,13 @@
+   source << "  return params;\n}\n\n";
+ }
+ 
+-void RenderResults(std::ostream& header, std::ostream& source,
+-                   const std::vector<Parameter>& params) {
++void RenderResults(std::ostream& header, std::ostream& source, const std::vector<Parameter>& params,
++                   const Enums& enums, const DictionaryTypes& dictionaries, const ScalarAliases& aliases) {
+   std::ostringstream signature;
+   std::string_view delimiter;
+   signature << "base::Value::List Create(";
+   for (const auto& param : params) {
+-    if (param.optional) {
+-      throw std::invalid_argument("Optional extension result is unsupported: " + param.name);
+-    }
+-    if (param.inline_dictionary) {
+-      RenderOpenDictionary(header, source, {}, param.type, false);
+-    }
++    RenderInlineParameter(header, source, param, {}, enums, dictionaries, aliases);
+     signature << delimiter;
+     if (param.getter == "GetString" || param.getter == "GetBlob" ||
+         param.kind != ParameterKind::kScalar) {
+@@ -1247,9 +1276,6 @@
+       }
+     }
+   }
+-  if (Find(api, "properties")) {
+-    throw std::invalid_argument(input.string() + ": unsupported scalar extension namespace");
+-  }
+   if (with_errors && (!Array(api, "functions").empty() || !Array(api, "events").empty())) {
+     throw std::invalid_argument(input.string() + ": error generation is supported for manifest dictionaries");
+   }
+@@ -1299,6 +1325,9 @@
+            << "#include \"tools/json_schema_compiler/manifest_parse_util.h\"\n";
+   }
+   source << "\nnamespace " << namespace_name << " {\n\n";
++  if (const auto* properties = Find(api, "properties")) {
++    RenderNamespaceConstants(header, source, *properties);
++  }
+   const auto aliases = ReadScalarAliases(api);
+   const auto enums = ReadEnums(api, aliases);
+   const auto dictionaries = ReadDictionaries(api, enums, aliases);
+@@ -1327,11 +1356,13 @@
+     }
+     header << "namespace " << section << " {\n";
+     source << "namespace " << section << " {\n";
+-    RenderParams(header, source, ReadParameters(function, enums, dictionaries, aliases));
++    RenderParams(header, source, ReadParameters(function, enums, dictionaries, aliases),
++                 enums, dictionaries, aliases);
+     if (results) {
+       header << "namespace Results {\n";
+       source << "namespace Results {\n";
+-      RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases, true));
++      RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases),
++                    enums, dictionaries, aliases);
+       header << "}  // namespace Results\n";
+       source << "}  // namespace Results\n";
+     }
+@@ -1347,7 +1378,8 @@
+     header << "namespace " << section << " {\nextern const char kEventName[];\n";
+     source << "namespace " << section << " {\nconst char kEventName[] = "
+            << QuoteCString(std::string(name) + '.' + std::string(event_name)) << ";\n";
+-    RenderResults(header, source, ReadParameters(event, enums, dictionaries, aliases, true));
++    RenderResults(header, source, ReadParameters(event, enums, dictionaries, aliases),
++                  enums, dictionaries, aliases);
+     header << "}  // namespace " << section << "\n\n";
+     source << "}  // namespace " << section << "\n\n";
+   }
+--- a/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/common/extensions/api/BUILD.gn
+@@ -34,6 +34,7 @@
+   filc_scalar_sources = get_path_info([
+                                        "pdf_viewer_private.idl",
+                                        "resources_private.idl",
++                                       "tabs.json",
+                                        "webrtc_desktop_capture_private.idl",
+                                      ],
+                                      "abspath")
+--- a/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
++++ b/src/3rdparty/chromium/tools/json_schema_compiler/json_schema_api.gni
+@@ -289,15 +289,8 @@
+   assert(!defined(invoker.root) || defined(invoker.target_prefix),
+          "\"target_prefix\" is required when \"root\" is specified")
+ 
+-  schema_include_rules = ""
+-  if (defined(invoker.schema_include_rules)) {
+-    schema_include_rules = invoker.schema_include_rules
+-  }
+-
+   include_dir = root_gen_dir
+-  destdir = rebase_path(root_gen_dir, root_build_dir)
+   if (defined(invoker.target_prefix)) {
+-    destdir += "/${invoker.target_prefix}"
+     include_dir += "/${invoker.target_prefix}"
+   }
+ 
+@@ -306,12 +299,6 @@
+     include_dirs = [ include_dir ]
+   }
+ 
+-  if (defined(invoker.root)) {
+-    root_folder = invoker.root
+-  } else {
+-    root_folder = "//"
+-  }
+-
+   root_namespace = invoker.root_namespace
+ 
+   # Save the target_name, since other targets (like the action() and
+@@ -319,8 +306,6 @@
+   # target_name variable.
+   root_target_name = target_name
+ 
+-  schema_generator_name = target_name + "_schema_generator"
+-
+   legacy_sources = invoker.sources
+   if (qt_filc_header_generators != "" && defined(invoker.filc_scalar_sources)) {
+     legacy_sources -= invoker.filc_scalar_sources
+@@ -363,28 +348,41 @@
+     }
+   }
+ 
+-  action_foreach(schema_generator_name) {
+-    visibility = [ ":$root_target_name" ]
+-    script = compiler_script
+-    sources = legacy_sources
+-    inputs = compiler_sources
+-    outputs = [
+-      "$target_gen_dir/{{source_name_part}}.cc",
+-      "$target_gen_dir/{{source_name_part}}.h",
+-    ]
+-    args = [
+-      "{{source}}",
+-      "--root=" + rebase_path(root_folder, root_build_dir),
+-      "--destdir=$destdir",
+-      "--namespace=$root_namespace",
+-      "--generator=cpp",
+-      "--include-rules=$schema_include_rules",
+-    ]
+-  }
+-
+   # Compute the contents of the library/source set.
+-  lib_sources = get_target_outputs(":$schema_generator_name")
+-  lib_public_deps = [ ":$schema_generator_name" ]
++  lib_sources = []
++  lib_public_deps = []
++  if (legacy_sources != []) {
++    schema_generator_name = target_name + "_schema_generator"
++    schema_include_rules = ""
++    if (defined(invoker.schema_include_rules)) {
++      schema_include_rules = invoker.schema_include_rules
++    }
++    root_folder = "//"
++    if (defined(invoker.root)) {
++      root_folder = invoker.root
++    }
++    destdir = rebase_path(include_dir, root_build_dir)
++    action_foreach(schema_generator_name) {
++      visibility = [ ":$root_target_name" ]
++      script = compiler_script
++      sources = legacy_sources
++      inputs = compiler_sources
++      outputs = [
++        "$target_gen_dir/{{source_name_part}}.cc",
++        "$target_gen_dir/{{source_name_part}}.h",
++      ]
++      args = [
++        "{{source}}",
++        "--root=" + rebase_path(root_folder, root_build_dir),
++        "--destdir=$destdir",
++        "--namespace=$root_namespace",
++        "--generator=cpp",
++        "--include-rules=$schema_include_rules",
++      ]
++    }
++    lib_sources += get_target_outputs(":$schema_generator_name")
++    lib_public_deps += [ ":$schema_generator_name" ]
++  }
+   if (defined(native_generator_name)) {
+     lib_sources += get_target_outputs(":$native_generator_name")
+     lib_public_deps += [ ":$native_generator_name" ]

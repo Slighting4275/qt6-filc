@@ -1,0 +1,767 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojo_files.cc
+@@ -171,6 +171,8 @@
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kScalarStructWebUi);
+     } else if (mode == "generate-webui-struct-mojom") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kStructWebUi);
++    } else if (mode == "generate-legacy-control-mojom") {
++      qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kLegacyControls);
+     } else if (mode == "generate-enum-message-ids") {
+       qt_filc::GenerateMojomFiles(argc, argv, qt_filc::MojomOutput::kMessageIds);
+     } else if (mode == "generate-struct-message-ids") {
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -7075,6 +7075,8 @@
+ }
+ 
+ #include "qt_filc_mojom_webui.inc"
++#include "qt_filc_mojom_legacy_lite.inc"
++#include "qt_filc_mojom_legacy_codec.inc"
+ 
+ std::string WriteStructMessageIds(const StructModule& module, std::string_view path,
+                                   const std::optional<std::string>& salt) {
+@@ -7102,9 +7104,10 @@
+ void GenerateMojomFiles(int argc, char* argv[], MojomOutput output_kind) {
+   const auto options = ReadOptions(argc, argv);
+   const bool structured_webui = output_kind == MojomOutput::kStructWebUi;
++  const bool legacy_controls = output_kind == MojomOutput::kLegacyControls;
+   if (!options.import_manifest.empty() && output_kind != MojomOutput::kStructModule &&
+       output_kind != MojomOutput::kSharedStructCpp && output_kind != MojomOutput::kVariantStructCpp &&
+-      !structured_webui) {
++      !structured_webui && !legacy_controls) {
+     throw std::runtime_error("Only struct module and binding generators read Mojom build metadata");
+   }
+   std::optional<std::string> message_id_salt;
+@@ -7156,7 +7159,7 @@
+     return;
+   }
+   std::optional<ParsedMojomInputs> struct_modules;
+-  if (struct_variant || structured_webui) {
++  if (struct_variant || structured_webui || legacy_controls) {
+     struct_modules.emplace(ReadStructModules(options, inputs));
+   }
+   std::map<fs::path, std::string> modules;
+@@ -7172,6 +7175,13 @@
+     };
+     if (struct_modules) {
+       const auto& module = *struct_modules->modules.at(module_path);
++      if (legacy_controls) {
++        append(".js", LegacyControlCodecWriter(module).Write());
++        append("-lite.js", LegacyLiteControlWriter(module, LegacyLiteOutput::kScript).Write());
++        append("-lite-for-compile.js", LegacyLiteControlWriter(module, LegacyLiteOutput::kClosure).Write());
++        append(".m.js", LegacyLiteControlWriter(module, LegacyLiteOutput::kModule).Write());
++        continue;
++      }
+       if (structured_webui) {
+         WebUiModuleWriter writer(module, message_id_salt, webui_typemaps);
+         append("-webui.ts", writer.Write());
+@@ -7232,6 +7242,7 @@
+       case MojomOutput::kVariantStructCpp:
+       case MojomOutput::kScalarStructWebUi:
+       case MojomOutput::kStructWebUi:
++      case MojomOutput::kLegacyControls:
+       case MojomOutput::kStructMessageIds:
+         throw std::logic_error("Expected an enum output");
+       case MojomOutput::kEnumModule:
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.h
+@@ -60,6 +60,7 @@
+   kEnumWebUi,
+   kScalarStructWebUi,
+   kStructWebUi,
++  kLegacyControls,
+   kMessageIds,
+   kStructMessageIds,
+ };
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_legacy_codec.inc
+@@ -0,0 +1,303 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++class LegacyControlCodecWriter {
++ public:
++  explicit LegacyControlCodecWriter(const StructModule& module) : module_(module) {}
++
++  std::string Write() {
++    if (!module_.imports.empty() || !module_.interfaces.empty() ||
++        !module_.nested_enums.empty() || !module_.features.empty()) {
++      throw std::invalid_argument("Legacy Mojo control bindings require a self-contained module");
++    }
++    script_ << "'use strict';\n(function() {\n"
++            << "  const codec = mojo.internal;\n"
++            << "  const validator = mojo.internal;\n"
++            << "  const id = '" << module_.path.generic_string() << "';\n"
++            << "  if (codec.isMojomLoaded(id)) {\n"
++            << "    console.warn('The following mojom is loaded multiple times: ' + id);\n"
++            << "    return;\n  }\n"
++            << "  codec.markMojomLoaded(id);\n"
++            << "  const exports = codec.exposeNamespace('" << LegacyJsNamespace(module_.namespace_name)
++            << "');\n";
++    for (const auto& constant : module_.constants) {
++      if (constant.enumeration || constant.literal.builtin) {
++        throw std::invalid_argument("Unsupported legacy Mojo control constant " + constant.name);
++      }
++      script_ << "  exports." << WebUiUnionTag(constant.name) << " = " << constant.literal.text << ";\n";
++    }
++    for (const auto& enumeration : module_.enums) {
++      WriteEnum(enumeration);
++    }
++    for (const auto& structure : module_.structs) {
++      WriteStruct(structure);
++    }
++    for (const auto& definition : module_.unions) {
++      WriteUnion(definition);
++    }
++    script_ << "})();\n";
++    return std::move(script_).str();
++  }
++
++ private:
++  struct Kind {
++    std::string codec;
++    std::string initial;
++    std::string validation;
++  };
++
++  std::string_view LocalName(std::string_view spec) const {
++    const std::string prefix = "x:" + module_.namespace_name + '.';
++    return spec.starts_with(prefix) ? spec.substr(prefix.size()) : std::string_view{};
++  }
++
++  Kind Type(std::string_view spec) const {
++    const auto complete = spec;
++    const std::string nullable = spec.starts_with('?') ? "true" : "false";
++    if (spec.starts_with('?')) {
++      spec.remove_prefix(1);
++    }
++    constexpr std::pair<std::string_view, std::string_view> scalar[] = {
++        {"b", "Uint8"}, {"i8", "Int8"}, {"u8", "Uint8"}, {"i16", "Int16"}, {"u16", "Uint16"},
++        {"i32", "Int32"}, {"u32", "Uint32"}, {"i64", "Int64"}, {"u64", "Uint64"},
++        {"f", "Float"}, {"d", "Double"},
++    };
++    for (const auto& [key, name] : scalar) {
++      if (key == spec) {
++        return {"codec." + std::string(name), spec == "b" ? "false" : "0", {}};
++      }
++    }
++    if (spec == "s") {
++      return {"codec.String", "null", "validateStringPointer(@, " + nullable + ')'};
++    }
++    if (spec == "h" || spec.starts_with("h:")) {
++      return {nullable == "true" ? "codec.NullableHandle" : "codec.Handle", "null",
++              "validateHandle(@, " + nullable + ')'};
++    }
++    auto container = std::ranges::find(module_.containers, complete, &StructModule::ContainerKind::spec);
++    if (container == module_.containers.end()) {
++      container = std::ranges::find(module_.containers, spec, &StructModule::ContainerKind::spec);
++    }
++    if (container != module_.containers.end() && container->object_type == "Array") {
++      const auto element = Type(container->value);
++      const auto codec = container->value == "b" ? "codec.PackedBool" : element.codec;
++      const auto length = std::to_string(container->length.value_or(0));
++      return {std::string("new codec.") + (nullable == "true" ? "NullableArrayOf(" : "ArrayOf(") +
++                  codec + (container->length ? ", " + length : std::string{}) + ')',
++              "null", "validateArrayPointer(@, " + codec + ".encodedSize, " + codec + ", " +
++                          nullable + ", [" + length + "], 0)"};
++    }
++    const std::string name(LocalName(spec));
++    if (std::ranges::find(module_.enums, name, &MojomEnum::name) != module_.enums.end()) {
++      return {"new codec.Enum(" + name + ')', "0", "validateEnum(@, " + name + ')'};
++    }
++    if (std::ranges::find(module_.structs, name, &MojomStruct::name) != module_.structs.end()) {
++      return {std::string("new codec.") + (nullable == "true" ? "NullablePointerTo(" : "PointerTo(") +
++                  name + ')',
++              "null", "validateStructPointer(@, " + name + ", " + nullable + ')'};
++    }
++    if (std::ranges::find(module_.unions, name, &MojomUnion::name) != module_.unions.end()) {
++      return {name, "null", "validateUnion(@, " + name + ", " + nullable + ')'};
++    }
++    throw std::invalid_argument("Unsupported legacy Mojo control codec type " + std::string(spec));
++  }
++
++  void WriteEnum(const MojomEnum& enumeration) {
++    const auto& name = enumeration.name;
++    script_ << "  const " << name << " = {\n";
++    for (const auto& field : enumeration.fields) {
++      script_ << "    " << field.name << ": " << field.numeric_value << ",\n";
++    }
++    const auto [minimum, maximum] =
++        std::ranges::minmax_element(enumeration.fields, {}, &EnumField::numeric_value);
++    if (minimum != enumeration.fields.end()) {
++      script_ << "    MIN_VALUE: " << minimum->numeric_value << ",\n"
++              << "    MAX_VALUE: " << maximum->numeric_value << ",\n";
++    }
++    script_ << "  };\n  " << name << ".isKnownEnumValue = function(value) {\n    switch (value) {\n";
++    std::set<int32_t> values;
++    for (const auto& field : enumeration.fields) {
++      if (values.insert(field.numeric_value).second) {
++        script_ << "      case " << name << '.' << field.name << ": return true;\n";
++      }
++    }
++    script_ << "    }\n    return false;\n  };\n"
++            << "  " << name << ".validate = function(value) {\n";
++    if (!enumeration.extensible) {
++      script_ << "    if (!" << name << ".isKnownEnumValue(value)) "
++              << "return validator.validationError.UNKNOWN_ENUM_VALUE;\n";
++    }
++    script_ << "    return validator.validationError.NONE;\n  };\n"
++            << "  exports." << name << " = " << name << ";\n";
++  }
++
++  void Validate(std::string call, std::string_view offset, bool nested_union = false) {
++    if (call.empty()) {
++      return;
++    }
++    if (nested_union && call.starts_with("validateUnion(")) {
++      call.replace(0, std::string_view("validateUnion").size(), "validateNestedUnion");
++    }
++    call.replace(call.find('@'), 1, offset);
++    script_ << "    err = messageValidator." << call << ";\n"
++            << "    if (err !== validator.validationError.NONE) return err;\n";
++  }
++
++  void WriteStruct(const MojomStruct& structure) {
++    if (structure.native_only || !structure.constants.empty()) {
++      throw std::invalid_argument("Unsupported legacy Mojo control struct " + structure.name);
++    }
++    const auto& name = structure.name;
++    const auto layout = PackFields(structure.fields);
++    script_ << "  function " << name << "(values) {\n";
++    for (const auto& wire : layout.wire_fields) {
++      const auto type = Type(wire.field.spec);
++      script_ << "    this." << WebUiFieldName(wire.field.name) << " = "
++              << (wire.field.default_value ? wire.field.default_value->text : type.initial) << ";\n";
++    }
++    script_ << "    for (const field in values) {\n"
++            << "      if (Object.prototype.hasOwnProperty.call(this, field)) this[field] = values[field];\n"
++            << "    }\n  }\n"
++            << "  " << name << ".encodedSize = " << layout.versions.back().bytes << ";\n"
++            << "  " << name << ".validate = function(messageValidator, offset) {\n"
++            << "    let err = messageValidator.validateStructHeader(offset, codec.kStructHeaderSize);\n"
++            << "    if (err !== validator.validationError.NONE) return err;\n"
++            << "    err = messageValidator.validateStructVersion(offset, [\n";
++    for (const auto& version : layout.versions) {
++      script_ << "      {version: " << version.version << ", numBytes: " << version.bytes << "},\n";
++    }
++    script_ << "    ]);\n    if (err !== validator.validationError.NONE) return err;\n";
++    for (size_t index = 0; index < layout.wire_fields.size(); ++index) {
++      const auto& field = layout.wire_fields[index].field;
++      const auto validation = Type(field.spec).validation;
++      if (!validation.empty() && field.minimum_version.value_or(0) != 0) {
++        script_ << "    if (!messageValidator.isFieldInStructVersion(offset, "
++                << *field.minimum_version << ")) return validator.validationError.NONE;\n";
++      }
++      Validate(validation, "offset + " + std::to_string(layout.placements[index].offset + 8));
++    }
++    script_ << "    return validator.validationError.NONE;\n  };\n"
++            << "  " << name << ".decode = function(decoder) {\n"
++            << "    const result = new " << name << "();\n"
++            << "    decoder.readUint32();\n    const version = decoder.readUint32();\n";
++    WriteStructPayload(layout, false);
++    script_ << "    return result;\n  };\n"
++            << "  " << name << ".encode = function(encoder, value) {\n"
++            << "    encoder.writeUint32(" << name << ".encodedSize);\n"
++            << "    encoder.writeUint32(" << layout.versions.back().version << ");\n";
++    WriteStructPayload(layout, true);
++    script_ << "  };\n  exports." << name << " = " << name << ";\n";
++  }
++
++  void WriteStructPayload(const StructLayout& layout, bool encode) {
++    const std::string_view cursor = encode ? "encoder" : "decoder";
++    int32_t offset = 0;
++    for (size_t i = 0; i < layout.packed_order.size();) {
++      const auto index = layout.packed_order[i];
++      const auto& field = layout.wire_fields[index].field;
++      const int32_t start = layout.placements[index].offset;
++      if (start > offset) {
++        script_ << "    " << cursor << ".skip(" << start - offset << ");\n";
++      }
++      if (field.spec == "b") {
++        script_ << "    { let bits = " << (encode ? "0" : "decoder.readUint8()") << ";\n";
++        do {
++          const auto slot = layout.packed_order[i++];
++          const auto name = WebUiFieldName(layout.wire_fields[slot].field.name);
++          const auto bit = layout.placements[slot].bit;
++          if (encode) {
++            script_ << "      if (value." << name << ") bits |= 1 << " << bit << ";\n";
++          } else {
++            script_ << "      result." << name << " = !!(bits & (1 << " << bit << "));\n";
++          }
++        } while (i < layout.packed_order.size() &&
++                 layout.placements[layout.packed_order[i]].offset == start);
++        if (encode) {
++          script_ << "      encoder.writeUint8(bits);\n";
++        }
++        script_ << "    }\n";
++      } else {
++        const auto binding = WebUiFieldName(field.name);
++        const auto type = Type(field.spec);
++        if (encode) {
++          script_ << "    encoder.encodeStruct(" << type.codec << ", value." << binding << ");\n";
++        } else {
++          script_ << "    result." << binding << " = ";
++          if (field.minimum_version.value_or(0) != 0) {
++            script_ << "version >= " << *field.minimum_version << " ? ";
++          }
++          script_ << "decoder.decodeStruct(" << type.codec << ')';
++          if (field.minimum_version.value_or(0) != 0) {
++            script_ << " : null";
++          }
++          script_ << ";\n";
++        }
++        ++i;
++      }
++      offset = start + field.size;
++    }
++    if (offset < layout.payload_size) {
++      script_ << "    " << cursor << ".skip(" << layout.payload_size - offset << ");\n";
++    }
++  }
++
++  void WriteUnion(const MojomUnion& definition) {
++    const auto& name = definition.name;
++    script_ << "  function " << name << "(value) {\n"
++            << "    this.$data = null;\n    this.$tag = undefined;\n"
++            << "    const keys = Object.keys(value || {});\n"
++            << "    if (keys.length > 1) throw new TypeError('Only one union member may be set');\n"
++            << "    if (keys.length) {\n"
++            << "      if (!Object.prototype.hasOwnProperty.call(" << name << ".Tags, keys[0])) "
++            << "throw new ReferenceError('Unknown union member ' + keys[0]);\n"
++            << "      this[keys[0]] = value[keys[0]];\n    }\n  }\n"
++            << "  " << name << ".encodedSize = 16;\n  " << name << ".Tags = {\n";
++    for (const auto& field : definition.fields) {
++      script_ << "    " << WebUiFieldName(field.name) << ": " << field.ordinal << ",\n";
++    }
++    script_ << "  };\n  for (const [field, tag] of Object.entries(" << name << ".Tags)) {\n"
++            << "    Object.defineProperty(" << name << ".prototype, field, {\n"
++            << "      get() {\n"
++            << "        if (this.$tag !== tag) throw new ReferenceError(field + ' is not set');\n"
++            << "        return this.$data;\n      },\n"
++            << "      set(value) { this.$tag = tag; this.$data = value; },\n"
++            << "    });\n  }\n"
++            << "  " << name << ".encode = function(encoder, value) {\n"
++            << "    if (value == null) { encoder.writeUint64(0); encoder.writeUint64(0); return; }\n"
++            << "    if (value.$tag === undefined) throw new TypeError('No union member is set');\n"
++            << "    encoder.writeUint32(16);\n    encoder.writeUint32(value.$tag);\n"
++            << "    switch (value.$tag) {\n";
++    for (const auto& field : definition.fields) {
++      const auto type = Type(field.spec);
++      script_ << "      case " << field.ordinal << ": encoder.encodeStruct(" << type.codec
++              << ", value.$data); break;\n";
++    }
++    script_ << "    }\n    encoder.align();\n  };\n"
++            << "  " << name << ".decode = function(decoder) {\n"
++            << "    const size = decoder.readUint32();\n    const tag = decoder.readUint32();\n"
++            << "    if (size === 0) { decoder.readUint64(); return null; }\n"
++            << "    const value = new " << name << "();\n    switch (tag) {\n";
++    for (const auto& field : definition.fields) {
++      const auto type = Type(field.spec);
++      script_ << "      case " << field.ordinal << ": value." << WebUiFieldName(field.name)
++              << " = " << (field.spec == "b" ? "!!" : "") << "decoder.decodeStruct(" << type.codec
++              << "); break;\n";
++    }
++    script_ << "    }\n    decoder.align();\n    return value;\n  };\n"
++            << "  " << name << ".validate = function(messageValidator, offset) {\n"
++            << "    if (messageValidator.decodeUnionSize(offset) !== 16) "
++            << "return validator.validationError.INVALID_UNION_SIZE;\n"
++            << "    let err;\n    switch (messageValidator.decodeUnionTag(offset)) {\n";
++    for (const auto& field : definition.fields) {
++      script_ << "      case " << field.ordinal << ":\n";
++      Validate(Type(field.spec).validation, "offset + 8", true);
++      script_ << "        break;\n";
++    }
++    script_ << "    }\n    return validator.validationError.NONE;\n  };\n"
++            << "  exports." << name << " = " << name << ";\n";
++  }
++
++  const StructModule& module_;
++  std::ostringstream script_;
++};
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_legacy_lite.inc
+@@ -0,0 +1,262 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++enum class LegacyLiteOutput { kScript, kClosure, kModule };
++
++std::string LegacyJsNamespace(std::string_view name) {
++  std::string result;
++  for (size_t separator = name.find('.'); separator != name.npos;
++       separator = name.find('.')) {
++    result += WebUiFieldName(name.substr(0, separator)) + '.';
++    name.remove_prefix(separator + 1);
++  }
++  return result + WebUiFieldName(name);
++}
++
++class LegacyLiteControlWriter {
++ public:
++  LegacyLiteControlWriter(const StructModule& module, LegacyLiteOutput output)
++      : module_(module), output_(output), namespace_(LegacyJsNamespace(module.namespace_name)) {}
++
++  std::string Write() {
++    if (!module_.imports.empty() || !module_.interfaces.empty() ||
++        !module_.nested_enums.empty() || !module_.features.empty()) {
++      throw std::invalid_argument("Legacy Mojo control bindings require a self-contained module");
++    }
++    if (output_ == LegacyLiteOutput::kClosure) {
++      script_ << "goog.require('mojo.internal');\n";
++    }
++    for (const auto& constant : module_.constants) {
++      if (constant.enumeration || constant.literal.builtin) {
++        throw std::invalid_argument("Unsupported legacy Mojo control constant " + constant.name);
++      }
++      const auto type = Type(constant.literal.spec);
++      const auto name = WebUiUnionTag(constant.name);
++      Define(name, type.js_doc, RenderLiteral(constant.literal, type));
++    }
++    for (const auto& enumeration : module_.enums) {
++      Define(enumeration.name + "Spec", "{ $: !mojo.internal.MojomType }",
++             "{ $: mojo.internal.Enum() }");
++      std::ostringstream fields;
++      fields << "{\n";
++      for (const auto& field : enumeration.fields) {
++        fields << "  " << field.name << ": " << field.numeric_value << ",\n";
++      }
++      const auto [minimum, maximum] =
++          std::ranges::minmax_element(enumeration.fields, {}, &EnumField::numeric_value);
++      if (minimum != enumeration.fields.end()) {
++        fields << "  MIN_VALUE: " << minimum->numeric_value << ",\n"
++               << "  MAX_VALUE: " << maximum->numeric_value << ",\n";
++      }
++      fields << '}';
++      Define(enumeration.name, "number", fields.view(), "enum");
++    }
++    for (const auto& structure : module_.structs) {
++      Forward(structure.name);
++    }
++    for (const auto& definition : module_.unions) {
++      Forward(definition.name);
++    }
++    for (const auto& structure : module_.structs) {
++      WriteStruct(structure);
++    }
++    for (const auto& definition : module_.unions) {
++      WriteUnion(definition);
++    }
++    return std::move(script_).str();
++  }
++
++ private:
++  struct Kind {
++    std::string js_doc;
++    std::string wire;
++    std::string initial;
++    bool nullable = false;
++  };
++
++  std::string Name(std::string_view name) const {
++    return output_ == LegacyLiteOutput::kModule ? std::string(name)
++                                               : namespace_ + '.' + std::string(name);
++  }
++
++  void Provide(std::string_view name) {
++    if (output_ == LegacyLiteOutput::kClosure) {
++      script_ << "goog.provide('" << Name(name) << "');\n";
++    }
++  }
++
++  void Define(std::string_view name, std::string_view type, std::string_view value,
++              std::string_view annotation = "const") {
++    Provide(name);
++    script_ << "/** @" << annotation << " { " << type << " } */\n";
++    if (output_ == LegacyLiteOutput::kModule) {
++      script_ << "export const ";
++    }
++    script_ << Name(name) << " = " << value << ";\n";
++  }
++
++  void Forward(const std::string& name) {
++    Define(name + "Spec", "{ $: !mojo.internal.MojomType }",
++           "{ $: /** @type {!mojo.internal.MojomType} */ ({}) }");
++  }
++
++  Kind Type(std::string_view spec) const {
++    const bool nullable = spec.starts_with('?');
++    const auto complete = spec;
++    if (nullable) {
++      spec.remove_prefix(1);
++    }
++    static constexpr WebUiScalar scalars[] = {
++        {"b", "Bool", "boolean", "false"}, {"i8", "Int8"}, {"u8", "Uint8"},
++        {"i16", "Int16"}, {"u16", "Uint16"}, {"i32", "Int32"}, {"u32", "Uint32"},
++        {"i64", "Int64", "bigint", "0n"}, {"u64", "Uint64", "bigint", "0n"},
++        {"f", "Float"}, {"d", "Double"}, {"s", "String", "string", "null"},
++    };
++    if (const auto scalar = std::ranges::find(scalars, spec, &WebUiScalar::spec);
++        scalar != std::end(scalars)) {
++      return {std::string(scalar->value_type),
++              "mojo.internal." + std::string(scalar->bindings_type),
++              nullable ? "null" : std::string(scalar->default_value), nullable};
++    }
++    if (spec == "h" || spec.starts_with("h:")) {
++      return {"MojoHandle", "mojo.internal.Handle", "null", nullable};
++    }
++    auto container = std::ranges::find(module_.containers, complete, &StructModule::ContainerKind::spec);
++    if (container == module_.containers.end()) {
++      container = std::ranges::find(module_.containers, spec, &StructModule::ContainerKind::spec);
++    }
++    if (container != module_.containers.end() && container->object_type == "Array") {
++      const auto element = Type(container->value);
++      return {"Array<" + FieldDoc(element) + '>',
++              "mojo.internal.Array(" + element.wire + ", " + Boolean(element.nullable) + ')',
++              "null", nullable};
++    }
++    const std::string prefix = "x:" + module_.namespace_name + '.';
++    if (!spec.starts_with(prefix)) {
++      throw std::invalid_argument("Unsupported legacy Mojo control type " + std::string(spec));
++    }
++    const std::string local(spec.substr(prefix.size()));
++    std::string initial = "null";
++    if (!nullable) {
++      const auto enumeration = std::ranges::find(module_.enums, local, &MojomEnum::name);
++      if (enumeration != module_.enums.end()) {
++        const auto minimum = std::ranges::min_element(enumeration->fields, {}, &EnumField::numeric_value);
++        initial = minimum == enumeration->fields.end() ? "0" : std::to_string(minimum->numeric_value);
++      }
++    }
++    return {Name(local), Name(local + "Spec") + ".$", std::move(initial), nullable};
++  }
++
++  static const char* Boolean(bool flag) { return flag ? "true" : "false"; }
++
++  static std::string FieldDoc(const Kind& kind) {
++    return kind.nullable ? '?' + kind.js_doc : kind.js_doc;
++  }
++
++  static std::string RenderLiteral(const MojomLiteral& literal, const Kind& type) {
++    if (literal.text == "default") {
++      return "null";
++    }
++    if (type.js_doc != "bigint") {
++      return literal.text;
++    }
++    if (literal.text.starts_with("-0x") || literal.text.starts_with("-0X")) {
++      return "-BigInt('" + literal.text.substr(1) + "')";
++    }
++    return "BigInt('" + literal.text + "')";
++  }
++
++  static std::string WireName(const StructField& field, WireField::Part part) {
++    auto name = WebUiFieldName(field.name);
++    if (part != WireField::Part::kField) {
++      name += part == WireField::Part::kPresence ? "_$flag" : "_$value";
++    }
++    return name;
++  }
++
++  void WriteStruct(const MojomStruct& structure) {
++    if (structure.native_only || !structure.constants.empty()) {
++      throw std::invalid_argument("Unsupported legacy Mojo control struct " + structure.name);
++    }
++    const auto name = Name(structure.name);
++    const auto layout = PackFields(structure.fields);
++    script_ << "mojo.internal.Struct(" << name << "Spec.$, '" << structure.name << "', [\n";
++    for (size_t index = 0; index < layout.wire_fields.size(); ++index) {
++      const auto& wire = layout.wire_fields[index];
++      const auto& field = wire.field;
++      const auto& original = structure.fields[wire.source_index];
++      const auto type = Type(field.spec);
++      auto value = field.default_value ? RenderLiteral(*field.default_value, type) : type.initial;
++      if (field.enum_default) {
++        value = type.js_doc + '.' + field.enum_default->substr(field.enum_default->rfind('.') + 1);
++      }
++      const auto& place = layout.placements[index];
++      script_ << "  mojo.internal.StructField('" << WireName(original, wire.part) << "', "
++              << place.offset << ", " << place.bit << ", " << type.wire << ", " << value
++              << ", " << Boolean(type.nullable) << ", " << field.minimum_version.value_or(0);
++      if (wire.part != WireField::Part::kField) {
++        const bool presence = wire.part == WireField::Part::kPresence;
++        script_ << ", { isPrimary: " << Boolean(presence)
++                << ", originalFieldName: '" << WebUiFieldName(original.name) << "'";
++        if (presence) {
++          script_ << ", linkedValueFieldName: '" << WireName(original, WireField::Part::kValue) << "'";
++        }
++        script_ << " }";
++      }
++      script_ << "),\n";
++    }
++    script_ << "], [";
++    for (const auto& version : layout.versions) {
++      script_ << '[' << version.version << ", " << version.bytes << "],";
++    }
++    script_ << "]);\n";
++    Provide(structure.name);
++    script_ << "/** @record */\n";
++    if (output_ == LegacyLiteOutput::kModule) {
++      script_ << "export const ";
++    }
++    script_ << name << " = class {\n  constructor() {\n";
++    for (const auto index : layout.packed_order) {
++      const auto& wire = layout.wire_fields[index];
++      if (wire.part != WireField::Part::kValue) {
++        const auto& field = structure.fields[wire.source_index];
++        script_ << "    /** @export { " << FieldDoc(Type(field.spec)) << " } */\n"
++                << "    this." << WebUiFieldName(field.name) << ";\n";
++      }
++    }
++    script_ << "  }\n};\n";
++  }
++
++  void WriteUnion(const MojomUnion& definition) {
++    const auto name = Name(definition.name);
++    script_ << "mojo.internal.Union(" << name << "Spec.$, '" << definition.name << "', {\n";
++    for (const auto& field : definition.fields) {
++      const auto type = Type(field.spec);
++      script_ << "  '" << WebUiFieldName(field.name) << "': { ordinal: " << field.ordinal
++              << ", type: " << type.wire;
++      if (type.nullable) {
++        script_ << ", nullable: true";
++      }
++      script_ << " },\n";
++    }
++    script_ << "});\n";
++    Provide(definition.name);
++    script_ << "/** @typedef {{\n";
++    for (const auto& field : definition.fields) {
++      script_ << " *   " << WebUiFieldName(field.name) << ": (" << FieldDoc(Type(field.spec))
++              << "|undefined),\n";
++    }
++    script_ << " * }} */\n";
++    if (output_ == LegacyLiteOutput::kModule) {
++      script_ << "export let " << name << ";\n";
++    } else {
++      script_ << name << ";\n";
++    }
++  }
++
++  const StructModule& module_;
++  LegacyLiteOutput output_;
++  std::string namespace_;
++  std::ostringstream script_;
++};
+--- a/src/3rdparty/chromium/mojo/public/interfaces/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/mojo/public/interfaces/bindings/BUILD.gn
+@@ -7,6 +7,7 @@
+ mojom_component("bindings") {
+   filc_struct_parser = true
+   filc_struct_variants = true
++  filc_legacy_controls = true
+   generate_java = true
+   output_prefix = "mojo_mojom_bindings"
+   macro_prefix = "MOJO_MOJOM_BINDINGS"
+--- a/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
++++ b/src/3rdparty/chromium/mojo/public/tools/bindings/mojom.gni
+@@ -2377,18 +2377,30 @@
+       generator_js_target_name = "${target_name}_js__generator"
+ 
+       action(generator_js_target_name) {
+-        script = mojom_generator_script
+-        inputs = mojom_generator_sources + jinja2_sources
++        _native_controls = qt_filc_mojo_files != "" &&
++                           defined(invoker.filc_legacy_controls) &&
++                           invoker.filc_legacy_controls && !generate_js_fuzzing &&
++                           !defined(invoker.input_root_override) &&
++                           (!defined(invoker.js_generate_struct_deserializers) ||
++                            !invoker.js_generate_struct_deserializers)
+         sources = sources_list
+-        deps = [
+-          ":$parser_target_name",
+-          "//mojo/public/tools/bindings:precompile_templates",
+-        ]
++        if (_native_controls) {
++          script = qt_filc_mojo_files
++          run_script_directly = true
++          inputs = []
++          deps = [ ":${parser_target_name}_action" ]
++        } else {
++          script = mojom_generator_script
++          inputs = mojom_generator_sources + jinja2_sources
++          deps = [
++            ":$parser_target_name",
++            "//mojo/public/tools/bindings:precompile_templates",
++          ]
++        }
+         if (defined(invoker.parser_deps)) {
+           deps += invoker.parser_deps
+         }
+         outputs = []
+-        args = common_generator_args
+         filelist = []
+         foreach(source, sources_list) {
+           filelist += [ rebase_path(source, root_build_dir) ]
+@@ -2402,27 +2414,49 @@
+           ]
+         }
+ 
+-        response_file_contents = filelist
+-
+-        args += [
+-          "--filelist={{response_file_name}}",
+-          "-g",
+-          "javascript",
+-        ]
+-
+-        if (defined(invoker.js_generate_struct_deserializers) &&
+-            invoker.js_generate_struct_deserializers) {
+-          args += [ "--js_generate_struct_deserializers" ]
+-        }
+-
+-        if (!defined(invoker.scramble_message_ids) ||
+-            invoker.scramble_message_ids) {
+-          inputs += message_scrambling_inputs
+-          args += message_scrambling_args
+-        }
+-
+-        if (generate_js_fuzzing) {
+-          args += [ "--generate_fuzzing" ]
++        if (_native_controls) {
++          rsp_file = "$target_gen_dir/${target_name}.rsp"
++          write_file(rsp_file, filelist)
++          inputs += [ rsp_file ]
++          foreach(base_path, output_file_base_paths) {
++            inputs += [ "$root_gen_dir/$base_path-module" ]
++          }
++          args = [
++            "generate-legacy-control-mojom",
++            "--input-root",
++            rebase_path("//.", root_build_dir),
++            "--input-root",
++            rebase_path(root_gen_dir, root_build_dir),
++            "--output-root",
++            rebase_path(root_gen_dir, root_build_dir),
++            "--mojom-file-list",
++            rebase_path(rsp_file, root_build_dir),
++          ]
++          foreach(enabled_feature, enabled_features) {
++            args += [
++              "--enable-feature",
++              enabled_feature,
++            ]
++          }
++        } else {
++          response_file_contents = filelist
++          args = common_generator_args + [
++            "--filelist={{response_file_name}}",
++            "-g",
++            "javascript",
++          ]
++          if (defined(invoker.js_generate_struct_deserializers) &&
++              invoker.js_generate_struct_deserializers) {
++            args += [ "--js_generate_struct_deserializers" ]
++          }
++          if (!defined(invoker.scramble_message_ids) ||
++              invoker.scramble_message_ids) {
++            inputs += message_scrambling_inputs
++            args += message_scrambling_args
++          }
++          if (generate_js_fuzzing) {
++            args += [ "--generate_fuzzing" ]
++          }
+         }
+       }
+     }

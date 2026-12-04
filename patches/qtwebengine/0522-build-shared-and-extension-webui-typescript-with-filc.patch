@@ -1,0 +1,152 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -217,6 +217,61 @@
+   return mappings;
+ }
+ 
++void ReadDependencyDeclarations(const fs::path& config, const fs::path& gen_root,
++                                std::set<fs::path>& seen, std::set<fs::path>& inputs) {
++  if (!IsWithin(config, gen_root)) {
++    throw std::runtime_error("WebUI dependency config is outside the generated root: " +
++                             config.string());
++  }
++  if (!seen.insert(config).second) {
++    return;
++  }
++  const auto json = ReadJsonObject(config);
++  const auto directory = config.parent_path();
++  const auto compiler = json.FindMember("compilerOptions");
++  const auto files = json.FindMember("files");
++  if (compiler == json.MemberEnd() || !compiler->value.IsObject() ||
++      files == json.MemberEnd() || !files->value.IsArray()) {
++    throw std::runtime_error("Invalid WebUI dependency config " + config.string());
++  }
++  const auto root = compiler->value.FindMember("rootDir");
++  const auto out = compiler->value.FindMember("outDir");
++  if (root == compiler->value.MemberEnd() || out == compiler->value.MemberEnd()) {
++    throw std::runtime_error("Missing WebUI dependency directories in " + config.string());
++  }
++  const auto input_dir = Absolute(directory / JsonString(root->value, config));
++  const auto output_dir = Absolute(directory / JsonString(out->value, config));
++  if (!IsWithin(output_dir, gen_root)) {
++    throw std::runtime_error("WebUI dependency outputs are outside the generated root: " +
++                             output_dir.string());
++  }
++  for (const auto& member : files->value.GetArray()) {
++    const auto file = Absolute(directory / JsonString(member, config));
++    if (file.string().ends_with(".d.ts")) {
++      inputs.insert(file);
++    } else if (IsWithin(file, input_dir)) {
++      auto declaration = file.lexically_relative(input_dir);
++      declaration.replace_extension(".d.ts");
++      const auto output = output_dir / declaration;
++      if (fs::is_regular_file(output)) {
++        inputs.insert(output);
++      }
++    }
++  }
++  if (const auto refs = json.FindMember("references"); refs != json.MemberEnd()) {
++    if (!refs->value.IsArray()) {
++      throw std::runtime_error("Invalid WebUI dependency references in " + config.string());
++    }
++    for (const auto& ref : refs->value.GetArray()) {
++      if (!ref.IsObject() || !ref.HasMember("path")) {
++        throw std::runtime_error("Invalid WebUI dependency reference in " + config.string());
++      }
++      ReadDependencyDeclarations(Absolute(directory / JsonString(ref["path"], config)),
++                                 gen_root, seen, inputs);
++    }
++  }
++}
++
+ class ModuleExports {
+  public:
+   ModuleExports(fs::path gen, fs::path packages,
+@@ -342,14 +397,18 @@
+   const auto& deps = options.List("--deps");
+   const auto shared_definitions = source_root / "tools/typescript/definitions";
+   bool local_definitions = false;
++  bool allow_js = false;
+   std::set<fs::path> inputs;
+   Strings files;
+   for (const auto& source : sources) {
+     const auto file = Absolute(root / source);
+-    if (!IsWithin(file, root) || file.extension() != ".ts" || source.ends_with(".d.ts") ||
++    const bool javascript = file.extension() == ".js";
++    if (!IsWithin(file, root) || (!javascript && file.extension() != ".ts") ||
++        source.ends_with(".d.ts") ||
+         !inputs.insert(file).second) {
+       throw std::runtime_error("Invalid WebUI TypeScript source " + source);
+     }
++    allow_js |= javascript;
+     files.push_back(file.lexically_relative(gen).generic_string());
+   }
+   for (const auto& definition : definitions) {
+@@ -371,6 +430,10 @@
+     }
+   }
+ 
++  std::set<fs::path> seen_dependencies;
++  for (const auto& dependency : deps) {
++    ReadDependencyDeclarations(Absolute(gen / dependency), gen_root, seen_dependencies, inputs);
++  }
+   std::vector<std::pair<fs::path, std::string>> outputs;
+   ModuleExports exports(gen, source_root / "third_party/node/node_modules", mappings, inputs);
+   Strings manifest;
+@@ -415,6 +478,10 @@
+   WriteString(writer, root.lexically_relative(gen).generic_string());
+   writer.Key("outDir");
+   WriteString(writer, out.lexically_relative(gen).generic_string());
++  if (allow_js) {
++    writer.Key("allowJs");
++    writer.Bool(true);
++  }
+   if (options.composite) {
+     writer.Key("composite");
+     writer.Bool(true);
+--- a/src/3rdparty/chromium/qtwebengine/browser/extensions/resources/BUILD.gn
++++ b/src/3rdparty/chromium/qtwebengine/browser/extensions/resources/BUILD.gn
+@@ -4,6 +4,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "extensions_ui_qt"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/js/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/js/BUILD.gn
+@@ -7,6 +7,7 @@
+ include_polymer = !is_android && !is_ios
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "webui_js"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/tools/build_webui.gni
++++ b/src/3rdparty/chromium/ui/webui/resources/tools/build_webui.gni
+@@ -48,6 +48,7 @@
+   not_needed([ "target_name" ])
+ 
+   forward_variables_from(invoker, [ "grd_prefix" ])
++  not_needed(invoker, [ "filc_native" ])
+ 
+   preprocess_dir = "${target_gen_dir}/preprocessed"
+ 
+@@ -383,6 +384,7 @@
+   }
+ 
+   ts_library("build_ts") {
++    filc_native = defined(invoker.filc_native) && invoker.filc_native
+     root_dir = preprocess_dir
+     out_dir = ts_out_dir
+ 
+@@ -544,6 +546,7 @@
+ 
+   if (minify) {
+     minify_js("build_min_js") {
++      filc_native = defined(invoker.filc_native) && invoker.filc_native
+       visibility = [
+         ":$generate_grd_target_name",
+         ":build_code_cache",

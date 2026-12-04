@@ -1,0 +1,407 @@
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+index 5487a45..0a7bcd8 100644
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -1152,17 +1152,18 @@ Parameter ReadParameter(const Value& param, std::string_view field_name,
+   if (type == "object") {
+     const auto* properties = Find(param, "properties");
+     const auto* additional = Find(param, "additionalProperties");
++    const auto* additional_type = additional && additional->IsObject() ? Find(*additional, "type") : nullptr;
++    const bool arbitrary_values = additional_type && Text(*additional_type) == "any";
+     if (!properties && additional && additional->IsObject()) {
+-      const auto* additional_type = Find(*additional, "type");
+       auto class_name = ClassName(name);
+       return {std::move(name), std::move(class_name), {}, "is_dict", optional,
+               ParameterKind::kDictionary, {}, false, true, nullptr,
+-              additional_type && Text(*additional_type) == "any" ? nullptr : additional};
++              arbitrary_values ? nullptr : additional};
+     }
+-    if (allow_inline_parameters && properties && properties->IsObject() && !additional) {
++    if (allow_inline_parameters && properties && properties->IsObject() && (!additional || arbitrary_values)) {
+       auto class_name = ClassName(name);
+       return {std::move(name), std::move(class_name), {}, "is_dict", optional,
+-              ParameterKind::kDictionary, {}, false, true, properties};
++              ParameterKind::kDictionary, {}, false, true, properties, additional};
+     }
+   }
+   if (type == "array" && !in_array) {
+@@ -1199,15 +1200,25 @@ std::vector<Parameter> ReadParameters(const Value& function, const Enums& enums,
+   return parameters;
+ }
+ 
++bool HasCompiledMethods(const Value& type) {
++  return std::ranges::any_of(Array(type, "functions"), [](const auto& method) {
++    return !Flag(method, "nocompile");
++  });
++}
++
+ DictionaryTypes ReadDictionaries(const Value& schema, const Enums& enums, const ScalarAliases& aliases) {
++  static const Value empty_properties(rapidjson::kObjectType);
+   DictionaryTypes records;
+   for (const auto& type : Array(schema, "types")) {
+-    if (Flag(type, "nocompile") || Text(type, "type") != "object") {
++    if (Flag(type, "nocompile") || Text(type, "type") != "object" || HasCompiledMethods(type)) {
+       continue;
+     }
+     const auto id = Text(type, "id");
+     const auto* properties = Find(type, "properties");
+     const auto* additional = Find(type, "additionalProperties");
++    if (!properties && !additional && !Array(type, "events").empty()) {
++      properties = &empty_properties;
++    }
+     const bool open = (!properties || (properties->IsObject() && properties->ObjectEmpty())) &&
+         additional && additional->IsObject() && Text(*additional, "type") == "any";
+     const bool closed = properties && properties->IsObject() && !additional;
+@@ -1468,7 +1479,7 @@ void RenderOpenDictionary(std::ostream& header, std::ostream& source,
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+                       const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
+-                      std::string_view owner = {});
++                      std::string_view owner = {}, bool has_additional_properties = false);
+ 
+ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Parameter& parameter,
+                             std::string_view owner, const Enums& enums,
+@@ -1477,7 +1488,8 @@ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Par
+   const auto& type = parameter.inline_array_element.empty() ? parameter.type : parameter.inline_array_element;
+   if (parameter.inline_properties) {
+     RenderDictionary(header, source, type, *parameter.inline_properties,
+-                     enums, dictionaries, aliases, with_errors, false, owner);
++                     enums, dictionaries, aliases, with_errors, false, owner,
++                     parameter.inline_additional != nullptr);
+   } else if (parameter.inline_dictionary) {
+     std::optional<Parameter> element;
+     if (parameter.inline_additional) {
+@@ -1491,10 +1503,36 @@ void RenderInlineParameter(std::ostream& header, std::ostream& source, const Par
+   }
+ }
+ 
++void RenderCloneField(std::ostream& clone, const Parameter& member, const std::string& field) {
++  const auto copied = "copy." + member.name;
++  if (member.kind == ParameterKind::kDictionary || member.kind == ParameterKind::kValue ||
++      (member.kind == ParameterKind::kFunction && member.getter.empty())) {
++    if (member.optional) {
++      clone << "  if (" << field << ")\n    " << copied << " = " << field << "->Clone();\n";
++    } else {
++      clone << "  " << copied << " = " << field << ".Clone();\n";
++    }
++  } else if (member.array_of_dictionaries) {
++    if (member.optional) {
++      clone << "  if (" << field << ") {\n"
++            << "    auto& elements = " << copied << ".emplace();\n"
++            << "    elements.reserve(" << field << "->size());\n"
++            << "    for (const auto& element : *" << field << ")\n"
++            << "      elements.push_back(element.Clone());\n  }\n";
++    } else {
++      clone << "  " << copied << ".reserve(" << field << ".size());\n"
++            << "  for (const auto& element : " << field << ")\n"
++            << "    " << copied << ".push_back(element.Clone());\n";
++    }
++  } else {
++    clone << "  " << copied << " = " << field << ";\n";
++  }
++}
++
+ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_view id,
+                       const Value& properties, const Enums& enums, const DictionaryTypes& dictionaries,
+                       const ScalarAliases& aliases, bool with_errors, bool used_in_manifest,
+-                      std::string_view owner) {
++                      std::string_view owner, bool has_additional_properties) {
+   const auto type = ClassName(id);
+   const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+@@ -1574,28 +1612,8 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+     }
+     source << '\n';
+     const auto field = "this->" + member.name;
+-    const auto copied = "copy." + member.name;
+-    if (member.kind == ParameterKind::kDictionary || member.kind == ParameterKind::kValue ||
+-        (member.kind == ParameterKind::kFunction && member.getter.empty())) {
+-      if (member.optional) {
+-        clone << "  if (" << field << ")\n    " << copied << " = " << field << "->Clone();\n";
+-      } else {
+-        clone << "  " << copied << " = " << field << ".Clone();\n";
+-      }
+-    } else if (member.array_of_dictionaries) {
+-      if (member.optional) {
+-        clone << "  if (" << field << ") {\n"
+-              << "    auto& elements = " << copied << ".emplace();\n"
+-              << "    elements.reserve(" << field << "->size());\n"
+-              << "    for (const auto& element : *" << field << ")\n"
+-              << "      elements.push_back(element.Clone());\n  }\n";
+-      } else {
+-        clone << "  " << copied << ".reserve(" << field << ".size());\n"
+-              << "  for (const auto& element : " << field << ")\n"
+-              << "    " << copied << ".push_back(element.Clone());\n";
+-      }
+-    } else {
+-      clone << "  " << copied << " = " << field << ";\n";
++    if (!has_additional_properties) {
++      RenderCloneField(clone, member, field);
+     }
+     const bool enum_field = member.kind == ParameterKind::kEnum;
+     const std::string_view indent = member.optional ? "    " : "  ";
+@@ -1613,6 +1631,13 @@ void RenderDictionary(std::ostream& header, std::ostream& source, std::string_vi
+       serialize << "  }\n";
+     }
+   }
++  if (has_additional_properties) {
++    // Chromium's open records clone the received dictionary as a whole.
++    header << "  base::Value::Dict additional_properties;\n";
++    source << "  parsed.additional_properties = value.Clone();\n";
++    clone << "  copy.additional_properties = additional_properties.Clone();\n";
++    serialize << "  value.Merge(additional_properties.Clone());\n";
++  }
+   header << "};\n\n";
+   source << "  out = std::move(parsed);\n  return true;\n}\n\n"
+          << "bool " << qualified << "::Populate(const base::Value& value, " << type << "& out" << error_parameter << ") {\n";
+@@ -1750,17 +1775,43 @@ void RenderNamespaceConstants(std::ostream& header, std::ostream& source, const
+     throw std::invalid_argument("Invalid extension namespace properties");
+   }
+   for (const auto& property : properties.GetObject()) {
++    if (Flag(property.value, "nocompile")) {
++      continue;
++    }
+     const auto name = Text(property.name);
+     const auto* value = Find(property.value, "value");
+-    if (!Identifier(name) || !value || (!value->IsInt() && !value->IsString())) {
++    const auto* declared = Find(property.value, "type");
++    const auto type = declared ? Text(*declared) : std::string_view();
++    if (!Identifier(name)) {
+       throw std::invalid_argument("Unsupported extension namespace property " + std::string(name));
+     }
+-    if (value->IsInt()) {
++    if (!value || Find(property.value, "$ref") ||
++        (!type.empty() && type != "string" && type != "integer" && type != "number")) {
++      if (const auto* children = Find(property.value, "properties")) {
++        std::ostringstream nested_header;
++        std::ostringstream nested_source;
++        RenderNamespaceConstants(nested_header, nested_source, *children);
++        if (!nested_header.view().empty()) {
++          header << "namespace " << name << " {\n" << nested_header.view() << "}\n";
++          source << "namespace " << name << " {\n" << nested_source.view() << "}\n";
++        }
++      }
++      continue;
++    }
++    if (value->IsNumber() && (type == "number" || (type.empty() && value->IsDouble()))) {
++      rapidjson::StringBuffer literal;
++      rapidjson::Writer writer(literal);
++      value->Accept(writer);
++      header << "extern const double " << name << ";\n";
++      source << "const double " << name << " = " << literal.GetString() << ";\n";
++    } else if (value->IsInt() && (type.empty() || type == "integer")) {
+       header << "extern const int " << name << ";\n";
+       source << "const int " << name << " = " << value->GetInt() << ";\n";
+-    } else {
++    } else if (value->IsString() && (type.empty() || type == "string")) {
+       header << "extern const char " << name << "[];\n";
+       source << "const char " << name << "[] = " << QuoteCString(Text(*value)) << ";\n";
++    } else {
++      throw std::invalid_argument("Unsupported extension namespace constant " + std::string(name));
+     }
+   }
+ }
+@@ -1862,6 +1913,39 @@ void RenderResults(std::ostream& header, std::ostream& source, const std::vector
+   source << "  return " << result << ";\n}\n";
+ }
+ 
++void RenderFunctions(std::ostream& header, std::ostream& source, const Value& owner,
++                     const Enums& enums, const DictionaryTypes& dictionaries,
++                     const ScalarAliases& aliases, bool with_errors) {
++  for (const auto& function : Array(owner, "functions")) {
++    if (Flag(function, "nocompile")) {
++      continue;
++    }
++    auto section = ClassName(Text(function, "name"));
++    if (section == "SendMessage") {
++      section = "PassMessage";
++    }
++    const auto* results = Find(function, "returns_async");
++    const auto* no_promises = results ? Find(*results, "does_not_support_promises") : nullptr;
++    if (Find(function, "returns") && results && (!no_promises || Text(*no_promises).empty())) {
++      throw std::invalid_argument("A promise extension function cannot have a synchronous return in " + section);
++    }
++    header << "namespace " << section << " {\n";
++    source << "namespace " << section << " {\n";
++    RenderParams(header, source, ReadParameters(function, enums, dictionaries, aliases),
++                 enums, dictionaries, aliases, with_errors);
++    if (results) {
++      header << "namespace Results {\n";
++      source << "namespace Results {\n";
++      RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases),
++                    enums, dictionaries, aliases, with_errors);
++      header << "}  // namespace Results\n";
++      source << "}  // namespace Results\n";
++    }
++    header << "}  // namespace " << section << "\n\n";
++    source << "}  // namespace " << section << "\n\n";
++  }
++}
++
+ void RenderManifestKeys(std::ostream& header, std::ostream& source,
+                         const Value& keys, const Enums& enums, const DictionaryTypes& dictionaries,
+                         const ScalarAliases& aliases, bool with_errors) {
+@@ -2206,34 +2290,18 @@ void GenerateScalarExtensionSchema(const fs::path& input,
+   if (manifest) {
+     RenderManifestKeys(header, source, *manifest, enums, dictionaries, aliases, with_errors);
+   }
+-  for (const auto& function : Array(api, "functions")) {
+-    if (Flag(function, "nocompile")) {
++  for (const auto& type : Array(api, "types")) {
++    if (Flag(type, "nocompile") || !HasCompiledMethods(type)) {
+       continue;
+     }
+-    auto section = ClassName(Text(function, "name"));
+-    if (section == "SendMessage") {
+-      section = "PassMessage";
+-    }
+-    const auto* results = Find(function, "returns_async");
+-    const auto* no_promises = results ? Find(*results, "does_not_support_promises") : nullptr;
+-    if (Find(function, "returns") && results && (!no_promises || Text(*no_promises).empty())) {
+-      throw std::invalid_argument("A promise extension function cannot have a synchronous return in " + section);
+-    }
++    const auto section = ClassName(Text(type, "id"));
+     header << "namespace " << section << " {\n";
+     source << "namespace " << section << " {\n";
+-    RenderParams(header, source, ReadParameters(function, enums, dictionaries, aliases),
+-                 enums, dictionaries, aliases, with_errors);
+-    if (results) {
+-      header << "namespace Results {\n";
+-      source << "namespace Results {\n";
+-      RenderResults(header, source, ReadParameters(*results, enums, dictionaries, aliases),
+-                    enums, dictionaries, aliases, with_errors);
+-      header << "}  // namespace Results\n";
+-      source << "}  // namespace Results\n";
+-    }
++    RenderFunctions(header, source, type, enums, dictionaries, aliases, with_errors);
+     header << "}  // namespace " << section << "\n\n";
+     source << "}  // namespace " << section << "\n\n";
+   }
++  RenderFunctions(header, source, api, enums, dictionaries, aliases, with_errors);
+   for (const auto& event : Array(api, "events")) {
+     if (Flag(event, "nocompile")) {
+       continue;
+diff --git a/src/3rdparty/chromium/extensions/common/api/BUILD.gn b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+index a294ee1..25309fb 100644
+--- a/src/3rdparty/chromium/extensions/common/api/BUILD.gn
++++ b/src/3rdparty/chromium/extensions/common/api/BUILD.gn
+@@ -66,6 +66,7 @@ generated_types("generated_api_types") {
+                                        "cross_origin_isolation.idl",
+                                        "declarative_net_request.idl",
+                                        "dns.idl",
++                                       "events.json",
+                                        "extension_options_internal.idl",
+                                        "extension_types.json",
+                                        "file_handlers.idl",
+@@ -79,11 +80,14 @@ generated_types("generated_api_types") {
+                                        "offscreen.idl",
+                                        "power.idl",
+                                        "protocol_handlers.idl",
++                                       "runtime.json",
+                                        "shared_module.idl",
+                                        "system_cpu.idl",
+                                        "system_memory.idl",
+                                        "system_network.idl",
+                                        "system_storage.idl",
++                                       "test.json",
++                                       "types.json",
+                                        "user_scripts.idl",
+                                        "web_accessible_resources.idl",
+                                        "web_accessible_resources_mv2.idl",
+@@ -99,6 +103,7 @@ generated_types("generated_api_types") {
+                                           "file_system.idl",
+                                           "guest_view_internal.json",
+                                           "hid.idl",
++                                          "icon_variants.idl",
+                                           "mime_handler_private.idl",
+                                           "mime_handler_view_guest_internal.json",
+                                           "networking_private.idl",
+diff --git a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+index 0eeba3b..ffed6c6 100644
+--- a/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
++++ b/src/3rdparty/chromium/extensions/common/api/qt_filc_scalar_schema_smoke.cc
+@@ -10,6 +10,7 @@
+ #include "extensions/common/api/cross_origin_isolation.h"
+ #include "extensions/common/api/declarative_net_request.h"
+ #include "extensions/common/api/dns.h"
++#include "extensions/common/api/events.h"
+ #include "extensions/common/api/extension_options_internal.h"
+ #include "extensions/common/api/extension_types.h"
+ #include "extensions/common/api/file_handlers.h"
+@@ -21,11 +22,14 @@
+ #include "extensions/common/api/offscreen.h"
+ #include "extensions/common/api/power.h"
+ #include "extensions/common/api/protocol_handlers.h"
++#include "extensions/common/api/runtime.h"
+ #include "extensions/common/api/shared_module.h"
+ #include "extensions/common/api/system_cpu.h"
+ #include "extensions/common/api/system_memory.h"
+ #include "extensions/common/api/system_network.h"
+ #include "extensions/common/api/system_storage.h"
++#include "extensions/common/api/test.h"
++#include "extensions/common/api/types.h"
+ #include "extensions/common/api/user_scripts.h"
+ #include "extensions/common/api/web_accessible_resources.h"
+ #include "extensions/common/api/web_accessible_resources_mv2.h"
+@@ -34,6 +38,7 @@
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "extensions/common/api/app_runtime.h"
+ #include "extensions/common/api/file_system.h"
++#include "extensions/common/api/icon_variants.h"
+ #include "extensions/common/api/printer_provider.h"
+ #include "extensions/common/api/printer_provider_internal.h"
+ #include "extensions/common/api/serial.h"
+@@ -652,4 +657,53 @@ int main()
+         std::string_view(printer::OnGetPrintersRequested::kEventName) != "printerProvider.onGetPrintersRequested")
+         return 73;
+ #endif
++
++    {
++        namespace add = extensions::api::events::Event::AddRules;
++        const auto declarative_rule = base::Value::Dict().Set("id", "fixture")
++                .Set("conditions", base::Value::List().Append("condition"))
++                .Set("actions", base::Value::List().Append("action"));
++        const auto added = add::Params::Create(base::Value::List().Append("example.onEvent").Append(0)
++                .Append(base::Value::List().Append(declarative_rule.Clone())));
++        if (!added || added->event_name != "example.onEvent" || added->rules.size() != 1 ||
++            added->rules[0].ToValue() != declarative_rule)
++            return 74;
++
++        namespace setting = extensions::api::types;
++        if (setting::ParseLevelOfControl("controlled_by_this_extension") !=
++                setting::LevelOfControl::kControlledByThisExtension)
++            return 75;
++
++        namespace test_message = extensions::api::test::PassMessage;
++        const auto received = test_message::Params::Create(base::Value::List().Append("hello"));
++        const auto returned = test_message::Results::Create("reply");
++        if (!received || received->message != "hello" ||
++            returned.size() != 1 || returned[0].GetString() != "reply")
++            return 76;
++
++        namespace update = extensions::api::runtime::OnUpdateAvailable;
++        const auto update_data = base::Value::Dict().Set("version", "1.2")
++                .Set("manifest", base::Value::Dict().Set("name", "example"));
++        const auto details = update::Details::FromValue(update_data);
++        if (!details || details->version != "1.2")
++            return 77;
++        const auto notification = update::Create(details->Clone());
++        if (notification.size() != 1 || notification[0].GetDict() != update_data)
++            return 78;
++    }
++
++#if BUILDFLAG(ENABLE_EXTENSIONS)
++    {
++        namespace icon = extensions::api::icon_variants;
++        icon::ManifestKeys icon_manifest;
++        std::u16string icon_error;
++        const auto key = base::Value::Dict().Set("icon_variants", base::Value::List().Append(
++                base::Value::Dict().Set("any", "example.png").Set("color_schemes",
++                        base::Value::List().Append("dark"))));
++        if (!icon::ManifestKeys::ParseFromDictionary(key, icon_manifest, icon_error) ||
++            icon_manifest.icon_variants.size() != 1 ||
++            icon_manifest.icon_variants[0].color_schemes != std::vector{icon::ColorScheme::kDark})
++            return 79;
++    }
++#endif
+ }
