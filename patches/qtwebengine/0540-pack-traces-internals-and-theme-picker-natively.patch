@@ -1,0 +1,266 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -5015,27 +5015,37 @@
+   return edits;
+ }
+ 
++// `late` also receives the names assigned inside functions, which can change
++// after the module has been evaluated.
+ void CheckNamespaceModule(const fs::path& path,
+                           std::string_view source,
+                           TSNode node,
+                           std::set<std::string_view>& assigned,
++                          std::set<std::string_view>& late,
+                           bool inside_function = false) {
+   const auto kind = Kind(node);
+   if ((!inside_function && kind == "await_expression") ||
+       (kind == "identifier" && NodeText(source, node) == "eval")) {
+     Unsupported(path, node);
+   }
++  TSNode target{};
+   if (kind == "assignment_expression" ||
+       kind == "augmented_assignment_expression" || kind == "for_in_statement") {
+-    CollectAssignedNames(source, Field(node, "left"), assigned);
++    target = Field(node, "left");
+   } else if (kind == "update_expression") {
+-    CollectAssignedNames(source, Field(node, "argument"), assigned);
++    target = Field(node, "argument");
++  }
++  if (!ts_node_is_null(target)) {
++    CollectAssignedNames(source, target, assigned);
++    if (inside_function) {
++      CollectAssignedNames(source, target, late);
++    }
+   }
+   const auto function_body =
+       IsFunctionScope(kind) ? Field(node, "body") : TSNode{};
+   for (uint32_t i = 0; i < ts_node_named_child_count(node); ++i) {
+     const auto child = ts_node_named_child(node, i);
+-    CheckNamespaceModule(path, source, child, assigned,
++    CheckNamespaceModule(path, source, child, assigned, late,
+                          inside_function || ts_node_eq(child, function_body));
+   }
+ }
+@@ -5070,6 +5080,7 @@
+   std::string generated_mappings;
+   std::map<std::string_view, std::string_view> exports;
+   std::set<std::string_view> assigned;
++  std::set<std::string_view> late_assigned;
+   std::vector<SourceEdit> module_urls;
+   struct Dependency {
+     fs::path module;
+@@ -5090,7 +5101,7 @@
+   const auto root = ts_tree_root_node(tree.get());
+   NamespaceModule result;
+   result.script = source;
+-  CheckNamespaceModule(path, source, root, result.assigned);
++  CheckNamespaceModule(path, source, root, result.assigned, result.late_assigned);
+   const bool allow_computed_import = format == DevToolsScriptFormat::kModule &&
+                                      path.parent_path() == output_directory;
+   for (uint32_t i = 0; i < ts_node_named_child_count(root); ++i) {
+@@ -5570,6 +5581,8 @@
+     std::pair<size_t, std::string_view> origin;
+     bool modified = false;
+     std::optional<std::pair<size_t, std::string_view>> reference;
++    // Assigned inside a function, so it can change after evaluation.
++    bool late_modified = false;
+   };
+   using Bindings = std::map<std::string_view, Binding>;
+   std::vector<Bindings> module_exports(modules.size());
+@@ -5670,7 +5683,8 @@
+       const auto origin = alias == imported.end() ? std::pair{index, local}
+                                                   : alias->second.origin;
+       exports.emplace(exposed,
+-                      Binding{origin, module.assigned.contains(local), {}});
++                      Binding{origin, module.assigned.contains(local), {},
++                              module.late_assigned.contains(local)});
+     }
+     for (const auto& link : module.dependencies) {
+       if (!link.reexport || (link.member.empty() && link.binding.empty())) {
+@@ -5682,7 +5696,8 @@
+       if ((!link.member.empty() && !binding) ||
+           !exports.emplace(link.binding,
+                            Binding{origin, binding && binding->modified,
+-                                   std::pair{from, link.member}}).second) {
++                                   std::pair{from, link.member},
++                                   binding && binding->late_modified}).second) {
+         throw std::invalid_argument("Invalid DevTools re-export " +
+                                     std::string(link.binding) + " from " +
+                                     link.module.string());
+@@ -5711,7 +5726,8 @@
+         }
+         const auto [known, inserted] = exports.emplace(
+             name,
+-            Binding{binding.origin, binding.modified, std::pair{from, name}});
++            Binding{binding.origin, binding.modified, std::pair{from, name},
++                    binding.late_modified});
+         if (!inserted && known->second.origin != binding.origin) {
+           exports.erase(known);
+           ambiguous.insert(name);
+@@ -5821,8 +5837,10 @@
+     const auto& link = exports_to_write[index];
+     auto local = namespace_var(link.module_index);
+     if (!link.member.empty()) {
++      // The exports are read after every module has run, so a binding that
++      // only top-level code assigns, such as a compiled enum, is final.
+       const auto* binding = find_export(link.module_index, link.member);
+-      if (!binding || binding->modified) {
++      if (!binding || binding->late_modified) {
+         throw std::invalid_argument("Expected a stable DevTools export " +
+                                     std::string(link.member) + " in " +
+                                     sources[link.module_index].path.string());
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -715,7 +715,8 @@
+ 
+ fs::path PackSourcePath(std::string_view file,
+                         const fs::path& source_dir,
+-                        const fs::path& source_root) {
++                        const fs::path& source_root,
++                        const fs::path& generated_root = {}) {
+   if (source_root.empty()) {
+     return (source_dir / LocalPackPath(file)).lexically_normal();
+   }
+@@ -727,6 +728,14 @@
+     file.remove_prefix(3);
+   }
+   const auto path = (directory / LocalPackPath(file)).lexically_normal();
++  // A generated GRD can also name parts and inputs under the generated root.
++  if (!generated_root.empty()) {
++    const auto generated = fs::weakly_canonical(path).lexically_relative(
++        fs::weakly_canonical(generated_root));
++    if (!generated.empty() && generated != "." && *generated.begin() != "..") {
++      return path;
++    }
++  }
+   const auto relative = fs::weakly_canonical(path).lexically_relative(
+       fs::weakly_canonical(source_root));
+   if (relative.empty() || relative == "." || *relative.begin() == "..") {
+@@ -780,7 +789,7 @@
+     throw std::runtime_error(
+         "Expected a GRIT input under the generated root: " + file);
+   }
+-  return PackSourcePath(file, source_dir, options.source_root);
++  return PackSourcePath(file, source_dir, options.source_root, options.generated_root);
+ }
+ 
+ BinaryPackResource ReadPackInclude(xmlNode* node,
+@@ -998,7 +1007,8 @@
+                                    const fs::path& part_dir) -> void {
+       if (Tag(node) == "part") {
+         CheckAttributes(node, {"file"});
+-        const auto part = PackSourcePath(Attribute(node, "file"), part_dir, options.source_root);
++        const auto part = PackSourcePath(Attribute(node, "file"), part_dir, options.source_root,
++                                         options.generated_root);
+         if (part.extension() != ".grdp" || xmlFirstElementChild(node) ||
+             !open_parts.insert(part).second) {
+           FileError("Invalid or cyclic GRIT binary pack part", part);
+@@ -1377,7 +1387,8 @@
+       dependencies.insert(path);
+       return path;
+     }
+-    const auto path = PackSourcePath(name, file.parent_path(), options.source_root);
++    const auto path =
++        PackSourcePath(name, file.parent_path(), options.source_root, options.generated_root);
+     dependencies.insert(path);
+     return path;
+   };
+--- a/src/3rdparty/chromium/content/browser/resources/traces_internals/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/resources/traces_internals/BUILD.gn
+@@ -11,62 +11,36 @@
+ 
+ _bufbuild_source = "//third_party/node/node_modules/@bufbuild/protobuf/dist/esm"
+ 
+-if (qt_filc_webui_grd == "") {
+-  bundle_js("bufbuild_bundle") {
+-    visibility = [ ":bufbuild_min_js" ]
+-    host = "_ignored_"
+-    input = rebase_path(_bufbuild_source, root_build_dir)
+-    js_module_in_files = [ "wire/index.js" ]
+-    out_folder = "$target_gen_dir/bufbuild/bundled"
+-  }
+-
+-  minify_js("bufbuild_min_js") {
+-    visibility = [ ":bufbuild_grdp" ]
+-    deps = [ ":bufbuild_bundle" ]
+-    in_folder = "$target_gen_dir/bufbuild/bundled"
+-    in_files = [ "wire/index.rollup.js" ]
+-    out_folder = "$target_gen_dir/bufbuild/minified"
+-  }
++# The native bundler and minifier build the single wire bundle, which keeps
++# the pack within its reserved resource IDs.
++bundle_js("bufbuild_bundle") {
++  visibility = [ ":bufbuild_min_js" ]
++  host = "_ignored_"
++  input = rebase_path(_bufbuild_source, root_build_dir)
++  js_module_in_files = [ "wire/index.js" ]
++  out_folder = "$target_gen_dir/bufbuild/bundled"
++  filc_native = true
++}
++
++minify_js("bufbuild_min_js") {
++  visibility = [ ":bufbuild_grdp" ]
++  deps = [ ":bufbuild_bundle" ]
++  in_folder = "$target_gen_dir/bufbuild/bundled"
++  in_files = [ "wire/index.rollup.js" ]
++  out_folder = "$target_gen_dir/bufbuild/minified"
++  filc_native = true
+ }
+ 
+ generate_grd("bufbuild_grdp") {
+   grd_prefix = "bufbuild"
+   out_grd = "$root_gen_dir/bufbuild.grdp"
+ 
+-  if (qt_filc_webui_grd != "") {
+-    # Publish the complete wire module graph with its original ESM paths.
+-    input_files = [
+-      "create.js",
+-      "descriptors.js",
+-      "from-binary.js",
+-      "is-message.js",
+-      "proto-int64.js",
+-      "reflect/error.js",
+-      "reflect/guard.js",
+-      "reflect/reflect-check.js",
+-      "reflect/reflect.js",
+-      "reflect/scalar.js",
+-      "reflect/unsafe.js",
+-      "to-binary.js",
+-      "wire/base64-encoding.js",
+-      "wire/binary-encoding.js",
+-      "wire/index.js",
+-      "wire/size-delimited.js",
+-      "wire/text-encoding.js",
+-      "wire/text-format.js",
+-      "wire/varint.js",
+-      "wkt/wrappers.js",
+-    ]
+-    input_files_base_dir = rebase_path(_bufbuild_source, root_build_dir)
+-    resource_path_prefix = "@bufbuild/protobuf"
+-  } else {
+-    deps = [ ":bufbuild_min_js" ]
+-    input_files = [ "wire/index.rollup.js" ]
+-    input_files_base_dir =
+-        rebase_path("$target_gen_dir/bufbuild/minified", root_build_dir)
+-    resource_path_rewrites =
+-        [ "wire/index.rollup.js|@bufbuild/protobuf/wire/index.js" ]
+-  }
++  deps = [ ":bufbuild_min_js" ]
++  input_files = [ "wire/index.rollup.js" ]
++  input_files_base_dir =
++      rebase_path("$target_gen_dir/bufbuild/minified", root_build_dir)
++  resource_path_rewrites =
++      [ "wire/index.rollup.js|@bufbuild/protobuf/wire/index.js" ]
+ }
+ 
+ # This proto library is a workaround needed specifically for traces_internals.
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/theme_color_picker/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/theme_color_picker/BUILD.gn
+@@ -25,6 +25,7 @@
+ }
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_theme_color_picker"
+ 
+   css_files = [

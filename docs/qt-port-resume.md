@@ -4,7 +4,33 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0538` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0538` followed the same evening.
+The published checkpoint runs through WebEngine patch `0540` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening.
+
+## Resume from patch 0540
+
+Patch `0539` moves 16 more WebUI libraries to the native TypeScript action. These are seven `cr_components`, five content pages, `usb_internals`, `chrome_urls`, `flags`, and `safe_browsing`. The emitter gained the following:
+
+- Unannotated auto-accessors with a literal initializer, typed with tsc's widened type.
+- Private accessors declared by name only.
+- Imported values as `typeof`.
+- `this.method()` for methods the class declares.
+- Methods of imported objects, such as `loadTimeData.getString()`.
+
+Patch `0540` moves `theme_color_picker` to the native action and packs `traces_internals` natively. Three fixes made that work:
+
+- The native packer accepts parts and inputs under the generated root, for generated GRDs.
+- The bufbuild part now passes a source-relative base directory, as `generate_grd` expects. Patch `0501` passed a build-relative one.
+- The bufbuild module graph is back to the upstream single wire bundle, built by the native bundler and minifier. Patch `0501`'s 20-file graph did not fit the pack's reserved resource IDs.
+
+The bundler now allows entry exports that only top-level code assigns, such as compiled enums. It still rejects bindings assigned inside functions. `webui-bundle-js` now round-trips a protobuf varint through the wire bundle. It also loads each bundle as a static module, ignoring errors after evaluation. The dynamic `import()` version timed out on the neterror bundle's timers.
+
+The full Core build after `0540` reports six failures. See `build/port-tests/webengine-filc-resume-0540/full-core-0540.log`:
+
+- The shared `webui_resources` pack, which still uses Python GRIT.
+- The Web IDL database.
+- The four native assembly objects: Crashpad context capture, seccomp `syscall.o`, the V8 heap base, and the V8 embedded snapshot.
+
+The Web IDL database is the large remaining piece. The IDL lexer, parser, and collector are already native. `qt_filc_collect_web_idl` writes protocol 2 pickles of `web_idl.ast_group.AstGroup`. The database builder (`build_web_idl_database.py` with `web_idl/`, about 9,600 lines) and the bindings generator (`generate_bindings.py` with `bind_gen/`, about 18,300 lines) are still Python. They feed 4,556 generated V8 binding sources. The plan is a native database builder and bindings generator in Fil-C C++ that read the AST directly rather than the pickles. Verify them by compiling the generated bindings in Core.
 
 ## Resume from patch 0538
 

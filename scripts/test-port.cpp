@@ -9120,13 +9120,35 @@ if (before === 0 && counter === 1 && seen === 1 && record.counter === 1 && tag =
         require(!readFile(gn / bundle).contains("\nexport {"),
                 "A bundle whose entry exports nothing must have no export clause: " + bundle.string());
         const auto html = test.out / (bundle.stem().string() + ".html");
-        writeFile(html, "<!doctype html><body><script type=\"module\">\ntry { await import('file://" +
-                  (gn / bundle).string() + "'); document.body.dataset.real = 'pass'; }\n"
-                  "catch (e) { document.body.dataset.real = e.name + ': ' + e.message; }\n</script>");
+        // Static module scripts hold virtual time until they load, which a
+        // dynamic import does not, and they run in document order. Only the
+        // bundle's evaluation counts: its DOMContentLoaded handlers read the
+        // loadTimeData that the C++ side supplies, so they fail here.
+        writeFile(html, "<!doctype html><body><script>\n"
+                  "window.addEventListener('error', (e) => {\n"
+                  "  if (!window.qtFilcEvaluated) document.body.dataset.real = 'error: ' + e.message;\n"
+                  "});\n</script>\n<script type=\"module\" src=\"file://" + (gn / bundle).string() +
+                  "\"></script>\n<script type=\"module\">\nwindow.qtFilcEvaluated = true;\n"
+                  "if (!document.body.dataset.real) document.body.dataset.real = 'pass';\n</script>");
         const auto text = render(html);
         require(text.contains("data-real=\"pass\""),
                 "The native WebUI bundle must parse, link, and evaluate: " + bundle.string() + "\n" + text);
     }
+    // The bufbuild wire bundle exports compiled enums, which only top-level
+    // code assigns. A protobuf varint must survive a round trip.
+    const fs::path wire =
+        "gen/content/browser/resources/traces_internals/bufbuild/minified/wire/index.rollup.js";
+    execute({"ninja", "-C", gn, "-j2", wire});
+    const auto protobuf = test.out / "bufbuild.html";
+    writeFile(protobuf, "<!doctype html><body><script type=\"module\">\nimport * as wire from 'file://" +
+              (gn / wire).string() + "';\nconst w = new wire.BinaryWriter();\n"
+              "w.tag(1, wire.WireType.Varint).int32(150);\nconst bytes = w.finish();\n"
+              "const r = new wire.BinaryReader(bytes);\nconst [field, type] = r.tag();\n"
+              "document.body.dataset.wire = [field, type, r.int32(), Array.from(bytes).join(',')].join('|');\n"
+              "</script>");
+    const auto wireText = render(protobuf);
+    require(wireText.contains("data-wire=\"1|0|150|8,150,1\""),
+            "The bufbuild wire bundle must encode and decode a varint\n" + wireText);
     std::cout << "Native WebUI bundles, cycles, live bindings, and prefix mappings passed\n";
 }
 
@@ -9205,6 +9227,10 @@ void webUiInferredDeclarations(const TestRun &test, const fs::path &gn)
     writeFile(config, R"({"compilerOptions":{}})");
     writeFile(test.out / "ripple.ts", "export interface Ripple {\n  recenters: boolean;\n}\n");
     writeFile(test.out / "base.ts", R"(export class Base extends HTMLElement {
+  static make(): string {
+    return 'made';
+  }
+
   static get observedAttributes() {
     return ['a'];
   }
@@ -9281,6 +9307,24 @@ export class FixtureElement extends FixtureElementBase {
   static getShared() {
     return shared || (shared = new FixtureElement());
   }
+
+  accessor open = false;
+
+  private get secret_() {
+    return 1;
+  }
+
+  canOpen() {
+    return this.isOpen();
+  }
+
+  made() {
+    return Base.make();
+  }
+
+  static get kinds() {
+    return {base: Base};
+  }
 }
 
 export const Manager = (() => {
@@ -9304,6 +9348,11 @@ export const Manager = (() => {
              "isOpen(): ReturnType<FixtureElement[\"hasAttribute\"]>;",
              "static getShared(): Element | FixtureElement;",
              "export declare const Manager: Readonly<{ items: string[]; }>;",
+             "get open(): boolean;",
+             "private get secret_();",
+             "canOpen(): ReturnType<FixtureElement[\"isOpen\"]>;",
+             "made(): ReturnType<typeof Base.make>;",
+             "static get kinds(): { base: typeof Base; };",
          }) {
         require(declarations.contains(expected),
                 "Missing inferred declaration: " + std::string(expected) + "\n" + declarations);

@@ -1,0 +1,281 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -2463,9 +2463,8 @@
+                                            : ": " + value_type;
+       }
+     } else if (kind == "method_definition" && Visibility(source, member) == "private" &&
+-               NodeText(source, member_name) != "constructor" && !HasToken(member, "get") &&
+-               !HasToken(member, "set")) {
+-      // tsc declares private methods by name only, without a signature.
++               NodeText(source, member_name) != "constructor") {
++      // tsc declares private methods and accessors by name only, without types.
+       declarations += "private ";
+       if (HasToken(member, "static")) {
+         declarations += "static ";
+@@ -2473,7 +2472,22 @@
+       if (HasToken(member, "override")) {
+         declarations += "override ";
+       }
++      const bool getter = HasToken(member, "get");
++      const bool setter = HasToken(member, "set");
++      if (getter) {
++        declarations += "get ";
++      } else if (setter) {
++        declarations += "set ";
++      }
+       declarations += NodeText(source, member_name);
++      if (getter) {
++        declarations += "()";
++      } else if (setter) {
++        const auto parameter = NamedChild(Field(member, "parameters"), 0);
++        declarations += '(';
++        declarations += NodeText(source, Field(parameter, "pattern"));
++        declarations += ')';
++      }
+       if (HasToken(member, "?")) {
+         declarations += '?';
+       }
+@@ -3120,6 +3134,9 @@
+     if (const auto type = TopLevelLetType(identifier, name); !type.empty()) {
+       return std::string(type);
+     }
++    if (imported_values_.contains(name)) {
++      return "typeof " + std::string(name);
++    }
+     const auto constant = TopLevelConstant(source_, identifier, name);
+     if (const auto type = TypeText(source_, Field(constant, "type")); !type.empty()) {
+       return std::string(type);
+@@ -3159,13 +3176,22 @@
+ 
+   // A member the class does not declare is inherited or declared in a merged
+   // interface, so the class's own instance type names it.
+-  std::string InheritedMemberType(std::string_view name) const {
++  // With `declared_method`, a public or protected instance method the class
++  // declares, other than the one being inferred, is accepted too.
++  std::string InheritedMemberType(std::string_view name, bool declared_method = false) const {
+     const auto body = ts_node_parent(function_);
+     if (Kind(body) != "class_body" || HasToken(function_, "static")) {
+       return {};
+     }
+     for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
+-      if (NodeText(source_, Field(ts_node_named_child(body, i), "name")) == name) {
++      const auto member = ts_node_named_child(body, i);
++      if (NodeText(source_, Field(member, "name")) != name) {
++        continue;
++      }
++      if (!declared_method || Kind(member) != "method_definition" ||
++          ts_node_eq(member, function_) || HasToken(member, "static") ||
++          HasToken(member, "get") || HasToken(member, "set") ||
++          Visibility(source_, member) == "private") {
+         return {};
+       }
+     }
+@@ -3297,7 +3323,7 @@
+         return SuperMemberType(Field(callee, "property"), true);
+       }
+       if (Kind(receiver) == "this") {
+-        const auto inherited = InheritedMemberType(method);
++        const auto inherited = InheritedMemberType(method, true);
+         return inherited.empty() ? std::string{} : "ReturnType<" + inherited + '>';
+       }
+       if (method == "concat") {
+@@ -3328,6 +3354,11 @@
+         if (method == "substr" && IdentifierType(receiver, depth + 1) == "string") {
+           return "string";
+         }
++        // A method of an imported object, such as loadTimeData.getString().
++        if (imported_values_.contains(object) && !HasLocalBinding(source_, receiver, object) &&
++            Kind(Field(callee, "property")) == "property_identifier") {
++          return "ReturnType<typeof " + std::string(object) + '.' + std::string(method) + '>';
++        }
+         // String and number methods are not generic, so ReturnType reads
+         // their result directly.
+         if (const auto owner = IdentifierType(receiver, depth + 1);
+@@ -4317,9 +4348,16 @@
+     if (!ts_node_is_null(keyword)) {
+       const auto annotation = Field(node, "type");
+       const auto name_kind = Kind(name);
++      // Without an annotation, tsc widens a literal initializer's type.
++      const auto initial = Kind(Field(node, "value"));
++      const std::string_view widened =
++          initial == "true" || initial == "false" ? ": boolean"
++          : initial == "number" ? ": number"
++          : initial == "string" ? ": string" : "";
+       if (!ts_node_is_null(Field(node, "decorator")) ||
+           (name_kind != "property_identifier" && name_kind != "identifier") ||
+-          !IsTypeAnnotation(Kind(annotation)) || HasToken(node, "?") || HasToken(node, "declare")) {
++          (!IsTypeAnnotation(Kind(annotation)) && widened.empty()) ||
++          HasToken(node, "?") || HasToken(node, "declare")) {
+         Unsupported(path, node);
+       }
+       std::string storage;
+@@ -4329,7 +4367,8 @@
+       const auto modifiers = source.substr(ts_node_start_byte(node),
+           ts_node_start_byte(keyword) - ts_node_start_byte(node));
+       const auto property = std::string(NodeText(source, name));
+-      const auto type = std::string(NodeText(source, annotation));
++      const auto type = ts_node_is_null(annotation) ? std::string(widened)
++                                                    : std::string(NodeText(source, annotation));
+       const auto value = Field(node, "value");
+       std::string replacement;
+       if (HasToken(node, "static")) {
+--- a/src/3rdparty/chromium/chrome/browser/resources/usb_internals/BUILD.gn
++++ b/src/3rdparty/chromium/chrome/browser/resources/usb_internals/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "usb_internals"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/components/webui/chrome_urls/resources/BUILD.gn
++++ b/src/3rdparty/chromium/components/webui/chrome_urls/resources/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "chrome_urls"
+   static_files = [ "chrome_urls.html" ]
+   ts_files = [
+--- a/src/3rdparty/chromium/components/webui/flags/resources/BUILD.gn
++++ b/src/3rdparty/chromium/components/webui/flags/resources/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "flags_ui"
+ 
+   static_files = [ "flags.html" ]
+--- a/src/3rdparty/chromium/components/webui/safe_browsing/resources/BUILD.gn
++++ b/src/3rdparty/chromium/components/webui/safe_browsing/resources/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "safe_browsing"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/content/browser/resources/attribution_reporting/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/resources/attribution_reporting/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "attribution_internals"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/content/browser/resources/media/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/resources/media/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "media_internals"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/content/browser/resources/process/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/resources/process/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "process"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/content/browser/resources/quota/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/resources/quota/BUILD.gn
+@@ -5,6 +5,7 @@
+ import("//ui/webui/resources/tools/build_webui.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "quota_internals"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/content/browser/resources/traces_internals/BUILD.gn
++++ b/src/3rdparty/chromium/content/browser/resources/traces_internals/BUILD.gn
+@@ -84,6 +84,7 @@
+ }
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "traces_internals"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/cr_shortcut_input/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/cr_shortcut_input/BUILD.gn
+@@ -7,6 +7,7 @@
+ assert((!is_android && !is_ios) || is_desktop_android)
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_cr_shortcut_input"
+ 
+   css_files = [ "cr_shortcut_input.css" ]
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/customize_color_scheme_mode/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/customize_color_scheme_mode/BUILD.gn
+@@ -25,6 +25,7 @@
+ }
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_customize_color_scheme_mode"
+ 
+   static_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/help_bubble/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/help_bubble/BUILD.gn
+@@ -27,6 +27,7 @@
+ }
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_help_bubble"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/localized_link/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/localized_link/BUILD.gn
+@@ -7,6 +7,7 @@
+ assert(!is_android && !is_ios)
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_localized_link"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/managed_dialog/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/managed_dialog/BUILD.gn
+@@ -8,6 +8,7 @@
+ assert(!is_android && !is_ios)
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_managed_dialog"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/managed_footnote/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/managed_footnote/BUILD.gn
+@@ -7,6 +7,7 @@
+ assert((!is_android && !is_ios) || is_desktop_android)
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_managed_footnote"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/most_visited/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/most_visited/BUILD.gn
+@@ -22,6 +22,7 @@
+ }
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_most_visited"
+ 
+   ts_files = [
