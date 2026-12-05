@@ -1,0 +1,203 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -591,7 +591,10 @@
+ 
+ std::string_view TypeText(std::string_view source, TSNode annotation) {
+   auto text = NodeText(source, annotation);
+-  text.remove_prefix(1);  // Annotation nodes begin with a colon.
++  if (!text.starts_with(':')) {
++    return {};
++  }
++  text.remove_prefix(1);
+   const auto start = text.find_first_not_of(" \t\r\n");
+   return start == text.npos ? std::string_view{} : text.substr(start);
+ }
+@@ -660,11 +663,13 @@
+   return ThisMethodType(source, value);
+ }
+ 
+-std::string_view PrimitiveArrayElementType(std::string_view source, TSNode array) {
++template <typename Infer>
++auto HomogeneousArrayElementType(TSNode array, Infer infer) {
++  using Type = decltype(infer(array));
+   if (Kind(array) != "array") {
+-    return {};
++    return Type{};
+   }
+-  std::string_view element_type;
++  Type element_type;
+   bool needs_element = true;
+   for (uint32_t i = 0; i < ts_node_child_count(array); ++i) {
+     const auto child = ts_node_child(array, i);
+@@ -674,14 +679,14 @@
+     }
+     if (kind == ",") {
+       if (needs_element) {
+-        return {};
++        return Type{};
+       }
+       needs_element = true;
+       continue;
+     }
+-    const auto type = DefaultParameterType(source, child);
++    const auto type = infer(child);
+     if (!needs_element || type.empty() || (!element_type.empty() && element_type != type)) {
+-      return {};
++      return Type{};
+     }
+     element_type = type;
+     needs_element = false;
+@@ -689,6 +694,12 @@
+   return element_type;
+ }
+ 
++std::string_view PrimitiveArrayElementType(std::string_view source, TSNode array) {
++  return HomogeneousArrayElementType(array, [source](TSNode node) {
++    return DefaultParameterType(source, node);
++  });
++}
++
+ bool IsSimpleArrayBinding(TSNode pattern) {
+   if (Kind(pattern) != "array_pattern") {
+     return false;
+@@ -2612,6 +2623,9 @@
+       return "typeof " + std::string(name);
+     }
+     const auto constant = TopLevelConstant(source_, identifier, name);
++    if (const auto type = TypeText(source_, Field(constant, "type")); !type.empty()) {
++      return std::string(type);
++    }
+     return ExpressionType(Field(constant, "value"), depth + 1);
+   }
+ 
+@@ -2620,6 +2634,31 @@
+                          : '(' + owner + ")[\"" + std::string(name) + "\"]";
+   }
+ 
++  std::string ThisMemberType(TSNode property) const {
++    const auto body = ts_node_parent(function_);
++    if (Kind(body) != "class_body" || HasToken(function_, "static")) {
++      return {};
++    }
++    const auto name = NodeText(source_, property);
++    for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++      const auto member = ts_node_named_child(body, i);
++      if (HasToken(member, "static") || NodeText(source_, Field(member, "name")) != name) {
++        continue;
++      }
++      if (Kind(member) == "public_field_definition") {
++        const auto type = TypeText(source_, Field(member, "type"));
++        if (!type.empty()) {
++          return HasToken(member, "?") ? std::string(type) + " | undefined" : std::string(type);
++        }
++      }
++      if (Kind(member) == "method_definition" && HasToken(member, "get") &&
++          !ts_node_eq(member, function_)) {
++        return std::string(TypeText(source_, Field(member, "return_type")));
++      }
++    }
++    return {};
++  }
++
+   std::string CallType(TSNode call, size_t depth) const {
+     if (HasToken(call, "optional_chain") ||
+         !ts_node_is_null(Field(call, "type_arguments"))) {
+@@ -2683,9 +2722,17 @@
+       return {};
+     }
+     const auto kind = Kind(value);
++    if (const auto asserted = AssertedType(source_, value); !asserted.empty()) {
++      return std::string(asserted);
++    }
+     if (kind == "array") {
+-      const auto element = PrimitiveArrayElementType(source_, value);
+-      return element.empty() ? std::string{} : std::string(element) + "[]";
++      const auto element = HomogeneousArrayElementType(value, [&](TSNode node) {
++        return ExpressionType(node, depth + 1);
++      });
++      if (element == "string" || element == "number" || element == "boolean") {
++        return element + "[]";
++      }
++      return element.empty() ? std::string{} : "Array<" + element + ">";
+     }
+     if (kind == "object") {
+       std::string object = "{";
+@@ -2718,8 +2765,12 @@
+     }
+     if (kind == "member_expression" && !HasToken(value, "optional_chain") &&
+         Kind(Field(value, "property")) == "property_identifier") {
+-      return MemberType(ExpressionType(Field(value, "object"), depth + 1),
+-                        NodeText(source_, Field(value, "property")));
++      const auto object = Field(value, "object");
++      const auto property = Field(value, "property");
++      if (Kind(object) == "this") {
++        return ThisMemberType(property);
++      }
++      return MemberType(ExpressionType(object, depth + 1), NodeText(source_, property));
+     }
+     if (kind == "unary_expression" && HasToken(value, "!")) {
+       return "boolean";
+@@ -2787,6 +2838,51 @@
+   return type + " => " + result;
+ }
+ 
++TSNode PolymerMixinCallback(std::string_view source, TSNode call) {
++  const auto callee = Field(call, "function");
++  const auto arguments = Field(call, "arguments");
++  if (Kind(callee) != "identifier" || NodeText(source, callee) != "dedupingMixin" ||
++      HasToken(call, "optional_chain") || ts_node_named_child_count(arguments) != 1 ||
++      !ts_node_is_null(Field(call, "type_arguments")) ||
++      HasLocalBinding(source, callee, "dedupingMixin")) {
++    return {};
++  }
++  const auto callback = ts_node_named_child(arguments, 0);
++  if (Kind(callback) != "arrow_function" ||
++      !IsTypeAnnotation(Kind(Field(callback, "return_type")))) {
++    return {};
++  }
++  auto program = ts_node_parent(call);
++  while (!ts_node_is_null(program) && Kind(program) != "program") {
++    program = ts_node_parent(program);
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(program); ++i) {
++    const auto statement = ts_node_named_child(program, i);
++    const auto module = NodeText(source, Field(statement, "source"));
++    if (Kind(statement) != "import_statement" || HasToken(statement, "type") ||
++        module.size() < 2 || !module.substr(1, module.size() - 2)
++             .ends_with("/resources/polymer/v3_0/polymer/polymer_bundled.min.js")) {
++      continue;
++    }
++    const auto clause = ts_node_named_child(statement, 0);
++    const auto bindings = ts_node_named_child(clause, 0);
++    if (Kind(bindings) != "named_imports") {
++      continue;
++    }
++    for (uint32_t j = 0; j < ts_node_named_child_count(bindings); ++j) {
++      const auto specifier = ts_node_named_child(bindings, j);
++      const auto alias = Field(specifier, "alias");
++      if (Kind(specifier) == "import_specifier" && !HasToken(specifier, "type") &&
++          NodeText(source, Field(specifier, "name")) == "dedupingMixin" &&
++          (ts_node_is_null(alias) || NodeText(source, alias) == "dedupingMixin")) {
++        // Polymer's dedupingMixin<T>(mixin: T) returns the same callable type.
++        return callback;
++      }
++    }
++  }
++  return {};
++}
++
+ void AppendExportDeclaration(const fs::path& path,
+                              std::string_view source,
+                              TSNode statement,
+@@ -2838,6 +2934,11 @@
+       declarations += ";\n";
+       return;
+     }
++    if (Kind(function) == "call_expression" && ts_node_is_null(Field(variable, "type"))) {
++      if (const auto callback = PolymerMixinCallback(source, function); !ts_node_is_null(callback)) {
++        function = callback;
++      }
++    }
+     if (IsTypeAnnotation(Kind(Field(variable, "type"))) ||
+         (Kind(function) != "arrow_function" &&
+          Kind(function) != "function_expression")) {

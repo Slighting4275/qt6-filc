@@ -1,0 +1,75 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -3520,24 +3520,44 @@
+   return tree;
+ }
+ 
++struct AutoAccessor {
++  TSNode keyword{};
++  TSNode name{};
++};
++
++AutoAccessor ParseAutoAccessor(std::string_view source, TSNode field) {
++  const auto name = Field(field, "name");
++  for (uint32_t i = 0; i < ts_node_child_count(field); ++i) {
++    const auto child = ts_node_child(field, i);
++    const auto kind = Kind(child);
++    if (kind == "accessor" || (kind == "ERROR" && NodeText(source, child) == "accessor")) {
++      return {child, name};
++    }
++    // The pinned grammar treats accessor after override as the field name.
++    // Recover the identifier only when it directly follows on the same line.
++    if (kind == "ERROR" && NodeText(source, name) == "accessor" &&
++        i > 0 && ts_node_eq(ts_node_child(field, i - 1), name) &&
++        ts_node_named_child_count(child) == 1) {
++      const auto identifier = ts_node_named_child(child, 0);
++      if (Kind(identifier) == "identifier" &&
++          ts_node_start_point(identifier).row == ts_node_end_point(name).row) {
++        return {name, identifier};
++      }
++    }
++  }
++  return {};
++}
++
+ void CollectAutoAccessorEdits(const fs::path& path, std::string_view source,
+                               TSNode node, size_t& names,
+                               std::vector<SourceEdit>& edits) {
+   if (Kind(node) == "public_field_definition") {
+-    TSNode keyword{};
+-    bool decorator = false;
+-    for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+-      const auto child = ts_node_child(node, i);
+-      const auto kind = Kind(child);
+-      if (kind == "accessor" || (kind == "ERROR" && NodeText(source, child) == "accessor")) {
+-        keyword = child;
+-      }
+-      decorator |= kind == "decorator";
+-    }
++    const auto [keyword, name] = ParseAutoAccessor(source, node);
+     if (!ts_node_is_null(keyword)) {
+-      const auto name = Field(node, "name");
+       const auto annotation = Field(node, "type");
+-      if (decorator || Kind(name) != "property_identifier" ||
++      const auto name_kind = Kind(name);
++      if (!ts_node_is_null(Field(node, "decorator")) ||
++          (name_kind != "property_identifier" && name_kind != "identifier") ||
+           !IsTypeAnnotation(Kind(annotation)) || HasToken(node, "?") || HasToken(node, "declare")) {
+         Unsupported(path, node);
+       }
+@@ -6127,12 +6147,9 @@
+         if (Kind(member) != "public_field_definition") {
+           continue;
+         }
+-        const auto name = NodeText(source, Field(member, "name"));
+-        bool accessor = HasToken(member, "accessor");
+-        for (uint32_t j = 0; j < ts_node_named_child_count(member); ++j) {
+-          const auto child = ts_node_named_child(member, j);
+-          accessor |= Kind(child) == "ERROR" && NodeText(source, child) == "accessor";
+-        }
++        const auto [keyword, accessor_name] = ParseAutoAccessor(source, member);
++        const bool accessor = !ts_node_is_null(keyword);
++        const auto name = NodeText(source, accessor ? accessor_name : Field(member, "name"));
+         const bool reactive = properties.contains(name);
+         fields.insert(name);
+         if (lit && define_class_fields && reactive != accessor) {

@@ -4,7 +4,19 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-Work paused on 2026-12-04 at WebEngine patch `0525` and Fil-C patch `0023`. The preceding checkpoint was `9c6b0b6` through WebEngine patch `0446`.
+The published checkpoint is `6aa550c`, through WebEngine patch `0525` and Fil-C patch `0023`. Work paused on 2026-12-04 with local WebEngine patches `0526`–`0529` and a C++ regression update in the working tree.
+
+## Resume from patch 0529
+
+The existing Core graph was missing the pinned Lit inputs, the DevTools ESTree declaration, and its Fil-C Qt host `moc`. The package inputs were restored with checksums and `moc` was rebuilt from the existing QtBase source with Fil-C. The fresh Core attempt ran 2,038 actions and reported 34 failures before patch `0529`. The failures include Chromium WebUI TypeScript and bundling actions, the Blink Web IDL database, Crashpad context capture, seccomp, and V8 stack and embedded snapshot objects. The full log is `build/port-tests/webengine-filc-resume-0526/full-core-continue.log`.
+
+Patch `0526` infers the string-array return type used by the `cr-tab-box` getter. Patch `0527` recovers the pinned Tree-sitter grammar's interpretation of fields such as `override accessor amount`. PDF passed the normal shared WebUI resources and lint actions and the C++ driver’s Chromium runtime fixture for getter, setter, initialization order, and instance isolation. See `pdf-regression-0527.log`.
+
+Patch `0528` extends the C++ emitter to arrays of typed bindings, annotated instance members, assertions, and typed declarations for Polymer's `dedupingMixin`. A focused run of the generator over the 189 preprocessed `cr_elements` TypeScript inputs passed 176 and reported 13 remaining. Start with `cr-elements-with-inference.log`. This survey checks emission. The production `cr_elements` GN target still needs migration and verification.
+
+Patch `0529` enables native GRIT for the Qt extensions WebUI. Core's normal target generated the pack, the eight resource IDs, and the resource map. See `qt-extension-grit-after.log`. Next, check the packed bytes and compile the generated resource map, then rerun the Core build. Finish by running the full patch series through `prepare-webengine --check` and repeating the Core and PDF regressions against the rebuilt generators.
+
+The clean preparation through patch `0526` passed and emptied the shared scratch directory. A separate stale 3.5 GiB preparation tree was removed. There were no `clean-prepare/` trees left at this pause.
 
 ## WebEngine
 

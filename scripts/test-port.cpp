@@ -8874,6 +8874,9 @@ export class Child extends Base {
   override accessor amount: number = 7;
   accessor optional: string | undefined;
   snapshot: number = this.amount;
+  static get observedAttributes() {
+    return ['amount', 'optional'];
+  }
 }
 const child = new Child();
 const another = new Child();
@@ -8881,6 +8884,7 @@ const initial = child.amount;
 child.amount = 11;
 const descriptor = Object.getOwnPropertyDescriptor(Child.prototype, 'amount');
 if (initial === 7 && child.snapshot === 7 && child.amount === 11 &&
+    Child.observedAttributes.join(',') === 'amount,optional' &&
     child.optional === undefined && another.amount === 7 &&
     new Base().amount === 2 && !Object.hasOwn(child, 'amount') &&
     descriptor?.enumerable === false && descriptor.configurable &&
@@ -8895,8 +8899,9 @@ if (initial === 7 && child.snapshot === 7 && child.amount === 11 &&
              "--in_files", fixture.filename()});
     const auto declarations = readFile(output / "fixture.d.ts");
     require(declarations.contains("get amount(): number") &&
-            declarations.contains("set amount(") && declarations.contains("#private;"),
-            "Auto-accessors must retain their typed getter, setter, and private brand");
+            declarations.contains("set amount(") && declarations.contains("#private;") &&
+            declarations.contains("static get observedAttributes(): string[];"),
+            "Getters and auto-accessors must retain their types and the backing field must stay private");
     const auto page = test.out / "accessors.html";
     writeFile(page, "<!doctype html><body><script type=\"module\">\n" +
               readFile(output / "fixture.js") + "\n</script>");
