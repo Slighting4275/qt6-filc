@@ -4,7 +4,23 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0541` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening.
+The published checkpoint runs through WebEngine patch `0543` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` and `0543` followed on 2026-12-05.
+
+## Resume from patch 0543
+
+Patch `0542` builds the Web IDL database natively. The new `qt_filc_web_idl_ir`, `qt_filc_web_idl_compiler`, `qt_filc_web_idl_database` and `qt_filc_name_style` sources replace `build_web_idl_database.py`, `validate_web_idl.py` and `check_generated_file_list.py`. `third_party/blink/renderer/bindings/BUILD.gn` starts each native action's `args` empty and appends, because GN refuses to replace a nonempty list. The new `web-idl-database` regression runs the database build, the validator and the generated file list check.
+
+Patch `0543` brings the native mojom and extension schema generators closer to upstream:
+
+- Variant mojom sources include `base/trace_event/typed_macros.h`, as `module.cc.tmpl` does.
+- Structs and unions get `Hash` when upstream's `_IsHashableKind` holds. Typemapped kinds need the `hashable` flag. Geometry variants emit no `Hash`.
+- The forward header declares nested enums by their flattened name.
+- The shared data-view header includes `interface_serialization.h` and `data_pipe.h` when a field references a handle or an interface.
+- With `generate_error_messages`, `FromValue` returns `base::expected<T, std::u16string>`.
+- `content/public/common` mojom jumbo is off, since `drop_data.mojom.cc` pulls in the multiply-included `webplugininfo_param_traits.h`.
+- The network timing typemap splits into shared and C++ parts.
+
+All 13 regressions pass. The full Core build stops with five failures (`build/port-tests/webengine-filc-resume-0543/full-core-0543.log`). Four are the known assembly and seccomp objects: `capture_context_linux.o`, `v8_heap_base_jumbo_1.o`, `embedded.o` and `syscall.o`. The fifth is the Blink bindings generator (`bind_gen`), first seen at `v8_async_iterator_readable_stream.cc`. Porting `bind_gen` is the next step: the `CodeNode` framework first, then the per-kind generators, with `interface.py` the largest.
 
 ## Resume from patch 0541
 

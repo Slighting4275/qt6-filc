@@ -1,0 +1,560 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_extension_schema.cc
+@@ -1369,14 +1369,42 @@
+   return separator == type.npos ? type : type.substr(separator + 2);
+ }
+ 
++// cpp_type_generator.GetOptionalReturnType.
++std::string FromValueReturnType(std::string_view type, bool with_errors) {
++  return with_errors ? "base::expected<" + std::string(type) + ", std::u16string>"
++                     : "std::optional<" + std::string(type) + '>';
++}
++
++// cc_generator._GenerateTypeFromValue.
++void RenderFromValue(std::ostream& source, std::string_view qualified, std::string_view type,
++                     std::string_view value_type, bool with_errors) {
++  source << "// static\n" << FromValueReturnType(qualified, with_errors) << ' ' << qualified
++         << "::FromValue(const " << value_type << "& value) {\n";
++  if (with_errors) {
++    source << "  std::u16string error;\n";
++  }
++  source << "  " << type << " out;\n"
++         << "  bool result = Populate(value, out" << (with_errors ? ", error" : "") << ");\n"
++         << "  if (!result) {\n";
++  if (with_errors) {
++    source << "    DCHECK(!error.empty());\n    return base::unexpected(std::move(error));\n";
++  } else {
++    source << "    return std::nullopt;\n";
++  }
++  source << "  }\n  return out;\n}\n\n";
++}
++
+ void RenderReadValue(std::ostream& source, const Parameter& parameter, std::string_view input,
+                      std::string_view destination, std::string_view indent, std::string_view failure,
+                      std::string_view error_key = {}) {
+   const bool with_errors = !error_key.empty();
+-  const auto error_argument = with_errors ? ", error" : "";
+   const auto read_record = [&] {
+-    source << indent << "auto converted = " << parameter.type << "::FromValue(" << input << error_argument << ");\n"
+-           << indent << "if (!converted)\n" << indent << "  return " << failure << ";\n"
++    source << indent << "auto converted = " << parameter.type << "::FromValue(" << input << ");\n"
++           << indent << "if (!converted.has_value()) {\n";
++    if (with_errors) {
++      source << indent << "  error = std::move(converted).error();\n";
++    }
++    source << indent << "  return " << failure << ";\n" << indent << "}\n"
+            << indent << destination << " = std::move(*converted);\n";
+   };
+   if (parameter.kind == ParameterKind::kChoice) {
+@@ -1559,8 +1587,8 @@
+          << "    " << entries << " additional_properties;\n"
+          << "    static bool Populate(const base::Value::Dict&, " << type << '&' << error_parameter << ");\n"
+          << "    static bool Populate(const base::Value&, " << type << '&' << error_parameter << ");\n"
+-         << "    static std::optional<" << type << "> FromValue(const base::Value::Dict&" << error_parameter << ");\n"
+-         << "    static std::optional<" << type << "> FromValue(const base::Value&" << error_parameter << ");\n"
++         << "    static " << FromValueReturnType(type, with_errors) << " FromValue(const base::Value::Dict&);\n"
++         << "    static " << FromValueReturnType(type, with_errors) << " FromValue(const base::Value&);\n"
+          << "    " << type << " Clone() const;\n"
+          << "    base::Value::Dict ToValue() const;\n"
+          << "  };\n\n";
+@@ -1590,10 +1618,7 @@
+   }
+   source << "    return false;\n  }\n  return Populate(value.GetDict(), out" << error_argument << ");\n}\n\n";
+   for (const auto value : {"base::Value::Dict", "base::Value"}) {
+-    source << "std::optional<" << qualified << "> " << qualified << "::FromValue(const " << value << "& value"
+-           << error_parameter << ") {\n"
+-           << "  " << type << " out;\n  if (!Populate(value, out" << error_argument << "))\n"
+-           << "    return std::nullopt;\n  return out;\n}\n\n";
++    RenderFromValue(source, qualified, type, value, with_errors);
+   }
+   source << qualified << ' ' << qualified << "::Clone() const {\n";
+   if (element && element->array_of_dictionaries) {
+@@ -1704,7 +1729,6 @@
+   const auto& type = parameter.type;
+   const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+-  const auto error_argument = with_errors ? ", error" : "";
+   header << "struct " << type << " {\n"
+          << "  " << type << "();\n  ~" << type << "();\n"
+          << "  " << type << "(const " << type << "&) = delete;\n"
+@@ -1712,7 +1736,7 @@
+          << "  " << type << '(' << type << "&&) noexcept;\n"
+          << "  " << type << "& operator=(" << type << "&&) noexcept;\n"
+          << "  static bool Populate(const base::Value&, " << type << '&' << error_parameter << ");\n"
+-         << "  static std::optional<" << type << "> FromValue(const base::Value&" << error_parameter << ");\n"
++         << "  static " << FromValueReturnType(type, with_errors) << " FromValue(const base::Value&);\n"
+          << "  " << type << " Clone() const;\n"
+          << "  base::Value ToValue() const;\n\n";
+   if (used_in_manifest) {
+@@ -1775,13 +1799,9 @@
+            << " + base::ASCIIToUTF16(base::Value::GetTypeName(value.type()));\n";
+   }
+   header << "};\n\n";
+-  source << "  return false;\n}\n\n"
+-         << "std::optional<" << qualified << "> " << qualified << "::FromValue(const base::Value& value"
+-         << error_parameter << ") {\n"
+-         << "  " << type << " result;\n"
+-         << "  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+-         << "  return result;\n}\n\n"
+-         << clone.str() << "  return copy;\n}\n\n"
++  source << "  return false;\n}\n\n";
++  RenderFromValue(source, qualified, type, "base::Value", with_errors);
++  source << clone.str() << "  return copy;\n}\n\n"
+          << serialize.str() << "  DCHECK(!result.is_none());\n  return result;\n}\n\n"
+          << nested.str();
+   if (used_in_manifest) {
+@@ -1801,7 +1821,6 @@
+   const auto type = ClassName(id);
+   const auto qualified = owner.empty() ? type : std::string(owner) + "::" + type;
+   const auto error_parameter = with_errors ? ", std::u16string& error" : "";
+-  const auto error_argument = with_errors ? ", error" : "";
+   header << "struct " << type << " {\n"
+          << "  " << type << "();\n  ~" << type << "();\n"
+          << "  " << type << "(const " << type << "&) = delete;\n"
+@@ -1810,8 +1829,8 @@
+          << "  " << type << "& operator=(" << type << "&&) noexcept;\n"
+          << "  static bool Populate(const base::Value::Dict& value, " << type << "& out" << error_parameter << ");\n"
+          << "  static bool Populate(const base::Value& value, " << type << "& out" << error_parameter << ");\n"
+-         << "  static std::optional<" << type << "> FromValue(const base::Value::Dict& value" << error_parameter << ");\n"
+-         << "  static std::optional<" << type << "> FromValue(const base::Value& value" << error_parameter << ");\n"
++         << "  static " << FromValueReturnType(type, with_errors) << " FromValue(const base::Value::Dict& value);\n"
++         << "  static " << FromValueReturnType(type, with_errors) << " FromValue(const base::Value& value);\n"
+          << "  " << type << " Clone() const;\n"
+          << "  base::Value::Dict ToValue() const;\n\n";
+   source << qualified << "::" << type << "() = default;\n"
+@@ -1915,13 +1934,9 @@
+   } else {
+     source << "  return value.is_dict() && Populate(value.GetDict(), out);\n}\n\n";
+   }
+-  source << "std::optional<" << qualified << "> " << qualified << "::FromValue(const base::Value::Dict& value" << error_parameter << ") {\n"
+-         << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+-         << "  return result;\n}\n\n"
+-         << "std::optional<" << qualified << "> " << qualified << "::FromValue(const base::Value& value" << error_parameter << ") {\n"
+-         << "  " << type << " result;\n  if (!Populate(value, result" << error_argument << "))\n    return std::nullopt;\n"
+-         << "  return result;\n}\n\n"
+-         << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n"
++  RenderFromValue(source, qualified, type, "base::Value::Dict", with_errors);
++  RenderFromValue(source, qualified, type, "base::Value", with_errors);
++  source << clone.str() << "  return copy;\n}\n\n" << serialize.str() << "  return value;\n}\n\n"
+          << nested.str();
+   if (used_in_manifest) {
+     source << parse_manifest.str() << "  return true;\n}\n\n";
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -4415,6 +4415,8 @@
+   }
+ }
+ 
++bool ContainsMojomHandles(const MojomType& type, const StructModule& module);
++
+ std::map<std::string, std::string> WriteSharedStructBindings(
+     const StructModule& module, std::string_view path, const MojomCppExport& exports) {
+   CheckBindingPath(path);
+@@ -4446,9 +4448,10 @@
+       ? WriteSharedEnumBindingBodies({module.namespace_name, std::move(exported_enums)}, path, exports)
+       : SharedEnumBindingBodies{};
+   const auto parameters = MethodParameterStructs(module);
+-  const auto has_endpoint = [](const auto& definition) {
+-    return std::ranges::any_of(definition.fields, [](const auto& field) {
+-      return ContainsHandleKind(field.type, true);
++  // module-shared.h.tmpl: _ReferencesAnyHandleOrInterfaceType.
++  const auto has_endpoint = [&module](const auto& definition) {
++    return std::ranges::any_of(definition.fields, [&module](const auto& field) {
++      return ContainsMojomHandles(field.type, module);
+     });
+   };
+   const bool uses_interfaces = !module.interfaces.empty() ||
+@@ -4504,7 +4507,8 @@
+   }
+   view << (has_enums ? enums.data_view : include("-shared-internal.h"));
+   if (uses_interfaces) {
+-    view << "#include \"mojo/public/cpp/bindings/lib/interface_serialization.h\"\n";
++    view << "#include \"mojo/public/cpp/bindings/lib/interface_serialization.h\"\n"
++            "#include \"mojo/public/cpp/system/data_pipe.h\"\n";
+   }
+   if (has_native_structs) {
+     view << "#include \"mojo/public/interfaces/bindings/native_struct.mojom-data-view.h\"\n";
+@@ -4759,6 +4763,68 @@
+   return owner == module.imports.end() ? nullptr : *owner;
+ }
+ 
++// mojom_cpp_generator's _IsHashableKind for a struct of |module|.
++// mojom_cpp_generator._IsHashableKind for a struct or union of this module.
++template <typename Record>
++bool IsHashableRecord(const Record& structure, const StructModule& module,
++                      const rapidjson::Document* typemap) {
++  std::set<std::string, std::less<>> checked;
++  const auto typemapped_unhashable = [&](std::string_view kind) {
++    if (!typemap) {
++      return false;
++    }
++    const auto* mapping = FindCppTypemap(*typemap, kind);
++    return mapping && !TypemapFlag(*mapping, "hashable");
++  };
++  const auto record_hashable = [&](auto&& check_type, const auto& fields, const StructModule& owner) -> bool {
++    return std::ranges::all_of(fields, [&](const auto& field) -> bool { return check_type(check_type, field.type, owner); });
++  };
++  const auto check_type = [&](auto&& self, const MojomType& type, const StructModule& source) -> bool {
++    if (type.nullable) {
++      return false;
++    }
++    if (type.name == "array" || type.name == "map" || type.name == "handle" || type.name.starts_with("handle<") ||
++        FindEndpointKind(type.name)) {
++      return false;
++    }
++    const auto kind = MojomTypemapName(type.resolved.spec);
++    if (kind.empty()) {
++      return true;
++    }
++    if (!checked.insert(std::string(kind)).second) {
++      return true;
++    }
++    const auto* owner = FindRecordOwner(source, kind);
++    if (!owner) {
++      // An enum (or a builtin kind with a spec).
++      return !typemapped_unhashable(kind);
++    }
++    const auto name = kind.substr(kind.rfind('.') + 1);
++    if (const auto record = std::ranges::find(owner->structs, name, &MojomStruct::name);
++        record != owner->structs.end()) {
++      if (record->native_only || typemapped_unhashable(kind)) {
++        return false;
++      }
++      return record_hashable(self, record->fields, *owner);
++    }
++    const auto record = std::ranges::find(owner->unions, name, &MojomUnion::name);
++    if (typemapped_unhashable(kind)) {
++      return false;
++    }
++    return record_hashable(self, record->fields, *owner);
++  };
++  const auto self_kind = module.namespace_name + '.' + structure.name;
++  checked.insert(self_kind);
++  bool native_only = false;
++  if constexpr (requires { structure.native_only; }) {
++    native_only = structure.native_only;
++  }
++  if (native_only || typemapped_unhashable(self_kind)) {
++    return false;
++  }
++  return record_hashable(check_type, structure.fields, module);
++}
++
+ const StructModule* FindEndpointOwner(const StructModule& module, const MojomType& type) {
+   if (!FindEndpointKind(type.name)) {
+     return nullptr;
+@@ -4904,7 +4970,8 @@
+                           const MojomCppExport& exports, bool blink,
+                           const rapidjson::Document* typemap,
+                           std::span<const MojomEnum> nested_enums,
+-                          std::string_view shared_namespace) {
++                          std::string_view shared_namespace,
++                          bool hashable) {
+   const auto& name = structure.name;
+   const std::string pointer = name + "Ptr";
+   const auto bytes = blink ? "::blink::Vector<uint8_t>" : "std::vector<uint8_t>";
+@@ -4991,7 +5058,11 @@
+   bool operator==(const T& other) const { return Equals(other); }
+   template <typename T, EnableIfSame<T>* = nullptr>
+   bool operator!=(const T& other) const { return !Equals(other); }
+-
++)";
++  if (hashable) {
++    header << "\n  size_t Hash(size_t seed) const;\n";
++  }
++  header << R"(
+   template <mojo::internal::SendValidation validation, typename UserType>
+   static Bytes Serialize(UserType* input) {
+     return mojo::internal::SerializeImpl<DataView, Bytes, validation>(input);
+@@ -5072,8 +5143,16 @@
+     source << name << "::" << name << '(' << parameters.str() << ")\n"
+            << "    : " << initializers.str() << " {}\n";
+   }
+-  source << name << "::~" << name << "() = default;\n"
+-         << "void " << name << "::WriteIntoTrace(perfetto::TracedValue context) const {\n"
++  source << name << "::~" << name << "() = default;\n";
++  if (hashable) {
++    source << "size_t " << name << "::Hash(size_t seed) const {\n";
++    for (const auto& field : structure.fields) {
++      source << "  seed = mojo::internal::" << (blink ? "WTFHash" : "Hash") << "(seed, this->" << field.name
++             << ");\n";
++    }
++    source << "  return seed;\n}\n";
++  }
++  source << "void " << name << "::WriteIntoTrace(perfetto::TracedValue context) const {\n"
+          << (structure.fields.empty() ? "  [[maybe_unused]]" : " ")
+          << " auto dict = std::move(context).WriteDictionary();\n";
+   for (const auto& field : structure.fields) {
+@@ -5236,7 +5315,7 @@
+ 
+ void WriteUnionWrapper(std::ostream& header, std::ostream& source,
+                        const MojomUnion& definition, const CppMethodContext& context,
+-                       const MojomCppExport& exports) {
++                       const MojomCppExport& exports, bool hashable) {
+   const auto& name = definition.name;
+   const auto pointer = name + "Ptr";
+   header << "\nclass " << exports.attribute << ' ' << name << " {\n public:\n"
+@@ -5286,6 +5365,19 @@
+            << "  data_.emplace<" << index << ">(" << (by_value ? value : type + "(value)")
+            << ");\n}\n";
+   }
++  if (hashable) {
++    // wrapper_union_class_definition.tmpl: the tag, then the active field.
++    header << "  size_t Hash(size_t seed) const;\n";
++    source << "size_t " << name << "::Hash(size_t seed) const {\n"
++           << "  seed = mojo::internal::HashCombine(seed, static_cast<uint32_t>(which()));\n"
++           << "  switch (which()) {\n";
++    for (size_t index = 0; index < definition.fields.size(); ++index) {
++      source << "    case Tag::k" << MojomAccessorSuffix(definition.fields[index].name) << ":\n"
++             << "      return mojo::internal::" << (context.blink ? "WTFHash" : "Hash")
++             << "(seed, std::get<" << index << ">(data_));\n";
++    }
++    source << "  }\n  NOTREACHED();\n}\n";
++  }
+   header << "\n  Tag which() const {\n"
+             "    constexpr Tag tags[] = {";
+   for (const auto& field : definition.fields) {
+@@ -6128,7 +6220,14 @@
+     const StructModule& module, std::string_view path, const MojomCppExport& exports,
+     bool blink, std::span<const std::string> public_headers,
+     const rapidjson::Document* typemap = nullptr,
+-    std::span<const std::string> trait_headers = {}) {
++    std::span<const std::string> trait_headers = {},
++    // Hash() follows mojom_cpp_generator._IsHashableKind, which needs the
++    // typemap. A variant written without one passes the typemap here, or
++    // nullptr with emit_hash false when every struct is typemapped.
++    const rapidjson::Document* hash_typemap = nullptr, bool emit_hash = true) {
++  const auto is_hashable = [&](const auto& record) {
++    return emit_hash && IsHashableRecord(record, module, hash_typemap ? hash_typemap : typemap);
++  };
+   if (!exports.header.empty()) {
+     CheckBindingPath(exports.header);
+   }
+@@ -6139,6 +6238,14 @@
+     return "#include \"" + std::string(path) + std::string(suffix) + "\"\n";
+   };
+   std::ostringstream forward;
++  // module-forward.h.tmpl: all_enums, nested ones by their flattened name.
++  std::vector<std::pair<std::string, bool>> forward_enums;
++  for (const auto& definition : module.enums) {
++    forward_enums.emplace_back(definition.name, definition.native_only);
++  }
++  for (const auto& definition : module.nested_enums) {
++    forward_enums.emplace_back(definition.flattened_name, definition.native_only);
++  }
+   const auto has_builtin_constants = [](const auto& constants) {
+     return std::ranges::any_of(constants, [](const auto& constant) {
+       return constant.literal.builtin;
+@@ -6147,17 +6254,17 @@
+   if (has_builtin_constants(module.constants)) {
+     forward << "#include <limits>\n";
+   }
+-  if (!module.constants.empty() || !module.enums.empty()) {
++  if (!module.constants.empty() || !forward_enums.empty()) {
+     forward << "#include <stdint.h>\n";
+   }
+   forward << "#include \"mojo/public/cpp/bindings/struct_forward.h\"\n\n";
+   if (std::ranges::any_of(module.structs, &MojomStruct::native_only)) {
+     forward << "#include \"mojo/public/interfaces/bindings/native_struct.mojom-forward.h\"\n";
+   }
+-  if (std::ranges::any_of(module.enums, &MojomEnum::native_only)) {
++  if (std::ranges::any_of(forward_enums, [](const auto& entry) { return entry.second; })) {
+     forward << "namespace mojo { enum class NativeEnum : int32_t; }\n\n";
+   }
+-  if (!blink || !module.interfaces.empty() || !module.enums.empty()) {
++  if (!blink || !module.interfaces.empty() || !forward_enums.empty()) {
+     forward << "namespace " << shared_namespace << " {\n";
+     if (!blink) {
+       for (const auto& structure : module.structs) {
+@@ -6172,20 +6279,19 @@
+     for (const auto& interface : module.interfaces) {
+       forward << "class " << interface.name << "InterfaceBase;\n";
+     }
+-    for (const auto& definition : module.enums) {
+-      if (definition.native_only) {
+-        forward << "using " << definition.name << " = ::mojo::NativeEnum;\n";
++    for (const auto& [name, native_only] : forward_enums) {
++      if (native_only) {
++        forward << "using " << name << " = ::mojo::NativeEnum;\n";
+       } else {
+-        forward << "enum class " << definition.name << " : int32_t;\n";
++        forward << "enum class " << name << " : int32_t;\n";
+       }
+     }
+     forward << "}  // namespace " << shared_namespace << "\n\n";
+   }
+   forward << "namespace " << cpp_namespace << " {\n";
+   if (blink) {
+-    for (const auto& definition : module.enums) {
+-      forward << "using " << definition.name << " = ::" << shared_namespace
+-              << "::" << definition.name << ";\n";
++    for (const auto& [name, native_only] : forward_enums) {
++      forward << "using " << name << " = ::" << shared_namespace << "::" << name << ";\n";
+     }
+   }
+   for (const auto& interface : module.interfaces) {
+@@ -6343,7 +6449,8 @@
+   }
+   std::ostringstream source;
+   source << "// Generated from Mojom. Do not edit.\n\n" << include(variant + ".h")
+-         << "#include \"mojo/public/cpp/bindings/mojo_buildflags.h\"\n"
++         << "#include \"base/trace_event/typed_macros.h\"\n"
++            "#include \"mojo/public/cpp/bindings/mojo_buildflags.h\"\n"
+             "#include \"third_party/perfetto/include/perfetto/tracing/traced_value.h\"\n";
+   if (std::ranges::any_of(module.interfaces, [](const auto& interface) {
+         return std::ranges::any_of(interface.methods, [](const auto& method) {
+@@ -6420,23 +6527,25 @@
+   for (const auto& structure : module.structs) {
+     if (!structure.native_only && InlineStruct(structure)) {
+       WriteStructWrapper(header, source, wrapper_templates, structure, exports, blink, typemap,
+-                         module.nested_enums, shared_namespace);
++                         module.nested_enums, shared_namespace, is_hashable(structure));
+     }
+   }
+   for (const auto& definition : module.unions) {
+     if (InlineUnion(definition)) {
+-      WriteUnionWrapper(header, source, definition, context, exports);
++      WriteUnionWrapper(header, source, definition, context, exports,
++                        is_hashable(definition));
+     }
+   }
+   for (const auto& definition : module.unions) {
+     if (!InlineUnion(definition)) {
+-      WriteUnionWrapper(header, source, definition, context, exports);
++      WriteUnionWrapper(header, source, definition, context, exports,
++                        is_hashable(definition));
+     }
+   }
+   for (const auto& structure : module.structs) {
+     if (!structure.native_only && !InlineStruct(structure)) {
+       WriteStructWrapper(header, source, wrapper_templates, structure, exports, blink, typemap,
+-                         module.nested_enums, shared_namespace);
++                         module.nested_enums, shared_namespace, is_hashable(structure));
+     }
+   }
+   for (const auto& definition : module.unions) {
+@@ -7221,7 +7330,8 @@
+         headers = TypemapPublicHeaders(module.namespace_name, module.structs, typemap);
+       }
+       for (auto& [suffix, contents] :
+-           WriteStructVariantBindings(module, relative, exports, options.blink, headers)) {
++           WriteStructVariantBindings(module, relative, exports, options.blink, headers, nullptr, {},
++                                      geometry_variant ? nullptr : &typemap, !geometry_variant)) {
+         append(suffix, std::move(contents));
+       }
+       continue;
+--- a/src/3rdparty/chromium/content/public/common/BUILD.gn
++++ b/src/3rdparty/chromium/content/public/common/BUILD.gn
+@@ -378,6 +378,11 @@
+   # We don't want Blink variants of these bindings to be generated.
+   disable_variants = true
+ 
++  # drop_data.mojom.cc includes common_param_traits_macros.h, which includes
++  # the multiply-included webplugininfo_param_traits.h that
++  # webplugininfo.mojom.cc includes again: they cannot share a jumbo unit.
++  disable_jumbo = true
++
+   # Must depend on //content/public/common/ instead, for component build.
+   visibility = [
+     ":common_sources",
+--- a/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/services/network/public/mojom/BUILD.gn
+@@ -719,22 +719,9 @@
+   "network_types.mojom",
+ ]
+ 
+-network_timing_typemaps = [
+-  {
+-    types = [
+-      {
+-        mojom = "network.mojom.LoadTimingInfo"
+-        cpp = "::net::LoadTimingInfo"
+-      },
+-      {
+-        mojom = "network.mojom.LoadTimingInfoConnectTiming"
+-        cpp = "::net::LoadTimingInfo::ConnectTiming"
+-      },
+-    ]
+-    traits_headers =
+-        [ "//services/network/public/cpp/load_timing_info_mojom_traits.h" ]
+-    traits_public_deps = [ "//net" ]
+-  },
++# Like upstream, the Blink variant maps only ConnectionInfo and
++# LoadTimingInternalInfo. Blink uses the Mojo structs and enums for the rest.
++network_timing_shared_typemaps = [
+   {
+     types = [
+       {
+@@ -754,6 +741,37 @@
+         mojom = "network.mojom.ConnectionInfo"
+         cpp = "::net::HttpConnectionInfo"
+       },
++    ]
++    traits_headers = [ "//services/network/public/cpp/net_ipc_param_traits.h" ]
++    traits_public_deps = [ "//net" ]
++    if (qt_filc_mojo_files == "") {
++      traits_headers += [
++        "//net/http/http_response_info.h",
++        "//services/network/public/cpp/network_ipc_param_traits.h",
++      ]
++      traits_public_deps += [ "//services/network/public/cpp:ip_address_mojom_support" ]
++    }
++  },
++]
++
++network_timing_cpp_typemaps = [
++  {
++    types = [
++      {
++        mojom = "network.mojom.LoadTimingInfo"
++        cpp = "::net::LoadTimingInfo"
++      },
++      {
++        mojom = "network.mojom.LoadTimingInfoConnectTiming"
++        cpp = "::net::LoadTimingInfo::ConnectTiming"
++      },
++    ]
++    traits_headers =
++        [ "//services/network/public/cpp/load_timing_info_mojom_traits.h" ]
++    traits_public_deps = [ "//net" ]
++  },
++  {
++    types = [
+       {
+         mojom = "network.mojom.CTPolicyCompliance"
+         cpp = "::net::ct::CTPolicyCompliance"
+@@ -765,13 +783,6 @@
+     ]
+     traits_headers = [ "//services/network/public/cpp/net_ipc_param_traits.h" ]
+     traits_public_deps = [ "//net" ]
+-    if (qt_filc_mojo_files == "") {
+-      traits_headers += [
+-        "//net/http/http_response_info.h",
+-        "//services/network/public/cpp/network_ipc_param_traits.h",
+-      ]
+-      traits_public_deps += [ "//services/network/public/cpp:ip_address_mojom_support" ]
+-    }
+   },
+ ]
+ 
+@@ -969,8 +980,8 @@
+     generate_java = true
+     sources = network_timing_sources
+     public_deps = [ "//mojo/public/mojom/base" ]
+-    cpp_typemaps = network_timing_typemaps
+-    blink_cpp_typemaps = cpp_typemaps
++    cpp_typemaps = network_timing_cpp_typemaps + network_timing_shared_typemaps
++    blink_cpp_typemaps = network_timing_shared_typemaps
+     if (!is_ios) {
+       export_class_attribute_blink = "BLINK_PLATFORM_EXPORT"
+       export_define_blink = "BLINK_PLATFORM_IMPLEMENTATION=1"
+@@ -1345,7 +1356,8 @@
+   if (qt_filc_mojo_files == "") {
+     cpp_typemaps += loader_interface_typemaps
+     shared_typemaps += loader_status_typemaps
+-    shared_typemaps += network_timing_typemaps
++    cpp_typemaps += network_timing_cpp_typemaps
++    shared_typemaps += network_timing_shared_typemaps
+     shared_typemaps += request_support_typemaps
+     shared_typemaps += [ parsed_request_cookie_typemap ]
+   }

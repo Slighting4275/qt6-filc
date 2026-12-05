@@ -4367,6 +4367,104 @@ void gritWebUiResources(const TestRun &test, const fs::path &gn)
     std::cout << "Shared WebUI resources pack, aliases, and path map passed\n";
 }
 
+void webIdlDatabase(const TestRun &test, const fs::path &gn)
+{
+    const fs::path bindings = "gen/third_party/blink/renderer/bindings";
+    const auto database = bindings / "web_idl_database.pickle";
+    execute({"ninja", "-C", gn, "-j2", database});
+    const auto toolchain = readFile(gn / "toolchain.ninja");
+
+    // The last command ninja lists for an output is its own action.
+    const auto lastCommand = [&](const fs::path &output) {
+        const auto commands = test.output({"ninja", "-t", "commands", "-s", output}, gn);
+        const auto newline = commands.rfind('\n');
+        return splitCommand(newline == std::string::npos ? commands : commands.substr(newline + 1));
+    };
+    const auto action = [&](const fs::path &output, const std::string &command) {
+        auto args = lastCommand(output);
+        require(args.size() > 2 && fs::path(args[0]).filename() == "qt_filc_header_generators" &&
+                args[1] == command, "Expected the native " + command + " action for " + output.string());
+        return args;
+    };
+    const auto replaceOption = [](Args &args, std::string_view name, const std::string &value) {
+        const auto it = std::ranges::find(args, name);
+        require(it != args.end() && it + 1 != args.end(), "Missing option " + std::string(name));
+        *(it + 1) = value;
+    };
+    action(database, "blink-web-idl-database");
+    require(readFile(gn / database).starts_with("QT-FILC-WEB-IDL-DATABASE 1\n"),
+            "Expected the native self-contained Web IDL database");
+
+    // validate_web_idl, with the arguments ninja would pass.
+    auto validate = action(bindings / "validate_web_idl_results.txt", "blink-web-idl-validate");
+    const auto validated = test.out / "validate_web_idl_results.txt";
+    replaceOption(validate, "--output", validated.string());
+    auto result = test.capture(validate, gn, true);
+    require(result.status == 0 && readFile(validated).contains("Results:\n  No new error\n"),
+            "Expected Blink's IDL files to pass the native validator\n" + result.text);
+
+    // check_generated_file_list, with ninja's response file contents.
+    auto check = action(bindings / "check_generated_file_list_results.txt", "blink-web-idl-check-file-list");
+    const auto rule = toolchain.find("blink-web-idl-check-file-list");
+    const auto rsp_key = toolchain.rfind("rspfile_content = ", rule);
+    require(rule != std::string::npos && rsp_key != std::string::npos, "Missing the file list response contents");
+    const auto rsp_start = rsp_key + std::string_view("rspfile_content = ").size();
+    const auto file_list = toolchain.substr(rsp_start, toolchain.find('\n', rsp_start) - rsp_start);
+    const auto listed = test.out / "generated_file_list.rsp";
+    writeFile(listed, file_list);
+    const auto checked = test.out / "check_generated_file_list_results.txt";
+    replaceOption(check, "--generated_file_list", listed.string());
+    replaceOption(check, "--output", checked.string());
+    result = test.capture(check, gn, true);
+    require(result.status == 0 && readFile(checked).empty(),
+            "Expected every compiled definition to match generated_in_*.gni\n" + result.text);
+
+    // A missing entry must be reported with the path PathManager computes.
+    const std::string dropped = "third_party/blink/renderer/bindings/modules/v8/v8_union_"
+                                "canvasrenderingcontext2d_gpucanvascontext_imagebitmaprenderingcontext_"
+                                "webgl2renderingcontext_webglrenderingcontext.h";
+    const std::string mapped = "third_party/blink/renderer/bindings/modules/v8/v8_union_rendering_context.h";
+    auto trimmed = file_list;
+    const auto at = trimmed.find(" " + mapped);
+    require(at != std::string::npos, "Expected the union_name_map.conf file name for RenderingContext");
+    trimmed.erase(at, mapped.size() + 1);
+    writeFile(listed, trimmed);
+    result = test.capture(check, gn, true);
+    require(result.status != 0 && result.text.contains("\"" + mapped + "\" is generated but not listed") &&
+            !result.text.contains(dropped), "Expected the native check to report the missing union\n" + result.text);
+
+    // An unknown extended attribute must fail validation.
+    auto collect = lastCommand(bindings / "web_idl_in_core.pickle");
+    require(!collect.empty() && fs::path(collect[0]).filename() == "qt_filc_collect_web_idl",
+            "Expected the native Web IDL collector");
+    const auto idl = test.out / "qt_filc_probe.idl";
+    writeFile(idl, "[Exposed=Window, QtFilcUnknownAttribute] interface QtFilcProbe {\n"
+                   "  [RaisesException=Never] undefined probe(long... values, long last);\n};\n");
+    const auto idl_list = test.out / "probe-idl-files.txt";
+    writeFile(idl_list, idl.string() + "\n");
+    const auto group = test.out / "web_idl_in_probe.pickle";
+    replaceOption(collect, "--idl_list_file", idl_list.string());
+    replaceOption(collect, "--output", group.string());
+    result = test.capture(collect, gn, true);
+    require(result.status == 0, "The probe IDL failed to collect\n" + result.text);
+    auto build = action(database, "blink-web-idl-database");
+    const auto probe_database = test.out / "probe_database";
+    replaceOption(build, "--output", probe_database.string());
+    build.erase(std::ranges::find(build, "--") + 1, build.end());
+    build.push_back(group.string());
+    result = test.capture(build, gn, true);
+    require(result.status == 0, "The probe database failed to build\n" + result.text);
+    replaceOption(validate, "--web_idl_database", probe_database.string());
+    result = test.capture(validate, gn, true);
+    require(result.status != 0 &&
+            result.text.contains("[QtFilcUnknownAttribute] is an unknown IDL extended attribute.") &&
+            result.text.contains("[RaisesException=Never] is not supported.") &&
+            result.text.contains("A variadic argument must be written at the end of arguments.") &&
+            result.text.contains("target path  : QtFilcProbe.probe"),
+            "Expected the native validator to report the probe violations\n" + result.text);
+    std::cout << "Native Web IDL database, validator, and generated file list passed\n";
+}
+
 void gritContentResourceMap(const TestRun &test, const fs::path &gn)
 {
     const fs::path directory = "gen/content";
@@ -13742,6 +13840,7 @@ constexpr auto usage =
     "       build/qt-filc-test webui-inferred-declarations GN_DIR\n"
     "       build/qt-filc-test grit-components-resources GN_DIR CHROMIUM_EXECUTABLE\n"
     "       build/qt-filc-test grit-webui-resources GN_DIR\n"
+    "       build/qt-filc-test web-idl-database GN_DIR\n"
     "       build/qt-filc-test grit-component-extension-resource-map GN_DIR\n"
     "       build/qt-filc-test grit-address-input-strings GN_DIR\n"
     "       build/qt-filc-test metrics-builders GN_DIR\n"
@@ -14136,6 +14235,8 @@ int main(int argc, char *argv[])
             gritComponentsResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "grit-webui-resources") {
             gritWebUiResources(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "web-idl-database") {
+            webIdlDatabase(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-content-resource-map") {
             gritContentResourceMap(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-component-extension-resource-map") {
