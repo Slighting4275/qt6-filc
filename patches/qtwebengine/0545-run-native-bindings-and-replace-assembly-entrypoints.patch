@@ -1,0 +1,823 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_mojom_enum_parser.cc
+@@ -9,6 +9,7 @@
+ #include <rapidjson/document.h>
+ 
+ #include <algorithm>
++#include <numeric>
+ #include <array>
+ #include <charconv>
+ #include <cstdint>
+@@ -4975,40 +4976,57 @@
+   const auto& name = structure.name;
+   const std::string pointer = name + "Ptr";
+   const auto bytes = blink ? "::blink::Vector<uint8_t>" : "std::vector<uint8_t>";
+-  std::ostringstream parameters;
+-  std::ostringstream initializers;
+   std::ostringstream defaults;
+   std::ostringstream clones;
++  // Per field, in declaration order: the constructor parameter, its
++  // initializer, and the initializer used when a constructor omits it.
++  std::vector<std::string> field_parameters;
++  std::vector<std::string> field_initializers;
++  std::vector<std::string> field_defaults;
++  bool non_copyable_non_movable = false;
+   for (const auto& field : structure.fields) {
+-    if (parameters.tellp() > 0) {
+-      parameters << ", ";
+-      initializers << ", ";
++    if (clones.tellp() > 0) {
+       clones << ", ";
+     }
+     const auto type = CppWrapperFieldType(field, blink, typemap);
+     const auto kind = MojomTypemapName(field.spec);
+     const auto* mapping = typemap ? FindCppTypemap(*typemap, kind) : nullptr;
++    non_copyable_non_movable = non_copyable_non_movable || (mapping && TypemapFlag(*mapping, "non_copyable_non_movable"));
+     const bool use_struct_ptr =
+         typemap && field.reference && !kind.empty() && !mapping;
+     const bool mapped_by_value = mapping &&
+         (TypemapFlag(*mapping, "move_only") || TypemapFlag(*mapping, "copyable_pass_by_value"));
+     const bool move_field = field.type.name == "array" || field.type.name == "map" ||
+                             DescribeCppHandle(field) || use_struct_ptr || mapped_by_value;
+-    if (field.reference && !move_field) {
+-      parameters << "const " << type << "& ";
+-    } else {
+-      parameters << type << ' ';
+-    }
+-    parameters << field.name << "_in";
+-    initializers << field.name << '(';
+-    if (move_field) {
+-      initializers << "std::move(" << field.name << "_in)";
+-    } else {
+-      initializers << field.name << "_in";
+-    }
+-    initializers << ')';
++    field_parameters.push_back((field.reference && !move_field ? "const " + type + "& " : type + ' ') + field.name +
++                               "_in");
++    field_initializers.push_back(field.name + '(' +
++                                 (move_field ? "std::move(" + field.name + "_in)" : field.name + "_in") + ')');
+     clones << "mojo::Clone(" << field.name << ')';
+   }
++  // mojom_cpp_generator._GetStructConstructors: one constructor per number of
++  // fields a version adds, taking the fields in ordinal order. Types that can
++  // be neither copied nor moved get only the default constructor.
++  std::vector<size_t> ordinal_order(structure.fields.size());
++  std::iota(ordinal_order.begin(), ordinal_order.end(), size_t{0});
++  std::ranges::stable_sort(ordinal_order, {}, [&](size_t index) { return structure.fields[index].ordinal; });
++  std::vector<size_t> parameter_counts;
++  if (!non_copyable_non_movable) {
++    for (size_t position = 0; position < ordinal_order.size(); ++position) {
++      const auto version = structure.fields[ordinal_order[position]].minimum_version.value_or(0);
++      const bool last = position + 1 == ordinal_order.size();
++      if (last || structure.fields[ordinal_order[position + 1]].minimum_version.value_or(0) != version) {
++        parameter_counts.push_back(position + 1);
++      }
++    }
++  }
++  const auto constructor_parameters = [&](size_t count) {
++    std::string out;
++    for (size_t position = 0; position < count; ++position) {
++      out += (position ? ", " : "") + field_parameters[ordinal_order[position]];
++    }
++    return out;
++  };
+   header << "\nclass " << exports.attribute << ' ' << name << " {\n"
+          << "  using Self = " << name << ";\n"
+          << "  using Bytes = " << bytes << ";\n"
+@@ -5025,9 +5043,8 @@
+   }
+   WriteCppMemberConstants(header, structure.constants);
+   header << "\n  " << name << "();\n";
+-  if (!structure.fields.empty()) {
+-    header << "  " << (structure.fields.size() == 1 ? "explicit " : "") << name
+-           << '(' << parameters.str() << ");\n";
++  for (const size_t count : parameter_counts) {
++    header << "  " << (count == 1 ? "explicit " : "") << name << '(' << constructor_parameters(count) << ");\n";
+   }
+   header << "  ~" << name << "();\n\n"
+          << "  template <typename... Args>\n"
+@@ -5114,6 +5131,7 @@
+       }
+     }
+     defaults << (defaults.tellp() > 0 ? ", " : "\n    : ") << field.name << '{' << value << '}';
++    field_defaults.push_back(field.name + '{' + value + '}');
+     header << "  " << type << ' ' << field.name << ";\n";
+   }
+   header << "\n  void WriteIntoTrace(perfetto::TracedValue traced_context) const;\n"
+@@ -5139,9 +5157,18 @@
+            << expression << "; }\n";
+   }
+   source << '\n' << name << "::" << name << "()" << defaults.str() << " {}\n";
+-  if (!structure.fields.empty()) {
+-    source << name << "::" << name << '(' << parameters.str() << ")\n"
+-           << "    : " << initializers.str() << " {}\n";
++  for (const size_t count : parameter_counts) {
++    // Members initialize in declaration order: parameters for the first
++    // |count| ordinals, defaults for the rest.
++    std::vector<bool> is_parameter(structure.fields.size(), false);
++    for (size_t position = 0; position < count; ++position) {
++      is_parameter[ordinal_order[position]] = true;
++    }
++    source << name << "::" << name << '(' << constructor_parameters(count) << ")\n    : ";
++    for (size_t index = 0; index < structure.fields.size(); ++index) {
++      source << (index ? ", " : "") << (is_parameter[index] ? field_initializers[index] : field_defaults[index]);
++    }
++    source << " {}\n";
+   }
+   source << name << "::~" << name << "() = default;\n";
+   if (hashable) {
+@@ -5304,9 +5331,11 @@
+   throw std::runtime_error(module.path.string() + ": unsupported C++ parameter kind " + field.type.name);
+ }
+ 
++// mojom_cpp_generator.ShouldInlineStruct: strings do not prevent inlining.
+ bool InlineStruct(const MojomStruct& definition) {
+-  return definition.fields.size() <= 4 &&
+-         std::ranges::none_of(definition.fields, &StructField::reference);
++  return definition.fields.size() <= 4 && std::ranges::none_of(definition.fields, [](const StructField& field) {
++           return field.reference && field.type.name != "string";
++         });
+ }
+ 
+ bool InlineUnion(const MojomUnion& definition) {
+--- a/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/syscall.cc
++++ b/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/syscall.cc
+@@ -8,6 +8,12 @@
+ #include <errno.h>
+ #include <stdint.h>
+ 
++#if defined(__FILC__)
++#include <sys/prctl.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++#endif
++
+ #include <ostream>
+ 
+ #include "base/check_op.h"
+@@ -21,11 +27,12 @@
+ #if defined(ARCH_CPU_X86_FAMILY) || defined(ARCH_CPU_ARM_FAMILY) || \
+     defined(ARCH_CPU_MIPS_FAMILY)
+ // Number that's not currently used by any Linux kernel ABIs.
+-const int kInvalidSyscallNumber = 0x351d3;
++[[maybe_unused]] const int kInvalidSyscallNumber = 0x351d3;
+ #else
+ #error Unrecognized architecture
+ #endif
+ 
++#if !defined(__FILC__)
+ asm(// We need to be able to tell the kernel exactly where we made a
+     // system call. The C++ compiler likes to sometimes clone or
+     // inline code, which would inadvertently end up duplicating
+@@ -311,8 +318,9 @@
+     ".size SyscallAsm, .-SyscallAsm\n"
+ #endif
+     );  // asm
++#endif  // !defined(__FILC__)
+ 
+-#if defined(__x86_64__)
++#if defined(__x86_64__) && !defined(__FILC__)
+ extern "C" {
+ intptr_t SyscallAsm(intptr_t nr, const intptr_t args[6]);
+ }
+@@ -325,19 +333,68 @@
+ }  // namespace
+ 
+ intptr_t Syscall::InvalidCall() {
++#if defined(__FILC__)
++  // Fil-C traps on syscall numbers its runtime does not know, so report what
++  // the kernel would return for an unimplemented call.
++  return -ENOSYS;
++#else
+   // Explicitly pass eight zero arguments just in case.
+   return Call(kInvalidSyscallNumber, 0, 0, 0, 0, 0, 0, 0, 0);
++#endif
+ }
+ 
++#if defined(__FILC__)
++// Fil-C cannot issue a raw syscall from a fixed userland address, and its
++// runtime validates every pointer a syscall receives, so only the calls the
++// sandbox makes itself are routed through typed libc wrappers. Forwarding a
++// trapped syscall is unsupported: its arguments are raw register values with
++// no capabilities.
++intptr_t Syscall::Call(int nr,
++                       Word p0,
++                       Word p1,
++                       Word p2,
++                       Word p3,
++                       Word p4,
++                       Word p5,
++                       Word p6,
++                       Word p7) {
++  DCHECK(!p6) << " Support for syscalls with more than six arguments not "
++                 "added for this architecture";
++  DCHECK(!p7) << " Support for syscalls with more than six arguments not "
++                 "added for this architecture";
++  if (nr == -1) {
++    // There is no fixed syscall instruction to allow, so the BPF compiler
++    // must not emit the unsafe-trap escape (see EscapePC()).
++    errno = ENOSYS;
++    return -1;
++  }
++  long ret;
++  switch (nr) {
++    case __NR_exit_group:
++      _exit(static_cast<int>(reinterpret_cast<intptr_t>(p0)));
++    case __NR_prctl:
++      ret = prctl(static_cast<int>(reinterpret_cast<intptr_t>(p0)), p1, p2,
++                  p3, p4);
++      break;
++    case __NR_write:
++      ret = write(static_cast<int>(reinterpret_cast<intptr_t>(p0)), p1,
++                  static_cast<size_t>(reinterpret_cast<uintptr_t>(p2)));
++      break;
++    default:
++      return -ENOSYS;
++  }
++  return ret == -1 ? -errno : ret;
++}
++#else
+ intptr_t Syscall::Call(int nr,
+-                       intptr_t p0,
+-                       intptr_t p1,
+-                       intptr_t p2,
+-                       intptr_t p3,
+-                       intptr_t p4,
+-                       intptr_t p5,
+-                       intptr_t p6,
+-                       intptr_t p7) {
++                       Word p0,
++                       Word p1,
++                       Word p2,
++                       Word p3,
++                       Word p4,
++                       Word p5,
++                       Word p6,
++                       Word p7) {
+   // We rely on "intptr_t" to be the exact size as a "void *". This is
+   // typically true, but just in case, we add a check. The language
+   // specification allows platforms some leeway in cases, where
+@@ -431,6 +488,7 @@
+ #endif
+   return ret;
+ }
++#endif  // defined(__FILC__)
+ 
+ void Syscall::PutValueInUcontext(intptr_t ret_val, ucontext_t* ctx) {
+ #if defined(__mips__)
+--- a/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/syscall.h
++++ b/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/syscall.h
+@@ -8,6 +8,8 @@
+ #include <signal.h>
+ #include <stdint.h>
+ 
++#include <type_traits>
++
+ #include "sandbox/linux/system_headers/linux_signal.h"
+ #include "sandbox/sandbox_export.h"
+ 
+@@ -39,7 +41,27 @@
+   // it also does the correct type expansion (e.g. from 32bit to 64bit) where
+   // necessary.
+   // We have to use C-style cast operators as we want to be able to accept both
+-  // integer and pointer types.
++  // integer and pointer types. Fil-C keeps each argument in a pointer-sized
++  // word so that pointer arguments retain their capabilities.
++#if defined(__FILC__)
++  using Word = void*;
++#else
++  using Word = intptr_t;
++#endif
++
++  template <class T>
++  static inline Word ToWord(T value) {
++#if defined(__FILC__)
++    if constexpr (std::is_pointer_v<T> || std::is_null_pointer_v<T>) {
++      return (Word)value;
++    } else {
++      return (Word)(intptr_t)value;
++    }
++#else
++    return (Word)value;
++#endif
++  }
++
+   template <class T0,
+             class T1,
+             class T2,
+@@ -51,14 +73,14 @@
+   static inline intptr_t
+   Call(int nr, T0 p0, T1 p1, T2 p2, T3 p3, T4 p4, T5 p5, T6 p6, T7 p7) {
+     return Call(nr,
+-                (intptr_t)p0,
+-                (intptr_t)p1,
+-                (intptr_t)p2,
+-                (intptr_t)p3,
+-                (intptr_t)p4,
+-                (intptr_t)p5,
+-                (intptr_t)p6,
+-                (intptr_t)p7);
++                ToWord(p0),
++                ToWord(p1),
++                ToWord(p2),
++                ToWord(p3),
++                ToWord(p4),
++                ToWord(p5),
++                ToWord(p6),
++                ToWord(p7));
+   }
+ 
+   template <class T0,
+@@ -71,13 +93,13 @@
+   static inline intptr_t
+   Call(int nr, T0 p0, T1 p1, T2 p2, T3 p3, T4 p4, T5 p5, T6 p6) {
+     return Call(nr,
+-                (intptr_t)p0,
+-                (intptr_t)p1,
+-                (intptr_t)p2,
+-                (intptr_t)p3,
+-                (intptr_t)p4,
+-                (intptr_t)p5,
+-                (intptr_t)p6,
++                ToWord(p0),
++                ToWord(p1),
++                ToWord(p2),
++                ToWord(p3),
++                ToWord(p4),
++                ToWord(p5),
++                ToWord(p6),
+                 0);
+   }
+ 
+@@ -85,12 +107,12 @@
+   static inline intptr_t
+   Call(int nr, T0 p0, T1 p1, T2 p2, T3 p3, T4 p4, T5 p5) {
+     return Call(nr,
+-                (intptr_t)p0,
+-                (intptr_t)p1,
+-                (intptr_t)p2,
+-                (intptr_t)p3,
+-                (intptr_t)p4,
+-                (intptr_t)p5,
++                ToWord(p0),
++                ToWord(p1),
++                ToWord(p2),
++                ToWord(p3),
++                ToWord(p4),
++                ToWord(p5),
+                 0,
+                 0);
+   }
+@@ -137,14 +159,14 @@
+   // On error, this function will return a value between -1 and -4095 which
+   // should be interpreted as -errno.
+   static intptr_t Call(int nr,
+-                       intptr_t p0,
+-                       intptr_t p1,
+-                       intptr_t p2,
+-                       intptr_t p3,
+-                       intptr_t p4,
+-                       intptr_t p5,
+-                       intptr_t p6,
+-                       intptr_t p7);
++                       Word p0,
++                       Word p1,
++                       Word p2,
++                       Word p3,
++                       Word p4,
++                       Word p5,
++                       Word p6,
++                       Word p7);
+ 
+ #if defined(__mips__)
+   // This function basically does on MIPS what SandboxSyscall() is doing on
+--- a/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/public/mojom/BUILD.gn
+@@ -474,10 +474,8 @@
+       "//third_party/blink/renderer/platform/wtf",
+     ]
+     if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
+-      traits_public_deps += [
+-        "//third_party/blink/renderer/bindings:generate_web_idl_image_bitmap_options",
+-        "//third_party/blink/renderer/bindings:generate_web_idl_typedefs",
+-      ]
++      traits_public_deps +=
++          [ "//third_party/blink/renderer/bindings:generate_bindings_all" ]
+     }
+   },
+ ]
+--- a/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/blink/renderer/bindings/BUILD.gn
+@@ -180,157 +180,14 @@
+ web_idl_observable_array_outputs = generated_observable_array_sources_in_core +
+                                    generated_observable_array_sources_in_modules
+ 
+-if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
+-  web_idl_selected_dictionary_outputs = [
+-    "$bindings_gen_dir/core/v8/v8_animation_trigger_options.cc",
+-    "$bindings_gen_dir/core/v8/v8_animation_trigger_options.h",
+-    "$bindings_gen_dir/core/v8/v8_assigned_nodes_options.cc",
+-    "$bindings_gen_dir/core/v8/v8_assigned_nodes_options.h",
+-    "$bindings_gen_dir/core/v8/v8_focus_options.cc",
+-    "$bindings_gen_dir/core/v8/v8_focus_options.h",
+-    "$bindings_gen_dir/core/v8/v8_image_bitmap_options.cc",
+-    "$bindings_gen_dir/core/v8/v8_image_bitmap_options.h",
+-    "$bindings_gen_dir/core/v8/v8_part_init.cc",
+-    "$bindings_gen_dir/core/v8/v8_part_init.h",
+-    "$bindings_gen_dir/core/v8/v8_timeline_range_offset.cc",
+-    "$bindings_gen_dir/core/v8/v8_timeline_range_offset.h",
+-  ]
+-  web_idl_object_union_outputs = [
+-    "$bindings_gen_dir/core/v8/v8_union_childnodepart_documentpartroot.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_childnodepart_documentpartroot.h",
+-    "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_double.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_double.h",
+-    "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_string_unrestricteddouble.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_cssnumericvalue_string_unrestricteddouble.h",
+-    "$bindings_gen_dir/core/v8/v8_union_double_string_timelinerangeoffset.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_double_string_timelinerangeoffset.h",
+-    "$bindings_gen_dir/core/v8/v8_union_element_text.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_element_text.h",
+-    "$bindings_gen_dir/core/v8/v8_union_node_string.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_node_string.h",
+-    "$bindings_gen_dir/core/v8/v8_union_node_string_trustedscript.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_node_string_trustedscript.h",
+-    "$bindings_gen_dir/core/v8/v8_union_string_timelinerangeoffset.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_string_timelinerangeoffset.h",
+-  ]
+-  web_idl_scalar_union_outputs = [
+-    "$bindings_gen_dir/core/v8/v8_union_boolean_string_unrestricteddouble.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_boolean_string_unrestricteddouble.h",
+-    "$bindings_gen_dir/core/v8/v8_union_double_string.cc",
+-    "$bindings_gen_dir/core/v8/v8_union_double_string.h",
+-  ]
+-
+-  action("generate_web_idl_observable_arrays") {
+-    script = qt_filc_header_generators
+-    run_script_directly = true
+-    inputs = []
+-    deps = []
+-    foreach(idl_group, web_idl_group_names) {
+-      inputs += get_target_outputs(":web_idl_in_$idl_group")
+-      deps += [ ":web_idl_in_$idl_group" ]
+-    }
+-    outputs = web_idl_observable_array_outputs
+-    args = [
+-             "blink-web-idl-observable-arrays",
+-             rebase_path(root_gen_dir, root_build_dir),
+-           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
+-           rebase_path(outputs, root_gen_dir)
+-  }
+-
+-  action("generate_web_idl_scalar_unions") {
+-    script = qt_filc_header_generators
+-    run_script_directly = true
+-    inputs = []
+-    deps = []
+-    foreach(idl_group, web_idl_group_names) {
+-      inputs += get_target_outputs(":web_idl_in_$idl_group")
+-      deps += [ ":web_idl_in_$idl_group" ]
+-    }
+-    outputs = web_idl_scalar_union_outputs
+-    args = [
+-             "blink-web-idl-scalar-unions",
+-             rebase_path(root_gen_dir, root_build_dir),
+-           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
+-           rebase_path(outputs, root_gen_dir)
+-  }
+-
+-  action("generate_web_idl_object_unions") {
+-    script = qt_filc_header_generators
+-    run_script_directly = true
+-    inputs = []
+-    deps = []
+-    foreach(idl_group, web_idl_group_names) {
+-      inputs += get_target_outputs(":web_idl_in_$idl_group")
+-      deps += [ ":web_idl_in_$idl_group" ]
+-    }
+-    outputs = web_idl_object_union_outputs
+-    args = [
+-             "blink-web-idl-object-unions",
+-             rebase_path(root_gen_dir, root_build_dir),
+-           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
+-           rebase_path(outputs, root_gen_dir)
+-  }
+-
+-  action("generate_web_idl_enumerations") {
+-    script = qt_filc_header_generators
+-    run_script_directly = true
+-    inputs = []
+-    deps = []
+-    foreach(idl_group, web_idl_group_names) {
+-      inputs += get_target_outputs(":web_idl_in_$idl_group")
+-      deps += [ ":web_idl_in_$idl_group" ]
+-    }
+-    outputs = web_idl_enumeration_outputs
+-    args = [
+-             "blink-web-idl-enumerations",
+-             rebase_path(root_gen_dir, root_build_dir),
+-           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
+-           rebase_path(outputs, root_gen_dir)
+-  }
+-
+-  action("generate_web_idl_typedefs") {
+-    visibility += [ "//third_party/blink/public/mojom:*" ]
+-    script = qt_filc_header_generators
+-    run_script_directly = true
+-    union_name_map = "union_name_map.conf"
+-    ast_inputs = []
+-    deps = []
+-    foreach(idl_group, web_idl_group_names) {
+-      ast_inputs += get_target_outputs(":web_idl_in_$idl_group")
+-      deps += [ ":web_idl_in_$idl_group" ]
+-    }
+-    inputs = [ union_name_map ] + ast_inputs
+-    outputs = web_idl_typedef_outputs
+-    args = [
+-             "blink-web-idl-typedefs",
+-             rebase_path(root_gen_dir, root_build_dir),
+-             rebase_path(union_name_map, root_build_dir),
+-           ] + rebase_path(ast_inputs, root_build_dir) + [ "--" ] +
+-           rebase_path(outputs, root_gen_dir)
+-  }
+-
+-  action("generate_web_idl_image_bitmap_options") {
+-    visibility += [ "//third_party/blink/public/mojom:*" ]
+-    script = qt_filc_header_generators
+-    run_script_directly = true
+-    inputs = []
+-    deps = [ ":generate_web_idl_enumerations" ]
+-    foreach(idl_group, web_idl_group_names) {
+-      inputs += get_target_outputs(":web_idl_in_$idl_group")
+-      deps += [ ":web_idl_in_$idl_group" ]
+-    }
+-    outputs = web_idl_selected_dictionary_outputs
+-    args = [
+-             "blink-web-idl-dictionaries",
+-             rebase_path(root_gen_dir, root_build_dir),
+-           ] + rebase_path(inputs, root_build_dir) + [ "--" ] +
+-           rebase_path(outputs, root_gen_dir)
+-  }
+-}
+-
+ template("generate_bindings") {
+-  action_with_pydeps(target_name) {
+-    script = "scripts/generate_bindings.py"
++  target(qt_filc_web_idl_action, target_name) {
++    if (qt_filc_native_web_idl_database) {
++      script = qt_filc_header_generators
++      run_script_directly = true
++    } else {
++      script = "scripts/generate_bindings.py"
++    }
+ 
+     if (defined(invoker.visibility)) {
+       visibility += invoker.visibility
+@@ -349,7 +206,11 @@
+     ]
+     outputs = invoker.outputs
+ 
+-    args = [
++    args = []
++    if (qt_filc_native_web_idl_database) {
++      args += [ "blink-generate-bindings" ]
++    }
++    args += [
+       "--web_idl_database",
+       rebase_path(web_idl_database, root_build_dir),
+       "--root_src_dir",
+@@ -416,23 +277,11 @@
+   if (use_blink_extensions_webview) {
+     outputs += generated_dictionary_sources_in_extensions_webview
+   }
+-  if (qt_filc_collect_web_idl != "" && qt_filc_header_generators != "") {
+-    outputs -= web_idl_selected_dictionary_outputs
+-    public_deps = [
+-      ":generate_web_idl_enumerations",
+-      ":generate_web_idl_image_bitmap_options",
+-      ":generate_web_idl_observable_arrays",
+-      ":generate_web_idl_object_unions",
+-      ":generate_web_idl_scalar_unions",
+-      ":generate_web_idl_typedefs",
+-    ]
+-  } else {
+-    targets += [
+-      "enumeration",
+-      "typedef",
+-    ]
+-    outputs += web_idl_enumeration_outputs + web_idl_typedef_outputs
+-  }
++  targets += [
++    "enumeration",
++    "typedef",
++  ]
++  outputs += web_idl_enumeration_outputs + web_idl_typedef_outputs
+   targets += [ "interface" ]
+   outputs += generated_interface_sources_in_core +
+              generated_interface_sources_in_modules +
+@@ -449,10 +298,8 @@
+   targets += [ "namespace" ]
+   outputs += generated_namespace_sources_in_core +
+              generated_namespace_sources_in_modules
+-  if (qt_filc_collect_web_idl == "" || qt_filc_header_generators == "") {
+-    targets += [ "observable_array" ]
+-    outputs += web_idl_observable_array_outputs
+-  }
++  targets += [ "observable_array" ]
++  outputs += web_idl_observable_array_outputs
+   targets += [ "sync_iterator" ]
+   outputs += generated_sync_iterator_sources_in_core +
+              generated_sync_iterator_sources_in_modules
+@@ -460,10 +307,6 @@
+   outputs +=
+       generated_union_sources_in_core + generated_union_sources_in_modules +
+       generated_union_sources_for_testing_in_core
+-  if (defined(web_idl_scalar_union_outputs)) {
+-    outputs -= web_idl_scalar_union_outputs
+-    outputs -= web_idl_object_union_outputs
+-  }
+ }
+ 
+ target(qt_filc_web_idl_action, "check_generated_file_list") {
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/css/css_math_function_value.h
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/css/css_math_function_value.h
+@@ -8,6 +8,7 @@
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/css/css_math_expression_node.h"
+ #include "third_party/blink/renderer/core/css/css_primitive_value.h"
++#include "third_party/blink/renderer/core/css/css_value_clamping_utils.h"
+ 
+ namespace blink {
+ 
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/css/style_rule_font_palette_values.cc
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/css/style_rule_font_palette_values.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/core/css/style_rule_font_palette_values.h"
+ 
+ #include "base/numerics/safe_conversions.h"
++#include "third_party/blink/public/mojom/frame/color_scheme.mojom-blink.h"
+ #include "third_party/blink/renderer/core/css/css_color.h"
+ #include "third_party/blink/renderer/core/css/css_font_family_value.h"
+ #include "third_party/blink/renderer/core/css/css_font_palette_values_rule.h"
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/dom/child_node_part.cc
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/dom/child_node_part.cc
+@@ -5,6 +5,7 @@
+ #include "third_party/blink/renderer/core/dom/child_node_part.h"
+ 
+ #include "third_party/blink/renderer/bindings/core/v8/v8_union_node_string.h"
++#include "third_party/blink/renderer/bindings/core/v8/v8_union_node_string_trustedscript.h"
+ #include "third_party/blink/renderer/core/dom/container_node.h"
+ #include "third_party/blink/renderer/core/dom/document_fragment.h"
+ #include "third_party/blink/renderer/core/dom/document_part_root.h"
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.cc
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/exported/web_dev_tools_agent_impl.cc
+@@ -37,6 +37,7 @@
+ 
+ #include "base/auto_reset.h"
+ #include "base/unguessable_token.h"
++#include "ui/gfx/geometry/point_conversions.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/public/platform/web_scoped_page_pauser.h"
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -190,6 +190,7 @@
+ #include "third_party/blink/renderer/platform/wtf/casting.h"
+ #include "third_party/icu/source/common/unicode/uscript.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/gfx/geometry/point_conversions.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+--- a/src/3rdparty/chromium/third_party/crashpad/crashpad/util/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/crashpad/crashpad/util/BUILD.gn
+@@ -15,8 +15,13 @@
+ import("../build/crashpad_buildconfig.gni")
+ import("net/tls.gni")
+ 
++# Fil-C targets cannot assemble the Linux context capture.
++crashpad_util_use_filc = false
++
+ if (crashpad_is_in_chromium) {
+   import("//build/config/sanitizers/sanitizers.gni")
++  import("//build/config/filc.gni")
++  crashpad_util_use_filc = use_filc && current_toolchain == default_toolchain
+ }
+ 
+ if (crashpad_is_apple && !crashpad_is_tvos) {
+@@ -473,7 +478,6 @@
+       "linux/thread_info.cc",
+       "linux/thread_info.h",
+       "linux/traits.h",
+-      "misc/capture_context_linux.S",
+       "misc/paths_linux.cc",
+       "misc/time_linux.cc",
+       "posix/process_info_linux.cc",
+@@ -482,6 +486,11 @@
+       "process/process_memory_sanitized.cc",
+       "process/process_memory_sanitized.h",
+     ]
++    if (crashpad_util_use_filc) {
++      sources += [ "misc/capture_context_linux_filc.cc" ]
++    } else {
++      sources += [ "misc/capture_context_linux.S" ]
++    }
+   }
+ 
+   if (crashpad_is_win) {
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -7213,7 +7213,10 @@
+     "src/heap/base/worklist.cc",
+   ]
+ 
+-  if (!v8_use_filc_cppgc_stack_roots) {
++  # Fil-C targets cannot assemble the register-push trampolines; stack.cc
++  # uses the Fil-C stack position instead.
++  if (!v8_use_filc_cppgc_stack_roots &&
++      !(use_filc && current_toolchain == default_toolchain)) {
+     if (current_cpu == "x64") {
+       if (is_win) {
+         # Prefer a masm version with unwind directives.
+--- a/src/3rdparty/chromium/v8/src/heap/base/stack.cc
++++ b/src/3rdparty/chromium/v8/src/heap/base/stack.cc
+@@ -6,7 +6,7 @@
+ 
+ #include <limits>
+ 
+-#ifdef V8_FILC_STACK_ROOT_PROBE
++#if defined(V8_FILC_STACK_ROOT_PROBE) || defined(__FILC__)
+ #include <stdfil.h>
+ #endif
+ 
+@@ -17,7 +17,7 @@
+ 
+ namespace heap::base {
+ 
+-#ifndef V8_FILC_STACK_ROOT_PROBE
++#if !defined(V8_FILC_STACK_ROOT_PROBE) && !defined(__FILC__)
+ // Function with architecture-specific implementation:
+ // Pushes all callee-saved registers to the stack and invokes the callback,
+ // passing the supplied pointers (stack and argument) and the intended stack
+@@ -335,7 +335,10 @@
+ 
+ void Stack::TrampolineCallbackHelper(void* argument,
+                                      IterateStackCallback callback) {
+-#ifdef V8_FILC_STACK_ROOT_PROBE
++#if defined(V8_FILC_STACK_ROOT_PROBE) || defined(__FILC__)
++  // Fil-C cannot assemble the register spill. The marker is the current
++  // Fil-C stack position; complete root discovery on Fil-C needs the
++  // V8_FILC_STACK_ROOT_PROBE path and its patched compiler.
+   callback(this, argument, zstack_pointer());
+ #else
+   PushAllRegistersAndIterateStack(this, argument, callback);
+--- /dev/null
++++ b/src/3rdparty/chromium/third_party/crashpad/crashpad/util/misc/capture_context_linux_filc.cc
+@@ -0,0 +1,47 @@
++// Copyright 2026 The Crashpad Authors
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++
++#include "util/misc/capture_context.h"
++
++#include <stdint.h>
++#include <string.h>
++#include <ucontext.h>
++
++#if !defined(__FILC__) || !defined(__x86_64__)
++#error This file implements CaptureContext() for Fil-C on x86-64 Linux only
++#endif
++
++namespace crashpad {
++
++// Fil-C cannot assemble capture_context_linux.S, and its getcontext() leaves
++// the general registers zero. This version records what Fil-C exposes as
++// plain numbers: the caller's resume address and the caller's stack pointer.
++// The stack pointer is this function's native frame base plus the saved frame
++// pointer and return address, matching the value the assembly version stores.
++// Every other register stays zero, so a handler can still walk the native
++// stack from the recorded instruction and stack pointers.
++__attribute__((noinline)) void CaptureContext(NativeCPUContext* cpu_context) {
++  memset(cpu_context, 0, sizeof(*cpu_context));
++  getcontext(cpu_context);
++
++  const uintptr_t frame =
++      reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++  const uintptr_t resume =
++      reinterpret_cast<uintptr_t>(__builtin_return_address(0));
++  greg_t* gregs = cpu_context->uc_mcontext.gregs;
++  gregs[REG_RIP] = static_cast<greg_t>(resume);
++  gregs[REG_RSP] = static_cast<greg_t>(frame + 2 * sizeof(uintptr_t));
++}
++
++}  // namespace crashpad

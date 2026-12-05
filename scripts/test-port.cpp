@@ -4475,6 +4475,13 @@ void bindGen(const TestRun &test, const fs::path &gn)
     require(!database_action.empty() && fs::path(database_action[0]).filename() == "qt_filc_header_generators",
             "Expected the native Web IDL database action");
     const fs::path tool = database_action[0];
+    const fs::path interface_header = bindings / "core/v8/v8_dom_rect_read_only.h";
+    const auto bindings_commands = test.output({"ninja", "-t", "commands", "-s", interface_header}, gn);
+    const auto bindings_action =
+        splitCommand(bindings_commands.substr(bindings_commands.rfind('\n', bindings_commands.size() - 2) + 1));
+    require(bindings_action.size() > 1 && fs::path(bindings_action[0]).filename() == "qt_filc_header_generators" &&
+                bindings_action[1] == "blink-generate-bindings",
+            "generate_bindings_all must run the native bindings generator");
 
     // The ported code_node_test.py and code_node_cxx_test.py.
     auto result = test.capture({tool, "blink-bind-gen-self-test"}, gn, true);
@@ -13394,6 +13401,145 @@ void externalReferences(const TestRun &test, const fs::path &gn, const fs::path 
     execute({executable});
 }
 
+// Runs the Fil-C replacements for Crashpad's context capture and the seccomp
+// syscall trampoline, compiled from the patched sources at -O0 and -O2.
+void filcNativeEntrypoints(const TestRun &test, const fs::path &gn)
+{
+    const auto chromium = test.root / "build/qt-webengine-6.12/src/3rdparty/chromium";
+    const auto gen = gn / "gen";
+    const auto capture = test.out / "capture-main.cc";
+    writeFile(capture, R"cpp(
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <ucontext.h>
+#include "util/misc/capture_context.h"
+
+namespace {
+// Returns the permissions and name of the mapping that contains |address|.
+bool Mapping(uintptr_t address, char* perms, char* name)
+{
+    FILE* maps = fopen("/proc/self/maps", "r");
+    char line[512];
+    bool found = false;
+    while (!found && fgets(line, sizeof line, maps)) {
+        unsigned long low, high;
+        name[0] = 0;
+        if (sscanf(line, "%lx-%lx %4s %*s %*s %*s %255s", &low, &high, perms, name) >= 3)
+            found = address >= low && address < high;
+    }
+    fclose(maps);
+    return found;
+}
+
+uintptr_t g_caller_frame;
+uintptr_t g_after_call;
+
+__attribute__((noinline)) void Capture(ucontext_t* context)
+{
+    g_caller_frame = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    crashpad::CaptureContext(context);
+    g_after_call = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+}
+}  // namespace
+
+int main()
+{
+    ucontext_t context;
+    memset(&context, 0xa5, sizeof context);
+    Capture(&context);
+    const greg_t* gregs = context.uc_mcontext.gregs;
+    const uintptr_t pc = static_cast<uintptr_t>(gregs[REG_RIP]);
+    const uintptr_t sp = static_cast<uintptr_t>(gregs[REG_RSP]);
+    char perms[8], name[256];
+    if (!Mapping(pc, perms, name) || perms[2] != 'x' || !strstr(name, "capture"))
+        return 10;
+    if (!Mapping(sp, perms, name) || strcmp(name, "[stack]") != 0)
+        return 11;
+    if (sp > g_caller_frame || g_caller_frame - sp > 4096)
+        return 12;
+    if (gregs[REG_RBX] != 0 || gregs[REG_RBP] != 0)
+        return 13;
+    puts("capture ok");
+    return 0;
+}
+)cpp");
+    const auto syscall = test.out / "syscall-main.cc";
+    writeFile(syscall, R"cpp(
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "sandbox/linux/seccomp-bpf/syscall.h"
+
+using sandbox::Syscall;
+
+int main()
+{
+    int fds[2];
+    if (pipe(fds) != 0)
+        return 10;
+    const char message[] = "capability";
+    if (Syscall::Call(__NR_write, fds[1], message, sizeof message - 1) != sizeof message - 1)
+        return 11;
+    char back[sizeof message] = {};
+    if (read(fds[0], back, sizeof back - 1) != sizeof message - 1 || strcmp(back, message) != 0)
+        return 12;
+    if (Syscall::Call(__NR_write, -1, message, 1) != -EBADF)
+        return 13;
+    errno = 0;
+    if (Syscall::Call(-1) != -1 || errno != ENOSYS)
+        return 14;
+    if (Syscall::InvalidCall() != -ENOSYS || Syscall::Call(__NR_getppid) != -ENOSYS)
+        return 15;
+    const int dumpable = prctl(PR_GET_DUMPABLE, 0, 0, 0, 0);
+    if (Syscall::Call(__NR_prctl, PR_GET_DUMPABLE, nullptr, (void*)0, 0) != dumpable)
+        return 16;
+    const pid_t child = fork();
+    if (child == 0)
+        Syscall::Call(__NR_exit_group, 7);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 7)
+        return 17;
+    puts("syscall ok");
+    return 0;
+}
+)cpp");
+    const auto compiler = (test.fil / "bin/fil++").string();
+    for (const std::string optimization : {"-O0", "-O2"}) {
+        const auto captureBinary = test.out / ("capture" + optimization);
+        execute({compiler, "-std=c++20", optimization, "-Wall", "-Werror",
+                 "-I" + (chromium / "third_party/crashpad/crashpad").string(),
+                 "-I" + chromium.string(), "-I" + gen.string(), capture,
+                 chromium / "third_party/crashpad/crashpad/util/misc/capture_context_linux_filc.cc",
+                 "-o", captureBinary});
+        test.expect({captureBinary}, 0, "capture ok");
+
+        const auto syscallBinary = test.out / ("syscall" + optimization);
+        execute({compiler, "-std=c++20", optimization, "-DNDEBUG", "-DSANDBOX_IMPLEMENTATION",
+                 "-I" + chromium.string(), "-I" + gen.string(),
+                 "-I" + (chromium / "third_party/abseil-cpp").string(),
+                 "-I" + (chromium / "base/allocator/partition_allocator/src").string(),
+                 "-I" + (gen / "base/allocator/partition_allocator/src").string(), syscall,
+                 chromium / "sandbox/linux/seccomp-bpf/syscall.cc", "-o", syscallBinary});
+        test.expect({syscallBinary}, 0, "syscall ok");
+    }
+
+    // The Fil-C targets must compile neither trampoline.
+    const auto commands = test.output({"ninja", "-C", gn, "-t", "commands",
+                                       "obj/third_party/crashpad/crashpad/util/libutil.a"});
+    require(commands.contains("capture_context_linux_filc.cc") &&
+                !commands.contains("capture_context_linux.S"),
+            "Crashpad util still assembles the Linux context capture");
+    const auto heapBase = readFile(gn / "gen/v8/v8_heap_base_jumbo_1.cc");
+    require(heapBase.contains("heap/base/stack.cc") && !heapBase.contains("push_registers_asm"),
+            "V8 heap base still includes the register-push trampoline");
+    std::cout << "Fil-C Crashpad context capture, seccomp syscalls, and V8 stack marker passed\n";
+}
+
 void profilerMarker(const TestRun &test, const fs::path &embedded)
 {
     const auto generated = readFile(embedded);
@@ -14118,6 +14264,7 @@ constexpr auto usage =
     "       build/qt-filc-test blink-document-policy GN_DIR\n"
     "       build/qt-filc-test quick-effect-maker-ui BUILD_DIR INSTALL_PREFIX\n"
     "       build/qt-filc-test google-api-key-check GN_EXECUTABLE CHROMIUM_SOURCE GN_DIR\n"
+    "       build/qt-filc-test filc-native-entrypoints CORE_GN_DIR\n"
     "       build/qt-filc-test profiler-marker EMBEDDED.S\n"
     "       build/qt-filc-test sarcasm CASE\n"
     "       build/qt-filc-test stack-root CASE\n";
@@ -14758,6 +14905,8 @@ int main(int argc, char *argv[])
         } else if (argc == 5 && command == "google-api-key-check") {
             googleApiKeyCheck(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]),
                               fs::absolute(arguments[4]));
+        } else if (argc == 3 && command == "filc-native-entrypoints") {
+            filcNativeEntrypoints(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "profiler-marker") {
             profilerMarker(TestRun{}, arguments[2]);
         } else if (argc == 3 && command == "sarcasm") {

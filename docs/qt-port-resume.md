@@ -4,7 +4,54 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0544` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0544` followed on 2026-12-05.
+The published checkpoint runs through WebEngine patch `0545` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05.
+
+## Resume from patch 0545
+
+Patch `0545` runs Blink's bindings generator natively in the Core build and replaces three of the four native assembly objects.
+
+`generate_bindings_all` in `third_party/blink/renderer/bindings/BUILD.gn` now runs `qt_filc_header_generators blink-generate-bindings` when `qt_filc_native_web_idl_database` is set. The ad hoc enumeration, typedef, observable array, union and dictionary actions are gone, and `blink/public/mojom` depends on `generate_bindings_all` alone. The `bind-gen` regression checks that ninja runs the native command for `v8_dom_rect_read_only.h`.
+
+The first full Core build with native bindings exposed include gaps that jumbo ordering had hidden, fixed with explicit includes:
+
+- `css_math_function_value.h` includes `css_value_clamping_utils.h`.
+- `child_node_part.cc` includes `v8_union_node_string_trustedscript.h`.
+- `web_dev_tools_agent_impl.cc` and `web_view_impl.cc` include `ui/gfx/geometry/point_conversions.h`.
+- `style_rule_font_palette_values.cc` includes `color_scheme.mojom-blink.h`.
+
+It also exposed two differences from upstream in the native mojom generator (`qt_filc_mojom_enum_parser.cc`):
+
+- A struct is inlined when it has at most four fields and no reference fields other than strings, as `ShouldInlineStruct` decides.
+- Structs get one constructor per version boundary, taking fields in ordinal order, as `_GetStructConstructors` does. A field whose typemap is `non_copyable_non_movable` leaves only the default constructor. Single-parameter constructors are `explicit`.
+
+Native mojom headers still include fewer headers than upstream's `module.h.tmpl`, which adds the imports' variant headers and each typemap's `extra_public_headers`. Expect more transitive-include gaps from that until the generator does the same.
+
+Fil-C replacements for the native assembly, used only on the Fil-C target toolchain. The native V8 snapshot toolchain keeps the original assembly:
+
+- **V8 heap base.** `Stack::TrampolineCallbackHelper` passes `zstack_pointer()` as the stack marker, as the stack-root probe does, and `v8/BUILD.gn` drops `push_registers_asm.cc`. Complete root discovery still needs the `V8_FILC_STACK_ROOT_PROBE` path and its patched compiler.
+- **Seccomp syscall.** A Fil-C pointer converted to `intptr_t` loses its capability, so `write` through the old `Syscall::Call` trapped. Fil-C's `syscall()` also panics on numbers outside its table. On Fil-C, `Syscall::Call` carries its arguments as `void*` words and routes the sandbox's own `write`, `prctl` and `exit_group` calls through libc. `Call(-1)` reports `ENOSYS`, so `EscapePC()` builds policies without the unsafe-trap escape. Every other number returns `-ENOSYS`. Forwarding a trapped syscall is unsupported because its arguments are raw register values. `InvalidCall()` returns `-ENOSYS` without a call.
+- **Crashpad context capture.** `capture_context_linux_filc.cc` replaces `capture_context_linux.S`. Stock Fil-C's `getcontext()` leaves the registers zero. The replacement records the caller's resume address from `__builtin_return_address(0)`, which lies in the executable's text. It records the caller's stack pointer as the native frame base plus two words, which lies in `[stack]` below the caller's frame. Other registers stay zero.
+
+The new `filc-native-entrypoints` regression builds the Crashpad and seccomp sources into fixtures at `-O0` and `-O2` and runs them. It checks where the captured registers point, a pointer argument surviving `write`, `-errno` results, the escape query, an unsupported call, `prctl` and `exit_group`. It also checks that the Core graph compiles the Fil-C capture source and that the V8 heap base jumbo no longer includes the trampoline.
+
+`embedded.o` remains. It holds V8's 2,137 builtins as machine code, and the installed assembler stops at the first unannotated function, `Builtins_DeoptimizationEntry_Eager`. Fil-C patches `0014` to `0020` (the sarcasm decoder and frame work recorded in the [module status](qt-module-status.md)) apply cleanly as a series to the Fil-C checkout but are not in `/opt/fil`.
+
+The `qt_api_features.h` failure in `extensions_api_provider_qt.o` is a profile artifact. The `dawn-version/core` profile reuses Qt's CMake-generated `BUILD.gn` files, whose absolute include paths point into `webengine-config-resumed`, while the profile generates the header under its own `gen/ABS_PATH`. A CMake-driven build does not hit it. Before the full build, sync the Qt headers with `ninja -C build/qt-addons/webengine-config-resumed src/core/api/WebEngineCore_sync_headers`, or 121 Qt sources fail to find `QtWebEngineCore` headers.
+
+Results:
+
+- The first full Core build with native bindings (`full-core-0545b.log`) compiled everything except the four assembly objects and `qt_api_features.h`. The rebuild with the replacements (`full-core-0545c.log`) compiled `syscall.o`, `capture_context_linux_filc.o` and `v8_heap_base_jumbo_1.o` and stopped with two failures: `embedded.o` and the profile artifact.
+- `validate.sh` rebuilt the generator tools in Core and PDF and passed all 15 regressions, including `filc-native-entrypoints`. `prepare-webengine --check` applied the series through `0545` and left the scratch directory empty.
+
+Logs are in `build/port-tests/webengine-filc-resume-0545`.
+
+
+Next steps:
+
+1. Bring the patched sarcasm into the build and annotate V8's builtins so `embedded.o` assembles, starting from the eager-deoptimization builtin and the open loop-depth proof.
+2. Make native mojom headers include imports' variant headers and typemap `extra_public_headers`, as upstream does.
+3. Retire the ad hoc Web IDL generator subcommands that `blink-generate-bindings` replaced.
+4. Link `QtWebEngineCore` and run the browser smoke test.
 
 ## Resume from patch 0544
 

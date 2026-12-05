@@ -4,6 +4,13 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-05
 
+### Checkpoint through WebEngine patch `0545`
+
+- Switched Blink's `generate_bindings_all` to the native bindings generator in patch `0545` and removed the ad hoc Web IDL actions it replaces. The first full Core build with native bindings compiled all of Blink after five include fixes for gaps that jumbo ordering had hidden.
+- Matched upstream's mojom rules for inlined structs (at most four fields, no reference fields except strings) and versioned struct constructors (one per version boundary, in ordinal order). Generated content code had called the four-argument `MediaPosition` constructor and expected an inlined image annotation struct.
+- Replaced three native assembly objects on Fil-C targets. The V8 heap base uses the Fil-C stack position as its scan marker. The seccomp `Syscall::Call` keeps pointer arguments as pointers, routes its own `write`, `prctl` and `exit_group` through libc, and returns `-ENOSYS` instead of panicking on syscalls Fil-C cannot make. Crashpad's context capture records the caller's real resume address and stack pointer. Native toolchains keep the original assembly.
+- Added the `filc-native-entrypoints` regression, which runs the Crashpad and seccomp replacements at `-O0` and `-O2` and checks the Core graph no longer builds the trampolines. All 15 regressions passed. The Core build now stops only at V8's `embedded.o` and a profile-only `qt_api_features.h` include. [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0544`
 
 - Ported Blink's bindings generator (`generate_bindings.py` with `bind_gen/`) to Fil-C C++ in patch `0544`. This includes the `CodeNode` and Mako template framework and every generator kind: enumerations, typedefs, observable arrays, callback functions and interfaces, unions, dictionaries, interfaces, namespaces, async and sync iterators, the origin-trial property installer, and the cross-component initializer. On the full Web IDL database the native generator writes all 4,556 sources GN declares in about 20 seconds. All 2,650 generated C++ sources pass a syntax check with the Blink bindings flags.
