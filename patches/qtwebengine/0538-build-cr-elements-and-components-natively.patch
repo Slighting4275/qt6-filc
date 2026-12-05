@@ -1,0 +1,814 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -7,6 +7,7 @@
+ #include <tree_sitter/api.h>
+ 
+ #include <algorithm>
++#include <cctype>
+ #include <charconv>
+ #include <cmath>
+ #include <cstdint>
+@@ -41,6 +42,13 @@
+              : ts_node_child_by_field_name(node, field.data(), field.size());
+ }
+ 
++// A named child, or a null node when `node` is null or has no such child.
++TSNode NamedChild(TSNode node, uint32_t index) {
++  return ts_node_is_null(node) || index >= ts_node_named_child_count(node)
++             ? TSNode{}
++             : ts_node_named_child(node, index);
++}
++
+ bool HasToken(TSNode node, std::string_view token) {
+   for (uint32_t i = 0; i < ts_node_child_count(node); ++i) {
+     const auto child = ts_node_child(node, i);
+@@ -76,6 +84,14 @@
+       ")");
+ }
+ 
++// Names the member too: lowered sources can shift the reported line.
++[[noreturn]] void Unsupported(const fs::path& path, TSNode node, std::string_view name) {
++  throw std::invalid_argument(
++      path.string() + ":" + std::to_string(ts_node_start_point(node).row + 1) +
++      " contains unsupported TypeScript syntax (" + std::string(Kind(node)) + " " +
++      std::string(name) + ")");
++}
++
+ bool IsTypeAnnotation(std::string_view kind) {
+   return kind == "type_annotation" || kind == "asserts_annotation" ||
+          kind == "type_predicate_annotation";
+@@ -1919,6 +1935,66 @@
+   return false;
+ }
+ 
++std::string InferFunctionResult(std::string_view source, TSNode function);
++TSNode ProgramOf(TSNode node);
++std::optional<std::pair<std::string_view, std::string_view>> ImportOf(
++    std::string_view source, TSNode program, std::string_view local, bool include_types);
++
++// The type of `Mixin(Base)` or `Outer(Inner(Base))` with imported mixins and
++// an imported or local base class, through instantiation expressions so the
++// base keeps its static side as in tsc's declaration.
++std::string MixinApplicationType(std::string_view source, TSNode value) {
++  if (Kind(value) != "call_expression") {
++    return {};
++  }
++  const auto program = ProgramOf(value);
++  std::vector<std::string_view> mixins;
++  while (Kind(value) == "call_expression") {
++    const auto callee = Field(value, "function");
++    const auto arguments = Field(value, "arguments");
++    if (Kind(callee) != "identifier" || HasToken(value, "optional_chain") ||
++        !ts_node_is_null(Field(value, "type_arguments")) ||
++        ts_node_named_child_count(arguments) != 1 ||
++        !ImportOf(source, program, NodeText(source, callee), false)) {
++      return {};
++    }
++    mixins.push_back(NodeText(source, callee));
++    value = ts_node_named_child(arguments, 0);
++  }
++  const auto base = NodeText(source, value);
++  if (Kind(value) != "identifier" ||
++      (!ImportOf(source, program, base, false) && !HasLocalClass(source, value, base))) {
++    return {};
++  }
++  std::string type = "typeof " + std::string(base);
++  for (auto mixin = mixins.rbegin(); mixin != mixins.rend(); ++mixin) {
++    type = "ReturnType<typeof " + std::string(*mixin) + '<' + type + ">>";
++  }
++  return type;
++}
++
++// The arrow function of `(() => { ... })()`, called without arguments.
++TSNode ImmediatelyInvokedArrow(TSNode value) {
++  if (Kind(value) != "call_expression") {
++    return {};
++  }
++  const auto callee = Field(value, "function");
++  if (Kind(callee) != "parenthesized_expression" || ts_node_named_child_count(callee) != 1) {
++    return {};
++  }
++  const auto arrow = ts_node_named_child(callee, 0);
++  if (HasToken(value, "optional_chain") ||
++      !ts_node_is_null(Field(value, "type_arguments")) ||
++      ts_node_named_child_count(Field(value, "arguments")) != 0 ||
++      Kind(arrow) != "arrow_function" || HasToken(arrow, "async") ||
++      Kind(Field(arrow, "body")) != "statement_block" ||
++      ts_node_is_null(Field(arrow, "parameters")) ||
++      ts_node_named_child_count(Field(arrow, "parameters")) != 0) {
++    return {};
++  }
++  return arrow;
++}
++
+ void AppendConstantDeclaration(const fs::path& path,
+                                std::string_view source,
+                                TSNode variable,
+@@ -1967,6 +2043,12 @@
+              !HasToken(value, "optional_chain") &&
+              !LocalEnumType(source, value).empty()) {
+     type = NodeText(source, value);
++  } else if (!(constructed_type = MixinApplicationType(source, value)).empty()) {
++    type = constructed_type;
++  } else if (const auto iife = ImmediatelyInvokedArrow(value);
++             !ts_node_is_null(iife) &&
++             !(constructed_type = InferFunctionResult(source, iife)).empty()) {
++    type = constructed_type;
+   } else if (Kind(value) == "member_expression" ||
+              Kind(value) == "call_expression") {
+     constructed_type = ImportedValueType(path, source, value, namespaces);
+@@ -2380,6 +2462,21 @@
+         declarations += value_type.empty() ? std::string(NodeText(source, inferred))
+                                            : ": " + value_type;
+       }
++    } else if (kind == "method_definition" && Visibility(source, member) == "private" &&
++               NodeText(source, member_name) != "constructor" && !HasToken(member, "get") &&
++               !HasToken(member, "set")) {
++      // tsc declares private methods by name only, without a signature.
++      declarations += "private ";
++      if (HasToken(member, "static")) {
++        declarations += "static ";
++      }
++      if (HasToken(member, "override")) {
++        declarations += "override ";
++      }
++      declarations += NodeText(source, member_name);
++      if (HasToken(member, "?")) {
++        declarations += '?';
++      }
+     } else if (kind == "method_definition" || kind == "abstract_method_signature") {
+       const auto parameters = Field(member, "parameters");
+       const auto result = Field(member, "return_type");
+@@ -2394,7 +2491,7 @@
+       if (Kind(parameters) != "formal_parameters" ||
+           (!constructor && !setter && inferred.empty() && !IsTypeAnnotation(Kind(result))) ||
+           (constructor && HasToken(member, "static"))) {
+-        Unsupported(path, member);
++        Unsupported(path, member, NodeText(source, member_name));
+       }
+       auto modifier_start = start;
+       for (uint32_t j = 0; j < ts_node_child_count(member); ++j) {
+@@ -2584,6 +2681,285 @@
+   return left + " | " + right;
+ }
+ 
++// Drops null and undefined from a union, as `a || b` does for `a`.
++// Indexed access types keep their members, so NonNullable wraps them.
++std::string WithoutNullish(std::string_view type) {
++  std::vector<std::string_view> parts;
++  int nesting = 0;
++  size_t start = 0;
++  for (size_t i = 0; i <= type.size(); ++i) {
++    const char c = i < type.size() ? type[i] : '|';
++    if (c == '<' || c == '(' || c == '[' || c == '{') {
++      ++nesting;
++    } else if (c == '>' || c == ')' || c == ']' || c == '}') {
++      --nesting;
++    } else if (c == '|' && nesting == 0) {
++      auto part = type.substr(start, i - start);
++      const auto first = part.find_first_not_of(" \t\r\n");
++      const auto last = part.find_last_not_of(" \t\r\n");
++      if (first == part.npos) {
++        return {};
++      }
++      parts.push_back(part.substr(first, last + 1 - first));
++      start = i + 1;
++    }
++  }
++  std::string result;
++  for (const auto part : parts) {
++    if (part == "null" || part == "undefined") {
++      continue;
++    }
++    if (!result.empty()) {
++      result += " | ";
++    }
++    result += part.ends_with("\"]") ? "NonNullable<" + std::string(part) + '>' : std::string(part);
++  }
++  return result;
++}
++
++using SyntaxTree = std::unique_ptr<TSTree, decltype(&ts_tree_delete)>;
++SyntaxTree ParseSource(const fs::path& path, std::string_view source, bool allow_errors);
++std::string InferFunctionResult(std::string_view source, TSNode function);
++
++// Set while EmitDevToolsTypeScript runs, for types tsc reads from another module.
++const TypeScriptModuleSource* active_module_source = nullptr;
++
++TSNode ProgramOf(TSNode node) {
++  while (!ts_node_is_null(node) && Kind(node) != "program") {
++    node = ts_node_parent(node);
++  }
++  return node;
++}
++
++// The module and exported name behind an imported binding.
++std::optional<std::pair<std::string_view, std::string_view>> ImportOf(
++    std::string_view source, TSNode program, std::string_view local, bool include_types) {
++  for (uint32_t i = 0; i < ts_node_named_child_count(program); ++i) {
++    const auto statement = ts_node_named_child(program, i);
++    const auto from = Field(statement, "source");
++    if (Kind(statement) != "import_statement" || Kind(from) != "string" ||
++        (!include_types && HasToken(statement, "type"))) {
++      continue;
++    }
++    auto module = NodeText(source, from);
++    module = module.substr(1, module.size() - 2);
++    for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++      const auto clause = ts_node_named_child(statement, j);
++      const auto bindings = ts_node_named_child(clause, 0);
++      if (Kind(clause) != "import_clause" || Kind(bindings) != "named_imports") {
++        continue;
++      }
++      for (uint32_t k = 0; k < ts_node_named_child_count(bindings); ++k) {
++        const auto binding = ts_node_named_child(bindings, k);
++        const auto name = Field(binding, "name");
++        const auto alias = Field(binding, "alias");
++        if (Kind(binding) == "import_specifier" &&
++            NodeText(source, ts_node_is_null(alias) ? name : alias) == local &&
++            (include_types || !HasToken(binding, "type"))) {
++          return std::pair(module, NodeText(source, name));
++        }
++      }
++    }
++  }
++  return std::nullopt;
++}
++
++// Resolves `relative`, written in the module `base`, as seen from the module
++// that imported `base`. Bare and absolute specifiers stay as they are.
++std::string RebaseModuleSpecifier(std::string_view base, std::string_view relative) {
++  if (!relative.starts_with("./") && !relative.starts_with("../")) {
++    return std::string(relative);
++  }
++  std::string_view prefix;
++  for (const std::string_view scheme : {"chrome://", "chrome-untrusted://", "//"}) {
++    if (base.starts_with(scheme)) {
++      prefix = scheme;
++      break;
++    }
++  }
++  const auto rest = base.substr(prefix.size());
++  auto joined = (fs::path(std::string(rest)).parent_path() / std::string(relative))
++                    .lexically_normal()
++                    .generic_string();
++  if (!prefix.empty()) {
++    return joined.starts_with("..") ? std::string{} : std::string(prefix) + joined;
++  }
++  return joined.starts_with("../") ? joined : "./" + joined;
++}
++
++// A top-level class, interface, type alias, enum or constant, through
++// `export` and `declare` wrappers.
++TSNode TopLevelDeclaration(std::string_view source, TSNode program, std::string_view name) {
++  for (uint32_t i = 0; i < ts_node_named_child_count(program); ++i) {
++    auto statement = ts_node_named_child(program, i);
++    if (Kind(statement) == "export_statement") {
++      statement = Field(statement, "declaration");
++    }
++    if (Kind(statement) == "ambient_declaration") {
++      statement = ts_node_named_child(statement, 0);
++    }
++    if (Kind(statement) == "lexical_declaration") {
++      for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++        const auto variable = ts_node_named_child(statement, j);
++        if (Kind(variable) == "variable_declarator" &&
++            NodeText(source, Field(variable, "name")) == name) {
++          return variable;
++        }
++      }
++    } else if (!ts_node_is_null(statement) && NodeText(source, Field(statement, "name")) == name) {
++      return statement;
++    }
++  }
++  return {};
++}
++
++// Writes a type node from `module` so that it names the same types from the
++// importing module, with tsc's import("...") qualifiers.
++bool AppendForeignType(std::string_view source, TSNode program, std::string_view module,
++                       TSNode type, std::string& out) {
++  const auto kind = Kind(type);
++  if (kind == "type_query" || kind == "nested_type_identifier" || kind == "this_type" ||
++      kind == "infer_type") {
++    return false;
++  }
++  if (kind == "type_identifier") {
++    const auto name = NodeText(source, type);
++    if (const auto imported = ImportOf(source, program, name, true)) {
++      const auto specifier = RebaseModuleSpecifier(module, imported->first);
++      if (specifier.empty()) {
++        return false;
++      }
++      out += "import(\"" + specifier + "\")." + std::string(imported->second);
++    } else if (!ts_node_is_null(TopLevelDeclaration(source, program, name))) {
++      out += "import(\"" + std::string(module) + "\")." + std::string(name);
++    } else {
++      out += name;
++    }
++    return true;
++  }
++  auto copied = ts_node_start_byte(type);
++  for (uint32_t i = 0; i < ts_node_named_child_count(type); ++i) {
++    const auto child = ts_node_named_child(type, i);
++    out += source.substr(copied, ts_node_start_byte(child) - copied);
++    if (!AppendForeignType(source, program, module, child, out)) {
++      return false;
++    }
++    copied = ts_node_end_byte(child);
++  }
++  out += source.substr(copied, ts_node_end_byte(type) - copied);
++  return true;
++}
++
++bool IsPrimitiveTypeText(std::string_view type) {
++  for (size_t i = 0; i < type.size();) {
++    if (!std::isalpha(static_cast<unsigned char>(type[i]))) {
++      ++i;
++      continue;
++    }
++    auto end = i;
++    while (end < type.size() && std::isalnum(static_cast<unsigned char>(type[end]))) {
++      ++end;
++    }
++    constexpr std::string_view primitives[]{"string", "number", "boolean", "void",
++                                            "null", "undefined", "bigint", "symbol"};
++    if (!std::ranges::contains(primitives, type.substr(i, end - i))) {
++      return false;
++    }
++    i = end;
++  }
++  return true;
++}
++
++// The type of `super.member`, or of `super.member()` when `call` is set, for
++// a base from `module`: an imported class, or a mixin declared to return
++// `T & Constructor<Interface>`.
++std::string ForeignMemberType(std::string_view module, std::string_view exported, bool mixin,
++                              std::string_view member, bool is_static, bool call) {
++  if (!active_module_source || !*active_module_source || (mixin && is_static)) {
++    return {};
++  }
++  const auto loaded = (*active_module_source)(module);
++  if (!loaded) {
++    return {};
++  }
++  const auto& [path, text] = *loaded;
++  const auto tree = ParseSource(path, text, false);
++  const auto program = ts_tree_root_node(tree.get());
++  const auto declaration = TopLevelDeclaration(text, program, exported);
++  TSNode body{};
++  if (mixin) {
++    TSNode returned{};
++    const auto value = Field(declaration, "value");
++    if (Kind(declaration) != "variable_declarator") {
++      return {};
++    }
++    if (Kind(value) == "arrow_function") {
++      returned = NamedChild(Field(value, "return_type"), 0);
++    } else {
++      const auto function = NamedChild(Field(declaration, "type"), 0);
++      if (Kind(function) == "function_type") {
++        returned = Field(function, "return_type");
++      }
++    }
++    if (Kind(returned) != "intersection_type") {
++      return {};
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(returned); ++i) {
++      const auto part = ts_node_named_child(returned, i);
++      const auto arguments = Field(part, "type_arguments");
++      const auto contract = NamedChild(arguments, 0);
++      if (Kind(part) == "generic_type" && NodeText(text, Field(part, "name")) == "Constructor" &&
++          ts_node_named_child_count(arguments) == 1 && Kind(contract) == "type_identifier") {
++        const auto interface = TopLevelDeclaration(text, program, NodeText(text, contract));
++        if (Kind(interface) == "interface_declaration" &&
++            ts_node_is_null(Field(interface, "type_parameters"))) {
++          body = Field(interface, "body");
++        }
++      }
++    }
++  } else if (IsClassDeclaration(Kind(declaration)) &&
++             ts_node_is_null(Field(declaration, "type_parameters"))) {
++    body = Field(declaration, "body");
++  }
++  if (ts_node_is_null(body)) {
++    return {};
++  }
++  for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++    const auto candidate = ts_node_named_child(body, i);
++    const auto kind = Kind(candidate);
++    if (NodeText(text, Field(candidate, "name")) != member ||
++        HasToken(candidate, "static") != is_static ||
++        !ts_node_is_null(Field(candidate, "type_parameters"))) {
++      continue;
++    }
++    TSNode annotation{};
++    if ((kind == "method_signature" || kind == "method_definition") &&
++        HasToken(candidate, "get") == !call && !HasToken(candidate, "set")) {
++      annotation = Field(candidate, "return_type");
++    } else if ((kind == "property_signature" || kind == "public_field_definition") && !call) {
++      annotation = Field(candidate, "type");
++    } else {
++      return {};
++    }
++    if (Kind(annotation) == "type_annotation") {
++      std::string type;
++      return AppendForeignType(text, program, module, ts_node_named_child(annotation, 0), type)
++                 ? type
++                 : std::string{};
++    }
++    if (kind != "method_definition" || !ts_node_is_null(annotation)) {
++      return {};
++    }
++    // Only a self-contained inferred type can be copied into another module.
++    const auto saved = active_module_source;
++    active_module_source = nullptr;
++    auto inferred = InferFunctionResult(text, candidate);
++    active_module_source = saved;
++    return IsPrimitiveTypeText(inferred) ? inferred : std::string{};
++  }
++  return {};
++}
++
+ class FunctionResultInference {
+  public:
+   FunctionResultInference(std::string_view source, TSNode function)
+@@ -2607,9 +2983,9 @@
+     while (count > 0 && Kind(ts_node_named_child(body, count - 1)) == "comment") {
+       --count;
+     }
+-    // A direct return at the end of the body rules out an implicit undefined.
++    // A return on every path at the end of the body rules out an implicit undefined.
+     if (Kind(body) != "statement_block" || count == 0 ||
+-        Kind(ts_node_named_child(body, count - 1)) != "return_statement") {
++        !EndsInReturn(ts_node_named_child(body, count - 1))) {
+       return {};
+     }
+     std::set<std::string> types;
+@@ -2624,6 +3000,29 @@
+   }
+ 
+  private:
++  // A return statement, a block ending in one, or an if/else whose branches
++  // both end in one.
++  static bool EndsInReturn(TSNode statement) {
++    const auto kind = Kind(statement);
++    if (kind == "return_statement") {
++      return true;
++    }
++    if (kind == "statement_block") {
++      auto count = ts_node_named_child_count(statement);
++      while (count > 0 && Kind(ts_node_named_child(statement, count - 1)) == "comment") {
++        --count;
++      }
++      return count > 0 && EndsInReturn(ts_node_named_child(statement, count - 1));
++    }
++    if (kind == "if_statement") {
++      const auto alternative = Field(statement, "alternative");
++      return Kind(alternative) == "else_clause" &&
++             EndsInReturn(Field(statement, "consequence")) &&
++             EndsInReturn(NamedChild(alternative, 0));
++    }
++    return false;
++  }
++
+   bool CollectReturns(TSNode node, std::set<std::string>& types) const {
+     const auto kind = Kind(node);
+     if (IsFunctionScope(kind) || IsClassDeclaration(kind) || kind == "class") {
+@@ -2715,6 +3114,12 @@
+     if (std::ranges::contains(constructors, name) && IsGlobal(identifier, name)) {
+       return "typeof " + std::string(name);
+     }
++    if ((name == "window" || name == "document") && IsGlobal(identifier, name)) {
++      return "typeof " + std::string(name);
++    }
++    if (const auto type = TopLevelLetType(identifier, name); !type.empty()) {
++      return std::string(type);
++    }
+     const auto constant = TopLevelConstant(source_, identifier, name);
+     if (const auto type = TypeText(source_, Field(constant, "type")); !type.empty()) {
+       return std::string(type);
+@@ -2749,6 +3154,118 @@
+         return std::string(TypeText(source_, Field(member, "return_type")));
+       }
+     }
++    return InheritedMemberType(name);
++  }
++
++  // A member the class does not declare is inherited or declared in a merged
++  // interface, so the class's own instance type names it.
++  std::string InheritedMemberType(std::string_view name) const {
++    const auto body = ts_node_parent(function_);
++    if (Kind(body) != "class_body" || HasToken(function_, "static")) {
++      return {};
++    }
++    for (uint32_t i = 0; i < ts_node_named_child_count(body); ++i) {
++      if (NodeText(source_, Field(ts_node_named_child(body, i), "name")) == name) {
++        return {};
++      }
++    }
++    const auto declaration = ts_node_parent(body);
++    auto scope = ts_node_parent(declaration);
++    if (Kind(scope) == "export_statement") {
++      scope = ts_node_parent(scope);
++    }
++    const auto class_name = Field(declaration, "name");
++    if (!IsClassDeclaration(Kind(declaration)) || Kind(scope) != "program" ||
++        Kind(class_name) != "type_identifier" ||
++        !ts_node_is_null(Field(declaration, "type_parameters"))) {
++      return {};
++    }
++    return std::string(NodeText(source_, class_name)) + "[\"" + std::string(name) + "\"]";
++  }
++
++  std::string_view TopLevelLetType(TSNode use, std::string_view name) const {
++    if (HasLocalBinding(source_, use, name)) {
++      return {};
++    }
++    const auto program = ProgramOf(use);
++    for (uint32_t i = 0; i < ts_node_named_child_count(program); ++i) {
++      auto statement = ts_node_named_child(program, i);
++      if (Kind(statement) == "export_statement") {
++        statement = Field(statement, "declaration");
++      }
++      if (Kind(statement) != "lexical_declaration" || !HasToken(statement, "let")) {
++        continue;
++      }
++      for (uint32_t j = 0; j < ts_node_named_child_count(statement); ++j) {
++        const auto variable = ts_node_named_child(statement, j);
++        if (Kind(variable) == "variable_declarator" &&
++            NodeText(source_, Field(variable, "name")) == name) {
++          return TypeText(source_, Field(variable, "type"));
++        }
++      }
++    }
++    return {};
++  }
++
++  // `super.member`, or `super.member()` with `call`, through the class's
++  // extends clause: an imported class, or local mixin applications of one.
++  std::string SuperMemberType(TSNode property, bool call) const {
++    const auto body = ts_node_parent(function_);
++    const auto declaration = ts_node_parent(body);
++    if (Kind(body) != "class_body" || !IsClassDeclaration(Kind(declaration))) {
++      return {};
++    }
++    TSNode base{};
++    for (uint32_t i = 0; i < ts_node_named_child_count(declaration); ++i) {
++      const auto heritage = ts_node_named_child(declaration, i);
++      for (uint32_t j = 0; Kind(heritage) == "class_heritage" &&
++           j < ts_node_named_child_count(heritage); ++j) {
++        const auto clause = ts_node_named_child(heritage, j);
++        if (Kind(clause) == "extends_clause") {
++          base = Field(clause, "value");
++        }
++      }
++    }
++    if (Kind(base) != "identifier") {
++      return {};
++    }
++    const auto program = ProgramOf(function_);
++    struct Candidate {
++      std::string_view module;
++      std::string_view exported;
++      bool mixin;
++    };
++    std::vector<Candidate> candidates;
++    if (const auto imported = ImportOf(source_, program, NodeText(source_, base), false)) {
++      candidates.push_back({imported->first, imported->second, false});
++    } else {
++      auto value = Field(TopLevelConstant(source_, base, NodeText(source_, base)), "value");
++      while (Kind(value) == "call_expression") {
++        const auto callee = Field(value, "function");
++        const auto arguments = Field(value, "arguments");
++        const auto mixin = Kind(callee) == "identifier"
++            ? ImportOf(source_, program, NodeText(source_, callee), false)
++            : std::nullopt;
++        if (!mixin || ts_node_named_child_count(arguments) == 0) {
++          return {};
++        }
++        candidates.push_back({mixin->first, mixin->second, true});
++        value = ts_node_named_child(arguments, 0);
++      }
++      if (Kind(value) == "identifier") {
++        if (const auto imported = ImportOf(source_, program, NodeText(source_, value), false)) {
++          candidates.push_back({imported->first, imported->second, false});
++        }
++      }
++    }
++    const auto name = NodeText(source_, property);
++    for (const auto& candidate : candidates) {
++      auto type = ForeignMemberType(candidate.module, candidate.exported, candidate.mixin, name,
++                                    HasToken(function_, "static"), call);
++      if (!type.empty()) {
++        return type;
++      }
++    }
+     return {};
+   }
+ 
+@@ -2776,9 +3293,31 @@
+     if (Kind(callee) == "member_expression" && !HasToken(callee, "optional_chain")) {
+       const auto receiver = Field(callee, "object");
+       const auto method = NodeText(source_, Field(callee, "property"));
++      if (Kind(receiver) == "super") {
++        return SuperMemberType(Field(callee, "property"), true);
++      }
++      if (Kind(receiver) == "this") {
++        const auto inherited = InheritedMemberType(method);
++        return inherited.empty() ? std::string{} : "ReturnType<" + inherited + '>';
++      }
++      if (method == "concat") {
++        // Array.prototype.concat returns the receiver's array type.
++        auto owner = ExpressionType(receiver, depth + 1);
++        if ((owner.ends_with("[]") || owner.starts_with("Array<")) &&
++            owner.find_first_of("|&") == owner.npos) {
++          return owner;
++        }
++        return {};
++      }
+       if (Kind(receiver) == "identifier") {
+         const auto object = NodeText(source_, receiver);
+         if (IsGlobal(callee, object)) {
++          if (object == "Object" && method == "freeze" &&
++              ts_node_named_child_count(Field(call, "arguments")) == 1) {
++            const auto frozen = ExpressionType(ts_node_named_child(Field(call, "arguments"), 0),
++                                               depth + 1);
++            return frozen.empty() ? std::string{} : "Readonly<" + frozen + '>';
++          }
+           if (object == "Math" && (method == "round" || method == "sqrt")) {
+             return "number";
+           }
+@@ -2789,6 +3328,12 @@
+         if (method == "substr" && IdentifierType(receiver, depth + 1) == "string") {
+           return "string";
+         }
++        // String and number methods are not generic, so ReturnType reads
++        // their result directly.
++        if (const auto owner = IdentifierType(receiver, depth + 1);
++            owner == "string" || owner == "number") {
++          return "ReturnType<" + owner + "[\"" + std::string(method) + "\"]>";
++        }
+       }
+       return {};
+     }
+@@ -2863,6 +3408,9 @@
+       if (Kind(object) == "this") {
+         return ThisMemberType(property);
+       }
++      if (Kind(object) == "super") {
++        return SuperMemberType(property, false);
++      }
+       return MemberType(ExpressionType(object, depth + 1), NodeText(source_, property));
+     }
+     if (kind == "unary_expression" && HasToken(value, "!")) {
+@@ -2881,6 +3429,25 @@
+          ExpressionType(Field(value, "right"), depth + 1) == "string")) {
+       return "string";
+     }
++    if (kind == "binary_expression" && Kind(Field(value, "operator")) == "||") {
++      auto left = ExpressionType(Field(value, "left"), depth + 1);
++      return left.empty() ? std::string{}
++                          : MergeReturnTypes(WithoutNullish(left),
++                                             ExpressionType(Field(value, "right"), depth + 1));
++    }
++    if (kind == "assignment_expression") {
++      return ExpressionType(Field(value, "right"), depth + 1);
++    }
++    if (kind == "new_expression") {
++      const auto constructor = Field(value, "constructor");
++      const auto class_name = NodeText(source_, constructor);
++      if (Kind(constructor) == "identifier" && ts_node_is_null(Field(value, "type_arguments")) &&
++          !HasLocalBinding(source_, value, class_name) &&
++          (imported_values_.contains(class_name) || HasLocalClass(source_, value, class_name))) {
++        return std::string(class_name);
++      }
++      return {};
++    }
+     if (kind == "null") {
+       return "null";
+     }
+@@ -6561,7 +7128,13 @@
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(const fs::path& path,
+                                                 std::string_view source,
+                                                 DevToolsTypeScriptMode mode,
+-                                                const TypeScriptTypeOnlyBinding& type_only_binding) {
++                                                const TypeScriptTypeOnlyBinding& type_only_binding,
++                                                const TypeScriptModuleSource& module_source) {
++  struct ModuleSourceScope {
++    const TypeScriptModuleSource* saved;
++    ~ModuleSourceScope() { active_module_source = saved; }
++  } module_source_scope{active_module_source};
++  active_module_source = &module_source;
+   const auto tree = ParseSource(path, source);
+   const auto root = ts_tree_root_node(tree.get());
+   if (mode == DevToolsTypeScriptMode::kLegacyJavaScript) {
+@@ -6711,6 +7284,11 @@
+          local = local_declarations.find(base)) {
+       base = ClassBaseName(source, local->second);
+     }
++    // A class can extend a local constant such as `const Base = Mixin(Element)`,
++    // which the declarations must then declare.
++    if (annotated && !base.empty() && !ts_node_is_null(TopLevelConstant(source, root, base))) {
++      required_local_declarations.insert(base);
++    }
+   }
+   std::vector<SourceEdit> edits;
+   std::string decoration_helper = "__qtFilcDecorate";
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.h
+@@ -7,9 +7,11 @@
+ 
+ #include <filesystem>
+ #include <functional>
++#include <optional>
+ #include <span>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ namespace qt_filc {
+@@ -34,11 +36,18 @@
+ using TypeScriptTypeOnlyBinding =
+     std::function<bool(std::string_view module, std::string_view name)>;
+ 
++// Reads a module the emitted file imports, by its specifier, so that
++// declarations can use types tsc infers from another module. Returns the
++// module's path and TypeScript text, or nothing when it is not available.
++using TypeScriptModuleSource = std::function<
++    std::optional<std::pair<std::filesystem::path, std::string>>(std::string_view module)>;
++
+ DevToolsTypeScriptOutput EmitDevToolsTypeScript(
+     const std::filesystem::path& path,
+     std::string_view source,
+     DevToolsTypeScriptMode mode,
+-    const TypeScriptTypeOnlyBinding& type_only_binding = {});
++    const TypeScriptTypeOnlyBinding& type_only_binding = {},
++    const TypeScriptModuleSource& module_source = {});
+ 
+ // Returns the module specifiers of a JavaScript module's static import and
+ // export-from statements, in source order. Dynamic imports are rejected.
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -310,6 +310,20 @@
+     return result;
+   }
+ 
++  // The path and lowered TypeScript text of a module that `from` imports.
++  std::optional<std::pair<fs::path, std::string>> Source(const fs::path& from,
++                                                         std::string_view module) {
++    const auto file = Find(from, module);
++    if (!file) {
++      return std::nullopt;
++    }
++    auto [cached, load] = sources_.try_emplace(*file);
++    if (load) {
++      cached->second = LowerTypeScriptAutoAccessors(*file, ReadNormalizedText(*file));
++    }
++    return std::pair(*file, cached->second);
++  }
++
+  private:
+   std::optional<fs::path> Find(const fs::path& from, std::string_view module) const {
+     std::vector<fs::path> candidates;
+@@ -507,7 +521,8 @@
+                                      " from " + std::string(module) + " in " + file.string());
+           }
+           return kind == TypeScriptSymbolKind::kType;
+-        });
++        },
++        [&](std::string_view module) { return exports.Source(file, module); });
+     if (!std::ranges::contains(excluded, source)) {
+       manifest.push_back(script.generic_string());
+     }
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/app_management/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/app_management/BUILD.gn
+@@ -71,6 +71,7 @@
+ }
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_app_management"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_components/commerce/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_components/commerce/BUILD.gn
+@@ -6,6 +6,7 @@
+ import("//ui/webui/webui_features.gni")
+ 
+ build_webui("build") {
++  filc_native = true
+   grd_prefix = "cr_components_commerce"
+ 
+   ts_files = [
+--- a/src/3rdparty/chromium/ui/webui/resources/cr_elements/BUILD.gn
++++ b/src/3rdparty/chromium/ui/webui/resources/cr_elements/BUILD.gn
+@@ -249,5 +249,6 @@
+   webui_context_type = "relative"
+   generate_grdp = true
+   grd_resource_path_prefix = rebase_path(".", "//ui/webui/resources")
++  filc_native = true
+   generate_code_cache = enable_webui_generate_code_cache
+ }

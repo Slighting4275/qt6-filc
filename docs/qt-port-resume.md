@@ -4,7 +4,36 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0534` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0534` followed the same evening.
+The published checkpoint runs through WebEngine patch `0538` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0538` followed the same evening.
+
+## Resume from patch 0538
+
+Patch `0535` bundles WebUI modules natively. `bundle_js.gni` gains a `filc_native` branch that runs `webui-bundle-js`. The emitter keeps live bindings through import cycles and reassigned `export let` bindings. Patch `0536` moves the neterror bundle and the three interstitial bundles to that branch.
+
+Patch `0537` builds `components_resources` with the native GRIT packer. `-E name=value` grit flags now reach the packer as `--define`, and inlined pages expand `%ROOT_GEN_DIR%` to the generated root. It also fixes a `0535` bug: a bundle whose entry exports nothing no longer ends in `export {}`. These pages inline the bundles as classic scripts, where that clause was a syntax error. The new `grit-components-resources` regression loads the neterror and interstitial pages in headless Chromium. Without the template data the C++ side supplies, only `loadTimeData` may fail, never the parse.
+
+Patch `0538` moves `cr_elements` and the `commerce` and `app_management` components to the native TypeScript action. The declaration emitter now infers:
+
+- `super.m()` and `super.x` through an imported base class or the mixin's `T & Constructor<Interface>` return type, with tsc's `import("...")` qualifiers. The library supplies module sources through a new `TypeScriptModuleSource` callback.
+- Inherited and merged-interface members as `Class["member"]`, `this.method()` as `ReturnType<Class["method"]>`, and `window` or `document` members as indexed access types.
+- Private methods by name only, `a || b`, assignments, `new` of a known class, if/else returns, `concat`, `Object.freeze`, and string and number methods.
+- Immediately invoked arrow constants, and the local `const Base = Mixin(Element)` constants that classes extend. These are typed as `ReturnType<typeof Mixin<typeof Element>>`. Before this patch, those bases were missing from every mixin-based declaration file.
+
+The `webui-inferred-declarations` regression covers these cases with a fixture. A method error now names the member, because lowered sources can shift the reported line.
+
+The full Core build after `0537`, with `cr_elements` native, reported 21 failures. See `build/port-tests/webengine-filc-resume-0537/full-core-0538.log`. Unblocking `cr_elements` exposed 16 WebUI `build_ts` targets that still use the stubbed Python action:
+
+- `cr_components`: `managed_dialog`, `cr_shortcut_input`, `customize_color_scheme_mode`, `help_bubble`, `localized_link`, `managed_footnote`, and `most_visited`.
+- Content: `attribution_reporting`, `media`, `process`, `quota`, and `traces_internals`.
+- Others: `usb_internals`, `chrome_urls`, `flags`, and `safe_browsing`.
+
+The other five are the four native assembly objects and the Web IDL database.
+
+Next steps:
+
+1. Add `filc_native = true` to those 16 targets and fix emitter gaps one target at a time with the `cr-native.sh` loop in `build/port-tests/webengine-filc-resume-0537`.
+2. Port the Blink Web IDL database action.
+3. Replace or annotate the four assembly objects for Fil-C.
 
 ## Resume from patch 0534
 

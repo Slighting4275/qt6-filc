@@ -4269,6 +4269,54 @@ void gritSourceRootInputs(const TestRun &test, const fs::path &gn)
     std::cout << "GRIT source-root inputs and the dev UI pack passed\n";
 }
 
+void gritComponentsResources(const TestRun &test, const fs::path &gn, const fs::path &browser)
+{
+    const fs::path package = "gen/components/components_resources.pak";
+    const fs::path header = "gen/components/grit/components_resources.h";
+    execute({"ninja", "-C", gn, "-j2", package});
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", package}, gn));
+    const auto define = std::ranges::find(command, "--define");
+    require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+                command[1] == "--build-data-pack" && define != command.end() && define + 1 != command.end() &&
+                std::string_view(*(define + 1)).starts_with("about_credits_file=gen/"),
+            "GRIT -E path variables must reach the native pack as --define");
+    const auto ids = readFile(gn / header);
+    const auto data = readFile(gn / package);
+    const auto page = [&](std::string_view symbol) {
+        const auto name = "#define " + std::string(symbol) + " ";
+        const auto at = ids.find(name);
+        require(at != std::string::npos, "Missing " + std::string(symbol) + " in " + header.string());
+        const auto bytes = readDataPackResource(data, static_cast<uint16_t>(std::stoul(ids.substr(at + name.size()))));
+        require(bytes.has_value() && bytes->starts_with("\x1f\x8b"), "Expected a gzip page " + std::string(symbol));
+        const auto stored = test.out / (std::string(symbol) + ".gz");
+        writeFile(stored, std::string(*bytes));
+        const auto inflated = test.capture({"gzip", "-dc", stored});
+        require(inflated.status == 0, "Packed page is not valid gzip: " + std::string(symbol));
+        return inflated.text;
+    };
+    for (const auto symbol : {"IDR_NET_ERROR_HTML", "IDR_SECURITY_INTERSTITIAL_HTML",
+                              "IDR_SECURITY_INTERSTITIAL_QUIET_HTML",
+                              "IDR_SECURITY_INTERSTITIAL_SUPERVISED_USER_HTML"}) {
+        const auto text = page(symbol);
+        require(!text.contains("%ROOT_GEN_DIR%") && !text.contains("<script src=") &&
+                    text.contains("</script>"),
+                std::string(symbol) + " must inline its %ROOT_GEN_DIR% bundle");
+        // The pages load as classic scripts. Without the C++ template data,
+        // only loadTimeData may fail, never the parse.
+        const auto html = test.out / (std::string(symbol) + ".html");
+        writeFile(html, text);
+        const auto rendered = test.capture({
+            browser, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+            "--enable-logging=stderr", "--v=0", "--virtual-time-budget=2000",
+            "--user-data-dir=" + (test.out / "browser").string(), "--dump-dom", "file://" + html.string(),
+        }, {}, true);
+        require(rendered.status == 0 && !rendered.text.contains("SyntaxError") &&
+                    !rendered.text.contains("ReferenceError"),
+                std::string(symbol) + " must parse as a classic page\n" + rendered.text);
+    }
+    std::cout << "Components resources pack with GRIT path variables passed\n";
+}
+
 void gritContentResourceMap(const TestRun &test, const fs::path &gn)
 {
     const fs::path directory = "gen/content";
@@ -8988,6 +9036,100 @@ class Counter extends LitElement {
     std::cout << "Shared WebUI resources, Lit lint, and auto-accessor behavior passed\n";
 }
 
+void webUiBundleJs(const TestRun &test, const fs::path &gn, const fs::path &browser)
+{
+    const fs::path interstitials = "gen/components/security_interstitials/core/browser/resources";
+    const std::vector<fs::path> bundles{
+        "gen/components/neterror/resources/bundled/neterror.rollup.js",
+        interstitials / "interstitial_large/interstitial_large.rollup.js",
+        interstitials / "interstitial_webview_quiet/interstitial_webview_quiet.rollup.js",
+        interstitials / "interstitial_webview_supervised_user/interstitial_webview_supervised_user.rollup.js",
+    };
+    Args build{"ninja", "-C", gn, "-j2"};
+    for (const auto &bundle : bundles)
+        build.push_back(bundle.string());
+    execute(build);
+    fs::path generator;
+    for (const auto &bundle : bundles) {
+        const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", bundle}, gn));
+        require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+                action[1] == "webui-bundle-js", "Expected the native bundler for " + bundle.string());
+        generator = gn / action[0];
+    }
+
+    // An import cycle with a reassigned `export let`, and a prefix mapping.
+    const auto source = test.out / "src";
+    const auto external = test.out / "ext";
+    fs::create_directories(source);
+    fs::create_directories(external);
+    writeFile(external / "lib.js", "export const tag = 'ext';\n");
+    writeFile(source / "a.js", R"(import {fromB} from './b.js';
+export let counter = 0;
+export function bump() {
+  counter++;
+  return fromB();
+}
+)");
+    writeFile(source / "b.js", R"(import {counter} from './a.js';
+export function fromB() {
+  const shadow = (counter) => counter;
+  return shadow(counter);
+}
+)");
+    writeFile(source / "entry.js", R"(import {counter, bump} from './a.js';
+import {tag} from 'chrome://fixture/lib.js';
+const before = counter;
+const seen = bump();
+const record = {counter};
+if (before === 0 && counter === 1 && seen === 1 && record.counter === 1 && tag === 'ext') {
+  document.body.dataset.bundle = 'pass';
+}
+)");
+    const auto output = test.out / "out";
+    execute({generator, "webui-bundle-js", "--host", "_ignored_", "--input", source,
+             "--out_folder", output, "--depfile", test.out / "bundle.d", "--target_name", "fixture",
+             "--external_paths", "chrome://fixture/|" + external.string(),
+             "--js_module_in_files", "entry.js", "--out-manifest", test.out / "manifest.json"});
+    const auto requests = readFile(output / "fixture_requestlist.txt");
+    require(requests.contains("\"entry.rollup.js\"") && requests.contains("src/b.js") &&
+                requests.contains("ext/lib.js") &&
+                readFile(test.out / "manifest.json").contains("\"files\":[\"entry.rollup.js\"]") &&
+                readFile(test.out / "bundle.d").contains("lib.js"),
+            "The native bundler must record its request list, depfile, and manifest");
+
+    const auto render = [&](const fs::path &html) {
+        const auto rendered = test.capture({
+            browser, "--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+            "--allow-file-access-from-files", "--virtual-time-budget=4000",
+            "--user-data-dir=" + (test.out / "browser").string(), "--dump-dom", "file://" + html.string(),
+        }, {}, true);
+        require(rendered.status == 0, "Headless Chromium failed\n" + rendered.text);
+        return rendered.text;
+    };
+    const auto cycle = test.out / "cycle.html";
+    writeFile(cycle, "<!doctype html><body><script type=\"module\">\n" +
+              readFile(output / "entry.rollup.js") + "\n</script>");
+    const auto cycleText = render(cycle);
+    require(cycleText.contains("data-bundle=\"pass\""),
+            "Bundled cycles must keep live bindings and shadowed names\n" + cycleText);
+    // One page per bundle: their timers and animation frames use up virtual
+    // time, so a later import in the same page may never get to run.
+    for (const auto &bundle : bundles) {
+        // Pages inline these bundles into classic scripts, so an entry
+        // without exports must not get an empty export clause.
+        require(!readFile(gn / bundle).contains("\nexport {"),
+                "A bundle whose entry exports nothing must have no export clause: " + bundle.string());
+        const auto html = test.out / (bundle.stem().string() + ".html");
+        writeFile(html, "<!doctype html><body><script type=\"module\">\ntry { await import('file://" +
+                  (gn / bundle).string() + "'); document.body.dataset.real = 'pass'; }\n"
+                  "catch (e) { document.body.dataset.real = e.name + ': ' + e.message; }\n</script>");
+        const auto text = render(html);
+        require(text.contains("data-real=\"pass\""),
+                "The native WebUI bundle must parse, link, and evaluate: " + bundle.string() + "\n" + text);
+    }
+    std::cout << "Native WebUI bundles, cycles, live bindings, and prefix mappings passed\n";
+}
+
 void webUiNativeModules(const TestRun &test, const fs::path &gn)
 {
     const fs::path version = "gen/components/webui/version/resources/tsc/about_version.js";
@@ -9048,6 +9190,128 @@ export const template: Template = html`${Config.FLASH}`;
                 "Constant enum expressions must fold like tsc: " + std::string(member) + "\n" + emitted);
     }
     std::cout << "WebUI package typings, JavaScript modules, and constant enum folding passed\n";
+}
+
+void webUiInferredDeclarations(const TestRun &test, const fs::path &gn)
+{
+    const fs::path elements = "gen/ui/webui/resources/tsc/cr_elements/cr_chip/cr_chip.d.ts";
+    execute({"ninja", "-C", gn, "-j2", elements});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", elements}, gn));
+    require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "webui-ts-library",
+            "The cr_elements library must run the Fil-C TypeScript generator");
+    const auto generator = gn / action[0];
+    const auto config = test.out / "tsconfig-base.json";
+    writeFile(config, R"({"compilerOptions":{}})");
+    writeFile(test.out / "ripple.ts", "export interface Ripple {\n  recenters: boolean;\n}\n");
+    writeFile(test.out / "base.ts", R"(export class Base extends HTMLElement {
+  static get observedAttributes() {
+    return ['a'];
+  }
+}
+)");
+    writeFile(test.out / "mixin.ts", R"(import type {Ripple} from './ripple.js';
+
+type Constructor<T> = new (...args: any[]) => T;
+
+export const RippleMixin =
+    <T extends Constructor<HTMLElement>>(superClass: T): T&
+    Constructor<RippleMixinInterface> => {
+      class RippleMixin extends superClass implements RippleMixinInterface {
+        createRipple(): Ripple {
+          return {recenters: true};
+        }
+      }
+      return RippleMixin;
+    };
+
+export interface RippleMixinInterface {
+  createRipple(): Ripple;
+}
+)");
+    writeFile(test.out / "element.ts", R"(import {Base} from './base.js';
+import {RippleMixin} from './mixin.js';
+
+let shared: Element|null = null;
+
+const FixtureElementBase = RippleMixin(Base);
+
+export interface FixtureElement {
+  $: {
+    anchor: HTMLAnchorElement,
+  };
+}
+
+export class FixtureElement extends FixtureElementBase {
+  static override get observedAttributes() {
+    return super.observedAttributes.concat(['b']);
+  }
+
+  label: string = '';
+
+  override createRipple() {
+    const ripple = super.createRipple();
+    return ripple;
+  }
+
+  private helper_(value: number): number {
+    return value;
+  }
+
+  getLabel() {
+    return this.ariaLabel || this.label;
+  }
+
+  getAnchor() {
+    if (this.label) {
+      return this.$.anchor;
+    } else {
+      return this.$.anchor;
+    }
+  }
+
+  isOpen() {
+    return this.hasAttribute('open');
+  }
+
+  compare(a: string, b: string) {
+    return a.localeCompare(b);
+  }
+
+  static getShared() {
+    return shared || (shared = new FixtureElement());
+  }
+}
+
+export const Manager = (() => {
+  const items: string[] = [];
+  return Object.freeze({items});
+})();
+)");
+    const auto output = test.out / "tsc";
+    execute({generator, "webui-ts-library", "--root_gen_dir", ".", "--root_src_dir", ".",
+             "--root_dir", test.out, "--gen_dir", test.out, "--out_dir", output,
+             "--output_suffix", "fixture", "--tsconfig_base", config, "--composite",
+             "--in_files", "ripple.ts", "base.ts", "mixin.ts", "element.ts"});
+    const auto declarations = readFile(output / "element.d.ts");
+    for (const std::string_view expected : {
+             "static override get observedAttributes(): string[];",
+             "declare const FixtureElementBase: ReturnType<typeof RippleMixin<typeof Base>>;",
+             "override createRipple(): import(\"./ripple.js\").Ripple;",
+             "private helper_;",
+             "getLabel(): NonNullable<FixtureElement[\"ariaLabel\"]> | string;",
+             "getAnchor(): (FixtureElement[\"$\"])[\"anchor\"];",
+             "isOpen(): ReturnType<FixtureElement[\"hasAttribute\"]>;",
+             "static getShared(): Element | FixtureElement;",
+             "export declare const Manager: Readonly<{ items: string[]; }>;",
+         }) {
+        require(declarations.contains(expected),
+                "Missing inferred declaration: " + std::string(expected) + "\n" + declarations);
+    }
+    require(declarations.contains("compare(a: string, b: string): number;") ||
+                declarations.contains("compare(a: string, b: string): ReturnType<string[\"localeCompare\"]>"),
+            "String methods must infer through their declared result\n" + declarations);
+    std::cout << "WebUI declarations inferred from bases, mixins, and DOM members passed\n";
 }
 
 void webUiLitBundle(const TestRun &test, const fs::path &gn)
@@ -13376,6 +13640,8 @@ constexpr auto usage =
     "       build/qt-filc-test grit-component-and-extension-scales GN_DIR\n"
     "       build/qt-filc-test grit-content-resource-map GN_DIR\n"
     "       build/qt-filc-test grit-source-root-inputs GN_DIR\n"
+    "       build/qt-filc-test webui-inferred-declarations GN_DIR\n"
+    "       build/qt-filc-test grit-components-resources GN_DIR CHROMIUM_EXECUTABLE\n"
     "       build/qt-filc-test grit-component-extension-resource-map GN_DIR\n"
     "       build/qt-filc-test grit-address-input-strings GN_DIR\n"
     "       build/qt-filc-test metrics-builders GN_DIR\n"
@@ -13509,6 +13775,7 @@ constexpr auto usage =
     "       build/qt-filc-test webui-typescript-libraries GN_DIR\n"
     "       build/qt-filc-test webui-shared-resources GN_DIR CHROMIUM_EXECUTABLE\n"
     "       build/qt-filc-test webui-native-modules GN_DIR\n"
+    "       build/qt-filc-test webui-bundle-js GN_DIR CHROMIUM_EXECUTABLE\n"
     "       build/qt-filc-test webui-lit-bundle GN_DIR\n"
     "       build/qt-filc-test perfetto-webui-config GN_DIR\n"
     "       build/qt-filc-test perfetto-wire-roundtrip GN_DIR QT_PREFIX MOC\n"
@@ -13761,8 +14028,12 @@ int main(int argc, char *argv[])
             gritLocalizedDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-component-and-extension-scales") {
             gritComponentAndExtensionScales(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "webui-inferred-declarations") {
+            webUiInferredDeclarations(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-source-root-inputs") {
             gritSourceRootInputs(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 4 && command == "grit-components-resources") {
+            gritComponentsResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "grit-content-resource-map") {
             gritContentResourceMap(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-component-extension-resource-map") {
@@ -14072,6 +14343,8 @@ int main(int argc, char *argv[])
             webUiTypeScriptLibraries(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "webui-shared-resources") {
             webUiSharedResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 4 && command == "webui-bundle-js") {
+            webUiBundleJs(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "webui-native-modules") {
             webUiNativeModules(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-lit-bundle") {

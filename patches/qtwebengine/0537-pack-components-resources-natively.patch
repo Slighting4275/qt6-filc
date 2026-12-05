@@ -1,0 +1,95 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -5231,8 +5231,12 @@
+     exports += link.alias;
+     exports += ",\n";
+   }
+-  script += exports;
+-  script += "};\n";
++  // Like Rollup, write no export clause for an entry without exports, so
++  // the bundle also loads as a classic script.
++  if (!exports_to_write.empty()) {
++    script += exports;
++    script += "};\n";
++  }
+   return result;
+ }
+ 
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_grit_resource_ids.cc
+@@ -1365,6 +1365,18 @@
+            url.contains('$') || url.starts_with("[[") || url.starts_with("{{");
+   };
+   const auto local_path = [&](std::string_view name) {
++    // GRIT expands %ROOT_GEN_DIR% so pages can inline generated bundles.
++    constexpr std::string_view kRootGenDir = "%ROOT_GEN_DIR%/";
++    if (name.starts_with(kRootGenDir) && name.size() > kRootGenDir.size()) {
++      if (options.generated_root.empty()) {
++        FileError("A %ROOT_GEN_DIR% input needs --generated-root", file);
++      }
++      const auto path =
++          (options.generated_root / LocalPackPath(name.substr(kRootGenDir.size())))
++              .lexically_normal();
++      dependencies.insert(path);
++      return path;
++    }
+     const auto path = PackSourcePath(name, file.parent_path(), options.source_root);
+     dependencies.insert(path);
+     return path;
+--- a/src/3rdparty/chromium/components/resources/BUILD.gn
++++ b/src/3rdparty/chromium/components/resources/BUILD.gn
+@@ -59,6 +59,8 @@
+     "components_resources.pak",
+   ]
+   output_dir = "$root_gen_dir/components"
++  filc_binary_data_pack = is_linux && !is_chromeos
++  filc_pack_source_root = "//"
+ 
+   use_brotli = true
+ 
+--- a/src/3rdparty/chromium/tools/grit/grit_rule.gni
++++ b/src/3rdparty/chromium/tools/grit/grit_rule.gni
+@@ -164,8 +164,34 @@
+     _extra_grit_flags = invoker.grit_flags
+   }
+   _pack_mode = ""
++
++  # Binary packs accept GRIT path variables given as "-E name=value" pairs.
++  # The native packer receives them as --define name=value.
++  _path_variable_defines = []
++  _only_path_variables = true
++  _expect_path_variable = false
++  foreach(flag, _extra_grit_flags) {
++    if (_expect_path_variable) {
++      _path_variable_defines += [
++        "--define",
++        flag,
++      ]
++      _expect_path_variable = false
++    } else if (flag == "-E") {
++      _expect_path_variable = true
++    } else {
++      _only_path_variables = false
++    }
++  }
++  if (_expect_path_variable) {
++    _only_path_variables = false
++  }
++  not_needed([
++               "_only_path_variables",
++               "_path_variable_defines",
++             ])
+   if (defined(invoker.filc_binary_data_pack) &&
+-      invoker.filc_binary_data_pack && _extra_grit_flags == []) {
++      invoker.filc_binary_data_pack && _only_path_variables) {
+     _pack_mode = "--build-data-pack"
+   }
+   if (defined(invoker.filc_localized_data_pack) &&
+@@ -381,6 +407,7 @@
+         if (defined(invoker.filc_pack_use_aura)) {
+           args += [ "--use-aura=${invoker.filc_pack_use_aura}" ]
+         }
++        args += _path_variable_defines
+         if (defined(invoker.filc_pack_source_root)) {
+           args += [
+             "--source-root",
