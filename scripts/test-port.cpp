@@ -4216,6 +4216,59 @@ void gritComponentAndExtensionScales(const TestRun &test, const fs::path &gn)
     std::cout << "Scaled component and extension packs passed image and dependency checks\n";
 }
 
+void gritSourceRootInputs(const TestRun &test, const fs::path &gn)
+{
+    struct Pack {
+        fs::path package;
+        fs::path header;
+    };
+    const Pack crashes{"gen/components/crashes_resources.pak", "gen/components/grit/crashes_resources.h"};
+    const Pack devUi{"gen/components/dev_ui_components_resources.pak",
+                     "gen/components/grit/dev_ui_components_resources.h"};
+    execute({"ninja", "-C", gn, "-j2", crashes.package, devUi.package});
+    fs::path source;
+    for (const auto *pack : {&crashes, &devUi}) {
+        const auto command =
+            splitCommand(test.output({"ninja", "-t", "commands", "-s", pack->package}, gn));
+        const auto root = std::ranges::find(command, "--source-root");
+        require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+                command[1] == "--build-data-pack" && root != command.end() && root + 1 != command.end(),
+                "Expected a native GRIT pack with a source root: " + pack->package.string());
+        source = (gn / *(root + 1)).lexically_normal();
+    }
+    const auto resource = [&](const Pack &pack, std::string_view symbol) {
+        const auto header = readFile(gn / pack.header);
+        const auto define = "#define " + std::string(symbol) + " ";
+        const auto at = header.find(define);
+        require(at != std::string::npos, "Missing " + std::string(symbol) + " in " + pack.header.string());
+        const auto id = static_cast<uint16_t>(std::stoul(header.substr(at + define.size())));
+        // readDataPackResource returns a view into the pack, so keep the bytes alive.
+        const auto data = readFile(gn / pack.package);
+        const auto bytes = readDataPackResource(data, id);
+        require(bytes.has_value(), "Missing packed resource " + std::string(symbol));
+        const auto stored = test.out / (std::string(symbol) + ".bin");
+        writeFile(stored, std::string(*bytes));
+        if (!bytes->starts_with("\x1f\x8b"))
+            return std::string(*bytes);
+        // capture keeps trailing newlines, which output() would strip.
+        const auto inflated = test.capture({"gzip", "-dc", stored});
+        require(inflated.status == 0, "Packed resource is not valid gzip: " + std::string(symbol));
+        return inflated.text;
+    };
+    require(resource(crashes, "IDR_CRASHES_SADTAB_SVG") ==
+                readFile(source / "components/crash/core/browser/resources/sadtab.svg"),
+            "A ${root_src_dir} input must pack the original checked-in SVG");
+    require(resource(devUi, "IDR_LOCAL_STATE_JS") ==
+                    readFile(gn / "gen/components/local_state/local_state.js") &&
+                resource(devUi, "IDR_LOCAL_STATE_HTML") ==
+                    readFile(source / "components/local_state/local_state.html"),
+            "The dev UI pack must hold the generated local state script and its page");
+    const auto interstitials = resource(devUi, "IDR_SECURITY_INTERSTITIAL_UI_HTML");
+    require(!interstitials.contains("<if expr") && interstitials.contains("<title>Interstitials</title>"),
+            "Preprocessed interstitial list must evaluate its Linux conditions");
+    std::cout << "GRIT source-root inputs and the dev UI pack passed\n";
+}
+
 void gritContentResourceMap(const TestRun &test, const fs::path &gn)
 {
     const fs::path directory = "gen/content";
@@ -13322,6 +13375,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-localized-data-pack GN_DIR\n"
     "       build/qt-filc-test grit-component-and-extension-scales GN_DIR\n"
     "       build/qt-filc-test grit-content-resource-map GN_DIR\n"
+    "       build/qt-filc-test grit-source-root-inputs GN_DIR\n"
     "       build/qt-filc-test grit-component-extension-resource-map GN_DIR\n"
     "       build/qt-filc-test grit-address-input-strings GN_DIR\n"
     "       build/qt-filc-test metrics-builders GN_DIR\n"
@@ -13707,6 +13761,8 @@ int main(int argc, char *argv[])
             gritLocalizedDataPack(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-component-and-extension-scales") {
             gritComponentAndExtensionScales(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "grit-source-root-inputs") {
+            gritSourceRootInputs(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-content-resource-map") {
             gritContentResourceMap(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-component-extension-resource-map") {

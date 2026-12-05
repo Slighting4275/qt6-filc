@@ -4,7 +4,20 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0532` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0532` followed the same evening.
+The published checkpoint runs through WebEngine patch `0534` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0534` followed the same evening.
+
+## Resume from patch 0534
+
+Patch `0533` runs the neterror lint natively and moves `dev_ui_components_resources` to the native GRIT packer. Patch `0534` lets the native packer resolve `${root_src_dir}/...` inputs under `--source-root`, keeping its containment check. The crash page pack now holds the original `sadtab.svg`. The new `grit-source-root-inputs` regression checks the SVG, the generated local state script and page, and the Linux evaluation of the preprocessed interstitial list. It passed in Core. The PDF GRIT tool was rebuilt from the same source.
+
+Core failures after `0534`, from the list below: the neterror lint, crash pack, and dev UI pack are resolved. Eleven remain: the four native assembly objects, `cr_elements` and the two `cr_components` libraries, the Web IDL database, and the four bundles. A full Core rerun has not been done since `0532`.
+
+Next steps, smallest first:
+
+1. Add a native path to `bundle_js.gni` that maps `chrome://resources/` and the `external_paths` prefixes to explicit inputs for `webui-module-bundle`. That unblocks the three interstitial bundles and the neterror bundle.
+2. Finish the 13 `cr_elements` emitter cases from `cr-elements-with-inference.log`. Most are methods without return annotations, such as `override createRipple()`, `static getInstance()`, and `static override get observedAttributes()`. Then migrate the production `cr_elements` target and the two `cr_components` libraries.
+3. Port the Blink Web IDL database action.
+4. Replace or annotate the four assembly objects for Fil-C.
 
 ## Resume from patch 0532
 
