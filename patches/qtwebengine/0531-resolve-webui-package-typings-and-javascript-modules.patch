@@ -1,0 +1,59 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_webui_ts_library.cc
+@@ -366,6 +366,38 @@
+         }
+       }
+     }
++    // Declarations re-export bare package specifiers such as 'lit/index.js'.
++    // TypeScript resolves those through node_modules, so accept a pinned
++    // package declaration that exists on disk. Nothing outside the package
++    // tree is read unless it is a declared input.
++    for (auto candidate : candidates) {
++      candidate = Absolute(candidate);
++      if (!IsWithin(candidate, packages_)) {
++        continue;
++      }
++      if (candidate.extension() == ".js") {
++        candidate.replace_extension(".d.ts");
++      }
++      if (candidate.string().ends_with(".d.ts") && fs::is_regular_file(candidate)) {
++        return candidate;
++      }
++      // A package root such as 'lit-html' resolves through the top-level
++      // "types" or "typings" field of its package.json.
++      if (const auto manifest = candidate / "package.json"; fs::is_regular_file(manifest)) {
++        const auto json = ReadJsonObject(manifest);
++        for (const char* field : {"types", "typings"}) {
++          const auto entry = json.FindMember(field);
++          if (entry == json.MemberEnd() || !entry->value.IsString()) {
++            continue;
++          }
++          const auto declaration = Absolute(candidate / entry->value.GetString());
++          if (IsWithin(declaration, candidate) && declaration.string().ends_with(".d.ts") &&
++              fs::is_regular_file(declaration)) {
++            return declaration;
++          }
++        }
++      }
++    }
+     return std::nullopt;
+   }
+ 
+@@ -451,6 +483,17 @@
+     auto declaration = script;
+     script.replace_extension(".js");
+     declaration.replace_extension(".d.ts");
++    if (file.extension() == ".js" && !options.composite) {
++      // With allowJs and no checkJs, tsc emits JavaScript modules unchanged
++      // and no declarations are requested, so only the syntax is checked.
++      auto text = ReadNormalizedText(file);
++      VerifyTypeScriptSyntax(file, text);
++      if (!std::ranges::contains(excluded, source)) {
++        manifest.push_back(script.generic_string());
++      }
++      outputs.emplace_back(out / script, std::move(text));
++      continue;
++    }
+     const auto mode = file.extension() == ".js" ? DevToolsTypeScriptMode::kLegacyJavaScript
+         : options.composite ? DevToolsTypeScriptMode::kAnnotatedFunctions
+                             : DevToolsTypeScriptMode::kScriptOnly;

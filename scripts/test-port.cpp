@@ -8935,6 +8935,68 @@ class Counter extends LitElement {
     std::cout << "Shared WebUI resources, Lit lint, and auto-accessor behavior passed\n";
 }
 
+void webUiNativeModules(const TestRun &test, const fs::path &gn)
+{
+    const fs::path version = "gen/components/webui/version/resources/tsc/about_version.js";
+    execute({"ninja", "-C", gn, "-j2", version});
+    const auto action = splitCommand(test.output({"ninja", "-t", "commands", "-s", version}, gn));
+    require(action.size() > 3 && fs::path(action[0]).filename() == "qt_filc_header_generators" &&
+            action[1] == "webui-ts-library",
+            "The version WebUI target must run the Fil-C TypeScript generator");
+    const auto generator = gn / action[0];
+    const auto config = test.out / "tsconfig-base.json";
+    writeFile(config, R"({"compilerOptions":{}})");
+
+    // Bare package specifiers resolve through node_modules and package.json typings.
+    const auto packages = test.out / "third_party/node/node_modules/fixture-pkg";
+    fs::create_directories(packages);
+    writeFile(packages / "package.json", R"({"name":"fixture-pkg","typings":"main.d.ts"})");
+    writeFile(packages / "main.d.ts",
+              "export declare const html: (s: TemplateStringsArray) => string;\n"
+              "export type Template = string;\n");
+    writeFile(packages / "index.d.ts", "export * from 'fixture-pkg';\n");
+
+    // A JavaScript module with imports passes through unchanged.
+    const auto script = test.out / "legacy.js";
+    constexpr std::string_view legacy =
+        "import {html} from 'fixture-pkg/index.js';\nexport const page = html`<p></p>`;\n";
+    writeFile(script, std::string(legacy));
+
+    const auto module = test.out / "module.ts";
+    writeFile(module, R"(import {html, Template} from 'fixture-pkg/index.js';
+export enum Config {
+  UNITS = 5,
+  COEFFICIENT = 0.025,
+  FLASH = 1000 / 4,
+  MASK = (1 << 4) | 3,
+  NEGATED = ~UNITS,
+  QUALIFIED = Config.UNITS * 2 - 1,
+  NEXT,
+}
+export const template: Template = html`${Config.FLASH}`;
+)");
+    const auto output = test.out / "tsc";
+    execute({generator, "webui-ts-library", "--root_gen_dir", ".", "--root_src_dir", ".",
+             "--root_dir", test.out, "--gen_dir", test.out, "--out_dir", output,
+             "--output_suffix", "fixture", "--tsconfig_base", config,
+             "--in_files", script.filename(), module.filename()});
+    require(readFile(output / "legacy.js") == legacy,
+            "A non-composite WebUI JavaScript module must be emitted unchanged");
+    const auto emitted = readFile(output / "module.js");
+    require(emitted.starts_with("import {html} from 'fixture-pkg/index.js';\n") &&
+                    !emitted.contains("Template"),
+            "The value import must survive and the type-only import must be erased\n" + emitted);
+    for (const std::string_view member :
+         {"Config[Config[\"UNITS\"] = 5]", "Config[Config[\"COEFFICIENT\"] = 0.025]",
+          "Config[Config[\"FLASH\"] = 250]", "Config[Config[\"MASK\"] = 19]",
+          "Config[Config[\"NEGATED\"] = -6]", "Config[Config[\"QUALIFIED\"] = 9]",
+          "Config[Config[\"NEXT\"] = 10]"}) {
+        require(emitted.contains(member),
+                "Constant enum expressions must fold like tsc: " + std::string(member) + "\n" + emitted);
+    }
+    std::cout << "WebUI package typings, JavaScript modules, and constant enum folding passed\n";
+}
+
 void webUiLitBundle(const TestRun &test, const fs::path &gn)
 {
     const fs::path lit = "gen/third_party/lit/v3_0";
@@ -13392,6 +13454,7 @@ constexpr auto usage =
     "       build/qt-filc-test dawn-wire-bindings GN_DIR\n"
     "       build/qt-filc-test webui-typescript-libraries GN_DIR\n"
     "       build/qt-filc-test webui-shared-resources GN_DIR CHROMIUM_EXECUTABLE\n"
+    "       build/qt-filc-test webui-native-modules GN_DIR\n"
     "       build/qt-filc-test webui-lit-bundle GN_DIR\n"
     "       build/qt-filc-test perfetto-webui-config GN_DIR\n"
     "       build/qt-filc-test perfetto-wire-roundtrip GN_DIR QT_PREFIX MOC\n"
@@ -13953,6 +14016,8 @@ int main(int argc, char *argv[])
             webUiTypeScriptLibraries(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "webui-shared-resources") {
             webUiSharedResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 3 && command == "webui-native-modules") {
+            webUiNativeModules(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "webui-lit-bundle") {
             webUiLitBundle(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "perfetto-webui-config") {

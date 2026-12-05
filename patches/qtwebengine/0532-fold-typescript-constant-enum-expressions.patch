@@ -1,0 +1,135 @@
+--- a/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_devtools_typescript.cc
+@@ -304,6 +304,109 @@
+   return std::string(text, end);
+ }
+ 
++int32_t EnumToInt32(double value) {
++  if (!std::isfinite(value)) {
++    return 0;
++  }
++  const double wrapped = std::fmod(std::trunc(value), 4294967296.0);
++  const auto bits = static_cast<uint32_t>(
++      static_cast<int64_t>(wrapped < 0 ? wrapped + 4294967296.0 : wrapped));
++  return static_cast<int32_t>(bits);
++}
++
++// Folds a TypeScript constant enum expression the way tsc does: numeric
++// literals, earlier numeric members (bare or qualified by the enum's own
++// name), parentheses, unary + - ~ and the arithmetic and bitwise binary
++// operators, all with JavaScript number semantics.
++std::optional<double> EvaluateEnumConstant(std::string_view source,
++                                           std::string_view enum_name,
++                                           TSNode node,
++                                           const std::vector<EnumMember>& entries) {
++  const auto kind = Kind(node);
++  const auto member_value = [&](std::string_view name) -> std::optional<double> {
++    const auto prior = std::ranges::find(entries, name, &EnumMember::name);
++    if (prior == entries.end() || !prior->numeric) {
++      return std::nullopt;
++    }
++    return EnumNumberLiteral(prior->value);
++  };
++  if (kind == "number") {
++    return EnumNumberLiteral(NodeText(source, node));
++  }
++  if (kind == "parenthesized_expression" && ts_node_named_child_count(node) == 1) {
++    return EvaluateEnumConstant(source, enum_name, ts_node_named_child(node, 0), entries);
++  }
++  if (kind == "identifier") {
++    return member_value(NodeText(source, node));
++  }
++  if (kind == "member_expression") {
++    const auto object = Field(node, "object");
++    const auto property = Field(node, "property");
++    if (Kind(object) == "identifier" && NodeText(source, object) == enum_name &&
++        Kind(property) == "property_identifier") {
++      return member_value(NodeText(source, property));
++    }
++    return std::nullopt;
++  }
++  if (kind == "unary_expression") {
++    const auto operand = EvaluateEnumConstant(source, enum_name, Field(node, "argument"), entries);
++    if (!operand) {
++      return std::nullopt;
++    }
++    const auto op = Kind(Field(node, "operator"));
++    if (op == "-") {
++      return -*operand;
++    }
++    if (op == "+") {
++      return *operand;
++    }
++    if (op == "~") {
++      return static_cast<double>(~EnumToInt32(*operand));
++    }
++    return std::nullopt;
++  }
++  if (kind != "binary_expression") {
++    return std::nullopt;
++  }
++  const auto left = EvaluateEnumConstant(source, enum_name, Field(node, "left"), entries);
++  const auto right = EvaluateEnumConstant(source, enum_name, Field(node, "right"), entries);
++  if (!left || !right) {
++    return std::nullopt;
++  }
++  const auto op = Kind(Field(node, "operator"));
++  const auto shift = static_cast<uint32_t>(EnumToInt32(*right)) & 31;
++  std::optional<double> result;
++  if (op == "+") {
++    result = *left + *right;
++  } else if (op == "-") {
++    result = *left - *right;
++  } else if (op == "*") {
++    result = *left * *right;
++  } else if (op == "/") {
++    result = *left / *right;
++  } else if (op == "%") {
++    result = std::fmod(*left, *right);
++  } else if (op == "**") {
++    result = std::pow(*left, *right);
++  } else if (op == "<<") {
++    result = static_cast<int32_t>(static_cast<uint32_t>(EnumToInt32(*left)) << shift);
++  } else if (op == ">>") {
++    result = EnumToInt32(*left) >> shift;
++  } else if (op == ">>>") {
++    result = static_cast<uint32_t>(EnumToInt32(*left)) >> shift;
++  } else if (op == "&") {
++    result = EnumToInt32(*left) & EnumToInt32(*right);
++  } else if (op == "|") {
++    result = EnumToInt32(*left) | EnumToInt32(*right);
++  } else if (op == "^") {
++    result = EnumToInt32(*left) ^ EnumToInt32(*right);
++  }
++  if (!result || !std::isfinite(*result) || std::abs(*result) > kMaxSafeEnumInteger) {
++    return std::nullopt;
++  }
++  return result;
++}
++
+ std::vector<EnumMember> ReadEnumMembers(const fs::path& path,
+                                         std::string_view source,
+                                         TSNode declaration) {
+@@ -352,19 +455,9 @@
+         next.reset();
+       } else {
+         auto number = EnumNumberLiteral(raw);
+-        if (Kind(value) == "identifier") {
+-          const auto prior = std::ranges::find(entries, raw, &EnumMember::name);
+-          if (prior != entries.end() && prior->numeric) {
+-            number = EnumNumberLiteral(prior->value);
+-          }
+-        } else if (Kind(value) == "binary_expression" &&
+-                   Kind(Field(value, "operator")) == "<<") {
+-          const auto left = EnumIntegerLiteral(NodeText(source, Field(value, "left")));
+-          const auto right = EnumIntegerLiteral(NodeText(source, Field(value, "right")));
+-          if (left && right) {
+-            const auto bits = static_cast<uint32_t>(*left) << (static_cast<uint32_t>(*right) & 31);
+-            number = static_cast<int32_t>(bits);
+-          }
++        if (!number) {
++          number = EvaluateEnumConstant(source, NodeText(source, Field(declaration, "name")),
++                                        value, entries);
+         }
+         if (!number) {
+           Unsupported(path, member);

@@ -4,7 +4,24 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint is `6aa550c`, through WebEngine patch `0525` and Fil-C patch `0023`. Work paused on 2026-12-04 with local WebEngine patches `0526`–`0529` and a C++ regression update in the working tree.
+The published checkpoint runs through WebEngine patch `0532` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0532` followed the same evening.
+
+## Resume from patch 0532
+
+The Qt extensions pack from patch `0529` checked out. All eight gzip resources decompress to their exact inputs, and the resource map compiles with Fil-C to `pizlonated_kExtensionsUiQtResources`. A Core rerun before the new patches reported 33 failures, down from 34. See `build/port-tests/webengine-filc-resume-0526/full-core-0529.log`.
+
+Patch `0530` moves 22 internal WebUI pages to the native TypeScript action: version, accessibility, device log, net internals, sandbox internals, autofill internals, crashes, GCM, net export, sign-in, UKM, the disabled debug page, user actions, GPU, histograms, IndexedDB, net, private aggregation, service worker, local state, neterror, and the content interstitials. `webui_ts_library` now forwards `filc_native`. The version page also built its GRIT pack and map object natively.
+
+Patch `0531` resolves bare package specifiers such as `lit/index.js` in dependency declarations through the pinned `node_modules` tree, including the `types` and `typings` fields of `package.json`. Lit consumers now resolve `html` and `render`. Non-composite JavaScript modules are emitted unchanged after a syntax check, as `tsc` does with `allowJs`. Patch `0532` folds constant enum expressions the way `tsc` does. For example, the dino game's `FLASH_DURATION = 1000 / 4` emits `250`.
+
+The new `webui-native-modules` regression covers package typings, JavaScript module pass-through, and enum folding. It passed in Core and PDF, and `webui-shared-resources` passed in both profiles with the rebuilt generators. `prepare-webengine --check` applied the full series through `0532` and left the shared scratch directory empty. `build/qt-filc` was rebuilt from `scripts/build.cpp` because the Dec 2 binary rejected `--check`.
+
+The full Core build through `0532` reported 15 failures after 2,041 actions. See `build/port-tests/webengine-filc-resume-0530/full-core-0532.log`. The remaining failures:
+
+- Native assembly: Crashpad context capture, seccomp `syscall.o`, the V8 heap base `PushAllRegistersAndIterateStack`, and the V8 embedded snapshot.
+- Legacy actions: `cr_elements`, the `commerce` and `app_management` components, the Blink Web IDL database, and neterror lint. The neterror lint target uses `eslint_ts` directly, and that template already accepts `filc_native`.
+- Bundling: the three security interstitial bundles and the neterror bundle. The native `webui-module-bundle` takes only explicit inputs and exact aliases. These targets need `bundle_js.gni` to map `chrome://interstitials/` and `chrome://resources/` prefixes.
+- GRIT: the crash page pack rejects `${root_src_dir}` inputs such as `sadtab.svg`, and `dev_ui_components_resources` still uses Python GRIT.
 
 ## Resume from patch 0529
 
