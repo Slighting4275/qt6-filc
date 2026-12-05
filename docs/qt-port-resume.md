@@ -46,9 +46,17 @@ Results:
 Logs are in `build/port-tests/webengine-filc-resume-0545`.
 
 
+### V8 builtins: memory-safe route only
+
+`embedded.o` takes the memory-safe route only: no `-yolo-assembler` and no unchecked builtins. The unchecked assembler does accept the snapshot (2,137 builtins in 0.13 seconds), so assembly coverage is not the obstacle.
+
+A patched sarcasm now lives at `build/filc-sarcasm`: the Fil-C checkout's sarcasm with patches `0014` to `0020`, run with `FILC_SARCASM=$PWD/build/filc-sarcasm/bin/sarcasm`. The six sarcasm regressions pass with it. `/opt/fil` is unchanged and its sarcasm is older than the checkout.
+
+Rewriting the finished snapshot cannot work on its own. The builtins are one contiguous `.octa` blob. V8 locates each one through `LayoutDescription` offsets and lengths in the data section, and each builtin's metadata (safepoint tables, handler tables, code comments) holds PC offsets into the original bytes. Sarcasm's checks and Fil-C frames change every builtin's size and frame layout, which would invalidate those offsets and V8's own stack walking. The safe route therefore has to work inside `mksnapshot`: V8's code generation emits Fil-C-checked code (calling convention, compressed-pointer loads through the cage capability, frames), and the metadata is computed on the final instructions. The preprocessed Fil-C stream is `build/port-tests/webengine-filc-resume-0545/embedded/embedded.s`.
+
 Next steps:
 
-1. Bring the patched sarcasm into the build and annotate V8's builtins so `embedded.o` assembles, starting from the eager-deoptimization builtin and the open loop-depth proof.
+1. Design the Fil-C code generation path in `mksnapshot` for V8 builtins: how the x64 macro assembler emits sarcasm-checked sequences, and how safepoint, handler and layout metadata are produced from the final code. Start with `Builtins_DeoptimizationEntry_Eager` and the open loop-depth proof.
 2. Make native mojom headers include imports' variant headers and typemap `extra_public_headers`, as upstream does.
 3. Retire the ad hoc Web IDL generator subcommands that `blink-generate-bindings` replaced.
 4. Link `QtWebEngineCore` and run the browser smoke test.
