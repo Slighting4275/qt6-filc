@@ -4465,6 +4465,95 @@ void webIdlDatabase(const TestRun &test, const fs::path &gn)
     std::cout << "Native Web IDL database, validator, and generated file list passed\n";
 }
 
+void bindGen(const TestRun &test, const fs::path &gn)
+{
+    const fs::path bindings = "gen/third_party/blink/renderer/bindings";
+    const auto database = bindings / "web_idl_database.pickle";
+    execute({"ninja", "-C", gn, "-j2", database});
+    const auto commands = test.output({"ninja", "-t", "commands", "-s", database}, gn);
+    const auto database_action = splitCommand(commands.substr(commands.rfind('\n', commands.size() - 2) + 1));
+    require(!database_action.empty() && fs::path(database_action[0]).filename() == "qt_filc_header_generators",
+            "Expected the native Web IDL database action");
+    const fs::path tool = database_action[0];
+
+    // The ported code_node_test.py and code_node_cxx_test.py.
+    auto result = test.capture({tool, "blink-bind-gen-self-test"}, gn, true);
+    require(result.status == 0, "The bind_gen self-test failed\n" + result.text);
+
+    const auto ninja = readFile(gn / "build.ninja");
+    const auto root_at = ninja.find("--root=");
+    require(root_at != std::string::npos, "build.ninja must name the GN source root");
+    const auto root = ninja.substr(root_at + 7, ninja.find_first_of(" \n", root_at) - root_at - 7);
+    const auto generated = test.out / "gen";
+    const auto generate = [&](std::initializer_list<std::string> tasks) {
+        Args args{tool, "blink-generate-bindings", "--web_idl_database", database.string(), "--root_src_dir",
+                  root + "/", "--root_gen_dir", generated.string(), "--output_reldir",
+                  "core=third_party/blink/renderer/bindings/core/v8/", "--output_reldir",
+                  "modules=third_party/blink/renderer/bindings/modules/v8/"};
+        args.insert(args.end(), tasks);
+        return test.capture(args, gn, true);
+    };
+    result = generate({"async_iterator", "callback_function", "callback_interface", "dictionary", "enumeration",
+                       "interface", "namespace", "observable_array", "sync_iterator", "typedef", "union"});
+    require(result.status == 0, "The native bindings generator failed\n" + result.text);
+
+    const fs::path core = generated / "third_party/blink/renderer/bindings/core/v8";
+    const fs::path modules = generated / "third_party/blink/renderer/bindings/modules/v8";
+    require(readFile(core / "v8_function.h")
+                .contains("[[nodiscard]] v8::Maybe<ScriptValue> Invoke(bindings::V8ValueOrScriptWrappableAdapter "
+                          "arg0_receiver, const HeapVector<ScriptValue>& arg1_arguments);"),
+            "The callback function Function must take its variadic arguments as a HeapVector");
+    require(readFile(core / "v8_union_file_formdata_usvstring.cc")
+                .contains("if (V8File::HasInstance(isolate, v8_value)) {"),
+            "Unions must dispatch on platform objects first");
+    const auto options = readFile(core / "v8_reporting_observer_options.h");
+    require(options.contains("bool member_buffered_{false};") && options.contains("bool has_types_ = false;"),
+            "Dictionary members must keep their defaults and presence flags");
+    require(readFile(core / "v8_dom_rect_read_only.h")
+                .contains("class CORE_EXPORT V8DOMRectReadOnly final : public "
+                          "bindings::V8InterfaceBridge<V8DOMRectReadOnly, DOMRectReadOnly> {"),
+            "Interfaces must derive their bridge class from V8InterfaceBridge");
+    require(readFile(modules / "init_idl_interfaces.cc").contains("V8Window::Impl::Init();"),
+            "Cross-component interfaces must initialize their trampolines");
+
+    // Compile samples of each kind with the Blink bindings flags, the new
+    // outputs first on the include path.
+    const fs::path jumbo = "obj/third_party/blink/renderer/bindings/modules/v8/v8/v8_jumbo_34.o";
+    const auto jumbo_commands = test.output({"ninja", "-t", "commands", "-s", jumbo}, gn);
+    auto compile = splitCommand(jumbo_commands.substr(jumbo_commands.rfind('\n', jumbo_commands.size() - 2) + 1));
+    Args flags;
+    for (size_t index = 0; index < compile.size(); ++index) {
+        const auto &arg = compile[index];
+        if (arg == "-MD" || arg == "-c") {
+            index += arg == "-c" ? 1 : 0;
+            continue;
+        }
+        if (arg == "-MF" || arg == "-o") {
+            ++index;
+            continue;
+        }
+        if (arg == "-Igen")
+            flags.push_back("-I" + generated.string());
+        flags.push_back(arg);
+    }
+    flags.insert(flags.end(), {"-fsyntax-only", "-Wno-unused-function"});
+    for (const auto &sample : {core / "v8_function.cc", core / "v8_event_handler_non_null.cc",
+                               core / "v8_frame_request_callback.cc", core / "v8_aria_notify_priority.cc",
+                               core / "v8_union_cssnumericvalue_double.cc",
+                               core / "v8_reporting_observer_options.cc", modules / "v8_media_session_action_details.cc",
+                               core / "v8_observable_array_css_style_sheet.cc", core / "v8_dom_rect_read_only.cc",
+                               core / "v8_keyframe_effect.cc", core / "v8_css.cc", modules / "v8_css.cc",
+                               core / "v8_async_iterator_readable_stream.cc",
+                               core / "v8_sync_iterator_css_font_feature_values_map.cc",
+                               modules / "init_idl_interfaces.cc", modules / "properties_per_feature_installer.cc"}) {
+        auto args = flags;
+        args.push_back(sample.string());
+        result = test.capture(args, gn, true);
+        require(result.status == 0, "Generated " + sample.filename().string() + " must compile\n" + result.text);
+    }
+    std::cout << "Native bindings generator self-test, outputs, and compile samples passed\n";
+}
+
 void gritContentResourceMap(const TestRun &test, const fs::path &gn)
 {
     const fs::path directory = "gen/content";
@@ -13841,6 +13930,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-components-resources GN_DIR CHROMIUM_EXECUTABLE\n"
     "       build/qt-filc-test grit-webui-resources GN_DIR\n"
     "       build/qt-filc-test web-idl-database GN_DIR\n"
+    "       build/qt-filc-test bind-gen GN_DIR\n"
     "       build/qt-filc-test grit-component-extension-resource-map GN_DIR\n"
     "       build/qt-filc-test grit-address-input-strings GN_DIR\n"
     "       build/qt-filc-test metrics-builders GN_DIR\n"
@@ -14235,6 +14325,8 @@ int main(int argc, char *argv[])
             gritComponentsResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
         } else if (argc == 3 && command == "grit-webui-resources") {
             gritWebUiResources(TestRun{}, fs::absolute(arguments[2]));
+        } else if (argc == 3 && command == "bind-gen") {
+            bindGen(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "web-idl-database") {
             webIdlDatabase(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-content-resource-map") {

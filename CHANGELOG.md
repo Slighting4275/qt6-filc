@@ -2,7 +2,23 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-05
+
+### Checkpoint through WebEngine patch `0544`
+
+- Ported Blink's bindings generator (`generate_bindings.py` with `bind_gen/`) to Fil-C C++ in patch `0544`. This includes the `CodeNode` and Mako template framework and every generator kind: enumerations, typedefs, observable arrays, callback functions and interfaces, unions, dictionaries, interfaces, namespaces, async and sync iterators, the origin-trial property installer, and the cross-component initializer. On the full Web IDL database the native generator writes all 4,556 sources GN declares in about 20 seconds. All 2,650 generated C++ sources pass a syntax check with the Blink bindings flags.
+- Added a forward declaration of `CSSParserTokenStream` to Blink's `css_math_expression_node.h`. Eight generated bindings, among them `v8_keyframe_effect.cc` and `v8_html_marquee_element.cc`, reach that header first and did not compile without it, even in their jumbo units.
+- Extended the `bind-gen` regression to run every generator kind and require success. It checks the interface bridge class and cross-component trampoline initialization, and compiles interface, namespace, iterator, per-feature installer and init samples with the Blink bindings flags. It and the other 13 regressions passed with the generator tools rebuilt in both profiles, and `prepare-webengine --check` applied the series through `0544`.
+- Built the Web IDL database natively in patch `0542`, replacing `build_web_idl_database.py`, `validate_web_idl.py` and `check_generated_file_list.py`. Patch `0543` brought the native mojom and extension schema generators closer to upstream, including hashable kinds, nested enum forward declarations, handle and interface includes, and `base::expected` error messages. All 13 regressions passed at `0543`. [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-04
+
+### Checkpoint through WebEngine patch `0541`
+
+- Moved more than 40 WebUI TypeScript libraries to the native TypeScript action in patches `0526` to `0540`, among them 22 internal pages, `cr_elements`, seven `cr_components`, `commerce`, `app_management`, `theme_color_picker` and `flags`. The declaration emitter gained auto-accessors, mixin base inference, `super` member types, bare package specifiers through the pinned `node_modules` tree, and `tsc`-compatible constant enum folding.
+- Bundled WebUI modules natively (`0535`, `0536`), including the neterror and interstitial bundles, with live bindings through import cycles. Headless Chromium loads the neterror and interstitial pages without parse errors.
+- Built the Qt extensions, `components_resources`, `dev_ui_components_resources`, `traces_internals` and shared `webui_resources` packs with the native GRIT packer (`0529` to `0541`). Checks compare gzip payloads with their sources and compile the resource maps.
+- The full Core build after `0543` stops at five failures: the four Crashpad, seccomp and V8 assembly objects, and the bindings generator that patch `0544` replaces.
 
 ### Paused checkpoint through WebEngine patch `0525`
 

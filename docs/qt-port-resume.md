@@ -4,7 +4,32 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0543` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` and `0543` followed on 2026-12-05.
+The published checkpoint runs through WebEngine patch `0544` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0544` followed on 2026-12-05.
+
+## Resume from patch 0544
+
+Patch `0544` ports Blink's bindings generator to Fil-C C++. The sources are `build/toolchain/qt_filc_bind_gen*.{h,cc}`: the `CodeNode` framework with its Mako subset, the shared utilities, and one file per generator kind. `interface.py` is split into `qt_filc_bind_gen_interface_part1.cc` to `part11.cc` behind `qt_filc_bind_gen_interface.h`. `qt_filc_bind_gen_iterator.cc` covers `async_iterator.py` and `sync_iterator.py`. `qt_filc_bind_gen_callback_interface_legacy.cc` builds callback interfaces that have constants. `qt_filc_header_generators` runs it as `blink-generate-bindings`, with a `blink-bind-gen-self-test` that ports `code_node_test.py` and `code_node_cxx_test.py`.
+
+Python semantics the port keeps:
+
+- `format_template` leaves a key bound to `None` as the literal `{key}`. The C++ callers omit that keyword instead.
+- Mako `% if` lines are resolved when the node is built, and `<% x.request_symbol_definition() %>` becomes `SymbolDefinitionRequestNode`.
+- `str.format` renders a missing tag as `None`, as the Python does.
+- `apply_to_all_composing_elements` stops descending, not traversing, when its callback returns false (Python's `StopIteration`).
+
+The patch also adds `class CSSParserTokenStream;` to `css_math_expression_node.h`. Eight interface bindings reach that header before anything declares the type, and fail without it even in their jumbo units.
+
+Results on the Core Web IDL database:
+
+- The standalone build (`build/port-tests/webengine-filc-resume-0544/build.sh`) generates every kind in about 20 seconds. The output covers all 4,556 files of the `generate_bindings_all` action. The 746 extra files are enumerations, which `generate_web_idl_enumerations` declares.
+- All 2,650 generated `.cc` files pass `syntax-check.sh` with the Core bindings compile flags. The eight that first failed reached the Blink header defect above and pass with the forward declaration.
+- `validate.sh` rebuilt `qt_filc_header_generators` and `qt_filc_mojo_files` in Core and PDF. The 14 regressions, including the extended `bind-gen`, passed. `prepare-webengine --check` applied the series through `0544` and left the scratch directory empty.
+
+Next steps:
+
+1. Switch `generate_bindings_all` in `third_party/blink/renderer/bindings/BUILD.gn` to the native `blink-generate-bindings` action, and retire the ad hoc binding generators it replaces.
+2. Rerun the full Core build and work through what compiling Blink exposes.
+3. Replace or annotate the four assembly objects: `capture_context_linux.o`, `v8_heap_base_jumbo_1.o`, `embedded.o` and `syscall.o`.
 
 ## Resume from patch 0543
 
