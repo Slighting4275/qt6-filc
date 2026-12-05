@@ -4317,6 +4317,56 @@ void gritComponentsResources(const TestRun &test, const fs::path &gn, const fs::
     std::cout << "Components resources pack with GRIT path variables passed\n";
 }
 
+void gritWebUiResources(const TestRun &test, const fs::path &gn)
+{
+    const fs::path directory = "gen/ui/webui/resources";
+    const auto package = directory / "webui_resources.pak";
+    execute({"ninja", "-C", gn, "-j2", package});
+    const auto command = splitCommand(test.output({"ninja", "-t", "commands", "-s", package}, gn));
+    require(command.size() >= 7 && fs::path(command[0]).filename() == "qt_filc_grit_resource_ids" &&
+                command[1] == "--build-data-pack" &&
+                std::ranges::any_of(command, [](std::string_view a) {
+                    return a.starts_with("add_filepath_to_resource_map=");
+                }),
+            "Shared WebUI resources must pack natively with their -E flag");
+    const auto map_source = gn / directory / "grit/webui_resources_map.cc";
+    const auto map = readFile(map_source);
+    const auto ids = readFile(gn / directory / "grit/webui_resources.h");
+    const auto pack = readFile(gn / package);
+    size_t entries = 0;
+    for (size_t at = map.find("{\""); at != std::string::npos; at = map.find("{\"", at + 2))
+        ++entries;
+    const auto resources = readDataPackInteger(pack, 8, 2);
+    const auto aliases = readDataPackInteger(pack, 10, 2);
+    require(readDataPackInteger(pack, 0, 4) == 5 && entries > 400 && resources + aliases == entries &&
+                map.contains("kWebuiResources[" + std::to_string(entries) + "]"),
+            "Every mapped WebUI path must have one packed resource or alias");
+    const auto unpack = [&](std::string_view symbol, const fs::path &source) {
+        const auto name = "#define " + std::string(symbol) + " ";
+        const auto at = ids.find(name);
+        require(at != std::string::npos, "Missing " + std::string(symbol));
+        const auto bytes = readDataPackResource(pack, static_cast<uint16_t>(std::stoul(ids.substr(at + name.size()))));
+        require(bytes && bytes->starts_with("\x1f\x8b"), "Expected a gzip payload for " + std::string(symbol));
+        const auto stored = test.out / (std::string(symbol) + ".gz");
+        writeFile(stored, std::string(*bytes));
+        const auto inflated = test.capture({"gzip", "-dc", stored});
+        require(inflated.status == 0 && inflated.text == readFile(gn / directory / source),
+                std::string(symbol) + " must match " + source.string());
+    };
+    unpack("IDR_WEBUI_CR_ELEMENTS_CR_BUTTON_CR_BUTTON_JS", "tsc/cr_elements/cr_button/cr_button.js");
+    unpack("IDR_WEBUI_CSS_TEXT_DEFAULTS_CSS", "css/preprocessed/text_defaults.css");
+    require(map.contains("{\"cr_elements/cr_button/cr_button.js\", IDR_WEBUI_CR_ELEMENTS_CR_BUTTON_CR_BUTTON_JS}"),
+            "The WebUI map must keep resource paths");
+    const auto ninja = readFile(gn / "build.ninja");
+    const auto root_at = ninja.find("--root=");
+    require(root_at != std::string::npos, "build.ninja must name the GN source root");
+    const auto root_text = ninja.substr(root_at + 7, ninja.find_first_of(" \n", root_at) - root_at - 7);
+    const auto chromium = (gn / root_text).lexically_normal();
+    execute({test.fil / "bin/fil++", "-std=c++23", "-fsyntax-only", "-I" + (gn / "gen").string(),
+             "-I" + chromium.string(), map_source});
+    std::cout << "Shared WebUI resources pack, aliases, and path map passed\n";
+}
+
 void gritContentResourceMap(const TestRun &test, const fs::path &gn)
 {
     const fs::path directory = "gen/content";
@@ -13691,6 +13741,7 @@ constexpr auto usage =
     "       build/qt-filc-test grit-source-root-inputs GN_DIR\n"
     "       build/qt-filc-test webui-inferred-declarations GN_DIR\n"
     "       build/qt-filc-test grit-components-resources GN_DIR CHROMIUM_EXECUTABLE\n"
+    "       build/qt-filc-test grit-webui-resources GN_DIR\n"
     "       build/qt-filc-test grit-component-extension-resource-map GN_DIR\n"
     "       build/qt-filc-test grit-address-input-strings GN_DIR\n"
     "       build/qt-filc-test metrics-builders GN_DIR\n"
@@ -14083,6 +14134,8 @@ int main(int argc, char *argv[])
             gritSourceRootInputs(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 4 && command == "grit-components-resources") {
             gritComponentsResources(TestRun{}, fs::absolute(arguments[2]), fs::absolute(arguments[3]));
+        } else if (argc == 3 && command == "grit-webui-resources") {
+            gritWebUiResources(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-content-resource-map") {
             gritContentResourceMap(TestRun{}, fs::absolute(arguments[2]));
         } else if (argc == 3 && command == "grit-component-extension-resource-map") {

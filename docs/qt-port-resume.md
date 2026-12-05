@@ -4,7 +4,23 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0540` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening.
+The published checkpoint runs through WebEngine patch `0541` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening.
+
+## Resume from patch 0541
+
+Patch `0541` packs the shared `webui_resources` pak with the native GRIT packer. `ui/webui/resources/BUILD.gn` sets `filc_binary_data_pack` and a source-root `filc_pack_source_root` on `grit("resources")`. The new `grit-webui-resources` regression checks the following:
+
+- The native pack command keeps `add_filepath_to_resource_map`.
+- The pak is version 5, and its resources plus aliases equal the number of path map entries (more than 400).
+- The gzip payloads of `cr_button.js` and `text_defaults.css` match their sources.
+- The path map has the `cr_elements/cr_button/cr_button.js` entry and compiles.
+
+With the pack native, the full Core build now reaches targets the `webui_resources` failure used to block. That exposes errors that were already there, outside the six known ones. See `build/port-tests/webengine-filc-resume-0541/full-core-0541.log`. These are in generated mojom code. Examples:
+
+- The `viz` mojom jumbos instantiate perfetto tracing of `viz::FrameSinkId` and `viz::LocalSurfaceId` without the complete `pbzero` types.
+- `blink/renderer/platform/loader` cannot build `network::mojom::blink::LoadTimingInfo`.
+
+The native `qt_filc_mojo_files generate-variant-struct-mojom` output includes three headers. The upstream `module.cc.tmpl` includes many more, among them the typemaps' `traits_headers`.
 
 ## Resume from patch 0540
 
