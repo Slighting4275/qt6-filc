@@ -1,0 +1,2140 @@
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -5232,6 +5232,7 @@
+   "src/compiler/turboshaft/decompression-optimization-phase.cc",
+   "src/compiler/turboshaft/decompression-optimization.cc",
+   "src/compiler/turboshaft/graph-builder.cc",
++  "src/compiler/turboshaft/filc-cpp-emitter.cc",
+   "src/compiler/turboshaft/graph-visualizer.cc",
+   "src/compiler/turboshaft/graph.cc",
+   "src/compiler/turboshaft/instruction-selection-phase.cc",
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/pipelines.cc
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/pipelines.cc
+@@ -14,6 +14,9 @@
+ #include "src/compiler/turboshaft/debug-feature-lowering-phase.h"
+ #include "src/compiler/turboshaft/instruction-selection-normalization-reducer.h"
+ #include "src/compiler/turboshaft/load-store-simplification-reducer.h"
++#if defined(__FILC__)
++#include "src/compiler/turboshaft/filc-cpp-emitter.h"
++#endif
+ 
+ namespace v8::internal::compiler::turboshaft {
+ 
+@@ -125,6 +128,15 @@
+ 
+   // Perform instruction selection and register allocation.
+   if (!PrepareForInstructionSelection(profile)) return false;
++#if defined(__FILC__)
++  // Fil-C cannot run generated machine code: write the builtin as C++.
++  if ((data()->pipeline_kind() == TurboshaftPipelineKind::kCSA ||
++       data()->pipeline_kind() == TurboshaftPipelineKind::kTSABuiltin) &&
++      ShouldEmitFilcBuiltinCpp(info()->builtin())) {
++    EmitFilcBuiltinCpp(data(), linkage->GetIncomingDescriptor(),
++                       info()->builtin());
++  }
++#endif
+   if (!SelectInstructions(linkage)) return false;
+   if (!AllocateRegisters(linkage->GetIncomingDescriptor())) return false;
+   if (!AssembleCode(linkage)) return false;
+--- a/src/3rdparty/chromium/v8/src/flags/flag-definitions.h
++++ b/src/3rdparty/chromium/v8/src/flags/flag-definitions.h
+@@ -3189,6 +3189,11 @@
+             "Generate Intel CET compatible code")
+ 
+ // mksnapshot.cc
++DEFINE_STRING(filc_emit_builtins_dir, nullptr,
++              "Directory where mksnapshot writes each CSA and Torque builtin "
++              "as Fil-C C++ (Fil-C builds only)")
++DEFINE_STRING(filc_emit_builtins_filter, "*",
++              "Comma-separated builtin names to emit as Fil-C C++, or *")
+ DEFINE_STRING(embedded_src, nullptr,
+               "Path for the generated embedded data file. (mksnapshot only)")
+ DEFINE_STRING(
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-abi.h
+@@ -0,0 +1,266 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// The ABI of V8 builtins emitted as C++ for Fil-C.
++//
++// Under Fil-C a process cannot run code it generates, so mksnapshot emits
++// every CSA and Torque builtin as C++ (src/compiler/turboshaft/
++// filc-cpp-emitter.cc) and Fil-C compiles it. This header is the only header
++// the generated sources include. It holds no V8 headers on purpose: the
++// generated code sees words, doubles and memory, as the machine code did.
++//
++// Calling convention. Every builtin has the same C++ signature, the x64
++// register file: sixteen general registers and eight XMM registers, passed by
++// value. Caller and callee place each argument in the register its call
++// descriptor names, so any descriptor maps onto the signature, and every
++// builtin-to-builtin tail call can be [[clang::musttail]]. Four registers
++// have fixed roles, as in V8's x64 code:
++//
++//   r4  (rsp) shadow stack pointer, the lowest used slot
++//   r5  (rbp) frame pointer of the caller
++//   r13 (r13) root register, the isolate root with its capability
++//   r14 (r14) pointer compression cage base, with the cage's capability
++//
++// The shadow stack is Fil-C memory laid out as V8's machine stack would be:
++// stack arguments, a return slot, the saved frame pointer and the fixed frame
++// slots. V8's frame walker can therefore read these frames as it reads
++// machine frames. The return slot holds the address of the caller's
++// FilcFrameInfo, which takes the place of a return address.
++//
++// Word values are char pointers. Arithmetic on a pointer keeps its Fil-C
++// capability, so a cage base plus a compressed offset stays a checked
++// pointer. Masking uses zandptr and friends. A word that was rebuilt from an
++// integer has no capability; a memory access through it asks V8's address
++// registry (src/base/filc-address-space.h) for the registered range that
++// contains it, and traps if there is none.
++
++#ifndef V8_BUILTINS_FILC_FILC_BUILTIN_ABI_H_
++#define V8_BUILTINS_FILC_FILC_BUILTIN_ABI_H_
++
++#include <stdfil.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace filc_v8 {
++
++using fw = char*;
++
++struct fret {
++  fw r0;  // rax
++  fw r2;  // rdx
++  double x0;
++  double x1;
++};
++
++// Describes one generated builtin's frames. The return slot of every frame
++// the builtin builds points at it.
++struct FilcFrameInfo {
++  const char* name;
++  int32_t builtin_id;
++  int32_t fixed_slots;   // slots between the saved frame pointer and spills
++  int32_t spill_slots;   // stack slots for StackSlotOp and spilled values
++  int32_t flags;
++};
++
++#define FILC_BUILTIN_PARAMS                                                  \
++  ::filc_v8::fw r0, ::filc_v8::fw r1, ::filc_v8::fw r2, ::filc_v8::fw r3,     \
++      ::filc_v8::fw r4, ::filc_v8::fw r5, ::filc_v8::fw r6, ::filc_v8::fw r7, \
++      ::filc_v8::fw r8, ::filc_v8::fw r9, ::filc_v8::fw r10,                 \
++      ::filc_v8::fw r11, ::filc_v8::fw r12, ::filc_v8::fw r13,               \
++      ::filc_v8::fw r14, ::filc_v8::fw r15, double x0, double x1, double x2, \
++      double x3, double x4, double x5, double x6, double x7
++
++using BuiltinFn = fret (*)(FILC_BUILTIN_PARAMS);
++
++#define FILC_BUILTIN_DECL(Name) \
++  extern "C" ::filc_v8::fret filc_builtin_##Name(FILC_BUILTIN_PARAMS)
++
++// Runtime services implemented in V8 (src/builtins/filc/filc-builtin-runtime.cc).
++extern "C" {
++// Rebuilds a checked pointer for an address that lost its capability.
++fw filc_v8_recover(fw address, uint64_t size);
++// The generational, shared and marking barriers for a tagged store.
++void filc_v8_write_barrier(fw root, fw host, fw slot, fw value, int kind);
++// Decodes pointers that the sandbox stores as offsets or handles.
++fw filc_v8_decode_sandboxed(fw root, uint64_t raw);
++fw filc_v8_decode_protected(fw root, uint32_t raw);
++fw filc_v8_decode_indirect(fw root, uint32_t handle, uint64_t tag);
++uint64_t filc_v8_encode_sandboxed(fw root, fw pointer);
++// Entry of a builtin by id, for builtin pointer calls, and of a Code object.
++BuiltinFn filc_v8_builtin_entry(fw root, uint64_t builtin_id);
++BuiltinFn filc_v8_code_entry(fw root, fw code);
++// Exceptions unwind through the C++ frames. A throwing callee leaves the
++// exception pending on the isolate and returns the exception sentinel.
++bool filc_v8_exception_pending(fw root);
++fw filc_v8_exception_sentinel(fw root);
++fw filc_v8_take_exception(fw root);
++// IEEE 754 operations, computed by V8's own base::ieee754 so that results
++// match the other tiers. The kinds are FloatBinopOp::Kind and
++// FloatUnaryOp::Kind.
++double filc_v8_float_binop(int kind, double a, double b);
++double filc_v8_float_unary(int kind, double a);
++// Reports an operation the emitter could not translate, then traps.
++[[noreturn]] void filc_v8_unsupported(const char* builtin, const char* what);
++[[noreturn]] void filc_v8_unreachable(const char* builtin);
++[[noreturn]] void filc_v8_abort_dcheck(fw root, fw message);
++}
++
++// Words and integers.
++
++static inline __attribute__((always_inline)) fw w(uint64_t v) {
++  return reinterpret_cast<fw>(static_cast<uintptr_t>(v));
++}
++static inline __attribute__((always_inline)) uint64_t u64(fw p) {
++  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
++}
++static inline __attribute__((always_inline)) int64_t i64(fw p) {
++  return static_cast<int64_t>(reinterpret_cast<uintptr_t>(p));
++}
++static inline __attribute__((always_inline)) bool cap(fw p) {
++  return zhasvalidcap(p);
++}
++
++// The sum keeps whichever operand carries a capability.
++static inline __attribute__((always_inline)) fw w_add(fw a, fw b) {
++  if (!cap(a) && cap(b)) return b + i64(a);
++  return a + i64(b);
++}
++static inline __attribute__((always_inline)) fw w_sub(fw a, fw b) {
++  if (cap(b)) return w(u64(a) - u64(b));
++  return a - i64(b);
++}
++static inline __attribute__((always_inline)) fw w_and(fw a, fw b) {
++  if (cap(a)) return static_cast<fw>(zandptr(a, u64(b)));
++  if (cap(b)) return static_cast<fw>(zandptr(b, u64(a)));
++  return w(u64(a) & u64(b));
++}
++static inline __attribute__((always_inline)) fw w_or(fw a, fw b) {
++  if (cap(a)) return static_cast<fw>(zorptr(a, u64(b)));
++  if (cap(b)) return static_cast<fw>(zorptr(b, u64(a)));
++  return w(u64(a) | u64(b));
++}
++static inline __attribute__((always_inline)) fw w_xor(fw a, fw b) {
++  if (cap(a) && !cap(b)) return static_cast<fw>(zxorptr(a, u64(b)));
++  if (cap(b) && !cap(a)) return static_cast<fw>(zxorptr(b, u64(a)));
++  return w(u64(a) ^ u64(b));
++}
++
++static inline __attribute__((always_inline)) uint32_t rotr32(uint32_t v,
++                                                             uint32_t n) {
++  n &= 31;
++  return n == 0 ? v : (v >> n) | (v << (32 - n));
++}
++static inline __attribute__((always_inline)) uint64_t rotr64(uint64_t v,
++                                                             uint64_t n) {
++  n &= 63;
++  return n == 0 ? v : (v >> n) | (v << (64 - n));
++}
++
++static inline __attribute__((always_inline)) double f64_bits(uint64_t bits) {
++  double d;
++  memcpy(&d, &bits, sizeof d);
++  return d;
++}
++static inline __attribute__((always_inline)) float f32_bits(uint32_t bits) {
++  float f;
++  memcpy(&f, &bits, sizeof f);
++  return f;
++}
++static inline __attribute__((always_inline)) uint64_t bits_f64(double d) {
++  uint64_t bits;
++  memcpy(&bits, &d, sizeof bits);
++  return bits;
++}
++static inline __attribute__((always_inline)) uint32_t bits_f32(float f) {
++  uint32_t bits;
++  memcpy(&bits, &f, sizeof bits);
++  return bits;
++}
++
++// JavaScript ToInt32 of a double: truncate, then wrap modulo 2^32.
++static inline __attribute__((always_inline)) uint32_t js_trunc32(double d) {
++  if (d >= -2147483648.0 && d < 2147483648.0) {
++    return static_cast<uint32_t>(static_cast<int32_t>(d));
++  }
++  if (!(d == d) || d == __builtin_inf() || d == -__builtin_inf()) return 0;
++  uint64_t bits = bits_f64(d);
++  int exponent = static_cast<int>((bits >> 52) & 0x7ff) - 1075;
++  uint64_t mantissa = (bits & ((uint64_t{1} << 52) - 1)) | (uint64_t{1} << 52);
++  uint32_t r;
++  if (exponent >= 64) {
++    r = 0;
++  } else if (exponent >= 0) {
++    r = static_cast<uint32_t>(mantissa << exponent);
++  } else {
++    r = static_cast<uint32_t>(mantissa >> -exponent);
++  }
++  return (bits >> 63) ? 0u - r : r;
++}
++
++// Float64Min and Float64Max: NaN wins, and -0 is below +0.
++static inline __attribute__((always_inline)) double f_min(double a, double b) {
++  if (a != a) return a;
++  if (b != b) return b;
++  if (a == b) return (bits_f64(a) >> 63) ? a : b;
++  return a < b ? a : b;
++}
++static inline __attribute__((always_inline)) double f_max(double a, double b) {
++  if (a != a) return a;
++  if (b != b) return b;
++  if (a == b) return (bits_f64(a) >> 63) ? b : a;
++  return a > b ? a : b;
++}
++
++// Memory. An address that is in bounds of its capability is used directly;
++// anything else is rebuilt from the address registry, which traps on an
++// address outside every registered range.
++
++static inline __attribute__((always_inline)) fw at(fw p, uint64_t size) {
++  if (cap(p) && p >= static_cast<fw>(zgetlower(p)) &&
++      p + size <= static_cast<fw>(zgetupper(p))) {
++    return p;
++  }
++  return filc_v8_recover(p, size);
++}
++
++template <typename T>
++static inline __attribute__((always_inline)) T ld(fw p) {
++  T v;
++  memcpy(&v, at(p, sizeof(T)), sizeof(T));
++  return v;
++}
++// A full word keeps the capability it was stored with.
++static inline __attribute__((always_inline)) fw ld_w(fw p) {
++  fw q = at(p, sizeof(fw));
++  if ((u64(q) & (sizeof(fw) - 1)) == 0) return *reinterpret_cast<fw*>(q);
++  uint64_t v;
++  memcpy(&v, q, sizeof v);
++  return w(v);
++}
++template <typename T>
++static inline __attribute__((always_inline)) void st(fw p, T v) {
++  memcpy(at(p, sizeof(T)), &v, sizeof(T));
++}
++static inline __attribute__((always_inline)) void st_w(fw p, fw v) {
++  fw q = at(p, sizeof(fw));
++  if ((u64(q) & (sizeof(fw) - 1)) == 0) {
++    *reinterpret_cast<fw*>(q) = v;
++    return;
++  }
++  uint64_t raw = u64(v);
++  memcpy(q, &raw, sizeof raw);
++}
++
++// Pointer compression. The cage base carries the cage's capability.
++static inline __attribute__((always_inline)) fw decompress(fw cage,
++                                                           uint32_t v) {
++  return cage + v;
++}
++static inline __attribute__((always_inline)) uint32_t compress(fw v) {
++  return static_cast<uint32_t>(u64(v));
++}
++
++}  // namespace filc_v8
++
++#endif  // V8_BUILTINS_FILC_FILC_BUILTIN_ABI_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
+@@ -0,0 +1,255 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Runtime services for V8 builtins emitted as C++ for Fil-C. The generated
++// sources see only src/builtins/filc/filc-builtin-abi.h; everything that
++// needs V8's own types lives here.
++
++#if defined(__FILC__)
++
++#include "src/builtins/filc/filc-builtin-abi.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++
++#include "src/base/filc-address-space.h"
++#include "src/base/ieee754.h"
++#include "src/flags/flags.h"
++#include "src/numbers/ieee754.h"
++#include "src/builtins/builtins.h"
++#include "src/compiler/turboshaft/operations.h"
++#include "src/compiler/write-barrier-kind.h"
++#include "src/execution/isolate-inl.h"
++#include "src/heap/heap-write-barrier-inl.h"
++#include "src/objects/objects-inl.h"
++#include "src/sandbox/sandbox.h"
++#include "src/utils/utils.h"
++
++namespace v8::internal {
++
++namespace {
++
++using filc_v8::BuiltinFn;
++using filc_v8::fw;
++
++Address AddressOf(fw p) { return reinterpret_cast<Address>(p); }
++
++Isolate* IsolateOf(fw root) {
++  return reinterpret_cast<Isolate*>(
++      static_cast<char*>(root) - Isolate::isolate_root_bias());
++}
++
++}  // namespace
++
++}  // namespace v8::internal
++
++// The table of generated builtins, indexed by builtin id. Stage 1 writes it
++// next to the builtins; until a build links them, it is empty.
++extern "C" {
++__attribute__((weak)) extern const filc_v8::BuiltinFn filc_builtin_table[];
++__attribute__((weak)) extern const int filc_builtin_table_size;
++}
++
++extern "C" {
++
++using v8::internal::Address;
++using v8::internal::Builtins;
++using v8::internal::Isolate;
++using v8::internal::Object;
++using v8::internal::Tagged;
++using filc_v8::BuiltinFn;
++using filc_v8::fw;
++
++fw filc_v8_recover(fw address, uint64_t size) {
++  (void)size;
++  return static_cast<fw>(
++      v8::base::FilcPointerFromAddress(reinterpret_cast<uintptr_t>(address)));
++}
++
++void filc_v8_write_barrier(fw root, fw host, fw slot, fw value, int kind) {
++  namespace i = v8::internal;
++  using i::compiler::WriteBarrierKind;
++  (void)root;
++  Tagged<i::HeapObject> h =
++      i::Cast<i::HeapObject>(Tagged<Object>(i::AddressOf(host)));
++  Tagged<Object> v(i::AddressOf(value));
++  switch (static_cast<WriteBarrierKind>(kind)) {
++    case WriteBarrierKind::kNoWriteBarrier:
++    case WriteBarrierKind::kAssertNoWriteBarrier:
++      return;
++    case WriteBarrierKind::kEphemeronKeyWriteBarrier:
++      i::WriteBarrier::ForEphemeronHashTable(
++          i::Cast<i::EphemeronHashTable>(h),
++          i::ObjectSlot(i::AddressOf(slot)), v,
++          i::UPDATE_WRITE_BARRIER);
++      return;
++    default:
++      i::WriteBarrier::ForValue(
++          h, i::MaybeObjectSlot(i::AddressOf(slot)), v,
++          i::UPDATE_WRITE_BARRIER);
++      return;
++  }
++}
++
++fw filc_v8_decode_sandboxed(fw root, uint64_t raw) {
++  namespace i = v8::internal;
++  (void)root;
++  Address offset = static_cast<Address>(raw) >> i::kSandboxedPointerShift;
++  return v8::base::AddressToPointer<char>(i::Sandbox::current()->base() +
++                                          offset);
++}
++
++uint64_t filc_v8_encode_sandboxed(fw root, fw pointer) {
++  namespace i = v8::internal;
++  (void)root;
++  Address address = reinterpret_cast<Address>(pointer);
++  i::Sandbox* sandbox = i::Sandbox::current();
++  CHECK(sandbox->Contains(address));
++  return static_cast<uint64_t>(address - sandbox->base())
++         << i::kSandboxedPointerShift;
++}
++
++fw filc_v8_decode_protected(fw root, uint32_t raw) {
++  namespace i = v8::internal;
++  (void)root;
++  return v8::base::AddressToPointer<char>(
++      i::TrustedSpaceCompressionScheme::DecompressTagged(raw));
++}
++
++BuiltinFn filc_v8_builtin_entry(fw root, uint64_t builtin_id) {
++  (void)root;
++  if (&filc_builtin_table_size == nullptr ||
++      builtin_id >= static_cast<uint64_t>(filc_builtin_table_size) ||
++      filc_builtin_table[builtin_id] == nullptr) {
++    fprintf(stderr, "filc builtins: no C++ entry for builtin %llu\n",
++            static_cast<unsigned long long>(builtin_id));
++    abort();
++  }
++  return filc_builtin_table[builtin_id];
++}
++
++BuiltinFn filc_v8_code_entry(fw root, fw code) {
++  namespace i = v8::internal;
++  Tagged<i::Code> c =
++      i::Cast<i::Code>(Tagged<Object>(i::AddressOf(code)));
++  if (!c->is_builtin()) {
++    fprintf(stderr, "filc builtins: call to a Code object that is not a "
++                    "builtin\n");
++    abort();
++  }
++  return filc_v8_builtin_entry(root, static_cast<uint64_t>(c->builtin_id()));
++}
++
++bool filc_v8_exception_pending(fw root) {
++  return v8::internal::IsolateOf(root)->has_exception();
++}
++
++fw filc_v8_exception_sentinel(fw root) {
++  Isolate* isolate = v8::internal::IsolateOf(root);
++  return reinterpret_cast<fw>(
++      v8::internal::ReadOnlyRoots(isolate).exception().ptr());
++}
++
++fw filc_v8_take_exception(fw root) {
++  Isolate* isolate = v8::internal::IsolateOf(root);
++  Tagged<Object> exception = isolate->exception();
++  isolate->clear_exception();
++  return reinterpret_cast<fw>(exception.ptr());
++}
++
++double filc_v8_float_binop(int kind, double a, double b) {
++  using K = v8::internal::compiler::turboshaft::FloatBinopOp::Kind;
++  switch (static_cast<K>(kind)) {
++    case K::kMod:
++      return v8::internal::Modulo(a, b);
++    case K::kPower:
++      return v8::internal::math::pow(a, b);
++    case K::kAtan2:
++      return v8::base::ieee754::atan2(a, b);
++    default:
++      abort();
++  }
++}
++
++double filc_v8_float_unary(int kind, double a) {
++  namespace m = v8::base::ieee754;
++  using K = v8::internal::compiler::turboshaft::FloatUnaryOp::Kind;
++  switch (static_cast<K>(kind)) {
++    case K::kLog:
++      return m::log(a);
++    case K::kLog2:
++      return m::log2(a);
++    case K::kLog10:
++      return m::log10(a);
++    case K::kLog1p:
++      return m::log1p(a);
++    case K::kCbrt:
++      return m::cbrt(a);
++    case K::kExp:
++      return m::exp(a);
++    case K::kExpm1:
++      return m::expm1(a);
++#if defined(V8_USE_LIBM_TRIG_FUNCTIONS)
++    case K::kSin:
++      return v8::internal::v8_flags.use_libm_trig_functions
++                 ? m::libm_sin(a)
++                 : m::fdlibm_sin(a);
++    case K::kCos:
++      return v8::internal::v8_flags.use_libm_trig_functions
++                 ? m::libm_cos(a)
++                 : m::fdlibm_cos(a);
++#else
++    case K::kSin:
++      return m::sin(a);
++    case K::kCos:
++      return m::cos(a);
++#endif
++    case K::kSinh:
++      return m::sinh(a);
++    case K::kCosh:
++      return m::cosh(a);
++    case K::kAcos:
++      return m::acos(a);
++    case K::kAsin:
++      return m::asin(a);
++    case K::kAsinh:
++      return m::asinh(a);
++    case K::kAcosh:
++      return m::acosh(a);
++    case K::kTan:
++      return m::tan(a);
++    case K::kTanh:
++      return m::tanh(a);
++    case K::kAtan:
++      return m::atan(a);
++    case K::kAtanh:
++      return m::atanh(a);
++    default:
++      abort();
++  }
++}
++
++void filc_v8_unsupported(const char* builtin, const char* what) {
++  fprintf(stderr, "filc builtins: %s reached an operation the C++ emitter "
++                  "does not translate yet: %s\n",
++          builtin, what);
++  abort();
++}
++
++void filc_v8_unreachable(const char* builtin) {
++  fprintf(stderr, "filc builtins: %s reached unreachable code\n", builtin);
++  abort();
++}
++
++void filc_v8_abort_dcheck(fw root, fw message) {
++  (void)root;
++  (void)message;
++  fprintf(stderr, "filc builtins: CSA_DCHECK failed\n");
++  abort();
++}
++
++}  // extern "C"
++
++#endif  // defined(__FILC__)
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_COMPILER_TURBOSHAFT_FILC_CPP_EMITTER_H_
++#define V8_COMPILER_TURBOSHAFT_FILC_CPP_EMITTER_H_
++
++#include "src/builtins/builtins.h"
++
++namespace v8::internal::compiler {
++class CallDescriptor;
++}
++
++namespace v8::internal::compiler::turboshaft {
++
++class PipelineData;
++
++// Writes the builtin's lowered Turboshaft graph as Fil-C C++ to
++// <v8_flags.filc_emit_builtins_dir>/<Name>.cc, following the ABI in
++// src/builtins/filc/filc-builtin-abi.h, and records in coverage.txt whether
++// every operation was translated. Runs after PrepareForInstructionSelection,
++// when the graph holds only machine-level operations.
++void EmitFilcBuiltinCpp(PipelineData* data,
++                        const CallDescriptor* incoming_descriptor,
++                        Builtin builtin);
++
++// True when --filc-emit-builtins-dir is set and the builtin passes
++// --filc-emit-builtins-filter.
++bool ShouldEmitFilcBuiltinCpp(Builtin builtin);
++
++}  // namespace v8::internal::compiler::turboshaft
++
++#endif  // V8_COMPILER_TURBOSHAFT_FILC_CPP_EMITTER_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
+@@ -0,0 +1,1522 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Emits a builtin's lowered Turboshaft graph as Fil-C C++. See
++// src/builtins/filc/filc-builtin-abi.h for the ABI the output follows.
++//
++// Every value-producing operation becomes a local named v<id>, declared at
++// the top of the function so that gotos never cross an initialization.
++// Blocks become labels, phis are assigned on each incoming edge as a
++// parallel copy, branches and switches become if, switch and goto. An
++// operation the emitter cannot translate yet becomes a call to
++// filc_v8_unsupported, so the file still compiles, and is listed in
++// coverage.txt.
++
++#include "src/compiler/turboshaft/filc-cpp-emitter.h"
++
++#include <cinttypes>
++#include <cstdio>
++#include <fstream>
++#include <map>
++#include <set>
++#include <sstream>
++#include <string>
++#include <vector>
++
++#include "src/base/platform/mutex.h"
++#include "src/builtins/builtins.h"
++#include "src/builtins/constants-table-builder.h"
++#include "src/codegen/external-reference.h"
++#include "src/codegen/macro-assembler-base.h"
++#include "src/compiler/linkage.h"
++#include "src/compiler/turboshaft/graph.h"
++#include "src/compiler/turboshaft/operations.h"
++#include "src/compiler/turboshaft/phase.h"
++#include "src/execution/frames.h"
++#include "src/execution/isolate-data.h"
++#include "src/execution/isolate.h"
++#include "src/flags/flags.h"
++#include "src/objects/fixed-array.h"
++#include "src/roots/roots.h"
++
++namespace v8::internal::compiler::turboshaft {
++
++namespace {
++
++base::LazyMutex g_coverage_mutex = LAZY_MUTEX_INITIALIZER;
++
++// x64 register codes with a fixed role in the ABI.
++constexpr int kSpCode = 4;
++constexpr int kFpCode = 5;
++constexpr int kRootCode = 13;
++constexpr int kCageCode = 14;
++constexpr int kGpCount = 16;
++constexpr int kFpRegCount = 8;
++
++std::string Hex(uint64_t v) {
++  char buf[32];
++  snprintf(buf, sizeof buf, "0x%" PRIx64 "ull", v);
++  return buf;
++}
++
++std::string Dec(int64_t v) {
++  char buf[32];
++  snprintf(buf, sizeof buf, "%" PRId64 "ll", v);
++  return buf;
++}
++
++const char* CType(RegisterRepresentation rep) {
++  switch (rep.value()) {
++    case RegisterRepresentation::Enum::kWord32:
++    case RegisterRepresentation::Enum::kCompressed:
++      return "uint32_t";
++    case RegisterRepresentation::Enum::kWord64:
++    case RegisterRepresentation::Enum::kTagged:
++      return "::filc_v8::fw";
++    case RegisterRepresentation::Enum::kFloat32:
++      return "float";
++    case RegisterRepresentation::Enum::kFloat64:
++      return "double";
++    default:
++      return nullptr;
++  }
++}
++
++bool IsWordLike(RegisterRepresentation rep) {
++  return rep == RegisterRepresentation::Word64() ||
++         rep == RegisterRepresentation::Tagged();
++}
++
++bool IsFloatMachineType(MachineType type) {
++  return IsFloatingPoint(type.representation());
++}
++
++class Emitter {
++ public:
++  Emitter(PipelineData* data, const CallDescriptor* incoming, Builtin builtin)
++      : data_(data),
++        graph_(data->graph()),
++        isolate_(data->isolate()),
++        incoming_(incoming),
++        builtin_(builtin),
++        name_(Builtins::name(builtin)) {}
++
++  void Run();
++
++ private:
++  // Values.
++  std::string V(OpIndex idx) const { return "v" + std::to_string(idx.id()); }
++  std::string V(OpIndex idx, int output) const {
++    return V(idx) + "_" + std::to_string(output);
++  }
++  RegisterRepresentation RepOf(OpIndex idx) const {
++    auto reps = graph_.Get(idx).outputs_rep();
++    return reps.size() == 1 ? reps[0] : RegisterRepresentation::Word64();
++  }
++  // The value of {idx} converted to a 64-bit integer expression.
++  std::string AsU64(OpIndex idx) const {
++    RegisterRepresentation rep = RepOf(idx);
++    if (IsWordLike(rep)) return "::filc_v8::u64(" + V(idx) + ")";
++    return "((uint64_t)" + V(idx) + ")";
++  }
++  // The value of {idx} as a word.
++  std::string AsWord(OpIndex idx) const {
++    RegisterRepresentation rep = RepOf(idx);
++    if (IsWordLike(rep)) return V(idx);
++    if (rep == RegisterRepresentation::Compressed()) {
++      return "::filc_v8::decompress(r14, " + V(idx) + ")";
++    }
++    return "::filc_v8::w((uint64_t)" + V(idx) + ")";
++  }
++  std::string AsU32(OpIndex idx) const {
++    RegisterRepresentation rep = RepOf(idx);
++    if (IsWordLike(rep)) return "((uint32_t)::filc_v8::u64(" + V(idx) + "))";
++    return "((uint32_t)" + V(idx) + ")";
++  }
++
++  // The value of {idx} converted to the C++ type of {rep}.
++  std::string As(OpIndex idx, RegisterRepresentation rep) const {
++    if (IsWordLike(rep)) return AsWord(idx);
++    if (rep == RegisterRepresentation::Word32() ||
++        rep == RegisterRepresentation::Compressed()) {
++      return AsU32(idx);
++    }
++    return V(idx);
++  }
++  std::string As(OpIndex idx, int output, RegisterRepresentation from,
++                 RegisterRepresentation to) const {
++    std::string v = V(idx, output);
++    if (IsWordLike(to) && !IsWordLike(from)) {
++      return "::filc_v8::w((uint64_t)" + v + ")";
++    }
++    if (!IsWordLike(to) && IsWordLike(from) &&
++        (to == RegisterRepresentation::Word32() ||
++         to == RegisterRepresentation::Compressed())) {
++      return "((uint32_t)::filc_v8::u64(" + v + "))";
++    }
++    return v;
++  }
++
++  void Unsupported(const std::string& what) {
++    unsupported_.insert(what);
++    Line("::filc_v8::filc_v8_unsupported(\"" + name_ + "\", \"" + what +
++         "\");");
++  }
++  void Line(const std::string& s) { body_ << "  " << s << "\n"; }
++  void Assign(OpIndex idx, const std::string& expr) {
++    Line(V(idx) + " = " + expr + ";");
++  }
++
++  // Declarations.
++  void DeclareValues();
++
++  // Operations.
++  void EmitBlock(const Block& block);
++  void EmitOp(OpIndex idx, const Operation& op);
++  void EmitEdge(const Block& from, const Block* to);
++  void EmitWordBinop(OpIndex idx, const WordBinopOp& op);
++  void EmitShift(OpIndex idx, const ShiftOp& op);
++  void EmitComparison(OpIndex idx, const ComparisonOp& op);
++  void EmitChange(OpIndex idx, const ChangeOp& op);
++  void EmitTryChange(OpIndex idx, const TryChangeOp& op);
++  void EmitFloatBinop(OpIndex idx, const FloatBinopOp& op);
++  void EmitFloatUnary(OpIndex idx, const FloatUnaryOp& op);
++  void EmitWordUnary(OpIndex idx, const WordUnaryOp& op);
++  void EmitOverflowCheckedBinop(OpIndex idx, const OverflowCheckedBinopOp& op);
++  void EmitConstant(OpIndex idx, const ConstantOp& op);
++  void EmitTaggedBitcast(OpIndex idx, const TaggedBitcastOp& op);
++  void EmitLoad(OpIndex idx, const LoadOp& op);
++  void EmitStore(OpIndex idx, const StoreOp& op);
++  void EmitParameter(OpIndex idx, const ParameterOp& op);
++  void EmitReturn(const ReturnOp& op);
++  void EmitCall(OpIndex idx, const CallOp& op);
++  void EmitTailCall(const TailCallOp& op);
++  void EmitStackSlot(OpIndex idx, const StackSlotOp& op);
++  void EmitAtomicRMW(OpIndex idx, const AtomicRMWOp& op);
++
++  std::string Address(OpIndex base, OptionalOpIndex index, int scale,
++                      int32_t offset, bool tagged_base);
++  std::string HeapConstant(IndirectHandle<HeapObject> handle);
++  std::string ExternalConstant(ExternalReference ref);
++  // The C++ callee of a call or tail call, or empty if unsupported.
++  std::string Callee(const CallDescriptor* desc, OpIndex callee);
++  // Fills {regs}, {xmms} and the stack argument stores for a call.
++  void PlaceArguments(const CallDescriptor* desc,
++                      base::Vector<const OpIndex> args, const std::string& sp,
++                      std::vector<std::string>* regs,
++                      std::vector<std::string>* xmms);
++  std::string CallExpr(const std::string& callee,
++                       const std::vector<std::string>& regs,
++                       const std::vector<std::string>& xmms) const;
++
++  PipelineData* data_;
++  const Graph& graph_;
++  Isolate* isolate_;
++  const CallDescriptor* incoming_;
++  Builtin builtin_;
++  std::string name_;
++  std::ostringstream body_;
++  std::ostringstream decls_;
++  std::set<std::string> callees_;
++  std::set<std::string> unsupported_;
++  // Frame layout: fixed slots below the saved frame pointer, then stack
++  // slots allocated by StackSlotOp.
++  int fixed_slots_ = 0;
++  int stack_slot_bytes_ = 0;
++  // CheckException blocks: the throwing call's catch target.
++  std::map<uint32_t, const CheckExceptionOp*> check_exception_;
++  int temp_ = 0;
++};
++
++void Emitter::DeclareValues() {
++  for (OpIndex idx : graph_.AllOperationIndices()) {
++    const Operation& op = graph_.Get(idx);
++    auto reps = op.outputs_rep();
++    // A call's results belong to the DidntThrow after it, but the call
++    // assigns them first.
++    if (const CallOp* call = op.TryCast<CallOp>()) reps = call->results_rep();
++    if (op.Is<TupleOp>()) {
++      // A tuple has no register outputs of its own: its parts are its
++      // inputs, which projections read back.
++      for (size_t i = 0; i < op.input_count; ++i) {
++        const char* t = CType(RepOf(op.input(i)));
++        decls_ << "  " << (t ? t : "::filc_v8::fw") << " "
++               << V(idx, static_cast<int>(i)) << "{};\n";
++      }
++      continue;
++    }
++    if (reps.empty()) continue;
++    if (op.Is<FrameStateOp>()) continue;
++    if (reps.size() == 1) {
++      const char* t = CType(reps[0]);
++      decls_ << "  " << (t ? t : "::filc_v8::fw") << " " << V(idx) << "{};\n";
++      continue;
++    }
++    for (size_t i = 0; i < reps.size(); ++i) {
++      const char* t = CType(reps[i]);
++      decls_ << "  " << (t ? t : "::filc_v8::fw") << " "
++             << V(idx, static_cast<int>(i)) << "{};\n";
++    }
++  }
++}
++
++void Emitter::EmitEdge(const Block& from, const Block* to) {
++  int pred_index = to->GetPredecessorIndex(&from);
++  std::vector<std::pair<std::string, std::string>> copies;
++  for (OpIndex idx : graph_.OperationIndices(*to)) {
++    const Operation& op = graph_.Get(idx);
++    if (const PhiOp* phi = op.TryCast<PhiOp>()) {
++      if (pred_index < 0) {
++        Unsupported("phi edge without predecessor");
++        continue;
++      }
++      copies.emplace_back(V(idx), As(phi->input(pred_index), phi->rep));
++    }
++  }
++  if (copies.size() == 1) {
++    Line(copies[0].first + " = " + copies[0].second + ";");
++  } else if (!copies.empty()) {
++    Line("{");
++    for (size_t i = 0; i < copies.size(); ++i) {
++      Line("  auto t" + std::to_string(i) + " = " + copies[i].second + ";");
++    }
++    for (size_t i = 0; i < copies.size(); ++i) {
++      Line("  " + copies[i].first + " = t" + std::to_string(i) + ";");
++    }
++    Line("}");
++  }
++  Line("goto B" + std::to_string(to->index().id()) + ";");
++}
++
++void Emitter::EmitWordBinop(OpIndex idx, const WordBinopOp& op) {
++  using K = WordBinopOp::Kind;
++  if (op.rep == WordRepresentation::Word32()) {
++    std::string a = AsU32(op.left()), b = AsU32(op.right());
++    std::string sa = "((int32_t)" + a + ")", sb = "((int32_t)" + b + ")";
++    switch (op.kind) {
++      case K::kAdd:
++        return Assign(idx, "(uint32_t)(" + a + " + " + b + ")");
++      case K::kSub:
++        return Assign(idx, "(uint32_t)(" + a + " - " + b + ")");
++      case K::kMul:
++        return Assign(idx, "(uint32_t)(" + a + " * " + b + ")");
++      case K::kBitwiseAnd:
++        return Assign(idx, "(" + a + " & " + b + ")");
++      case K::kBitwiseOr:
++        return Assign(idx, "(" + a + " | " + b + ")");
++      case K::kBitwiseXor:
++        return Assign(idx, "(" + a + " ^ " + b + ")");
++      case K::kSignedMulOverflownBits:
++        return Assign(idx, "(uint32_t)(((int64_t)" + sa + " * (int64_t)" +
++                               sb + ") >> 32)");
++      case K::kUnsignedMulOverflownBits:
++        return Assign(idx, "(uint32_t)(((uint64_t)" + a + " * (uint64_t)" +
++                               b + ") >> 32)");
++      case K::kSignedDiv:
++        return Assign(idx, "(" + b + " == 0 ? 0u : (" + sb +
++                               " == -1 ? (uint32_t)(0u - " + a +
++                               ") : (uint32_t)(" + sa + " / " + sb + ")))");
++      case K::kUnsignedDiv:
++        return Assign(idx, "(" + b + " == 0 ? 0u : " + a + " / " + b + ")");
++      case K::kSignedMod:
++        return Assign(idx, "(" + b + " == 0 || " + sb + " == -1 ? 0u : " +
++                               "(uint32_t)(" + sa + " % " + sb + "))");
++      case K::kUnsignedMod:
++        return Assign(idx, "(" + b + " == 0 ? 0u : " + a + " % " + b + ")");
++    }
++  }
++  std::string a = AsWord(op.left()), b = AsWord(op.right());
++  std::string ua = AsU64(op.left()), ub = AsU64(op.right());
++  std::string sa = "((int64_t)" + ua + ")", sb = "((int64_t)" + ub + ")";
++  switch (op.kind) {
++    case K::kAdd:
++      return Assign(idx, "::filc_v8::w_add(" + a + ", " + b + ")");
++    case K::kSub:
++      return Assign(idx, "::filc_v8::w_sub(" + a + ", " + b + ")");
++    case K::kBitwiseAnd:
++      return Assign(idx, "::filc_v8::w_and(" + a + ", " + b + ")");
++    case K::kBitwiseOr:
++      return Assign(idx, "::filc_v8::w_or(" + a + ", " + b + ")");
++    case K::kBitwiseXor:
++      return Assign(idx, "::filc_v8::w_xor(" + a + ", " + b + ")");
++    case K::kMul:
++      return Assign(idx, "::filc_v8::w(" + ua + " * " + ub + ")");
++    case K::kSignedMulOverflownBits:
++      return Assign(idx, "::filc_v8::w((uint64_t)(((__int128)" + sa +
++                             " * (__int128)" + sb + ") >> 64))");
++    case K::kUnsignedMulOverflownBits:
++      return Assign(idx, "::filc_v8::w((uint64_t)(((unsigned __int128)" + ua +
++                             " * (unsigned __int128)" + ub + ") >> 64))");
++    case K::kSignedDiv:
++      return Assign(idx, "::filc_v8::w(" + ub + " == 0 ? 0ull : (" + sb +
++                             " == -1 ? 0ull - " + ua + " : (uint64_t)(" + sa +
++                             " / " + sb + ")))");
++    case K::kUnsignedDiv:
++      return Assign(idx, "::filc_v8::w(" + ub + " == 0 ? 0ull : " + ua +
++                             " / " + ub + ")");
++    case K::kSignedMod:
++      return Assign(idx, "::filc_v8::w(" + ub + " == 0 || " + sb +
++                             " == -1 ? 0ull : (uint64_t)(" + sa + " % " + sb +
++                             "))");
++    case K::kUnsignedMod:
++      return Assign(idx, "::filc_v8::w(" + ub + " == 0 ? 0ull : " + ua +
++                             " % " + ub + ")");
++  }
++}
++
++void Emitter::EmitShift(OpIndex idx, const ShiftOp& op) {
++  using K = ShiftOp::Kind;
++  std::string n = AsU32(op.right());
++  if (op.rep == WordRepresentation::Word32()) {
++    std::string a = AsU32(op.left());
++    std::string s = "(" + n + " & 31)";
++    switch (op.kind) {
++      case K::kShiftRightArithmeticShiftOutZeros:
++      case K::kShiftRightArithmetic:
++        return Assign(idx, "(uint32_t)((int32_t)" + a + " >> " + s + ")");
++      case K::kShiftRightLogical:
++        return Assign(idx, "(" + a + " >> " + s + ")");
++      case K::kShiftLeft:
++        return Assign(idx, "(uint32_t)(" + a + " << " + s + ")");
++      case K::kRotateRight:
++        return Assign(idx, "::filc_v8::rotr32(" + a + ", " + n + ")");
++      case K::kRotateLeft:
++        return Assign(idx, "::filc_v8::rotr32(" + a + ", 32u - (" + n +
++                               " & 31))");
++    }
++  }
++  std::string a = AsU64(op.left());
++  std::string s = "(" + n + " & 63)";
++  switch (op.kind) {
++    case K::kShiftRightArithmeticShiftOutZeros:
++    case K::kShiftRightArithmetic:
++      return Assign(idx,
++                    "::filc_v8::w((uint64_t)((int64_t)" + a + " >> " + s + "))");
++    case K::kShiftRightLogical:
++      return Assign(idx, "::filc_v8::w(" + a + " >> " + s + ")");
++    case K::kShiftLeft:
++      return Assign(idx, "::filc_v8::w(" + a + " << " + s + ")");
++    case K::kRotateRight:
++      return Assign(idx, "::filc_v8::w(::filc_v8::rotr64(" + a + ", " + n +
++                             "))");
++    case K::kRotateLeft:
++      return Assign(idx, "::filc_v8::w(::filc_v8::rotr64(" + a +
++                             ", 64u - (" + n + " & 63)))");
++  }
++}
++
++void Emitter::EmitComparison(OpIndex idx, const ComparisonOp& op) {
++  using K = ComparisonOp::Kind;
++  std::string a, b, sa, sb;
++  if (op.rep == RegisterRepresentation::Float64() ||
++      op.rep == RegisterRepresentation::Float32()) {
++    a = sa = V(op.left());
++    b = sb = V(op.right());
++  } else if (op.rep == RegisterRepresentation::Word32() ||
++             op.rep == RegisterRepresentation::Compressed()) {
++    a = AsU32(op.left());
++    b = AsU32(op.right());
++    sa = "(int32_t)" + a;
++    sb = "(int32_t)" + b;
++  } else {
++    a = AsU64(op.left());
++    b = AsU64(op.right());
++    sa = "(int64_t)" + a;
++    sb = "(int64_t)" + b;
++  }
++  switch (op.kind) {
++    case K::kEqual:
++      return Assign(idx, "(uint32_t)(" + a + " == " + b + ")");
++    case K::kSignedLessThan:
++      return Assign(idx, "(uint32_t)(" + sa + " < " + sb + ")");
++    case K::kSignedLessThanOrEqual:
++      return Assign(idx, "(uint32_t)(" + sa + " <= " + sb + ")");
++    case K::kUnsignedLessThan:
++      return Assign(idx, "(uint32_t)(" + a + " < " + b + ")");
++    case K::kUnsignedLessThanOrEqual:
++      return Assign(idx, "(uint32_t)(" + a + " <= " + b + ")");
++  }
++}
++
++void Emitter::EmitChange(OpIndex idx, const ChangeOp& op) {
++  using K = ChangeOp::Kind;
++  RegisterRepresentation from = op.from, to = op.to;
++  std::string in = V(op.input());
++  bool from64 = IsWordLike(from);
++  bool to64 = IsWordLike(to);
++  switch (op.kind) {
++    case K::kZeroExtend:
++      return Assign(idx, "::filc_v8::w((uint64_t)" + AsU32(op.input()) + ")");
++    case K::kSignExtend:
++      return Assign(idx, "::filc_v8::w((uint64_t)(int64_t)(int32_t)" +
++                             AsU32(op.input()) + ")");
++    case K::kTruncate:
++      return Assign(idx, AsU32(op.input()));
++    case K::kBitcast:
++      if (from == RegisterRepresentation::Float64() && to64) {
++        return Assign(idx, "::filc_v8::w(::filc_v8::bits_f64(" + in + "))");
++      }
++      if (from64 && to == RegisterRepresentation::Float64()) {
++        return Assign(idx, "::filc_v8::f64_bits(::filc_v8::u64(" + in + "))");
++      }
++      if (from == RegisterRepresentation::Float32() &&
++          to == RegisterRepresentation::Word32()) {
++        return Assign(idx, "::filc_v8::bits_f32(" + in + ")");
++      }
++      if (from == RegisterRepresentation::Word32() &&
++          to == RegisterRepresentation::Float32()) {
++        return Assign(idx, "::filc_v8::f32_bits(" + in + ")");
++      }
++      if (from64 && to64) return Assign(idx, in);
++      break;
++    case K::kSignedToFloat:
++    case K::kUnsignedToFloat: {
++      bool sign = op.kind == K::kSignedToFloat;
++      std::string src = from64 ? (sign ? "(int64_t)" : "(uint64_t)") +
++                                     AsU64(op.input())
++                               : (sign ? "(int32_t)" : "(uint32_t)") +
++                                     AsU32(op.input());
++      const char* t = to == RegisterRepresentation::Float32() ? "float"
++                                                               : "double";
++      return Assign(idx, std::string("(") + t + ")(" + src + ")");
++    }
++    case K::kFloatConversion:
++      return Assign(idx, std::string("(") + CType(to) + ")" + in);
++    case K::kSignedFloatTruncateOverflowToMin:
++    case K::kUnsignedFloatTruncateOverflowToMin: {
++      bool sign = op.kind == K::kSignedFloatTruncateOverflowToMin;
++      std::string d = "(double)" + in;
++      if (to == RegisterRepresentation::Word32()) {
++        if (sign) {
++          return Assign(idx, "(" + d + " >= -2147483648.0 && " + d +
++                                 " < 2147483648.0) ? (uint32_t)(int32_t)" + d +
++                                 " : 0x80000000u");
++        }
++        return Assign(idx, "(" + d + " > -1.0 && " + d +
++                               " < 4294967296.0) ? (uint32_t)" + d + " : 0u");
++      }
++      if (sign) {
++        return Assign(idx, "::filc_v8::w((" + d +
++                               " >= -9223372036854775808.0 && " + d +
++                               " < 9223372036854775808.0) ? "
++                               "(uint64_t)(int64_t)" +
++                               d + " : 0x8000000000000000ull)");
++      }
++      return Assign(idx, "::filc_v8::w((" + d + " > -1.0 && " + d +
++                             " < 18446744073709551616.0) ? (uint64_t)" + d +
++                             " : 0ull)");
++    }
++    case K::kJSFloatTruncate:
++      return Assign(idx, "::filc_v8::js_trunc32(" + in + ")");
++    case K::kExtractHighHalf:
++      return Assign(idx, "(uint32_t)(::filc_v8::bits_f64(" + in + ") >> 32)");
++    case K::kExtractLowHalf:
++      return Assign(idx, "(uint32_t)::filc_v8::bits_f64(" + in + ")");
++    default:
++      break;
++  }
++  std::ostringstream os;
++  os << "Change " << op.kind << " " << from << "->" << to;
++  Unsupported(os.str());
++}
++
++void Emitter::EmitTryChange(OpIndex idx, const TryChangeOp& op) {
++  std::string d = "(double)" + V(op.input());
++  bool sign = op.kind == TryChangeOp::Kind::kSignedFloatTruncateOverflowUndefined;
++  std::string lo, hi, cast;
++  bool to32 = op.to == WordRepresentation::Word32();
++  if (to32) {
++    lo = sign ? "-2147483649.0" : "-1.0";
++    hi = sign ? "2147483648.0" : "4294967296.0";
++    cast = sign ? "(uint32_t)(int32_t)" : "(uint32_t)";
++  } else {
++    lo = sign ? "-9223372036854777856.0" : "-1.0";
++    hi = sign ? "9223372036854775808.0" : "18446744073709551616.0";
++    cast = sign ? "(uint64_t)(int64_t)" : "(uint64_t)";
++  }
++  Line(V(idx, 1) + " = (uint32_t)(" + d + " > " + lo + " && " + d + " < " +
++       hi + ");");
++  std::string val = V(idx, 1) + " ? " + cast + d + " : 0";
++  Line(V(idx, 0) + " = " + (to32 ? "(uint32_t)(" + val + ")"
++                                 : "::filc_v8::w(" + val + ")") +
++       ";");
++}
++
++void Emitter::EmitFloatBinop(OpIndex idx, const FloatBinopOp& op) {
++  using K = FloatBinopOp::Kind;
++  std::string a = V(op.left()), b = V(op.right());
++  bool f32 = op.rep == FloatRepresentation::Float32();
++  std::string cast = f32 ? "(float)" : "";
++  switch (op.kind) {
++    case K::kAdd:
++      return Assign(idx, cast + "(" + a + " + " + b + ")");
++    case K::kSub:
++      return Assign(idx, cast + "(" + a + " - " + b + ")");
++    case K::kMul:
++      return Assign(idx, cast + "(" + a + " * " + b + ")");
++    case K::kDiv:
++      return Assign(idx, cast + "(" + a + " / " + b + ")");
++    case K::kMin:
++      return Assign(idx, cast + "::filc_v8::f_min(" + a + ", " + b + ")");
++    case K::kMax:
++      return Assign(idx, cast + "::filc_v8::f_max(" + a + ", " + b + ")");
++    case K::kMod:
++    case K::kPower:
++    case K::kAtan2:
++      return Assign(idx, cast + "::filc_v8::filc_v8_float_binop(" +
++                             std::to_string(static_cast<int>(op.kind)) +
++                             ", " + a + ", " + b + ")");
++  }
++}
++
++void Emitter::EmitFloatUnary(OpIndex idx, const FloatUnaryOp& op) {
++  using K = FloatUnaryOp::Kind;
++  std::string a = V(op.input());
++  bool f32 = op.rep == FloatRepresentation::Float32();
++  std::string cast = f32 ? "(float)" : "";
++  switch (op.kind) {
++    case K::kAbs:
++      return Assign(idx, cast + "__builtin_fabs(" + a + ")");
++    case K::kNegate:
++      return Assign(idx, "(-" + a + ")");
++    case K::kSilenceNaN:
++      return Assign(idx, "(" + a + " - " + (f32 ? "0.0f" : "0.0") + ")");
++    case K::kRoundDown:
++      return Assign(idx, cast + "__builtin_floor(" + a + ")");
++    case K::kRoundUp:
++      return Assign(idx, cast + "__builtin_ceil(" + a + ")");
++    case K::kRoundToZero:
++      return Assign(idx, cast + "__builtin_trunc(" + a + ")");
++    case K::kRoundTiesEven:
++      return Assign(idx, cast + "__builtin_nearbyint(" + a + ")");
++    case K::kSqrt:
++      return Assign(idx, cast + "__builtin_sqrt(" + a + ")");
++    default:
++      return Assign(idx, cast + "::filc_v8::filc_v8_float_unary(" +
++                             std::to_string(static_cast<int>(op.kind)) +
++                             ", " + a + ")");
++  }
++}
++
++void Emitter::EmitWordUnary(OpIndex idx, const WordUnaryOp& op) {
++  using K = WordUnaryOp::Kind;
++  if (op.rep == WordRepresentation::Word32()) {
++    std::string a = AsU32(op.input());
++    switch (op.kind) {
++      case K::kReverseBytes:
++        return Assign(idx, "__builtin_bswap32(" + a + ")");
++      case K::kCountLeadingZeros:
++        return Assign(idx, "(" + a + " == 0 ? 32u : (uint32_t)__builtin_clz(" +
++                               a + "))");
++      case K::kCountTrailingZeros:
++        return Assign(idx, "(" + a + " == 0 ? 32u : (uint32_t)__builtin_ctz(" +
++                               a + "))");
++      case K::kPopCount:
++        return Assign(idx, "(uint32_t)__builtin_popcount(" + a + ")");
++      case K::kSignExtend8:
++        return Assign(idx, "(uint32_t)(int32_t)(int8_t)" + a);
++      case K::kSignExtend16:
++        return Assign(idx, "(uint32_t)(int32_t)(int16_t)" + a);
++    }
++  }
++  std::string a = AsU64(op.input());
++  switch (op.kind) {
++    case K::kReverseBytes:
++      return Assign(idx, "::filc_v8::w(__builtin_bswap64(" + a + "))");
++    case K::kCountLeadingZeros:
++      return Assign(idx, "::filc_v8::w(" + a +
++                             " == 0 ? 64ull : (uint64_t)__builtin_clzll(" + a +
++                             "))");
++    case K::kCountTrailingZeros:
++      return Assign(idx, "::filc_v8::w(" + a +
++                             " == 0 ? 64ull : (uint64_t)__builtin_ctzll(" + a +
++                             "))");
++    case K::kPopCount:
++      return Assign(idx,
++                    "::filc_v8::w((uint64_t)__builtin_popcountll(" + a + "))");
++    case K::kSignExtend8:
++      return Assign(idx, "::filc_v8::w((uint64_t)(int64_t)(int8_t)" + a + ")");
++    case K::kSignExtend16:
++      return Assign(idx, "::filc_v8::w((uint64_t)(int64_t)(int16_t)" + a + ")");
++  }
++}
++
++void Emitter::EmitOverflowCheckedBinop(OpIndex idx,
++                                       const OverflowCheckedBinopOp& op) {
++  using K = OverflowCheckedBinopOp::Kind;
++  const char* fn = op.kind == K::kSignedAdd   ? "__builtin_add_overflow"
++                   : op.kind == K::kSignedSub ? "__builtin_sub_overflow"
++                                              : "__builtin_mul_overflow";
++  std::string t = "r" + std::to_string(temp_++);
++  if (op.rep == WordRepresentation::Word32()) {
++    Line("{ int32_t " + t + "; " + V(idx, 1) + " = (uint32_t)" + fn +
++         "((int32_t)" + AsU32(op.left()) + ", (int32_t)" + AsU32(op.right()) +
++         ", &" + t + "); " + V(idx, 0) + " = (uint32_t)" + t + "; }");
++    return;
++  }
++  Line("{ int64_t " + t + "; " + V(idx, 1) + " = (uint32_t)" + fn +
++       "((int64_t)" + AsU64(op.left()) + ", (int64_t)" + AsU64(op.right()) +
++       ", &" + t + "); " + V(idx, 0) + " = ::filc_v8::w((uint64_t)" + t +
++       "); }");
++}
++
++std::string Emitter::HeapConstant(IndirectHandle<HeapObject> handle) {
++  RootIndex root_index;
++  Builtin builtin;
++  if (isolate_->roots_table().IsRootHandle(handle, &root_index)) {
++    return "::filc_v8::ld_w(r13 + " +
++           Dec(IsolateData::root_slot_offset(root_index)) + ")";
++  }
++  if (isolate_->builtins()->IsBuiltinHandle(handle, &builtin)) {
++    return "::filc_v8::ld_w(r13 + " +
++           Dec(IsolateData::BuiltinSlotOffset(builtin)) + ")";
++  }
++  uint32_t index =
++      isolate_->builtins_constants_table_builder()->AddObject(handle);
++  return "::filc_v8::decompress(r14, ::filc_v8::ld<uint32_t>(::filc_v8::ld_w("
++         "r13 + " +
++         Dec(IsolateData::root_slot_offset(RootIndex::kBuiltinsConstantsTable)) +
++         ") + " +
++         Dec(FixedArray::OffsetOfElementAt(static_cast<int>(index)) -
++             kHeapObjectTag) +
++         "))";
++}
++
++std::string Emitter::ExternalConstant(ExternalReference ref) {
++  if (MacroAssemblerBase::IsAddressableThroughRootRegister(isolate_, ref)) {
++    return "(r13 + " +
++           Dec(MacroAssemblerBase::RootRegisterOffsetForExternalReference(
++               isolate_, ref)) +
++           ")";
++  }
++  return "::filc_v8::ld_w(r13 + " +
++         Dec(MacroAssemblerBase::RootRegisterOffsetForExternalReferenceTableEntry(
++             isolate_, ref)) +
++         ")";
++}
++
++void Emitter::EmitConstant(OpIndex idx, const ConstantOp& op) {
++  using K = ConstantOp::Kind;
++  switch (op.kind) {
++    case K::kWord32:
++      return Assign(idx, Hex(op.word32()).substr(0, Hex(op.word32()).size() - 3) +
++                             "u");
++    case K::kWord64:
++      return Assign(idx, "::filc_v8::w(" + Hex(op.word64()) + ")");
++    case K::kFloat32:
++      return Assign(idx, "::filc_v8::f32_bits(" +
++                             std::to_string(op.float32().get_bits()) + "u)");
++    case K::kFloat64:
++    case K::kNumber:
++      if (op.kind == K::kNumber &&
++          RepOf(idx) != RegisterRepresentation::Float64()) {
++        break;
++      }
++      return Assign(idx, "::filc_v8::f64_bits(" +
++                             Hex(op.kind == K::kNumber
++                                     ? op.number().get_bits()
++                                     : op.float64().get_bits()) +
++                             ")");
++    case K::kSmi:
++      return Assign(idx, "::filc_v8::w(" + Hex(op.smi().ptr()) + ")");
++    case K::kTaggedIndex:
++      return Assign(idx, "::filc_v8::w(" +
++                             Hex(static_cast<uint64_t>(
++                                 static_cast<int64_t>(op.tagged_index())
++                                 << 1)) +
++                             ")");
++    case K::kExternal:
++      return Assign(idx, ExternalConstant(op.external_reference()));
++    case K::kHeapObject:
++    case K::kTrustedHeapObject:
++      return Assign(idx, HeapConstant(op.handle()));
++    case K::kCompressedHeapObject:
++      if (IsWordLike(RepOf(idx))) return Assign(idx, HeapConstant(op.handle()));
++      return Assign(idx,
++                    "::filc_v8::compress(" + HeapConstant(op.handle()) + ")");
++    default:
++      break;
++  }
++  std::ostringstream os;
++  os << "Constant " << static_cast<int>(op.kind);
++  Unsupported(os.str());
++}
++
++void Emitter::EmitTaggedBitcast(OpIndex idx, const TaggedBitcastOp& op) {
++  RegisterRepresentation from = op.from, to = op.to;
++  if (from == RegisterRepresentation::Compressed() && IsWordLike(to)) {
++    return Assign(idx, "::filc_v8::decompress(r14, " + V(op.input()) + ")");
++  }
++  if (IsWordLike(from) && to == RegisterRepresentation::Compressed()) {
++    return Assign(idx, "::filc_v8::compress(" + V(op.input()) + ")");
++  }
++  if (IsWordLike(from) && to == RegisterRepresentation::Word32()) {
++    return Assign(idx, AsU32(op.input()));
++  }
++  if (from == RegisterRepresentation::Word32() && IsWordLike(to)) {
++    return Assign(idx, "::filc_v8::w((uint64_t)" + V(op.input()) + ")");
++  }
++  return Assign(idx, As(op.input(), to));
++}
++
++std::string Emitter::Address(OpIndex base, OptionalOpIndex index, int scale,
++                             int32_t offset, bool tagged_base) {
++  int64_t disp = static_cast<int64_t>(offset) - (tagged_base ? kHeapObjectTag : 0);
++  std::string addr = AsWord(base);
++  if (index.valid()) {
++    addr = "::filc_v8::w_add(" + addr + ", ::filc_v8::w((" + AsU64(index.value()) +
++           " << " + std::to_string(scale) + ") + (uint64_t)" + Dec(disp) + "))";
++  } else if (disp != 0) {
++    addr = "::filc_v8::w_add(" + addr + ", ::filc_v8::w((uint64_t)" + Dec(disp) +
++           "))";
++  }
++  return addr;
++}
++
++void Emitter::EmitLoad(OpIndex idx, const LoadOp& op) {
++  using M = MemoryRepresentation::Enum;
++  std::string a = Address(op.base(), op.index(), op.element_size_log2,
++                          op.offset, op.kind.tagged_base);
++  RegisterRepresentation to = op.result_rep;
++  auto integral = [&](const char* type) {
++    std::string v = "::filc_v8::ld<" + std::string(type) + ">(" + a + ")";
++    if (to == RegisterRepresentation::Word32()) {
++      return Assign(idx, "(uint32_t)" + v);
++    }
++    if (IsWordLike(to)) {
++      return Assign(idx, "::filc_v8::w((uint64_t)" + v + ")");
++    }
++    std::ostringstream os;
++    os << "Load " << op.loaded_rep << " as " << to;
++    Unsupported(os.str());
++  };
++  switch (op.loaded_rep.value()) {
++    case M::kInt8:
++      return integral("int8_t");
++    case M::kUint8:
++      return integral("uint8_t");
++    case M::kInt16:
++      return integral("int16_t");
++    case M::kUint16:
++      return integral("uint16_t");
++    case M::kInt32:
++      return integral("int32_t");
++    case M::kUint32:
++      return integral("uint32_t");
++    case M::kInt64:
++    case M::kUint64:
++      if (IsWordLike(to)) return Assign(idx, "::filc_v8::ld_w(" + a + ")");
++      return integral("uint64_t");
++    case M::kFloat32:
++      return Assign(idx, "::filc_v8::ld<float>(" + a + ")");
++    case M::kFloat64:
++      return Assign(idx, "::filc_v8::ld<double>(" + a + ")");
++    case M::kAnyTagged:
++    case M::kTaggedPointer:
++    case M::kTaggedSigned:
++      if (to == RegisterRepresentation::Compressed() ||
++          to == RegisterRepresentation::Word32()) {
++        return Assign(idx, "::filc_v8::ld<uint32_t>(" + a + ")");
++      }
++      return Assign(idx, "::filc_v8::decompress(r14, ::filc_v8::ld<uint32_t>(" +
++                             a + "))");
++    case M::kAnyUncompressedTagged:
++    case M::kUncompressedTaggedPointer:
++    case M::kUncompressedTaggedSigned:
++      return Assign(idx, "::filc_v8::ld_w(" + a + ")");
++    case M::kProtectedPointer:
++      return Assign(idx, "::filc_v8::filc_v8_decode_protected(r13, "
++                         "::filc_v8::ld<uint32_t>(" +
++                             a + "))");
++    case M::kSandboxedPointer:
++      return Assign(idx, "::filc_v8::filc_v8_decode_sandboxed(r13, "
++                         "::filc_v8::ld<uint64_t>(" +
++                             a + "))");
++    case M::kIndirectPointer:
++      if (to == RegisterRepresentation::Word32()) {
++        return Assign(idx, "::filc_v8::ld<uint32_t>(" + a + ")");
++      }
++      break;
++    default:
++      break;
++  }
++  std::ostringstream os;
++  os << "Load " << op.loaded_rep << " as " << to;
++  Unsupported(os.str());
++}
++
++void Emitter::EmitStore(OpIndex idx, const StoreOp& op) {
++  using M = MemoryRepresentation::Enum;
++  std::string a = Address(op.base(), op.index(), op.element_size_log2,
++                          op.offset, op.kind.tagged_base);
++  std::string v = V(op.value());
++  RegisterRepresentation vrep = RepOf(op.value());
++  std::string addr = "a" + std::to_string(temp_++);
++  Line("{ ::filc_v8::fw " + addr + " = " + a + ";");
++  bool tagged = false;
++  switch (op.stored_rep.value()) {
++    case M::kInt8:
++    case M::kUint8:
++      Line("  ::filc_v8::st<uint8_t>(" + addr + ", (uint8_t)" +
++           AsU64(op.value()) + ");");
++      break;
++    case M::kInt16:
++    case M::kUint16:
++      Line("  ::filc_v8::st<uint16_t>(" + addr + ", (uint16_t)" +
++           AsU64(op.value()) + ");");
++      break;
++    case M::kInt32:
++    case M::kUint32:
++      Line("  ::filc_v8::st<uint32_t>(" + addr + ", (uint32_t)" +
++           AsU64(op.value()) + ");");
++      break;
++    case M::kInt64:
++    case M::kUint64:
++      Line("  ::filc_v8::st_w(" + addr + ", " + AsWord(op.value()) + ");");
++      break;
++    case M::kFloat32:
++      Line("  ::filc_v8::st<float>(" + addr + ", " + v + ");");
++      break;
++    case M::kFloat64:
++      Line("  ::filc_v8::st<double>(" + addr + ", " + v + ");");
++      break;
++    case M::kAnyTagged:
++    case M::kTaggedPointer:
++    case M::kTaggedSigned:
++      tagged = true;
++      if (vrep == RegisterRepresentation::Compressed() ||
++          vrep == RegisterRepresentation::Word32()) {
++        Line("  ::filc_v8::st<uint32_t>(" + addr + ", " + v + ");");
++      } else {
++        Line("  ::filc_v8::st<uint32_t>(" + addr + ", ::filc_v8::compress(" +
++             v + "));");
++      }
++      break;
++    case M::kAnyUncompressedTagged:
++    case M::kUncompressedTaggedPointer:
++    case M::kUncompressedTaggedSigned:
++      tagged = true;
++      Line("  ::filc_v8::st_w(" + addr + ", " + AsWord(op.value()) + ");");
++      break;
++    case M::kIndirectPointer:
++    case M::kProtectedPointer:
++      // A 32-bit handle or trusted-cage offset, already encoded.
++      Line("  ::filc_v8::st<uint32_t>(" + addr + ", " + AsU32(op.value()) +
++           ");");
++      break;
++    case M::kSandboxedPointer:
++      Line("  ::filc_v8::st<uint64_t>(" + addr +
++           ", ::filc_v8::filc_v8_encode_sandboxed(r13, " + AsWord(op.value()) +
++           "));");
++      break;
++    default: {
++      Line("}");
++      std::ostringstream os;
++      os << "Store " << op.stored_rep;
++      Unsupported(os.str());
++      return;
++    }
++  }
++  if (tagged && op.write_barrier != WriteBarrierKind::kNoWriteBarrier &&
++      op.kind.tagged_base) {
++    Line("  ::filc_v8::filc_v8_write_barrier(r13, " + AsWord(op.base()) + ", " +
++         addr + ", " + AsWord(op.value()) + ", " +
++         std::to_string(static_cast<int>(op.write_barrier)) + ");");
++  }
++  Line("}");
++  (void)idx;
++}
++
++void Emitter::EmitParameter(OpIndex idx, const ParameterOp& op) {
++  size_t input = static_cast<size_t>(op.parameter_index + 1);
++  if (op.parameter_index + 1 < 0 || input >= incoming_->InputCount()) {
++    return Unsupported("Parameter " + std::to_string(op.parameter_index));
++  }
++  LinkageLocation loc = incoming_->GetInputLocation(input);
++  if (loc.IsRegister() && !loc.IsAnyRegister() && !loc.IsNullRegister()) {
++    int code = loc.AsRegister();
++    if (IsFloatMachineType(loc.GetType())) {
++      if (code >= kFpRegCount) return Unsupported("Parameter xmm");
++      std::string x = "x" + std::to_string(code);
++      if (op.rep == RegisterRepresentation::Float32()) {
++        return Assign(idx, "(float)" + x);
++      }
++      return Assign(idx, x);
++    }
++    std::string r = "r" + std::to_string(code);
++    if (op.rep == RegisterRepresentation::Word32() ||
++        op.rep == RegisterRepresentation::Compressed()) {
++      return Assign(idx, "(uint32_t)::filc_v8::u64(" + r + ")");
++    }
++    return Assign(idx, r);
++  }
++  if (loc.IsCallerFrameSlot()) {
++    int slot = -1 - loc.GetLocation();
++    std::string a = "(fp + " + std::to_string(16 + 8 * slot) + ")";
++    if (op.rep == RegisterRepresentation::Float64()) {
++      return Assign(idx, "::filc_v8::ld<double>" + a);
++    }
++    if (op.rep == RegisterRepresentation::Float32()) {
++      return Assign(idx, "::filc_v8::ld<float>" + a);
++    }
++    if (op.rep == RegisterRepresentation::Word32() ||
++        op.rep == RegisterRepresentation::Compressed()) {
++      return Assign(idx, "::filc_v8::ld<uint32_t>" + a);
++    }
++    return Assign(idx, "::filc_v8::ld_w" + a);
++  }
++  Unsupported("Parameter location " + std::to_string(op.parameter_index));
++}
++
++void Emitter::EmitReturn(const ReturnOp& op) {
++  std::string r0 = "nullptr", r2 = "nullptr", x0 = "0.0", x1 = "0.0";
++  auto values = op.return_values();
++  for (size_t i = 0; i < values.size(); ++i) {
++    if (i >= incoming_->ReturnCount()) return Unsupported("Return arity");
++    LinkageLocation loc = incoming_->GetReturnLocation(i);
++    if (!loc.IsRegister()) return Unsupported("Return on stack");
++    int code = loc.AsRegister();
++    if (IsFloatMachineType(loc.GetType())) {
++      std::string v = "(double)" + V(values[i]);
++      if (code == 0) {
++        x0 = v;
++      } else if (code == 1) {
++        x1 = v;
++      } else {
++        return Unsupported("Return xmm");
++      }
++    } else if (code == 0) {
++      r0 = AsWord(values[i]);
++    } else if (code == 2) {
++      r2 = AsWord(values[i]);
++    } else {
++      return Unsupported("Return register");
++    }
++  }
++  Line("return ::filc_v8::fret{" + r0 + ", " + r2 + ", " + x0 + ", " + x1 +
++       "};");
++}
++
++std::string Emitter::Callee(const CallDescriptor* desc, OpIndex callee) {
++  const Operation& op = graph_.Get(callee);
++  if (desc->IsCodeObjectCall()) {
++    if (const ConstantOp* c = op.TryCast<ConstantOp>()) {
++      if (c->kind == ConstantOp::Kind::kHeapObject) {
++        Builtin target;
++        if (isolate_->builtins()->IsBuiltinHandle(c->handle(), &target)) {
++          std::string name = Builtins::name(target);
++          callees_.insert(name);
++          return "filc_builtin_" + name;
++        }
++      }
++    }
++    return "::filc_v8::filc_v8_code_entry(r13, " + AsWord(callee) + ")";
++  }
++  if (desc->IsBuiltinPointerCall()) {
++    return "::filc_v8::filc_v8_builtin_entry(r13, " + AsU64(callee) + ")";
++  }
++  if (desc->IsCFunctionCall()) {
++    // A builtin entry held as an address, as in the interpreter dispatch
++    // table. On Fil-C those tables hold the C++ entry points, and Fil-C
++    // checks the function pointer's type at the call.
++    return "((::filc_v8::BuiltinFn)" + AsWord(callee) + ")";
++  }
++  return "";
++}
++
++void Emitter::PlaceArguments(const CallDescriptor* desc,
++                             base::Vector<const OpIndex> args,
++                             const std::string& sp,
++                             std::vector<std::string>* regs,
++                             std::vector<std::string>* xmms) {
++  for (size_t i = 0; i < args.size() && i + 1 < desc->InputCount(); ++i) {
++    LinkageLocation loc = desc->GetInputLocation(i + 1);
++    OpIndex arg = args[i];
++    RegisterRepresentation rep = RepOf(arg);
++    if (loc.IsRegister()) {
++      int code = loc.AsRegister();
++      if (IsFloatMachineType(loc.GetType())) {
++        if (code < kFpRegCount) (*xmms)[code] = "(double)" + V(arg);
++      } else if (code >= 0 && code < kGpCount) {
++        (*regs)[code] = AsWord(arg);
++      }
++      continue;
++    }
++    if (loc.IsCallerFrameSlot()) {
++      int slot = -1 - loc.GetLocation();
++      std::string a = "(" + sp + " + " + std::to_string(8 * slot) + ")";
++      if (rep == RegisterRepresentation::Float64()) {
++        Line("  ::filc_v8::st<double>(" + a + ", " + V(arg) + ");");
++      } else if (rep == RegisterRepresentation::Float32()) {
++        Line("  ::filc_v8::st<float>(" + a + ", " + V(arg) + ");");
++      } else {
++        Line("  ::filc_v8::st_w(" + a + ", " + AsWord(arg) + ");");
++      }
++    }
++  }
++}
++
++std::string Emitter::CallExpr(const std::string& callee,
++                              const std::vector<std::string>& regs,
++                              const std::vector<std::string>& xmms) const {
++  std::string e = callee + "(";
++  for (int i = 0; i < kGpCount; ++i) e += regs[i] + ", ";
++  for (int i = 0; i < kFpRegCount; ++i) {
++    e += xmms[i] + (i + 1 < kFpRegCount ? ", " : ")");
++  }
++  return e;
++}
++
++void Emitter::EmitCall(OpIndex idx, const CallOp& op) {
++  const CallDescriptor* desc = op.descriptor->descriptor;
++  if (desc->IsCFunctionCall()) {
++    // A C function: call it through a function pointer of its machine
++    // signature. Fil-C checks the signature at the call.
++    std::string sig, args;
++    auto ctype = [](MachineType t) -> std::string {
++      if (IsFloatMachineType(t)) {
++        return t.representation() == MachineRepresentation::kFloat32
++                   ? "float"
++                   : "double";
++      }
++      if (ElementSizeInBytes(t.representation()) <= 4) return "uint32_t";
++      return "::filc_v8::fw";
++    };
++    size_t params = desc->ParameterCount();
++    for (size_t i = 0; i < params; ++i) {
++      MachineType t = desc->GetParameterType(i);
++      std::string ct = ctype(t);
++      sig += (i ? ", " : "") + ct;
++      OpIndex arg = op.arguments()[i];
++      std::string v = ct == "::filc_v8::fw" ? AsWord(arg)
++                      : ct == "uint32_t"    ? AsU32(arg)
++                                            : V(arg);
++      args += (i ? ", " : "") + v;
++    }
++    if (desc->ReturnCount() > 1) return Unsupported("C call pair return");
++    std::string ret = desc->ReturnCount() ? ctype(desc->GetReturnType(0))
++                                          : "void";
++    std::string fn = "((" + ret + " (*)(" + sig + "))" +
++                     AsWord(op.callee()) + ")";
++    if (desc->ReturnCount() == 0) {
++      Line(fn + "(" + args + ");");
++      return;
++    }
++    RegisterRepresentation out = op.descriptor->out_reps[0];
++    std::string call = fn + "(" + args + ")";
++    if (ret == "uint32_t" && IsWordLike(out)) {
++      call = "::filc_v8::w((uint64_t)" + call + ")";
++    } else if (ret == "::filc_v8::fw" && !IsWordLike(out)) {
++      call = "(" + std::string(CType(out)) + ")::filc_v8::u64(" + call + ")";
++    }
++    return Assign(idx, call);
++  }
++  std::string callee = Callee(desc, op.callee());
++  if (callee.empty()) {
++    std::ostringstream os;
++    os << "Call kind " << desc->kind();
++    return Unsupported(os.str());
++  }
++  std::vector<std::string> regs(kGpCount, "nullptr"), xmms(kFpRegCount, "0.0");
++  regs[kRootCode] = "r13";
++  regs[kCageCode] = "r14";
++  regs[kFpCode] = "fp";
++  int slots = static_cast<int>(desc->ParameterSlotCount());
++  std::string csp = "c" + std::to_string(temp_++);
++  Line("{ ::filc_v8::fw " + csp + " = sp - " + std::to_string(8 * slots) +
++       ";");
++  regs[kSpCode] = csp;
++  PlaceArguments(desc, op.arguments(), csp, &regs, &xmms);
++  std::string res = "res" + std::to_string(temp_++);
++  Line("  ::filc_v8::fret " + res + " = " + CallExpr(callee, regs, xmms) + ";");
++  // An exception unwinds through the C++ frames: a call without a catch
++  // returns the sentinel to its own caller.
++  if (!check_exception_.count(idx.id())) {
++    Line("  if (::filc_v8::filc_v8_exception_pending(r13)) "
++         "return ::filc_v8::fret{::filc_v8::filc_v8_exception_sentinel(r13), "
++         "nullptr, 0.0, 0.0};");
++  }
++  auto outs = op.descriptor->out_reps;
++  for (size_t i = 0; i < outs.size(); ++i) {
++    if (i >= desc->ReturnCount()) break;
++    LinkageLocation loc = desc->GetReturnLocation(i);
++    std::string src;
++    if (!loc.IsRegister()) {
++      Line("}");
++      return Unsupported("Call return on stack");
++    }
++    int code = loc.AsRegister();
++    if (IsFloatMachineType(loc.GetType())) {
++      src = code == 0 ? res + ".x0" : res + ".x1";
++    } else {
++      src = code == 2 ? res + ".r2" : res + ".r0";
++    }
++    std::string target = outs.size() == 1 ? V(idx) : V(idx, static_cast<int>(i));
++    RegisterRepresentation rep = outs[i];
++    if (rep == RegisterRepresentation::Word32() ||
++        rep == RegisterRepresentation::Compressed()) {
++      src = "(uint32_t)::filc_v8::u64(" + src + ")";
++    } else if (rep == RegisterRepresentation::Float32()) {
++      src = "(float)" + src;
++    }
++    Line("  " + target + " = " + src + ";");
++  }
++  Line("}");
++}
++
++void Emitter::EmitTailCall(const TailCallOp& op) {
++  const CallDescriptor* desc = op.descriptor->descriptor;
++  std::string callee = Callee(desc, op.callee());
++  if (callee.empty()) {
++    std::ostringstream os;
++    os << "TailCall kind " << desc->kind();
++    return Unsupported(os.str());
++  }
++  std::vector<std::string> regs(kGpCount, "nullptr"), xmms(kFpRegCount, "0.0");
++  regs[kRootCode] = "r13";
++  regs[kCageCode] = "r14";
++  // The callee replaces this frame: it returns to our caller.
++  regs[kFpCode] = "r5";
++  int delta = static_cast<int>(incoming_->ParameterSlotCount()) -
++              static_cast<int>(desc->ParameterSlotCount());
++  std::string tsp = "t" + std::to_string(temp_++);
++  Line("{ ::filc_v8::fw " + tsp + " = r4 + " + std::to_string(8 * delta) + ";");
++  regs[kSpCode] = tsp;
++  PlaceArguments(desc, op.arguments(), tsp, &regs, &xmms);
++  Line("  [[clang::musttail]] return " + CallExpr(callee, regs, xmms) + ";");
++  Line("}");
++}
++
++void Emitter::EmitStackSlot(OpIndex idx, const StackSlotOp& op) {
++  int align = std::max(op.alignment, 8);
++  stack_slot_bytes_ += op.size;
++  stack_slot_bytes_ = (stack_slot_bytes_ + align - 1) & ~(align - 1);
++  Assign(idx, "fp - " + std::to_string(8 * fixed_slots_ + stack_slot_bytes_));
++}
++
++void Emitter::EmitAtomicRMW(OpIndex idx, const AtomicRMWOp& op) {
++  using B = AtomicRMWOp::BinOp;
++  using M = MemoryRepresentation::Enum;
++  const char* type;
++  switch (op.memory_rep.value()) {
++    case M::kInt8:
++    case M::kUint8:
++      type = "uint8_t";
++      break;
++    case M::kInt16:
++    case M::kUint16:
++      type = "uint16_t";
++      break;
++    case M::kInt32:
++    case M::kUint32:
++      type = "uint32_t";
++      break;
++    case M::kInt64:
++    case M::kUint64:
++      type = "uint64_t";
++      break;
++    default: {
++      std::ostringstream os;
++      os << "AtomicRMW " << op.memory_rep;
++      return Unsupported(os.str());
++    }
++  }
++  std::string t = type;
++  std::string p = "((" + t + "*)::filc_v8::at(::filc_v8::w_add(" +
++                  AsWord(op.base()) + ", " + AsWord(op.index()) + "), sizeof(" +
++                  t + ")))";
++  std::string v = "(" + t + ")" + AsU64(op.value());
++  std::string r;
++  switch (op.bin_op) {
++    case B::kAdd:
++      r = "__atomic_fetch_add(" + p + ", " + v + ", __ATOMIC_SEQ_CST)";
++      break;
++    case B::kSub:
++      r = "__atomic_fetch_sub(" + p + ", " + v + ", __ATOMIC_SEQ_CST)";
++      break;
++    case B::kAnd:
++      r = "__atomic_fetch_and(" + p + ", " + v + ", __ATOMIC_SEQ_CST)";
++      break;
++    case B::kOr:
++      r = "__atomic_fetch_or(" + p + ", " + v + ", __ATOMIC_SEQ_CST)";
++      break;
++    case B::kXor:
++      r = "__atomic_fetch_xor(" + p + ", " + v + ", __ATOMIC_SEQ_CST)";
++      break;
++    case B::kExchange:
++      r = "__atomic_exchange_n(" + p + ", " + v + ", __ATOMIC_SEQ_CST)";
++      break;
++    case B::kCompareExchange: {
++      // Returns the old value whether or not the exchange happened.
++      std::string e = "e" + std::to_string(temp_++);
++      Line("{ " + t + " " + e + " = (" + t + ")" +
++           AsU64(op.expected().value()) + ";");
++      Line("  __atomic_compare_exchange_n(" + p + ", &" + e + ", " + v +
++           ", false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);");
++      std::string out = IsWordLike(op.in_out_rep)
++                            ? "::filc_v8::w((uint64_t)" + e + ")"
++                            : "(uint32_t)" + e;
++      Line("  " + V(idx) + " = " + out + "; }");
++      return;
++    }
++  }
++  if (IsWordLike(op.in_out_rep)) {
++    return Assign(idx, "::filc_v8::w((uint64_t)" + r + ")");
++  }
++  Assign(idx, "(uint32_t)" + r);
++}
++
++void Emitter::EmitOp(OpIndex idx, const Operation& op) {
++  switch (op.opcode) {
++#define CASE(Name)       \
++  case Opcode::k##Name: \
++    return Emit##Name(idx, op.Cast<Name##Op>());
++    CASE(WordBinop)
++    CASE(Shift)
++    CASE(Comparison)
++    CASE(Change)
++    CASE(TryChange)
++    CASE(FloatBinop)
++    CASE(FloatUnary)
++    CASE(WordUnary)
++    CASE(OverflowCheckedBinop)
++    CASE(Constant)
++    CASE(TaggedBitcast)
++    CASE(Load)
++    CASE(Store)
++    CASE(Parameter)
++    CASE(Call)
++    CASE(StackSlot)
++#undef CASE
++    case Opcode::kReturn:
++      return EmitReturn(op.Cast<ReturnOp>());
++    case Opcode::kTailCall:
++      return EmitTailCall(op.Cast<TailCallOp>());
++    case Opcode::kPhi:
++    case Opcode::kFrameState:
++    case Opcode::kRetain:
++    case Opcode::kComment:
++    case Opcode::kDead:
++    case Opcode::kAssumeMap:
++    case Opcode::kPause:
++      return;
++    case Opcode::kMemoryBarrier:
++      return Line("__atomic_thread_fence(__ATOMIC_SEQ_CST);");
++    case Opcode::kLoadRootRegister:
++      return Assign(idx, "r13");
++    case Opcode::kBitcastWord32PairToFloat64: {
++      const BitcastWord32PairToFloat64Op& b =
++          op.Cast<BitcastWord32PairToFloat64Op>();
++      return Assign(idx, "::filc_v8::f64_bits(((uint64_t)" +
++                             AsU32(b.high_word32()) + " << 32) | " +
++                             AsU32(b.low_word32()) + ")");
++    }
++    case Opcode::kAtomicRMW:
++      return EmitAtomicRMW(idx, op.Cast<AtomicRMWOp>());
++    case Opcode::kSelect: {
++      const SelectOp& s = op.Cast<SelectOp>();
++      return Assign(idx, "(" + V(s.cond()) + " ? " + As(s.vtrue(), s.rep) +
++                             " : " + As(s.vfalse(), s.rep) + ")");
++    }
++    case Opcode::kProjection: {
++      const ProjectionOp& p = op.Cast<ProjectionOp>();
++      const Operation& in = graph_.Get(p.input());
++      auto in_reps = in.outputs_rep();
++      if (const CallOp* call = in.TryCast<CallOp>()) {
++        in_reps = call->results_rep();
++      }
++      RegisterRepresentation from =
++          p.index < in_reps.size() ? in_reps[p.index] : p.rep;
++      if (in.Is<TupleOp>() && p.index < in.input_count) {
++        from = RepOf(in.input(p.index));
++      }
++      return Assign(idx, As(p.input(), p.index, from, p.rep));
++    }
++    case Opcode::kTuple: {
++      for (size_t i = 0; i < op.input_count; ++i) {
++        Line(V(idx, static_cast<int>(i)) + " = " + V(op.input(i)) + ";");
++      }
++      return;
++    }
++    case Opcode::kDidntThrow: {
++      const DidntThrowOp& d = op.Cast<DidntThrowOp>();
++      auto reps = op.outputs_rep();
++      if (reps.size() == 1) {
++        return Assign(idx, V(d.throwing_operation()));
++      }
++      for (size_t i = 0; i < reps.size(); ++i) {
++        Line(V(idx, static_cast<int>(i)) + " = " +
++             V(d.throwing_operation(), static_cast<int>(i)) + ";");
++      }
++      return;
++    }
++    case Opcode::kCatchBlockBegin:
++      return Assign(idx, "::filc_v8::filc_v8_take_exception(r13)");
++    case Opcode::kStackPointerGreaterThan: {
++      const StackPointerGreaterThanOp& s = op.Cast<StackPointerGreaterThanOp>();
++      return Assign(idx, "(uint32_t)(::filc_v8::u64(sp) > " +
++                             AsU64(s.stack_limit()) + ")");
++    }
++    case Opcode::kFrameConstant: {
++      const FrameConstantOp& f = op.Cast<FrameConstantOp>();
++      switch (f.kind) {
++        case FrameConstantOp::Kind::kFramePointer:
++          return Assign(idx, "fp");
++        case FrameConstantOp::Kind::kParentFramePointer:
++          return Assign(idx, "::filc_v8::ld_w(fp)");
++        case FrameConstantOp::Kind::kStackCheckOffset:
++          return Assign(idx, "::filc_v8::w(0)");
++      }
++      return;
++    }
++    case Opcode::kDebugBreak:
++      return Line("__builtin_trap();");
++    case Opcode::kAbortCSADcheck:
++      return Line("::filc_v8::filc_v8_abort_dcheck(r13, " +
++                  AsWord(op.Cast<AbortCSADcheckOp>().message()) + ");");
++    case Opcode::kUnreachable:
++      return Line("::filc_v8::filc_v8_unreachable(\"" + name_ + "\");");
++    default:
++      return Unsupported(OpcodeName(op.opcode));
++  }
++}
++
++void Emitter::EmitBlock(const Block& block) {
++  body_ << "B" << block.index().id() << ":;\n";
++  for (OpIndex idx : graph_.OperationIndices(block)) {
++    const Operation& op = graph_.Get(idx);
++    switch (op.opcode) {
++      case Opcode::kGoto:
++        EmitEdge(block, op.Cast<GotoOp>().destination);
++        continue;
++      case Opcode::kBranch: {
++        const BranchOp& b = op.Cast<BranchOp>();
++        Line("if (" + V(b.condition()) + ") {");
++        EmitEdge(block, b.if_true);
++        Line("} else {");
++        EmitEdge(block, b.if_false);
++        Line("}");
++        continue;
++      }
++      case Opcode::kSwitch: {
++        const SwitchOp& s = op.Cast<SwitchOp>();
++        Line("switch ((int32_t)" + AsU32(s.input()) + ") {");
++        for (const SwitchOp::Case& c : s.cases) {
++          Line("case " + std::to_string(c.value) + ": {");
++          EmitEdge(block, c.destination);
++          Line("}");
++        }
++        Line("default: {");
++        EmitEdge(block, s.default_case);
++        Line("}");
++        Line("}");
++        continue;
++      }
++      case Opcode::kCheckException: {
++        const CheckExceptionOp& c = op.Cast<CheckExceptionOp>();
++        Line("if (::filc_v8::filc_v8_exception_pending(r13)) {");
++        EmitEdge(block, c.catch_block);
++        Line("}");
++        EmitEdge(block, c.didnt_throw_block);
++        continue;
++      }
++      default:
++        EmitOp(idx, op);
++    }
++  }
++}
++
++void Emitter::Run() {
++  // Calls whose exception goes to a catch block.
++  for (const Block& block : graph_.blocks()) {
++    const Operation& last = graph_.Get(graph_.PreviousIndex(block.end()));
++    if (const CheckExceptionOp* c = last.TryCast<CheckExceptionOp>()) {
++      check_exception_[c->throwing_operation().id()] = c;
++    }
++  }
++  // Fixed frame slots, as the x64 prologue builds them.
++  bool js = incoming_->IsJSFunctionCall();
++  fixed_slots_ = js ? 3 : 1;
++
++  DeclareValues();
++  for (const Block& block : graph_.blocks()) EmitBlock(block);
++
++  int frame_bytes = 8 * fixed_slots_ + ((stack_slot_bytes_ + 15) & ~15);
++  std::ostringstream out;
++  out << "// Generated by mksnapshot --filc-emit-builtins-dir. Do not edit.\n"
++      << "// Builtin " << name_ << " (" << Builtins::KindNameOf(builtin_)
++      << ")\n\n"
++      << "#include \"src/builtins/filc/filc-builtin-abi.h\"\n\n"
++      << "#pragma clang diagnostic ignored \"-Wunused-variable\"\n"
++      << "#pragma clang diagnostic ignored \"-Wunused-but-set-variable\"\n"
++      << "#pragma clang diagnostic ignored \"-Wunused-label\"\n"
++      << "#pragma clang diagnostic ignored \"-Wunused-parameter\"\n\n";
++  for (const std::string& c : callees_) {
++    if (c != name_) out << "FILC_BUILTIN_DECL(" << c << ");\n";
++  }
++  out << "FILC_BUILTIN_DECL(" << name_ << ");\n\n"
++      << "extern \"C\" const ::filc_v8::FilcFrameInfo filc_frame_info_"
++      << name_ << ";\n"
++      << "extern \"C\" const ::filc_v8::FilcFrameInfo filc_frame_info_"
++      << name_ << " = {\"" << name_ << "\", "
++      << static_cast<int>(builtin_) << ", " << fixed_slots_ << ", "
++      << (stack_slot_bytes_ + 7) / 8 << ", " << (js ? 1 : 0) << "};\n\n"
++      << "extern \"C\" ::filc_v8::fret filc_builtin_" << name_
++      << "(FILC_BUILTIN_PARAMS) {\n"
++      << decls_.str()
++      << "  // Prologue: return slot, saved frame pointer, fixed slots.\n"
++      << "  ::filc_v8::fw sp = r4 - 16;\n"
++      << "  ::filc_v8::st_w(sp + 8, (::filc_v8::fw)&filc_frame_info_" << name_
++      << ");\n"
++      << "  ::filc_v8::st_w(sp, r5);\n"
++      << "  ::filc_v8::fw fp = sp;\n";
++  if (js) {
++    out << "  ::filc_v8::st_w(fp - 8, r6);   // context\n"
++        << "  ::filc_v8::st_w(fp - 16, r7);  // function\n"
++        << "  ::filc_v8::st_w(fp - 24, r0);  // argument count\n";
++  } else {
++    out << "  ::filc_v8::st_w(fp - 8, ::filc_v8::w("
++        << Hex(static_cast<uint64_t>(
++               StackFrame::TypeToMarker(StackFrame::STUB)))
++        << "));  // frame type\n";
++  }
++  out << "  sp = fp - " << frame_bytes << ";\n"
++      << "  goto B0;\n"
++      << body_.str() << "}\n";
++
++  std::string dir = v8_flags.filc_emit_builtins_dir.value();
++  std::ofstream file(dir + "/" + name_ + ".cc");
++  file << out.str();
++
++  base::MutexGuard guard(g_coverage_mutex.Pointer());
++  std::ofstream coverage(dir + "/coverage.txt", std::ios::app);
++  coverage << name_ << (unsupported_.empty() ? " ok" : " unsupported:");
++  for (const std::string& u : unsupported_) coverage << " [" << u << "]";
++  coverage << "\n";
++  (void)data_;
++}
++
++}  // namespace
++
++bool ShouldEmitFilcBuiltinCpp(Builtin builtin) {
++  const char* dir = v8_flags.filc_emit_builtins_dir.value();
++  if (dir == nullptr || *dir == '\0') return false;
++  if (!Builtins::IsBuiltinId(builtin)) return false;
++  const char* filter = v8_flags.filc_emit_builtins_filter.value();
++  if (filter == nullptr || *filter == '\0' || strcmp(filter, "*") == 0) {
++    return true;
++  }
++  // A comma-separated list of builtin names.
++  std::string list = std::string(",") + filter + ",";
++  return list.find(std::string(",") + Builtins::name(builtin) + ",") !=
++         std::string::npos;
++}
++
++void EmitFilcBuiltinCpp(PipelineData* data,
++                        const CallDescriptor* incoming_descriptor,
++                        Builtin builtin) {
++  Emitter(data, incoming_descriptor, builtin).Run();
++}
++
++}  // namespace v8::internal::compiler::turboshaft

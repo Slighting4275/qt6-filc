@@ -8,7 +8,7 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Qt WebEngine and Qt WebView still need end-to-end browser verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog records the December 6 checkpoint through WebEngine patch `0546` and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
+The changelog records the December 6 checkpoint through WebEngine patch `0547` and Fil-C patch `0024`, and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 
@@ -294,7 +294,7 @@ Fresh WebEngine source preparation passed through patch `0545`. The Core and PDF
 
 The Core build through patch `0545` compiled everything except V8's `embedded.o` and a `qt_api_features.h` include that only this build profile hits. `embedded.o` holds V8's builtins as machine code. Crashpad context capture, the seccomp syscall path and the V8 heap base use Fil-C replacements for their native assembly.
 
-Patch `0546` builds V8's `mksnapshot` with Fil-C, including V8's compiler and assembler. Under `--jitless` it generates every builtin (ASM, CSA and Torque) and reaches the embedded blob. The builtins are still x64 machine code, which a Fil-C process cannot run. Next, `mksnapshot` will emit them as C++ for Fil-C to compile, with no unchecked native code. Patch `0546` has not yet passed the regressions or a fresh preparation check. Full browser startup still depends on the builtins in C++, V8 stack-root integration, and Chromium's remaining `absl::Mutex` users. [V8 builtins in Fil-C](docs/v8-filc-builtins.md) · [WebEngine checkpoint](docs/qt-port-resume.md)
+Patch `0546` builds V8's `mksnapshot` with Fil-C, including V8's compiler and assembler. Under `--jitless` it generates every builtin (ASM, CSA and Torque), and it passed all 15 regressions. Patch `0547` makes `mksnapshot` emit the CSA, Torque and bytecode-handler builtins as C++ for Fil-C to compile, with no unchecked native code. Of 1,706 emitted builtins, 1,688 translate completely; the rest are Wasm stack-switching builtins that jitless V8 does not run, plus one. With Fil-C patch `0024`, which fixes the compiler's `musttail` lowering, all 1,706 compile at `-O2`. Full browser startup still depends on the 78 hand-written `ASM` builtins in C++, a registry for function pointers V8 stores as integers, V8 stack-root integration, and Chromium's remaining `absl::Mutex` users. [V8 builtins in Fil-C](docs/v8-filc-builtins.md) · [WebEngine checkpoint](docs/qt-port-resume.md)
 
 ## Vulkan loader
 

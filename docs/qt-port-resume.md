@@ -6,6 +6,41 @@ Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles ver
 
 The published checkpoint runs through WebEngine patch `0546` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, and `0546` on 2026-12-06.
 
+## Resume from patch 0547
+
+Patch `0547` makes `mksnapshot` emit V8's builtins as Fil-C C++, which is step 2 of [V8 builtins in Fil-C](v8-filc-builtins.md). Fil-C patch `0024` fixes the compiler's `musttail` lowering that the emitted builtins need.
+
+**Checkpoint 0546 validated.** All 15 regressions passed with the generator tools rebuilt in both profiles, and `prepare-webengine --check` applied the series through `0546`. Logs are in `build/port-tests/webengine-filc-resume-0547` (`validate.out`, `check.out`). The series also applies through `0547` (`check-0547.out`).
+
+**Emitter.** `v8/src/compiler/turboshaft/filc-cpp-emitter.cc` runs in `turboshaft::Pipeline::GenerateCode` after `PrepareForInstructionSelection`, for CSA, Torque and bytecode-handler builtins. It runs when `--filc-emit-builtins-dir=DIR` is set, optionally limited by `--filc-emit-builtins-filter=A,B`. The hook in `pipeline.cc`'s `GenerateCodeFromTurboshaftGraph` was tried first. Builtins never pass through it, and run 1 emitted nothing. The ABI is `v8/src/builtins/filc/filc-builtin-abi.h`, and V8-side services are in `v8/src/builtins/filc/filc-builtin-runtime.cc`, which is not in `BUILD.gn` until stage 2.
+
+**Results (run 4):**
+
+- 1,706 builtins emitted, 1,688 with no unsupported operation.
+- The rest are 18 Wasm stack-switching builtins (`LoadStackPointer`, `SetStackPointer`), which jitless V8 does not run, and one builtin returning in a third XMM register.
+- All 1,706 pass a Fil-C syntax check.
+- With Fil-C patch `0024`, all 1,706 compile to objects at `-O2` (`objs-all-0024`, `compile-failed-all-0024.txt` is empty). Without it, the stock compiler fails 72 of them.
+- `abi-harness.cc` calls the emitted `ReturnReceiver` with a shadow stack and passes at `-O0` and `-O2`. The receiver comes back with its capability, and the return slot, saved frame pointer, context and function sit where V8's frame layout puts them.
+- `abi-helpers-test.cc` checks capability-preserving arithmetic, masking, pointer stores, `ToInt32` and signed-zero min/max.
+
+**Emitter bugs Fil-C caught or the syntax check found, all fixed:**
+
+- `CallOp` reports its results through `results_rep()`, not `outputs_rep()`. The results were assigned but never declared.
+- `TupleOp` has no output representations. Indexing them read through a null vector, and Fil-C trapped inside `mksnapshot` (run 3 emitted only 23 builtins).
+- Copies between representations (phi edges, projections, selects, bitcasts, compressed heap constants used as tagged) now convert explicitly.
+
+**Fil-C patch 0024.** On the generic call path the pizlonator extracts the return size right after the call, even when the call is `musttail` and the extract is dead. With an instruction between the call and its `ret`, `BasicBlock::getTerminatingMustTailCall` misses the call. At `-O1` and above, SimplifyCFG then tail-merges that `ret` with the exception-resume return, and the verifier rejects the function. At `-O0` the function compiles, but the backend makes an ordinary call. Ten million hops of `tests/filc/musttail-after-call.cc` overflow the stack with the stock compiler and pass with the patch at `-O0`, `-O1` and `-O2`. The staged compiler in `build/port-tests/filc-musttail-0024/stage` is a relinked `clang-20` from `~/src/fil-c/build`, as for `0022`. It needs `-nostdlibinc -isystem /opt/fil/include` to compile, because the source build's default include directory is `/usr/include`, and the stock `/opt/fil/bin/fil++` to link. The installed `/opt/fil` is unchanged.
+
+**mksnapshot progress.** The embedded-blob trap from run 21 is fixed. `mksnapshot` now reaches `Genesis::InitializeGlobal` and traps in `PropertyCallbackArguments::CallAccessorSetter`. `AccessorInfo` keeps its C++ setter as an integer address in the external pointer table, and the function pointer rebuilt from it has no capability.
+
+**Open items:**
+
+- Function pointers that V8 stores as integer addresses: accessor callbacks, `FUNCTION_ADDR` and external references to C++ functions. They need a registry like the heap address registry, so that `mksnapshot` gets past `Genesis`.
+- Install Fil-C patch `0024` in the toolchain that builds `QtWebEngineCore`, or the bytecode handlers' tail calls fail to compile.
+- Step 3: GC visibility of tagged values held in C++ locals across calls, the exception protocol, and the stack limit for the shadow stack. The emitted stack check still compares the shadow `sp` with the machine stack limit.
+- Step 5: the 78 `ASM` builtins. `CEntry` comes first, since even `ReturnReceiver` calls it when its stack check fails.
+- The interpreter dispatch table and the builtin entry table must hold C++ entry points (`filc_builtin_table`).
+
 ## Resume from patch 0546
 
 Patch `0546` builds `mksnapshot` with Fil-C and runs it far enough that V8's own compiler and assembler, running as Fil-C code, generate every builtin. This finishes step 1 of the plan in [V8 builtins in Fil-C](v8-filc-builtins.md). The generated builtins are still x64 machine code, which a Fil-C process cannot run. Step 2, emitting them as C++, is next.

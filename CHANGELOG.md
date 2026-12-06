@@ -4,7 +4,14 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-06
 
-### Checkpoint through WebEngine patch `0546` (not yet validated)
+### Checkpoint through WebEngine patch `0547` and Fil-C patch `0024`
+
+- Made `mksnapshot` emit V8's builtins as Fil-C C++ in patch `0547`. With `--filc-emit-builtins-dir`, every CSA, Torque and bytecode-handler builtin is written as C++ from its lowered Turboshaft graph. Of 1,706 builtins, 1,688 translate completely, and the rest are 18 Wasm stack-switching builtins that jitless V8 does not run, plus one. All 1,706 pass a Fil-C syntax check, and with Fil-C patch `0024` all 1,706 compile at `-O2`. See [V8 builtins in Fil-C](docs/v8-filc-builtins.md).
+- Defined the C++ builtin ABI (`v8/src/builtins/filc/filc-builtin-abi.h`). Every builtin takes the x64 register file by value, so any call descriptor maps onto one signature and every tail call can be `musttail`. Frames live on a Fil-C shadow stack with V8's own layout. Word values are pointers, so cage-relative and root-relative addresses keep their capabilities, and anything else goes through the address registry or traps. The emitted `ReturnReceiver`, compiled by Fil-C, returns its receiver with the capability intact and builds its frame where V8 expects it, at `-O0` and `-O2`.
+- Fixed Fil-C's `musttail` lowering in Fil-C patch `0024`. A dead return-size extract between the call and its `ret` made 72 emitted builtins fail in the backend at `-O1` and above, and made `-O0` push a frame on every hop. Ten million tail calls overflowed the stack before the fix and pass after it at every optimization level. The installed `/opt/fil` is unchanged; the patch was tested with a staged compiler. [Compiler patch](patches/filc/0024-keep-musttail-calls-adjacent-to-their-return.patch) · [Regression](tests/filc/musttail-after-call.cc)
+- Validated checkpoint `0546`: all 15 regressions passed, and the series applies through `0547`. `mksnapshot` now gets past the embedded blob into `Genesis`, where it traps on an accessor callback that V8 stores as an integer address. [Development checkpoint](docs/qt-port-resume.md)
+
+### Checkpoint through WebEngine patch `0546`
 
 - Built V8's `mksnapshot` with Fil-C in patch `0546`, together with its compiler and assembler. Under `--jitless` it now generates every builtin (ASM, CSA and Torque) and reaches the embedded blob. The builtins are still x64 machine code, so the next step is emitting them as C++. See [V8 builtins in Fil-C](docs/v8-filc-builtins.md).
 - Added an address registry (`v8/src/base/filc-address-space`). V8 keeps heap, cage and buffer addresses as integers, and Fil-C drops a pointer's capability when it is cast to one. `base::AddressToPointer` rebuilds a checked pointer from the registered sandbox, cages, assembler buffers and embedded blob. Addresses outside every range still trap. Object field macros, slots, `Tagged<T>::ToRawPtr`, memory chunks and code-space writes go through it. Pointers that were cast to integers and back now use `char*` arithmetic, including Turboshaft's operation buffer, compiler nodes and the x64 assembler's buffer growth.
