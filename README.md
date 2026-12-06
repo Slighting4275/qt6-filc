@@ -8,7 +8,7 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Qt WebEngine and Qt WebView still need end-to-end browser verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog records the December 4 checkpoint through WebEngine patch `0525` and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
+The changelog records the December 6 checkpoint through WebEngine patch `0546` and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 
@@ -290,9 +290,11 @@ Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 a
 
 The opt-in stack-root integration has passed focused Oilpan collection tests. The V8 JavaScript heap still needs root integration. Qt WebView's C++ and Qt Quick libraries and QML plugin built, and a probe verified load-status metadata. Its Linux backend requires a working Qt WebEngine Core and Quick build. [Remaining module work](docs/qt-module-status.md#remaining-module-work)
 
-Fresh WebEngine source preparation passed through patch `0525`. The Core and PDF profiles compiled Dawn's generated wire implementation and produced matching DevTools frontend resource packs. Focused checks exercised Mojo message serialization, extension API schemas, and the bundled WebUI resources. The shared WebUI lint replay passed all 34 TypeScript inputs using the Fil-C C++ tool.
+Fresh WebEngine source preparation passed through patch `0545`. The Core and PDF profiles compiled Dawn's generated wire implementation and produced matching DevTools frontend resource packs. Focused checks exercised Mojo message serialization, extension API schemas, and the bundled WebUI resources. The shared WebUI lint replay passed all 34 TypeScript inputs using the Fil-C C++ tool. Blink's Web IDL database and bindings generator run as Fil-C C++, and on the full Web IDL database they write all 4,556 generated sources.
 
-The Core build through patch `0520` reported nine failed actions. Later checks reached the generated Safe Browsing reset-password resources. Full browser startup still depends on the Blink Web IDL database, V8 stack and snapshot integration, Crashpad context capture, and the Linux seccomp syscall path. [WebEngine checkpoint](docs/qt-port-resume.md#webengine)
+The Core build through patch `0545` compiled everything except V8's `embedded.o` and a `qt_api_features.h` include that only this build profile hits. `embedded.o` holds V8's builtins as machine code. Crashpad context capture, the seccomp syscall path and the V8 heap base use Fil-C replacements for their native assembly.
+
+Patch `0546` builds V8's `mksnapshot` with Fil-C, including V8's compiler and assembler. Under `--jitless` it generates every builtin (ASM, CSA and Torque) and reaches the embedded blob. The builtins are still x64 machine code, which a Fil-C process cannot run. Next, `mksnapshot` will emit them as C++ for Fil-C to compile, with no unchecked native code. Patch `0546` has not yet passed the regressions or a fresh preparation check. Full browser startup still depends on the builtins in C++, V8 stack-root integration, and Chromium's remaining `absl::Mutex` users. [V8 builtins in Fil-C](docs/v8-filc-builtins.md) · [WebEngine checkpoint](docs/qt-port-resume.md)
 
 ## Vulkan loader
 
