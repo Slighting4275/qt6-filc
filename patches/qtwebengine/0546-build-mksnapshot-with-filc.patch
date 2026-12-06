@@ -1,0 +1,2452 @@
+--- a/cmake/QtToolchainHelpers.cmake
++++ b/cmake/QtToolchainHelpers.cmake
+@@ -617,7 +617,14 @@
+             custom_toolchain="${buildDir}/target_toolchain:target"
+             host_toolchain="${buildDir}/host_toolchain:host"
+         )
+-        if(CMAKE_CROSSCOMPILING)
++        if(CMAKE_CROSSCOMPILING AND QT_FILC_WEBENGINE)
++            # mksnapshot, with V8's compiler and assembler, is a Fil-C program:
++            # it emits the builtins as C++ instead of native machine code.
++            list(APPEND gnArgArg
++                v8_snapshot_toolchain="${buildDir}/target_toolchain:target"
++                target_cpu="${cpu}"
++            )
++        elseif(CMAKE_CROSSCOMPILING)
+             list(APPEND gnArgArg
+                 v8_snapshot_toolchain="${buildDir}/v8_toolchain:v8"
+                 target_cpu="${cpu}"
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -6767,6 +6767,8 @@
+     "src/base/logging.cc",
+     "src/base/logging.h",
+     "src/base/macros.h",
++    "src/base/filc-address-space.cc",
++    "src/base/filc-address-space.h",
+     "src/base/memory.h",
+     "src/base/numbers/bignum-dtoa.cc",
+     "src/base/numbers/bignum-dtoa.h",
+--- a/src/3rdparty/chromium/v8/src/base/fpu.cc
++++ b/src/3rdparty/chromium/v8/src/base/fpu.cc
+@@ -12,6 +12,10 @@
+ #include <intrin.h>
+ #endif
+ 
++#if defined(__FILC__)
++#include <xmmintrin.h>
++#endif
++
+ namespace v8::base {
+ 
+ #if defined(V8_HOST_ARCH_X64) || defined(V8_HOST_ARCH_IA32)
+@@ -21,14 +25,24 @@
+ // (flush denormalized inputs to zero).
+ constexpr int kFlushDenormToZeroBits = 0x8040;
+ int GetCSR() {
++#if defined(__FILC__)
++  // Fil-C rejects inline assembly with memory operands; the intrinsics
++  // compile to the same instructions.
++  return static_cast<int>(_mm_getcsr());
++#else
+   int result;
+   asm volatile("stmxcsr %0" : "=m"(result));
+   return result;
++#endif
+ }
+ 
+ void SetCSR(int a) {
++#if defined(__FILC__)
++  _mm_setcsr(static_cast<unsigned int>(a));
++#else
+   int temp = a;
+   asm volatile("ldmxcsr %0" : : "m"(temp));
++#endif
+ }
+ }  // namespace
+ 
+--- a/src/3rdparty/chromium/v8/src/base/memory.h
++++ b/src/3rdparty/chromium/v8/src/base/memory.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_BASE_MEMORY_H_
+ #define V8_BASE_MEMORY_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/base/macros.h"
+ 
+ namespace v8 {
+@@ -17,35 +18,56 @@
+ template <class T>
+ inline T& Memory(Address addr) {
+   DCHECK(IsAligned(addr, alignof(T)));
+-  return *reinterpret_cast<T*>(addr);
++  return *AddressToPointer<T>(addr);
+ }
+ template <class T>
+ inline T& Memory(uint8_t* addr) {
+-  return Memory<T>(reinterpret_cast<Address>(addr));
++  DCHECK(IsAligned(reinterpret_cast<Address>(addr), alignof(T)));
++  return *reinterpret_cast<T*>(addr);
+ }
+ 
+ template <typename V>
+ static inline V ReadUnalignedValue(Address p) {
+   ASSERT_TRIVIALLY_COPYABLE(V);
+   V r;
+-  memcpy(&r, reinterpret_cast<void*>(p), sizeof(V));
++  memcpy(&r, AddressToPointer<void>(p), sizeof(V));
+   return r;
+ }
+ 
+ template <typename V>
+ static inline V ReadUnalignedValue(const char p[sizeof(V)]) {
+-  return ReadUnalignedValue<V>(reinterpret_cast<Address>(p));
++  ASSERT_TRIVIALLY_COPYABLE(V);
++  V r;
++  memcpy(&r, p, sizeof(V));
++  return r;
+ }
+ 
+ template <typename V>
+ static inline void WriteUnalignedValue(Address p, V value) {
+   ASSERT_TRIVIALLY_COPYABLE(V);
+-  memcpy(reinterpret_cast<void*>(p), &value, sizeof(V));
++  memcpy(AddressToPointer<void>(p), &value, sizeof(V));
+ }
+ 
+ template <typename V>
+ static inline void WriteUnalignedValue(char p[sizeof(V)], V value) {
+-  return WriteUnalignedValue<V>(reinterpret_cast<Address>(p), value);
++  ASSERT_TRIVIALLY_COPYABLE(V);
++  memcpy(p, &value, sizeof(V));
++}
++
++// Pointer forms, for memory that has a pointer at hand (stack buffers,
++// assembler buffers). They keep the pointer's Fil-C capability.
++template <typename V>
++static inline V ReadUnalignedValue(const uint8_t* p) {
++  ASSERT_TRIVIALLY_COPYABLE(V);
++  V r;
++  memcpy(&r, p, sizeof(V));
++  return r;
++}
++
++template <typename V>
++static inline void WriteUnalignedValue(uint8_t* p, V value) {
++  ASSERT_TRIVIALLY_COPYABLE(V);
++  memcpy(p, &value, sizeof(V));
+ }
+ 
+ template <typename V>
+--- a/src/3rdparty/chromium/v8/src/base/platform/condition-variable.cc
++++ b/src/3rdparty/chromium/v8/src/base/platform/condition-variable.cc
+@@ -7,6 +7,8 @@
+ #include <errno.h>
+ #include <time.h>
+ 
++#include <chrono>
++
+ #include "absl/time/time.h"
+ #include "src/base/platform/time.h"
+ 
+@@ -20,6 +22,33 @@
+ ConditionVariable::ConditionVariable() = default;
+ ConditionVariable::~ConditionVariable() = default;
+ 
++#if defined(__FILC__)
++
++void ConditionVariable::NotifyOne() { native_handle_.notify_one(); }
++
++void ConditionVariable::NotifyAll() { native_handle_.notify_all(); }
++
++void ConditionVariable::Wait(Mutex* mutex) {
++  mutex->AssertHeldAndUnmark();
++  // The caller holds the mutex; adopt it for the wait and hand it back.
++  std::unique_lock<std::mutex> lock(mutex->native_handle_, std::adopt_lock);
++  native_handle_.wait(lock);
++  lock.release();
++  mutex->AssertUnheldAndMark();
++}
++
++bool ConditionVariable::WaitFor(Mutex* mutex, const TimeDelta& rel_time) {
++  mutex->AssertHeldAndUnmark();
++  std::unique_lock<std::mutex> lock(mutex->native_handle_, std::adopt_lock);
++  std::cv_status status = native_handle_.wait_for(
++      lock, std::chrono::nanoseconds(rel_time.InNanoseconds()));
++  lock.release();
++  mutex->AssertUnheldAndMark();
++  return status == std::cv_status::no_timeout;
++}
++
++#else  // defined(__FILC__)
++
+ void ConditionVariable::NotifyOne() { native_handle_.Signal(); }
+ 
+ void ConditionVariable::NotifyAll() { native_handle_.SignalAll(); }
+@@ -43,5 +72,7 @@
+   return !timed_out;
+ }
+ 
++#endif  // defined(__FILC__)
++
+ }  // namespace base
+ }  // namespace v8
+--- a/src/3rdparty/chromium/v8/src/base/platform/condition-variable.h
++++ b/src/3rdparty/chromium/v8/src/base/platform/condition-variable.h
+@@ -5,6 +5,10 @@
+ #ifndef V8_BASE_PLATFORM_CONDITION_VARIABLE_H_
+ #define V8_BASE_PLATFORM_CONDITION_VARIABLE_H_
+ 
++#if defined(__FILC__)
++#include <condition_variable>
++#endif
++
+ #include "absl/synchronization/mutex.h"
+ #include "src/base/base-export.h"
+ #include "src/base/lazy-instance.h"
+@@ -67,7 +71,11 @@
+   bool WaitFor(Mutex* mutex, const TimeDelta& rel_time) V8_WARN_UNUSED_RESULT;
+ 
+  private:
++#if defined(__FILC__)
++  std::condition_variable native_handle_;
++#else
+   absl::CondVar native_handle_;
++#endif
+ };
+ 
+ // POD ConditionVariable initialized lazily (i.e. the first time Pointer() is
+--- a/src/3rdparty/chromium/v8/src/base/platform/mutex.cc
++++ b/src/3rdparty/chromium/v8/src/base/platform/mutex.cc
+@@ -60,17 +60,29 @@
+ Mutex::~Mutex() { DCHECK_EQ(0, level_); }
+ 
+ void Mutex::Lock() ABSL_NO_THREAD_SAFETY_ANALYSIS {
++#if defined(__FILC__)
++  native_handle_.lock();
++#else
+   native_handle_.Lock();
++#endif
+   AssertUnheldAndMark();
+ }
+ 
+ void Mutex::Unlock() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+   AssertHeldAndUnmark();
++#if defined(__FILC__)
++  native_handle_.unlock();
++#else
+   native_handle_.Unlock();
++#endif
+ }
+ 
+ bool Mutex::TryLock() ABSL_NO_THREAD_SAFETY_ANALYSIS {
++#if defined(__FILC__)
++  if (!native_handle_.try_lock()) return false;
++#else
+   if (!native_handle_.TryLock()) return false;
++#endif
+   AssertUnheldAndMark();
+   return true;
+ }
+--- a/src/3rdparty/chromium/v8/src/base/platform/mutex.h
++++ b/src/3rdparty/chromium/v8/src/base/platform/mutex.h
+@@ -7,6 +7,10 @@
+ 
+ #include <optional>
+ 
++#if defined(__FILC__)
++#include <mutex>
++#endif
++
+ #include "absl/synchronization/mutex.h"
+ #include "include/v8config.h"
+ 
+@@ -88,7 +92,13 @@
+ 
+   friend class ConditionVariable;
+ 
++#if defined(__FILC__)
++  // absl::Mutex keeps its waiter list as a pointer packed into an integer
++  // word, which Fil-C cannot follow. std::mutex is a pthread mutex there.
++  std::mutex native_handle_;
++#else
+   absl::Mutex native_handle_;
++#endif
+ };
+ 
+ // POD Mutex initialized lazily (i.e. the first time Pointer() is called).
+--- a/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
++++ b/src/3rdparty/chromium/v8/src/base/platform/platform-posix.cc
+@@ -1268,6 +1268,10 @@
+   static const int kMaxNameLength = 63;
+   static_assert(Thread::kMaxThreadNameLength <= kMaxNameLength);
+   dynamic_pthread_setname_np(name);
++#elif defined(PR_SET_NAME) && defined(__FILC__)
++  // Fil-C's prctl() needs the name as a pointer; an integer cast drops the
++  // capability and the kernel copy traps.
++  prctl(PR_SET_NAME, name, 0, 0, 0);
+ #elif defined(PR_SET_NAME)
+   prctl(PR_SET_NAME,
+         reinterpret_cast<unsigned long>(name),  // NOLINT
+--- a/src/3rdparty/chromium/v8/src/builtins/builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/builtins.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/builtins/builtins.h"
++#include "src/base/filc-address-space.h"
+ 
+ #include "src/api/api-inl.h"
+ #include "src/builtins/builtins-descriptors.h"
+@@ -452,7 +453,7 @@
+       Builtin::kInterpreterEntryTrampolineForProfiling);
+ 
+   CodeDesc desc;
+-  desc.buffer = reinterpret_cast<uint8_t*>(code->instruction_start());
++  desc.buffer = base::AddressToPointer<uint8_t>(code->instruction_start());
+ 
+   int instruction_size = code->instruction_size();
+   desc.buffer_size = instruction_size;
+--- a/src/3rdparty/chromium/v8/src/codegen/assembler.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/assembler.cc
+@@ -35,6 +35,7 @@
+ #include "src/codegen/assembler.h"
+ 
+ #include "absl/container/flat_hash_map.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/macros.h"
+ #ifdef V8_CODE_COMMENTS
+ #include <iomanip>
+@@ -96,11 +97,21 @@
+   explicit DefaultAssemblerBuffer(int size)
+       : buffer_(base::OwnedVector<uint8_t>::NewForOverwrite(
+             std::max(AssemblerBase::kMinimalBufferSize, size))) {
++#if defined(__FILC__)
++    // The assemblers address the buffer through integer Addresses.
++    base::FilcRegisterBuffer(buffer_.begin(), buffer_.size());
++#endif
+ #ifdef DEBUG
+     ZapCode(reinterpret_cast<Address>(buffer_.begin()), buffer_.size());
+ #endif
+   }
+ 
++#if defined(__FILC__)
++  ~DefaultAssemblerBuffer() override {
++    base::FilcUnregisterBuffer(buffer_.begin());
++  }
++#endif
++
+   uint8_t* start() const override { return buffer_.begin(); }
+ 
+   int size() const override { return static_cast<int>(buffer_.size()); }
+@@ -117,7 +128,17 @@
+ class ExternalAssemblerBufferImpl : public AssemblerBuffer {
+  public:
+   ExternalAssemblerBufferImpl(uint8_t* start, int size)
+-      : start_(start), size_(size) {}
++      : start_(start), size_(size) {
++#if defined(__FILC__)
++    base::FilcRegisterBuffer(start_, size_);
++#endif
++  }
++
++#if defined(__FILC__)
++  ~ExternalAssemblerBufferImpl() override {
++    base::FilcUnregisterBuffer(start_);
++  }
++#endif
+ 
+   uint8_t* start() const override { return start_; }
+ 
+--- a/src/3rdparty/chromium/v8/src/codegen/x64/assembler-x64.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/x64/assembler-x64.cc
+@@ -197,7 +197,7 @@
+   if (mode == 0x80 || is_baseless) {
+     // Mode 2 or mode 0 with rbp/r13 as base: Word displacement.
+     disp_value = ReadUnalignedValue<int32_t>(
+-        reinterpret_cast<Address>(&operand.memory().buf[disp_offset]));
++        &operand.memory().buf[disp_offset]);
+   } else if (mode == 0x40) {
+     // Mode 1: Byte displacement.
+     disp_value = static_cast<signed char>(operand.memory().buf[disp_offset]);
+@@ -212,7 +212,7 @@
+     // Need 32 bits of displacement, mode 2 or mode 1 with register rbp/r13.
+     memory_.buf[0] = (modrm & 0x3F) | (is_baseless ? 0x00 : 0x80);
+     memory_.len = disp_offset + 4;
+-    WriteUnalignedValue(reinterpret_cast<Address>(&memory_.buf[disp_offset]),
++    WriteUnalignedValue(&memory_.buf[disp_offset],
+                         disp_value);
+   } else if (disp_value != 0 || (base_reg == 0x05)) {
+     // Need 8 bits of displacement.
+@@ -657,8 +657,26 @@
+ 
+   // Copy the data.
+   intptr_t pc_delta = new_start - buffer_start_;
+-  intptr_t rc_delta = (new_start + new_size) - (buffer_start_ + old_size);
+   size_t reloc_size = (buffer_start_ + old_size) - reloc_info_writer.pos();
++#if defined(__FILC__)
++  // Derive every pointer into the new buffer from new_start: adding the
++  // distance between the buffers to an old-buffer pointer would keep the old
++  // buffer's Fil-C capability.
++  const int pc_off = pc_offset();
++  uint8_t* new_reloc_pos = new_start + new_size - reloc_size;
++  uint8_t* old_last_pc = reloc_info_writer.last_pc();
++  uint8_t* new_last_pc =
++      old_last_pc ? new_start + (old_last_pc - buffer_start_) : nullptr;
++  MemMove(new_start, buffer_start_, pc_off);
++  MemMove(new_reloc_pos, reloc_info_writer.pos(), reloc_size);
++
++  // Switch buffers.
++  buffer_ = std::move(new_buffer);
++  buffer_start_ = new_start;
++  pc_ = new_start + pc_off;
++  reloc_info_writer.Reposition(new_reloc_pos, new_last_pc);
++#else
++  intptr_t rc_delta = (new_start + new_size) - (buffer_start_ + old_size);
+   MemMove(new_start, buffer_start_, pc_offset());
+   MemMove(rc_delta + reloc_info_writer.pos(), reloc_info_writer.pos(),
+           reloc_size);
+@@ -669,6 +687,7 @@
+   pc_ += pc_delta;
+   reloc_info_writer.Reposition(reloc_info_writer.pos() + rc_delta,
+                                reloc_info_writer.last_pc() + pc_delta);
++#endif
+ 
+   // Relocate internal references.
+   for (auto pos : internal_reference_positions_) {
+@@ -697,8 +716,8 @@
+   // Use an optimized routine for copying the 1-6 bytes into the assembler
+   // buffer. We execute up to two read and write instructions, while also
+   // minimizing the number of branches.
+-  Address src = reinterpret_cast<Address>(adr.memory().buf);
+-  Address dst = reinterpret_cast<Address>(pc_);
++  const uint8_t* src = adr.memory().buf;
++  uint8_t* dst = pc_;
+   if (length > 4) {
+     // Length is 5 or 6.
+     // Copy range [0, 3] and [len-2, len-1] (might overlap).
+--- a/src/3rdparty/chromium/v8/src/codegen/x64/assembler-x64.h
++++ b/src/3rdparty/chromium/v8/src/codegen/x64/assembler-x64.h
+@@ -346,7 +346,7 @@
+ 
+   V8_INLINE void set_disp32(int disp) {
+     V8_ASSUME(memory_.len == 1 || memory_.len == 2);
+-    Address p = reinterpret_cast<Address>(&memory_.buf[memory_.len]);
++    uint8_t* p = &memory_.buf[memory_.len];
+     WriteUnalignedValue(p, disp);
+     memory_.len += sizeof(int32_t);
+   }
+@@ -2522,7 +2522,7 @@
+ 
+   template <typename T>
+   static uint8_t* emit(uint8_t* __restrict pc, T t) {
+-    WriteUnalignedValue(reinterpret_cast<Address>(pc), t);
++    WriteUnalignedValue(pc, t);
+     return pc + sizeof(T);
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/common/code-memory-access-inl.h
++++ b/src/3rdparty/chromium/v8/src/common/code-memory-access-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_COMMON_CODE_MEMORY_ACCESS_INL_H_
+ #define V8_COMMON_CODE_MEMORY_ACCESS_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/common/code-memory-access.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -246,20 +247,20 @@
+                                      size_t num_bytes) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+-  CopyBytes(reinterpret_cast<uint8_t*>(address_ + dst_offset), src, num_bytes);
++  CopyBytes(base::AddressToPointer<uint8_t>(address_ + dst_offset), src, num_bytes);
+ }
+ 
+ void WritableJitAllocation::CopyData(size_t dst_offset, const uint8_t* src,
+                                      size_t num_bytes) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+-  CopyBytes(reinterpret_cast<uint8_t*>(address_ + dst_offset), src, num_bytes);
++  CopyBytes(base::AddressToPointer<uint8_t>(address_ + dst_offset), src, num_bytes);
+ }
+ 
+ void WritableJitAllocation::ClearBytes(size_t offset, size_t len) {
+   std::optional<RwxMemoryWriteScope> write_scope =
+       WriteScopeForApiEnforcement();
+-  memset(reinterpret_cast<void*>(address_ + offset), 0, len);
++  memset(base::AddressToPointer<void>(address_ + offset), 0, len);
+ }
+ 
+ WritableJitPage::~WritableJitPage() = default;
+--- a/src/3rdparty/chromium/v8/src/compiler/backend/instruction.cc
++++ b/src/3rdparty/chromium/v8/src/compiler/backend/instruction.cc
+@@ -608,15 +608,23 @@
+ 
+ IndirectHandle<HeapObject> Constant::ToHeapObject() const {
+   DCHECK(kHeapObject == type() || kCompressedHeapObject == type());
++#if defined(__FILC__)
++  IndirectHandle<HeapObject> value(handle_location_);
++#else
+   IndirectHandle<HeapObject> value(
+       reinterpret_cast<Address*>(static_cast<intptr_t>(value_)));
++#endif
+   return value;
+ }
+ 
+ IndirectHandle<Code> Constant::ToCode() const {
+   DCHECK_EQ(kHeapObject, type());
++#if defined(__FILC__)
++  IndirectHandle<Code> value(handle_location_);
++#else
+   IndirectHandle<Code> value(
+       reinterpret_cast<Address*>(static_cast<intptr_t>(value_)));
++#endif
+   DCHECK(IsCode(*value));
+   return value;
+ }
+--- a/src/3rdparty/chromium/v8/src/compiler/backend/instruction.h
++++ b/src/3rdparty/chromium/v8/src/compiler/backend/instruction.h
+@@ -1257,7 +1257,13 @@
+         value_(base::bit_cast<intptr_t>(ref.raw())) {}
+   explicit Constant(IndirectHandle<HeapObject> obj, bool is_compressed = false)
+       : type_(is_compressed ? kCompressedHeapObject : kHeapObject),
+-        value_(base::bit_cast<intptr_t>(obj)) {}
++        value_(base::bit_cast<intptr_t>(obj))
++#if defined(__FILC__)
++        ,
++        handle_location_(obj.location())
++#endif
++  {
++  }
+   explicit Constant(RpoNumber rpo) : type_(kRpoNumber), value_(rpo.ToInt()) {}
+   explicit Constant(RelocatablePtrConstantInfo info);
+ 
+@@ -1327,6 +1333,11 @@
+   Type type_;
+   RelocInfo::Mode rmode_ = RelocInfo::NO_INFO;
+   int64_t value_;
++#if defined(__FILC__)
++  // value_ holds the handle location only as bits. The pointer keeps its
++  // Fil-C capability so the handle can be read.
++  Address* handle_location_ = nullptr;
++#endif
+ };
+ 
+ std::ostream& operator<<(std::ostream&, const Constant&);
+--- a/src/3rdparty/chromium/v8/src/compiler/node.h
++++ b/src/3rdparty/chromium/v8/src/compiler/node.h
+@@ -240,7 +240,7 @@
+   Node(const Node&) = delete;
+   Node& operator=(const Node&) = delete;
+ 
+-  inline Address inputs_location() const;
++  inline char* inputs_location() const;
+ 
+   ZoneNodePtr* inline_inputs() const {
+     return reinterpret_cast<ZoneNodePtr*>(inputs_location());
+@@ -305,12 +305,12 @@
+   friend class NodeProperties;
+ };
+ 
+-Address Node::inputs_location() const {
+-  return reinterpret_cast<Address>(this) + sizeof(Node);
++char* Node::inputs_location() const {
++  return const_cast<char*>(reinterpret_cast<const char*>(this)) + sizeof(Node);
+ }
+ 
+ ZoneNodePtr* Node::OutOfLineInputs::inputs() {
+-  return reinterpret_cast<ZoneNodePtr*>(reinterpret_cast<Address>(this) +
++  return reinterpret_cast<ZoneNodePtr*>(reinterpret_cast<char*>(this) +
+                                         sizeof(Node::OutOfLineInputs));
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/graph.h
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/graph.h
+@@ -118,7 +118,7 @@
+   OperationStorageSlot* Get(OpIndex idx) {
+     DCHECK_LT(idx.offset() / sizeof(OperationStorageSlot), size());
+     return reinterpret_cast<OperationStorageSlot*>(
+-        reinterpret_cast<Address>(begin_) + idx.offset());
++        reinterpret_cast<char*>(begin_) + idx.offset());
+   }
+   uint16_t SlotCount(OpIndex idx) {
+     DCHECK_LT(idx.offset() / sizeof(OperationStorageSlot), size());
+@@ -128,7 +128,7 @@
+   const OperationStorageSlot* Get(OpIndex idx) const {
+     DCHECK_LT(idx.offset(), capacity() * sizeof(OperationStorageSlot));
+     return reinterpret_cast<const OperationStorageSlot*>(
+-        reinterpret_cast<Address>(begin_) + idx.offset());
++        reinterpret_cast<char*>(begin_) + idx.offset());
+   }
+ 
+   OpIndex Next(OpIndex idx) const {
+--- a/src/3rdparty/chromium/v8/src/deoptimizer/frame-description.h
++++ b/src/3rdparty/chromium/v8/src/deoptimizer/frame-description.h
+@@ -276,7 +276,7 @@
+ 
+   intptr_t* GetFrameSlotPointer(unsigned offset) {
+     DCHECK(offset < frame_size_);
+-    return reinterpret_cast<intptr_t*>(reinterpret_cast<Address>(this) +
++    return reinterpret_cast<intptr_t*>(reinterpret_cast<char*>(this) +
+                                        frame_content_offset() + offset);
+   }
+ };
+--- a/src/3rdparty/chromium/v8/src/diagnostics/objects-debug.cc
++++ b/src/3rdparty/chromium/v8/src/diagnostics/objects-debug.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/base/logging.h"
+ #include "src/codegen/assembler-inl.h"
+ #include "src/common/globals.h"
+@@ -2269,7 +2270,7 @@
+   if (FIELD_SIZE(kOptionalPaddingOffset) != 0) {
+     CHECK_EQ(4, FIELD_SIZE(kOptionalPaddingOffset));
+     CHECK_EQ(0,
+-             *reinterpret_cast<uint32_t*>(address() + kOptionalPaddingOffset));
++             *base::AddressToPointer<uint32_t>(address() + kOptionalPaddingOffset));
+   }
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/diagnostics/objects-printer.cc
++++ b/src/3rdparty/chromium/v8/src/diagnostics/objects-printer.cc
+@@ -7,6 +7,7 @@
+ #include <optional>
+ 
+ #include "include/v8-internal.h"
++#include "src/base/filc-address-space.h"
+ #include "src/api/api-arguments.h"
+ #include "src/common/assert-scope.h"
+ #include "src/common/globals.h"
+@@ -2830,7 +2831,7 @@
+         for (int j = kSimd128Size - 1; j >= 0; j--) {
+ #endif
+           os << std::setw(2)
+-             << static_cast<int>(reinterpret_cast<uint8_t*>(field_address)[j]);
++             << static_cast<int>(base::AddressToPointer<uint8_t>(field_address)[j]);
+         }
+         os << std::dec << std::setfill(' ');
+         break;
+--- a/src/3rdparty/chromium/v8/src/execution/arguments.h
++++ b/src/3rdparty/chromium/v8/src/execution/arguments.h
+@@ -81,7 +81,7 @@
+     if (arguments_type == ArgumentsType::kJS) {
+       offset = (length_ - index - 1) * kSystemPointerSize;
+     }
+-    return reinterpret_cast<Address*>(reinterpret_cast<Address>(arguments_) -
++    return reinterpret_cast<Address*>(reinterpret_cast<char*>(arguments_) -
+                                       offset);
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/execution/isolate.cc
++++ b/src/3rdparty/chromium/v8/src/execution/isolate.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/execution/isolate.h"
++#include "src/base/filc-address-space.h"
+ 
+ #include <stdlib.h>
+ 
+@@ -483,7 +484,7 @@
+     Tagged<Code> code = builtins()->code(builtin);
+ 
+     DCHECK(Internals::HasHeapObjectTag(code.ptr()));
+-    uint8_t* const code_ptr = reinterpret_cast<uint8_t*>(code.address());
++    uint8_t* const code_ptr = base::AddressToPointer<uint8_t>(code.address());
+ 
+     // These static asserts ensure we don't miss relevant fields. We don't hash
+     // instruction_start, but other data fields must remain the same.
+--- a/src/3rdparty/chromium/v8/src/execution/isolate.h
++++ b/src/3rdparty/chromium/v8/src/execution/isolate.h
+@@ -1182,7 +1182,7 @@
+   const Heap* heap() const { return &heap_; }
+   ReadOnlyHeap* read_only_heap() const { return read_only_heap_; }
+   static Isolate* FromHeap(const Heap* heap) {
+-    return reinterpret_cast<Isolate*>(reinterpret_cast<Address>(heap) -
++    return reinterpret_cast<Isolate*>(const_cast<char*>(reinterpret_cast<const char*>(heap)) -
+                                       OFFSET_OF(Isolate, heap_));
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/execution/local-isolate.h
++++ b/src/3rdparty/chromium/v8/src/execution/local-isolate.h
+@@ -52,7 +52,7 @@
+ 
+   // Kinda sketchy.
+   static LocalIsolate* FromHeap(LocalHeap* heap) {
+-    return reinterpret_cast<LocalIsolate*>(reinterpret_cast<Address>(heap) -
++    return reinterpret_cast<LocalIsolate*>(reinterpret_cast<char*>(heap) -
+                                            OFFSET_OF(LocalIsolate, heap_));
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/flags/flags.cc
++++ b/src/3rdparty/chromium/v8/src/flags/flags.cc
+@@ -826,7 +826,13 @@
+   // first unprotect the memory again.
+   // Note that for string flags we only protect the pointer itself, but not the
+   // string storage. TODO(12887): Fix this.
++#if defined(__FILC__)
++  // Fil-C cannot mprotect a global, and does not need to: its bounds and
++  // capability checks already stop stray writes from reaching v8_flags.
++  // {flags_frozen} still rejects changes through the API.
++#else
+   base::OS::SetDataReadOnly(&v8_flags, sizeof(v8_flags));
++#endif
+ }
+ 
+ // static
+--- a/src/3rdparty/chromium/v8/src/handles/handles-inl.h
++++ b/src/3rdparty/chromium/v8/src/handles/handles-inl.h
+@@ -302,7 +302,7 @@
+   // and return the result.
+   DCHECK_LT(reinterpret_cast<Address>(result),
+             reinterpret_cast<Address>(data->limit));
+-  data->next = reinterpret_cast<Address*>(reinterpret_cast<Address>(result) +
++  data->next = reinterpret_cast<Address*>(reinterpret_cast<char*>(result) +
+                                           sizeof(Address));
+   *result = value;
+   return result;
+--- a/src/3rdparty/chromium/v8/src/handles/traced-handles.cc
++++ b/src/3rdparty/chromium/v8/src/handles/traced-handles.cc
+@@ -80,7 +80,7 @@
+ TracedNodeBlock& TracedNodeBlock::From(TracedNode& node) {
+   TracedNode* first_node = &node - node.index();
+   return *reinterpret_cast<TracedNodeBlock*>(
+-      reinterpret_cast<uintptr_t>(first_node) - sizeof(TracedNodeBlock));
++      reinterpret_cast<char*>(first_node) - sizeof(TracedNodeBlock));
+ }
+ 
+ // static
+--- a/src/3rdparty/chromium/v8/src/heap/factory-base.cc
++++ b/src/3rdparty/chromium/v8/src/heap/factory-base.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/heap/factory-base.h"
+ 
+ #include "src/ast/ast-source-ranges.h"
+@@ -355,7 +356,7 @@
+   instance->set_handler_table(*handler_table);
+   instance->clear_source_position_table(kReleaseStore);
+   instance->set_wrapper(*wrapper);
+-  CopyBytes(reinterpret_cast<uint8_t*>(instance->GetFirstBytecodeAddress()),
++  CopyBytes(base::AddressToPointer<uint8_t>(instance->GetFirstBytecodeAddress()),
+             raw_bytecodes, length);
+   instance->clear_padding();
+   wrapper->set_bytecode(instance);
+@@ -728,7 +729,7 @@
+   // Initialize the data section to 0.
+   int data_size = size - FeedbackMetadata::kHeaderSize;
+   Address data_start = result->address() + FeedbackMetadata::kHeaderSize;
+-  memset(reinterpret_cast<uint8_t*>(data_start), 0, data_size);
++  memset(base::AddressToPointer<uint8_t>(data_start), 0, data_size);
+   // Fields have been zeroed out but not initialized, so this object will not
+   // pass object verification at this point.
+   return handle(result, isolate());
+--- a/src/3rdparty/chromium/v8/src/heap/factory.cc
++++ b/src/3rdparty/chromium/v8/src/heap/factory.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/heap/factory.h"
+ 
+ #include <algorithm>  // For copy
+@@ -2036,7 +2037,7 @@
+   DisallowGarbageCollection no_gc;
+   if (element_type.is_numeric()) {
+     if (initial_value.zero_byte_representation()) {
+-      memset(reinterpret_cast<void*>(result->ElementAddress(0)), 0,
++      memset(base::AddressToPointer<void>(result->ElementAddress(0)), 0,
+              length * element_type.value_kind_size());
+     } else {
+       wasm::WasmValue packed = initial_value.Packed(element_type);
+@@ -2081,11 +2082,11 @@
+   Tagged<WasmArray> result = NewWasmArrayUninitialized(length, map);
+   DisallowGarbageCollection no_gc;
+ #if V8_TARGET_BIG_ENDIAN
+-  MemCopyAndSwitchEndianness(reinterpret_cast<void*>(result->ElementAddress(0)),
++  MemCopyAndSwitchEndianness(base::AddressToPointer<void>(result->ElementAddress(0)),
+                              reinterpret_cast<void*>(source), length,
+                              element_type.value_kind_size());
+ #else
+-  MemCopy(reinterpret_cast<void*>(result->ElementAddress(0)),
++  MemCopy(base::AddressToPointer<void>(result->ElementAddress(0)),
+           reinterpret_cast<void*>(source),
+           length * element_type.value_kind_size());
+ #endif
+--- a/src/3rdparty/chromium/v8/src/heap/heap.cc
++++ b/src/3rdparty/chromium/v8/src/heap/heap.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/heap/heap.h"
+ 
+ #include <algorithm>
+@@ -1294,8 +1295,8 @@
+   int slots = size / kTaggedSize;
+   DCHECK_EQ(a->Size(), size);
+   DCHECK_EQ(b->Size(), size);
+-  Tagged_t* slot_a = reinterpret_cast<Tagged_t*>(a.address());
+-  Tagged_t* slot_b = reinterpret_cast<Tagged_t*>(b.address());
++  Tagged_t* slot_a = base::AddressToPointer<Tagged_t>(a.address());
++  Tagged_t* slot_b = base::AddressToPointer<Tagged_t>(b.address());
+   for (int i = 0; i < slots; i++) {
+     if (*slot_a != *slot_b) {
+       return *slot_a - *slot_b;
+--- a/src/3rdparty/chromium/v8/src/heap/memory-chunk.h
++++ b/src/3rdparty/chromium/v8/src/heap/memory-chunk.h
+@@ -6,6 +6,7 @@
+ #define V8_HEAP_MEMORY_CHUNK_H_
+ 
+ #include "src/base/build_config.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/hashing.h"
+ #include "src/init/isolate-group.h"
+ 
+@@ -147,7 +148,7 @@
+   }
+ 
+   V8_INLINE static MemoryChunk* FromAddress(Address addr) {
+-    return reinterpret_cast<MemoryChunk*>(BaseAddress(addr));
++    return base::AddressToPointer<MemoryChunk>(BaseAddress(addr));
+   }
+ 
+   template <typename HeapObject>
+--- a/src/3rdparty/chromium/v8/src/heap/read-only-spaces.cc
++++ b/src/3rdparty/chromium/v8/src/heap/read-only-spaces.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/heap/read-only-spaces.h"
+ 
+ #include <memory>
+@@ -31,7 +32,7 @@
+   shared_read_only_space_->TearDown(nullptr);
+ 
+   for (ReadOnlyPageMetadata* metadata : pages_) {
+-    void* chunk_address = reinterpret_cast<void*>(metadata->ChunkAddress());
++    void* chunk_address = base::AddressToPointer<void>(metadata->ChunkAddress());
+     size_t size =
+         RoundUp(metadata->size(), page_allocator_->AllocatePageSize());
+     CHECK(page_allocator_->FreePages(chunk_address, size));
+--- a/src/3rdparty/chromium/v8/src/heap/sweeper.cc
++++ b/src/3rdparty/chromium/v8/src/heap/sweeper.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/heap/sweeper.h"
+ 
+ #include <algorithm>
+@@ -1063,15 +1064,15 @@
+     if (v8_flags.zero_unused_memory) {
+       // Now zero unused memory right before and after the discarded OS pages to
+       // help with OS page compression.
+-      memset(reinterpret_cast<void*>(unused_start), 0,
++      memset(base::AddressToPointer<void>(unused_start), 0,
+              discard_area->begin() - unused_start);
+-      memset(reinterpret_cast<void*>(discard_area->end()), 0,
++      memset(base::AddressToPointer<void>(discard_area->end()), 0,
+              unused_end - discard_area->end());
+     }
+   } else if (v8_flags.zero_unused_memory) {
+     // Unused memory does not span a full OS page. Simply clear all of the
+     // unused memory. This helps with OS page compression.
+-    memset(reinterpret_cast<void*>(unused_start), 0, unused_end - unused_start);
++    memset(base::AddressToPointer<void>(unused_start), 0, unused_end - unused_start);
+   }
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/ic/stub-cache.h
++++ b/src/3rdparty/chromium/v8/src/ic/stub-cache.h
+@@ -123,7 +123,7 @@
+     static_assert((sizeof(*table) >> kCacheIndexShift) << kCacheIndexShift ==
+                   sizeof(*table));
+     const int multiplier = sizeof(*table) >> kCacheIndexShift;
+-    return reinterpret_cast<Entry*>(reinterpret_cast<Address>(table) +
++    return reinterpret_cast<Entry*>(reinterpret_cast<char*>(table) +
+                                     offset * multiplier);
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/init/v8.cc
++++ b/src/3rdparty/chromium/v8/src/init/v8.cc
+@@ -279,6 +279,19 @@
+   AdvanceStartupState(V8StartupState::kPlatformDisposed);
+ }
+ 
++#if defined(__FILC__)
++// Fil-C keeps a pointer's capability only through pointer-typed accesses; an
++// AtomicWord round trip turns platform_ into a plain integer.
++v8::Platform* V8::GetCurrentPlatform() {
++  v8::Platform* platform = __atomic_load_n(&platform_, __ATOMIC_RELAXED);
++  DCHECK(platform);
++  return platform;
++}
++
++void V8::SetPlatformForTesting(v8::Platform* platform) {
++  __atomic_store_n(&platform_, platform, __ATOMIC_RELAXED);
++}
++#else
+ v8::Platform* V8::GetCurrentPlatform() {
+   v8::Platform* platform = reinterpret_cast<v8::Platform*>(
+       base::Relaxed_Load(reinterpret_cast<base::AtomicWord*>(&platform_)));
+@@ -290,6 +303,7 @@
+   base::Relaxed_Store(reinterpret_cast<base::AtomicWord*>(&platform_),
+                       reinterpret_cast<base::AtomicWord>(platform));
+ }
++#endif
+ 
+ void V8::SetSnapshotBlob(StartupData* snapshot_blob) {
+ #ifdef V8_USE_EXTERNAL_STARTUP_DATA
+--- a/src/3rdparty/chromium/v8/src/numbers/conversions-inl.h
++++ b/src/3rdparty/chromium/v8/src/numbers/conversions-inl.h
+@@ -50,7 +50,7 @@
+     void* mantissa_ptr = reinterpret_cast<void*>(&x);
+ #else
+     void* mantissa_ptr =
+-        reinterpret_cast<void*>(reinterpret_cast<Address>(&x) + kInt32Size);
++        reinterpret_cast<char*>(&x) + kInt32Size;
+ #endif
+     // Copy least significant 32 bits of mantissa.
+     memcpy(&result, mantissa_ptr, sizeof(result));
+--- a/src/3rdparty/chromium/v8/src/objects/api-callbacks-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/api-callbacks-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_API_CALLBACKS_INL_H_
+ #define V8_OBJECTS_API_CALLBACKS_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/api-callbacks.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -106,7 +107,7 @@
+ 
+ void AccessorInfo::clear_padding() {
+   if (FIELD_SIZE(kOptionalPaddingOffset) == 0) return;
+-  memset(reinterpret_cast<void*>(address() + kOptionalPaddingOffset), 0,
++  memset(base::AddressToPointer<void>(address() + kOptionalPaddingOffset), 0,
+          FIELD_SIZE(kOptionalPaddingOffset));
+ }
+ 
+@@ -195,7 +196,7 @@
+ 
+ void InterceptorInfo::clear_padding() {
+   if (FIELD_SIZE(kOptionalPaddingOffset) == 0) return;
+-  memset(reinterpret_cast<void*>(address() + kOptionalPaddingOffset), 0,
++  memset(base::AddressToPointer<void>(address() + kOptionalPaddingOffset), 0,
+          FIELD_SIZE(kOptionalPaddingOffset));
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/bigint.cc
++++ b/src/3rdparty/chromium/v8/src/objects/bigint.cc
+@@ -1261,7 +1261,7 @@
+ #if defined(V8_TARGET_LITTLE_ENDIAN)
+   memcpy(digits, digits_storage.begin(), bytelength);
+   void* padding_start =
+-      reinterpret_cast<void*>(reinterpret_cast<Address>(digits) + bytelength);
++      reinterpret_cast<char*>(digits) + bytelength;
+   memset(padding_start, 0, length * kDigitSize - bytelength);
+ #elif defined(V8_TARGET_BIG_ENDIAN)
+   digit_t* digit = reinterpret_cast<digit_t*>(digits);
+--- a/src/3rdparty/chromium/v8/src/objects/bytecode-array.cc
++++ b/src/3rdparty/chromium/v8/src/objects/bytecode-array.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/bytecode-array.h"
+ 
+ #include <iomanip>
+@@ -190,8 +191,8 @@
+ void BytecodeArray::CopyBytecodesTo(Tagged<BytecodeArray> to) {
+   BytecodeArray from = *this;
+   DCHECK_EQ(from->length(), to->length());
+-  CopyBytes(reinterpret_cast<uint8_t*>(to->GetFirstBytecodeAddress()),
+-            reinterpret_cast<uint8_t*>(from->GetFirstBytecodeAddress()),
++  CopyBytes(base::AddressToPointer<uint8_t>(to->GetFirstBytecodeAddress()),
++            base::AddressToPointer<uint8_t>(from->GetFirstBytecodeAddress()),
+             from->length());
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/bytecode-array-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/bytecode-array-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_BYTECODE_ARRAY_INL_H_
+ #define V8_OBJECTS_BYTECODE_ARRAY_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/bytecode-array.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -107,7 +108,7 @@
+ 
+ void BytecodeArray::clear_padding() {
+   int data_size = kHeaderSize + length();
+-  memset(reinterpret_cast<void*>(address() + data_size), 0,
++  memset(base::AddressToPointer<void>(address() + data_size), 0,
+          SizeFor(length()) - data_size);
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/code-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/code-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_CODE_INL_H_
+ #define V8_OBJECTS_CODE_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/code.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -843,7 +844,7 @@
+ }
+ 
+ void Code::clear_padding() {
+-  memset(reinterpret_cast<void*>(address() + kUnalignedSize), 0,
++  memset(base::AddressToPointer<void>(address() + kUnalignedSize), 0,
+          kSize - kUnalignedSize);
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/compressed-slots.h
++++ b/src/3rdparty/chromium/v8/src/objects/compressed-slots.h
+@@ -30,15 +30,15 @@
+   CompressedObjectSlot() : SlotBase(kNullAddress) {}
+   explicit CompressedObjectSlot(Address ptr) : SlotBase(ptr) {}
+   explicit CompressedObjectSlot(Address* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   inline explicit CompressedObjectSlot(Tagged<Object>* object);
+   explicit CompressedObjectSlot(Tagged<Object> const* const* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   explicit CompressedObjectSlot(const TaggedMemberBase* member)
+-      : SlotBase(reinterpret_cast<Address>(member->ptr_location())) {}
++      : SlotBase(static_cast<const void*>(member->ptr_location())) {}
+   template <typename T>
+   explicit CompressedObjectSlot(SlotBase<T, TData, kSlotDataAlignment> slot)
+-      : SlotBase(slot.address()) {}
++      : SlotBase(slot.ToVoidPtr()) {}
+ 
+   // Compares memory representation of a value stored in the slot with given
+   // raw value without decompression.
+@@ -90,15 +90,15 @@
+   CompressedMaybeObjectSlot() : SlotBase(kNullAddress) {}
+   explicit CompressedMaybeObjectSlot(Address ptr) : SlotBase(ptr) {}
+   explicit CompressedMaybeObjectSlot(Tagged<Object>* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   explicit CompressedMaybeObjectSlot(Tagged<MaybeObject>* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   explicit CompressedMaybeObjectSlot(const TaggedMemberBase* member)
+-      : SlotBase(reinterpret_cast<Address>(member->ptr_location())) {}
++      : SlotBase(static_cast<const void*>(member->ptr_location())) {}
+   template <typename T>
+   explicit CompressedMaybeObjectSlot(
+       SlotBase<T, TData, kSlotDataAlignment> slot)
+-      : SlotBase(slot.address()) {}
++      : SlotBase(slot.ToVoidPtr()) {}
+ 
+   inline Tagged<MaybeObject> operator*() const;
+   inline Tagged<MaybeObject> load() const;
+@@ -130,10 +130,10 @@
+   CompressedHeapObjectSlot() : SlotBase(kNullAddress) {}
+   explicit CompressedHeapObjectSlot(Address ptr) : SlotBase(ptr) {}
+   explicit CompressedHeapObjectSlot(TaggedBase* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   template <typename T>
+   explicit CompressedHeapObjectSlot(SlotBase<T, TData, kSlotDataAlignment> slot)
+-      : SlotBase(slot.address()) {}
++      : SlotBase(slot.ToVoidPtr()) {}
+ 
+   inline Tagged<HeapObjectReference> operator*() const;
+   inline Tagged<HeapObjectReference> load(PtrComprCageBase cage_base) const;
+@@ -159,7 +159,9 @@
+   OffHeapCompressedObjectSlotBase() : TSlotBase(kNullAddress) {}
+   explicit OffHeapCompressedObjectSlotBase(Address ptr) : TSlotBase(ptr) {}
+   explicit OffHeapCompressedObjectSlotBase(const uint32_t* ptr)
+-      : TSlotBase(reinterpret_cast<Address>(ptr)) {}
++      : TSlotBase(static_cast<const void*>(ptr)) {}
++  // Keeps a slot's pointer, and with it the Fil-C capability.
++  explicit OffHeapCompressedObjectSlotBase(const void* ptr) : TSlotBase(ptr) {}
+ 
+   inline TObject load() const;
+   inline TObject load(PtrComprCageBase cage_base) const;
+@@ -197,11 +199,11 @@
+   OffHeapCompressedObjectSlot() : TSlotBase(kNullAddress) {}
+   explicit OffHeapCompressedObjectSlot(Address ptr) : TSlotBase(ptr) {}
+   explicit OffHeapCompressedObjectSlot(const uint32_t* ptr)
+-      : TSlotBase(reinterpret_cast<Address>(ptr)) {}
++      : TSlotBase(static_cast<const void*>(ptr)) {}
+   // TODO(jkummerow): Not sure this is useful?
+   template <typename T>
+   explicit OffHeapCompressedObjectSlot(SlotBase<T, Tagged_t> slot)
+-      : TSlotBase(slot.address()) {}
++      : TSlotBase(slot.ToVoidPtr()) {}
+ };
+ 
+ template <typename CompressionScheme>
+@@ -221,7 +223,7 @@
+   OffHeapCompressedMaybeObjectSlot() : TSlotBase(kNullAddress) {}
+   explicit OffHeapCompressedMaybeObjectSlot(Address ptr) : TSlotBase(ptr) {}
+   explicit OffHeapCompressedMaybeObjectSlot(const uint32_t* ptr)
+-      : TSlotBase(reinterpret_cast<Address>(ptr)) {}
++      : TSlotBase(static_cast<const void*>(ptr)) {}
+ };
+ 
+ #endif  // V8_COMPRESS_POINTERS
+--- a/src/3rdparty/chromium/v8/src/objects/compressed-slots-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/compressed-slots-inl.h
+@@ -21,7 +21,7 @@
+ //
+ 
+ CompressedObjectSlot::CompressedObjectSlot(Tagged<Object>* object)
+-    : SlotBase(reinterpret_cast<Address>(&object->ptr_)) {}
++    : SlotBase(static_cast<const void*>(&object->ptr_)) {}
+ 
+ bool CompressedObjectSlot::contains_map_value(Address raw_value) const {
+   DCHECK(!V8_MAP_PACKING_BOOL);
+--- a/src/3rdparty/chromium/v8/src/objects/descriptor-array.h
++++ b/src/3rdparty/chromium/v8/src/objects/descriptor-array.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_DESCRIPTOR_ARRAY_H_
+ #define V8_OBJECTS_DESCRIPTOR_ARRAY_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/common/globals.h"
+ #include "src/objects/fixed-array.h"
+ // TODO(jkummerow): Consider forward-declaring instead.
+@@ -338,7 +339,7 @@
+   static bool SwapState(Tagged<DescriptorArray> array, RawGCStateType old_state,
+                         RawGCStateType new_state) {
+     return static_cast<RawGCStateType>(base::AcquireRelease_CompareAndSwap(
+-               reinterpret_cast<base::Atomic32*>(
++               base::AddressToPointer<base::Atomic32>(
+                    FIELD_ADDR(array, DescriptorArray::kRawGcStateOffset)),
+                old_state, new_state)) == old_state;
+   }
+--- a/src/3rdparty/chromium/v8/src/objects/embedder-data-array.cc
++++ b/src/3rdparty/chromium/v8/src/objects/embedder-data-array.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/embedder-data-array.h"
+ 
+ #include "src/execution/isolate.h"
+@@ -49,8 +50,8 @@
+   }
+ #else
+   size_t size = array->length() * kEmbedderDataSlotSize;
+-  MemCopy(reinterpret_cast<void*>(new_array->slots_start()),
+-          reinterpret_cast<void*>(array->slots_start()), size);
++  MemCopy(base::AddressToPointer<void>(new_array->slots_start()),
++          base::AddressToPointer<void>(array->slots_start()), size);
+ #endif  // V8_ENABLE_SANDBOX
+   return new_array;
+ }
+--- a/src/3rdparty/chromium/v8/src/objects/embedder-data-slot-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/embedder-data-slot-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_EMBEDDER_DATA_SLOT_INL_H_
+ #define V8_OBJECTS_EMBEDDER_DATA_SLOT_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/embedder-data-slot.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -192,7 +193,7 @@
+   // The raw part of the payload does not contain a valid tagged value, so we
+   // need to use a raw store operation for it here.
+   AsAtomicTagged::Relaxed_Store(
+-      reinterpret_cast<AtomicTagged_t*>(address() + kRawPayloadOffset), hi);
++      base::AddressToPointer<AtomicTagged_t>(address() + kRawPayloadOffset), hi);
+ #else
+   ObjectSlot(address() + kTaggedPayloadOffset)
+       .Relaxed_Store(Tagged<Smi>(value));
+--- a/src/3rdparty/chromium/v8/src/objects/feedback-cell-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/feedback-cell-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_FEEDBACK_CELL_INL_H_
+ #define V8_OBJECTS_FEEDBACK_CELL_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/feedback-cell.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -30,7 +31,7 @@
+ void FeedbackCell::clear_padding() {
+   if (FeedbackCell::kAlignedSize == FeedbackCell::kUnalignedSize) return;
+   DCHECK_GE(FeedbackCell::kAlignedSize, FeedbackCell::kUnalignedSize);
+-  memset(reinterpret_cast<uint8_t*>(address() + FeedbackCell::kUnalignedSize),
++  memset(base::AddressToPointer<uint8_t>(address() + FeedbackCell::kUnalignedSize),
+          0, FeedbackCell::kAlignedSize - FeedbackCell::kUnalignedSize);
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/js-array-buffer-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/js-array-buffer-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_JS_ARRAY_BUFFER_INL_H_
+ #define V8_OBJECTS_JS_ARRAY_BUFFER_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/js-array-buffer.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -164,7 +165,7 @@
+ void JSArrayBuffer::clear_padding() {
+   if (FIELD_SIZE(kOptionalPaddingOffset) != 0) {
+     DCHECK_EQ(4, FIELD_SIZE(kOptionalPaddingOffset));
+-    memset(reinterpret_cast<void*>(address() + kOptionalPaddingOffset), 0,
++    memset(base::AddressToPointer<void>(address() + kOptionalPaddingOffset), 0,
+            FIELD_SIZE(kOptionalPaddingOffset));
+   }
+ }
+--- a/src/3rdparty/chromium/v8/src/objects/js-atomics-synchronization-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/js-atomics-synchronization-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_JS_ATOMICS_SYNCHRONIZATION_INL_H_
+ #define V8_OBJECTS_JS_ATOMICS_SYNCHRONIZATION_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/js-atomics-synchronization.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -26,7 +27,7 @@
+ 
+ std::atomic<JSSynchronizationPrimitive::StateT>*
+ JSSynchronizationPrimitive::AtomicStatePtr() {
+-  StateT* state_ptr = reinterpret_cast<StateT*>(field_address(kStateOffset));
++  StateT* state_ptr = base::AddressToPointer<StateT>(field_address(kStateOffset));
+   DCHECK(IsAligned(reinterpret_cast<uintptr_t>(state_ptr), sizeof(StateT)));
+   return base::AsAtomicPtr(state_ptr);
+ }
+@@ -243,7 +244,7 @@
+ 
+ std::atomic<int32_t>* JSAtomicsMutex::AtomicOwnerThreadIdPtr() {
+   int32_t* owner_thread_id_ptr =
+-      reinterpret_cast<int32_t*>(field_address(kOwnerThreadIdOffset));
++      base::AddressToPointer<int32_t>(field_address(kOwnerThreadIdOffset));
+   return base::AsAtomicPtr(owner_thread_id_ptr);
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/map.cc
++++ b/src/3rdparty/chromium/v8/src/objects/map.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/map.h"
+ 
+ #include <optional>
+@@ -1338,8 +1339,8 @@
+ 
+       static_assert(Map::kPrototypeValidityCellOffset ==
+                     Map::kDependentCodeOffset + kTaggedSize);
+-      DCHECK_EQ(0, memcmp(reinterpret_cast<void*>(fresh->address()),
+-                          reinterpret_cast<void*>(new_map->address()),
++      DCHECK_EQ(0, memcmp(base::AddressToPointer<void>(fresh->address()),
++                          base::AddressToPointer<void>(new_map->address()),
+                           Map::kBitField3Offset));
+       // The IsInRetainedMapListBit might be different if the {new_map}
+       // that we got from the {cache} was already embedded into optimized
+@@ -1352,8 +1353,8 @@
+       DCHECK_EQ(fresh->bit_field3() & ~ignored_bit_field3_bits,
+                 new_map->bit_field3() & ~ignored_bit_field3_bits);
+       int offset = Map::kBitField3Offset + kInt32Size;
+-      DCHECK_EQ(0, memcmp(reinterpret_cast<void*>(fresh->address() + offset),
+-                          reinterpret_cast<void*>(new_map->address() + offset),
++      DCHECK_EQ(0, memcmp(base::AddressToPointer<void>(fresh->address() + offset),
++                          base::AddressToPointer<void>(new_map->address() + offset),
+                           Map::kDependentCodeOffset - offset));
+       offset = Map::kPrototypeValidityCellOffset + kTaggedSize;
+       if (new_map->is_prototype_map()) {
+@@ -1363,8 +1364,8 @@
+         offset = kTransitionsOrPrototypeInfoOffset + kTaggedSize;
+         DCHECK_EQ(fresh->raw_transitions(), Smi::zero());
+       }
+-      DCHECK_EQ(0, memcmp(reinterpret_cast<void*>(fresh->address() + offset),
+-                          reinterpret_cast<void*>(new_map->address() + offset),
++      DCHECK_EQ(0, memcmp(base::AddressToPointer<void>(fresh->address() + offset),
++                          base::AddressToPointer<void>(new_map->address() + offset),
+                           Map::kSize - offset));
+     }
+ #endif
+--- a/src/3rdparty/chromium/v8/src/objects/map-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/map-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_MAP_INL_H_
+ #define V8_OBJECTS_MAP_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/map.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -789,7 +790,7 @@
+ void Map::clear_padding() {
+   if (FIELD_SIZE(kOptionalPaddingOffset) == 0) return;
+   DCHECK_EQ(4, FIELD_SIZE(kOptionalPaddingOffset));
+-  memset(reinterpret_cast<void*>(address() + kOptionalPaddingOffset), 0,
++  memset(base::AddressToPointer<void>(address() + kOptionalPaddingOffset), 0,
+          FIELD_SIZE(kOptionalPaddingOffset));
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/object-macros.h
++++ b/src/3rdparty/chromium/v8/src/objects/object-macros.h
+@@ -821,84 +821,84 @@
+ 
+ #define ACQUIRE_READ_INT8_FIELD(p, offset) \
+   static_cast<int8_t>(base::Acquire_Load(  \
+-      reinterpret_cast<const base::Atomic8*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic8>(FIELD_ADDR(p, offset))))
+ 
+ #define ACQUIRE_READ_INT32_FIELD(p, offset) \
+   static_cast<int32_t>(base::Acquire_Load(  \
+-      reinterpret_cast<const base::Atomic32*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic32>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_WRITE_INT8_FIELD(p, offset, value)                             \
+-  base::Relaxed_Store(reinterpret_cast<base::Atomic8*>(FIELD_ADDR(p, offset)), \
++  base::Relaxed_Store(base::AddressToPointer<base::Atomic8>(FIELD_ADDR(p, offset)), \
+                       static_cast<base::Atomic8>(value));
+ #define RELAXED_READ_INT8_FIELD(p, offset) \
+   static_cast<int8_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic8*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic8>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_WRITE_UINT8_FIELD(p, offset, value)                            \
+-  base::Relaxed_Store(reinterpret_cast<base::Atomic8*>(FIELD_ADDR(p, offset)), \
++  base::Relaxed_Store(base::AddressToPointer<base::Atomic8>(FIELD_ADDR(p, offset)), \
+                       static_cast<base::Atomic8>(value));
+ #define RELAXED_READ_UINT8_FIELD(p, offset) \
+   static_cast<uint8_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic8*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic8>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_READ_UINT16_FIELD(p, offset) \
+   static_cast<uint16_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic16*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic16>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_WRITE_UINT16_FIELD(p, offset, value)            \
+   base::Relaxed_Store(                                          \
+-      reinterpret_cast<base::Atomic16*>(FIELD_ADDR(p, offset)), \
++      base::AddressToPointer<base::Atomic16>(FIELD_ADDR(p, offset)), \
+       static_cast<base::Atomic16>(value));
+ 
+ #define RELAXED_READ_INT16_FIELD(p, offset) \
+   static_cast<int16_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic16*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic16>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_WRITE_INT16_FIELD(p, offset, value)             \
+   base::Relaxed_Store(                                          \
+-      reinterpret_cast<base::Atomic16*>(FIELD_ADDR(p, offset)), \
++      base::AddressToPointer<base::Atomic16>(FIELD_ADDR(p, offset)), \
+       static_cast<base::Atomic16>(value));
+ 
+ #define RELAXED_READ_UINT32_FIELD(p, offset) \
+   static_cast<uint32_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic32*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic32>(FIELD_ADDR(p, offset))))
+ 
+ #define ACQUIRE_READ_UINT32_FIELD(p, offset) \
+   static_cast<uint32_t>(base::Acquire_Load(  \
+-      reinterpret_cast<const base::Atomic32*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic32>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_WRITE_UINT32_FIELD(p, offset, value)            \
+   base::Relaxed_Store(                                          \
+-      reinterpret_cast<base::Atomic32*>(FIELD_ADDR(p, offset)), \
++      base::AddressToPointer<base::Atomic32>(FIELD_ADDR(p, offset)), \
+       static_cast<base::Atomic32>(value));
+ 
+ #define RELEASE_WRITE_INT8_FIELD(p, offset, value)                             \
+-  base::Release_Store(reinterpret_cast<base::Atomic8*>(FIELD_ADDR(p, offset)), \
++  base::Release_Store(base::AddressToPointer<base::Atomic8>(FIELD_ADDR(p, offset)), \
+                       static_cast<base::Atomic8>(value));
+ 
+ #define RELEASE_WRITE_UINT32_FIELD(p, offset, value)            \
+   base::Release_Store(                                          \
+-      reinterpret_cast<base::Atomic32*>(FIELD_ADDR(p, offset)), \
++      base::AddressToPointer<base::Atomic32>(FIELD_ADDR(p, offset)), \
+       static_cast<base::Atomic32>(value));
+ 
+ #define RELAXED_READ_INT32_FIELD(p, offset) \
+   static_cast<int32_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic32*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic32>(FIELD_ADDR(p, offset))))
+ 
+ #if defined(V8_HOST_ARCH_64_BIT)
+ #define RELAXED_READ_INT64_FIELD(p, offset) \
+   static_cast<int64_t>(base::Relaxed_Load(  \
+-      reinterpret_cast<const base::Atomic64*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic64>(FIELD_ADDR(p, offset))))
+ #endif
+ 
+ #define RELEASE_WRITE_INT32_FIELD(p, offset, value)             \
+   base::Release_Store(                                          \
+-      reinterpret_cast<base::Atomic32*>(FIELD_ADDR(p, offset)), \
++      base::AddressToPointer<base::Atomic32>(FIELD_ADDR(p, offset)), \
+       static_cast<base::Atomic32>(value))
+ 
+ #define RELAXED_WRITE_INT32_FIELD(p, offset, value)             \
+   base::Relaxed_Store(                                          \
+-      reinterpret_cast<base::Atomic32*>(FIELD_ADDR(p, offset)), \
++      base::AddressToPointer<base::Atomic32>(FIELD_ADDR(p, offset)), \
+       static_cast<base::Atomic32>(value))
+ 
+ static_assert(sizeof(int) == sizeof(int32_t),
+@@ -919,18 +919,18 @@
+ 
+ #define RELAXED_READ_BYTE_FIELD(p, offset) \
+   static_cast<uint8_t>(base::Relaxed_Load( \
+-      reinterpret_cast<const base::Atomic8*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic8>(FIELD_ADDR(p, offset))))
+ 
+ #define ACQUIRE_READ_BYTE_FIELD(p, offset) \
+   static_cast<uint8_t>(base::Acquire_Load( \
+-      reinterpret_cast<const base::Atomic8*>(FIELD_ADDR(p, offset))))
++      base::AddressToPointer<const base::Atomic8>(FIELD_ADDR(p, offset))))
+ 
+ #define RELAXED_WRITE_BYTE_FIELD(p, offset, value)                             \
+-  base::Relaxed_Store(reinterpret_cast<base::Atomic8*>(FIELD_ADDR(p, offset)), \
++  base::Relaxed_Store(base::AddressToPointer<base::Atomic8>(FIELD_ADDR(p, offset)), \
+                       static_cast<base::Atomic8>(value));
+ 
+ #define RELEASE_WRITE_BYTE_FIELD(p, offset, value)                             \
+-  base::Release_Store(reinterpret_cast<base::Atomic8*>(FIELD_ADDR(p, offset)), \
++  base::Release_Store(base::AddressToPointer<base::Atomic8>(FIELD_ADDR(p, offset)), \
+                       static_cast<base::Atomic8>(value));
+ 
+ #ifdef OBJECT_PRINT
+--- a/src/3rdparty/chromium/v8/src/objects/objects-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/objects-inl.h
+@@ -320,7 +320,7 @@
+   DCHECK_IMPLIES(COMPRESS_POINTERS_BOOL, sizeof(T) <= kTaggedSize);
+   using AtomicT = typename base::AtomicTypeFromByteWidth<sizeof(T)>::type;
+   return static_cast<T>(base::AsAtomicImpl<AtomicT>::Relaxed_Load(
+-      reinterpret_cast<AtomicT*>(field_address(offset))));
++      base::AddressToPointer<AtomicT>(field_address(offset))));
+ }
+ 
+ template <class T>
+@@ -333,7 +333,7 @@
+   DCHECK_IMPLIES(COMPRESS_POINTERS_BOOL, sizeof(T) <= kTaggedSize);
+   using AtomicT = typename base::AtomicTypeFromByteWidth<sizeof(T)>::type;
+   base::AsAtomicImpl<AtomicT>::Relaxed_Store(
+-      reinterpret_cast<AtomicT*>(field_address(offset)),
++      base::AddressToPointer<AtomicT>(field_address(offset)),
+       static_cast<AtomicT>(value));
+ }
+ 
+@@ -347,7 +347,7 @@
+   DCHECK_IMPLIES(COMPRESS_POINTERS_BOOL, sizeof(T) <= kTaggedSize);
+   using AtomicT = typename base::AtomicTypeFromByteWidth<sizeof(T)>::type;
+   return static_cast<T>(base::AsAtomicImpl<AtomicT>::Acquire_Load(
+-      reinterpret_cast<AtomicT*>(field_address(offset))));
++      base::AddressToPointer<AtomicT>(field_address(offset))));
+ }
+ 
+ // static
+@@ -1004,7 +1004,7 @@
+ void HeapObject::SetupLazilyInitializedExternalPointerField(size_t offset) {
+ #ifdef V8_ENABLE_SANDBOX
+   auto location =
+-      reinterpret_cast<ExternalPointerHandle*>(field_address(offset));
++      base::AddressToPointer<ExternalPointerHandle>(field_address(offset));
+   base::AsAtomic32::Release_Store(location, kNullExternalPointerHandle);
+ #else
+   WriteMaybeUnalignedValue<Address>(field_address(offset), kNullAddress);
+@@ -1015,7 +1015,7 @@
+     size_t offset) const {
+ #ifdef V8_ENABLE_SANDBOX
+   auto location =
+-      reinterpret_cast<ExternalPointerHandle*>(field_address(offset));
++      base::AddressToPointer<ExternalPointerHandle>(field_address(offset));
+   ExternalPointerHandle handle = base::AsAtomic32::Relaxed_Load(location);
+   return handle != kNullExternalPointerHandle;
+ #else
+@@ -1031,7 +1031,7 @@
+   static_assert(tag != kExternalPointerNullTag);
+   ExternalPointerTable& table = isolate.GetExternalPointerTableFor(tag);
+   auto location =
+-      reinterpret_cast<ExternalPointerHandle*>(field_address(offset));
++      base::AddressToPointer<ExternalPointerHandle>(field_address(offset));
+   ExternalPointerHandle handle = base::AsAtomic32::Relaxed_Load(location);
+   if (handle == kNullExternalPointerHandle) {
+     // Field has not been initialized yet.
+@@ -1216,7 +1216,7 @@
+   // is not reordered after the store of the handle. Otherwise, other threads
+   // may access an uninitialized table entry and crash.
+   auto location =
+-      reinterpret_cast<JSDispatchHandle*>(host->field_address(offset));
++      base::AddressToPointer<JSDispatchHandle>(host->field_address(offset));
+   base::AsAtomic32::Release_Store(location, handle);
+   CONDITIONAL_JS_DISPATCH_HANDLE_WRITE_BARRIER(*host, handle, mode);
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/ordered-hash-table.cc
++++ b/src/3rdparty/chromium/v8/src/objects/ordered-hash-table.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/ordered-hash-table.h"
+ 
+ #include "src/execution/isolate.h"
+@@ -689,11 +690,11 @@
+   SetNumberOfBuckets(num_buckets);
+   SetNumberOfElements(0);
+   SetNumberOfDeletedElements(0);
+-  memset(reinterpret_cast<void*>(field_address(PaddingOffset())), 0,
++  memset(base::AddressToPointer<void>(field_address(PaddingOffset())), 0,
+          PaddingSize());
+ 
+   Address hashtable_start = GetHashTableStartAddress(capacity);
+-  memset(reinterpret_cast<uint8_t*>(hashtable_start), kNotFound,
++  memset(base::AddressToPointer<uint8_t>(hashtable_start), kNotFound,
+          num_buckets + num_chains);
+ 
+   MemsetTagged(RawField(DataTableStartOffset()),
+--- a/src/3rdparty/chromium/v8/src/objects/shared-function-info.cc
++++ b/src/3rdparty/chromium/v8/src/objects/shared-function-info.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/shared-function-info.h"
+ 
+ #include <optional>
+@@ -259,15 +260,15 @@
+ #if DEBUG
+   // This should now be byte-for-byte identical to the input except for the age
+   // field (could be reset concurrently). Compare content before age field now:
+-  DCHECK_EQ(memcmp(reinterpret_cast<void*>(address()),
+-                   reinterpret_cast<void*>(other.address()),
++  DCHECK_EQ(memcmp(base::AddressToPointer<void>(address()),
++                   base::AddressToPointer<void>(other.address()),
+                    SharedFunctionInfo::kAgeOffset),
+             0);
+   // Compare content after age field.
+   constexpr Address kPastAgeOffset =
+       SharedFunctionInfo::kAgeOffset + SharedFunctionInfo::kAgeSize;
+-  DCHECK_EQ(memcmp(reinterpret_cast<void*>(address() + kPastAgeOffset),
+-                   reinterpret_cast<void*>(other.address() + kPastAgeOffset),
++  DCHECK_EQ(memcmp(base::AddressToPointer<void>(address() + kPastAgeOffset),
++                   base::AddressToPointer<void>(other.address() + kPastAgeOffset),
+                    SharedFunctionInfo::kSize - kPastAgeOffset),
+             0);
+ #endif
+--- a/src/3rdparty/chromium/v8/src/objects/slots-atomic-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/slots-atomic-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_SLOTS_ATOMIC_INL_H_
+ #define V8_OBJECTS_SLOTS_ATOMIC_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/base/atomic-utils.h"
+ #include "src/objects/compressed-slots.h"
+ #include "src/objects/slots.h"
+@@ -83,10 +84,10 @@
+   explicit AtomicSlot(MaybeObjectSlot slot) : SlotBase(slot.address()) {}
+ 
+   Reference operator*() const {
+-    return Reference(reinterpret_cast<Tagged_t*>(address()));
++    return Reference(base::AddressToPointer<Tagged_t>(address()));
+   }
+   Reference operator[](difference_type i) const {
+-    return Reference(reinterpret_cast<Tagged_t*>(address() + i * kTaggedSize));
++    return Reference(base::AddressToPointer<Tagged_t>(address() + i * kTaggedSize));
+   }
+ 
+   friend void swap(Reference lhs, Reference rhs) { lhs.swap(rhs); }
+--- a/src/3rdparty/chromium/v8/src/objects/slots.h
++++ b/src/3rdparty/chromium/v8/src/objects/slots.h
+@@ -58,21 +58,42 @@
+     DCHECK_GE(ptr_, other.ptr_);
+     return static_cast<size_t>((ptr_ - other.ptr_) / kSlotDataSize);
+   }
+-  Subclass operator-(int i) const { return Subclass(ptr_ - i * kSlotDataSize); }
+-  Subclass operator+(int i) const { return Subclass(ptr_ + i * kSlotDataSize); }
++  // The offset forms copy the slot and move its pointer, so the slot keeps the
++  // capability it was made with.
++  Subclass operator-(int i) const { return Offset(-i); }
++  Subclass operator+(int i) const { return Offset(i); }
+   friend Subclass operator+(int i, const Subclass& slot) {
+-    return Subclass(slot.ptr_ + i * kSlotDataSize);
++    return slot.Offset(i);
+   }
+   Subclass& operator+=(int i) {
+-    ptr_ += i * kSlotDataSize;
++    ptr_ += i * static_cast<ptrdiff_t>(kSlotDataSize);
+     return *static_cast<Subclass*>(this);
+   }
+-  Subclass operator-(int i) { return Subclass(ptr_ - i * kSlotDataSize); }
++  Subclass operator-(int i) { return Offset(-i); }
+   Subclass& operator-=(int i) {
+-    ptr_ -= i * kSlotDataSize;
++    ptr_ -= i * static_cast<ptrdiff_t>(kSlotDataSize);
+     return *static_cast<Subclass*>(this);
+   }
+ 
++#if defined(__FILC__)
++  void* ToVoidPtr() const { return ptr_; }
++
++  Address address() const { return reinterpret_cast<Address>(ptr_); }
++  // For symmetry with Handle.
++  TData* location() const { return reinterpret_cast<TData*>(ptr_); }
++
++ protected:
++  // An integer address is turned back into a pointer through the reservation
++  // that holds it; see src/base/filc-address-space.h.
++  explicit SlotBase(Address ptr)
++      : ptr_(base::AddressToPointer<char>(ptr)) {
++    DCHECK(IsAligned(ptr, kSlotDataAlignment));
++  }
++  explicit SlotBase(const void* ptr)
++      : ptr_(static_cast<char*>(const_cast<void*>(ptr))) {
++    DCHECK(IsAligned(reinterpret_cast<Address>(ptr), kSlotDataAlignment));
++  }
++#else
+   void* ToVoidPtr() const { return reinterpret_cast<void*>(address()); }
+ 
+   Address address() const { return ptr_; }
+@@ -83,12 +104,26 @@
+   explicit SlotBase(Address ptr) : ptr_(ptr) {
+     DCHECK(IsAligned(ptr, kSlotDataAlignment));
+   }
++  explicit SlotBase(const void* ptr) : SlotBase(reinterpret_cast<Address>(ptr)) {}
++#endif
+ 
+  private:
++  Subclass Offset(int i) const {
++    Subclass result = *static_cast<const Subclass*>(this);
++    result.ptr_ += i * static_cast<ptrdiff_t>(kSlotDataSize);
++    return result;
++  }
++
+   // This field usually describes an on-heap address (a slot within an object),
+   // so its type should not be a pointer to another C++ wrapper class.
+-  // Type safety is provided by well-defined conversion operations.
++  // Type safety is provided by well-defined conversion operations. In Fil-C it
++  // is a byte pointer, so the slot carries the capability of what it points
++  // into: a heap reservation, an isolate's root table or a handle block.
++#if defined(__FILC__)
++  char* ptr_;
++#else
+   Address ptr_;
++#endif
+ };
+ 
+ // An FullObjectSlot instance describes a kSystemPointerSize-sized field
+@@ -106,16 +141,16 @@
+   FullObjectSlot() : SlotBase(kNullAddress) {}
+   explicit FullObjectSlot(Address ptr) : SlotBase(ptr) {}
+   explicit FullObjectSlot(const Address* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   inline explicit FullObjectSlot(TaggedBase* object);
+ #if defined(V8_HOST_ARCH_32_BIT) || \
+     defined(V8_HOST_ARCH_64_BIT) && !V8_COMPRESS_POINTERS_BOOL
+   explicit FullObjectSlot(const TaggedMemberBase* member)
+-      : SlotBase(reinterpret_cast<Address>(member->ptr_location())) {}
++      : SlotBase(static_cast<const void*>(member->ptr_location())) {}
+ #endif
+   template <typename T>
+   explicit FullObjectSlot(SlotBase<T, TData, kSlotDataAlignment> slot)
+-      : SlotBase(slot.address()) {}
++      : SlotBase(slot.ToVoidPtr()) {}
+ 
+   // Compares memory representation of a value stored in the slot with given
+   // raw value.
+@@ -161,17 +196,17 @@
+   FullMaybeObjectSlot() : SlotBase(kNullAddress) {}
+   explicit FullMaybeObjectSlot(Address ptr) : SlotBase(ptr) {}
+   explicit FullMaybeObjectSlot(TaggedBase* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+ #if defined(V8_HOST_ARCH_32_BIT) || \
+     defined(V8_HOST_ARCH_64_BIT) && !V8_COMPRESS_POINTERS_BOOL
+   explicit FullMaybeObjectSlot(const TaggedMemberBase* member)
+-      : SlotBase(reinterpret_cast<Address>(member->ptr_location())) {}
++      : SlotBase(static_cast<const void*>(member->ptr_location())) {}
+ #endif
+   explicit FullMaybeObjectSlot(Tagged<MaybeObject>* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+   template <typename T>
+   explicit FullMaybeObjectSlot(SlotBase<T, TData, kSlotDataAlignment> slot)
+-      : SlotBase(slot.address()) {}
++      : SlotBase(slot.ToVoidPtr()) {}
+ 
+   inline Tagged<MaybeObject> operator*() const;
+   inline Tagged<MaybeObject> load() const;
+@@ -200,15 +235,15 @@
+   FullHeapObjectSlot() : SlotBase(kNullAddress) {}
+   explicit FullHeapObjectSlot(Address ptr) : SlotBase(ptr) {}
+   explicit FullHeapObjectSlot(TaggedBase* ptr)
+-      : SlotBase(reinterpret_cast<Address>(ptr)) {}
++      : SlotBase(static_cast<const void*>(ptr)) {}
+ #if defined(V8_HOST_ARCH_32_BIT) || \
+     defined(V8_HOST_ARCH_64_BIT) && !V8_COMPRESS_POINTERS_BOOL
+   explicit FullHeapObjectSlot(const TaggedMemberBase* member)
+-      : SlotBase(reinterpret_cast<Address>(member->ptr_location())) {}
++      : SlotBase(static_cast<const void*>(member->ptr_location())) {}
+ #endif
+   template <typename T>
+   explicit FullHeapObjectSlot(SlotBase<T, TData, kSlotDataAlignment> slot)
+-      : SlotBase(slot.address()) {}
++      : SlotBase(slot.ToVoidPtr()) {}
+ 
+   inline Tagged<HeapObjectReference> operator*() const;
+   inline Tagged<HeapObjectReference> load(PtrComprCageBase cage_base) const;
+@@ -280,7 +315,7 @@
+   explicit UnalignedSlot(Address address)
+       : SlotBase<UnalignedSlot<T>, T, 1>(address) {}
+   explicit UnalignedSlot(T* address)
+-      : SlotBase<UnalignedSlot<T>, T, 1>(reinterpret_cast<Address>(address)) {}
++      : SlotBase<UnalignedSlot<T>, T, 1>(static_cast<const void*>(address)) {}
+ 
+   Reference operator*() const {
+     return Reference(SlotBase<UnalignedSlot<T>, T, 1>::address());
+@@ -430,7 +465,7 @@
+ #ifdef V8_COMPRESS_POINTERS
+   ExternalPointerHandle* handle_location() const {
+     DCHECK(HasExternalPointerHandle());
+-    return reinterpret_cast<ExternalPointerHandle*>(address());
++    return static_cast<ExternalPointerHandle*>(ToVoidPtr());
+   }
+ 
+   // The tag range associated with this slot.
+--- a/src/3rdparty/chromium/v8/src/objects/slots-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/slots-inl.h
+@@ -31,7 +31,7 @@
+ //
+ 
+ FullObjectSlot::FullObjectSlot(TaggedBase* object)
+-    : SlotBase(reinterpret_cast<Address>(&object->ptr_)) {}
++    : SlotBase(static_cast<const void*>(&object->ptr_)) {}
+ 
+ bool FullObjectSlot::contains_map_value(Address raw_value) const {
+   return load_map().ptr() == raw_value;
+--- a/src/3rdparty/chromium/v8/src/objects/string.cc
++++ b/src/3rdparty/chromium/v8/src/objects/string.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/string.h"
+ 
+ #include "absl/functional/overload.h"
+@@ -1982,7 +1983,7 @@
+   StringVerify(isolate);
+   CHECK(IsSeqString(this, isolate));
+   DataAndPaddingSizes sz = GetDataAndPaddingSizes();
+-  auto padding = reinterpret_cast<char*>(address() + sz.data_size);
++  auto padding = base::AddressToPointer<char>(address() + sz.data_size);
+   CHECK(sz.padding_size <= kTaggedSize);
+   for (int i = 0; i < sz.padding_size; ++i) {
+     CHECK_EQ(padding[i], 0);
+@@ -1994,7 +1995,7 @@
+   DataAndPaddingSizes sz = GetDataAndPaddingSizes();
+   DCHECK_EQ(sz.data_size + sz.padding_size, Size());
+   if (sz.padding_size == 0) return;
+-  memset(reinterpret_cast<void*>(address() + sz.data_size), 0, sz.padding_size);
++  memset(base::AddressToPointer<void>(address() + sz.data_size), 0, sz.padding_size);
+ }
+ 
+ uint16_t ConsString::Get(
+--- a/src/3rdparty/chromium/v8/src/objects/swiss-name-dictionary-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/swiss-name-dictionary-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_OBJECTS_SWISS_NAME_DICTIONARY_INL_H_
+ #define V8_OBJECTS_SWISS_NAME_DICTIONARY_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/objects/swiss-name-dictionary.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -32,12 +33,12 @@
+ OBJECT_CONSTRUCTORS_IMPL(SwissNameDictionary, HeapObject)
+ 
+ swiss_table::ctrl_t* SwissNameDictionary::CtrlTable() {
+-  return reinterpret_cast<ctrl_t*>(
++  return base::AddressToPointer<ctrl_t>(
+       field_address(CtrlTableStartOffset(Capacity())));
+ }
+ 
+ uint8_t* SwissNameDictionary::PropertyDetailsTable() {
+-  return reinterpret_cast<uint8_t*>(
++  return base::AddressToPointer<uint8_t>(
+       field_address(PropertyDetailsTableStartOffset(Capacity())));
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/tagged-field-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/tagged-field-inl.h
+@@ -10,6 +10,7 @@
+ 
+ #include <type_traits>
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/common/globals.h"
+ #include "src/common/ptr-compr-inl.h"
+ #include "src/heap/heap-write-barrier-inl.h"
+@@ -184,7 +185,7 @@
+ template <typename T, int kFieldOffset, typename CompressionScheme>
+ Tagged_t* TaggedField<T, kFieldOffset, CompressionScheme>::location(
+     Tagged<HeapObject> host, int offset) {
+-  return reinterpret_cast<Tagged_t*>(address(host, offset));
++  return base::AddressToPointer<Tagged_t>(address(host, offset));
+ }
+ 
+ // static
+--- a/src/3rdparty/chromium/v8/src/objects/tagged.h
++++ b/src/3rdparty/chromium/v8/src/objects/tagged.h
+@@ -7,6 +7,7 @@
+ 
+ #include <type_traits>
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/common/globals.h"
+ #include "src/objects/tagged-impl.h"
+ #include "src/objects/union.h"
+@@ -822,7 +823,7 @@
+     // Check whether T is taggable on raw ptr access rather than top-level, to
+     // allow forward declarations.
+     static_assert(is_taggable_v<T>);
+-    return reinterpret_cast<T*>(this->ptr() - kHeapObjectTag);
++    return base::AddressToPointer<T>(this->ptr() - kHeapObjectTag);
+   }
+ 
+   template <typename U = T>
+--- a/src/3rdparty/chromium/v8/src/sandbox/code-pointer-inl.h
++++ b/src/3rdparty/chromium/v8/src/sandbox/code-pointer-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SANDBOX_CODE_POINTER_INL_H_
+ #define V8_SANDBOX_CODE_POINTER_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/sandbox/code-pointer.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -24,7 +25,7 @@
+   // be reordered before the load of the handle due to the data dependency
+   // between the two loads and therefore use relaxed memory ordering, but
+   // technically we should use memory_order_consume here.
+-  auto location = reinterpret_cast<CodePointerHandle*>(field_address);
++  auto location = base::AddressToPointer<CodePointerHandle>(field_address);
+   CodePointerHandle handle = base::AsAtomic32::Relaxed_Load(location);
+   return IsolateGroup::current()->code_pointer_table()->GetEntrypoint(handle,
+                                                                       tag);
+@@ -38,7 +39,7 @@
+                                                       CodeEntrypointTag tag) {
+ #ifdef V8_ENABLE_SANDBOX
+   // See comment above for why this is a Relaxed_Load.
+-  auto location = reinterpret_cast<CodePointerHandle*>(field_address);
++  auto location = base::AddressToPointer<CodePointerHandle>(field_address);
+   CodePointerHandle handle = base::AsAtomic32::Relaxed_Load(location);
+   IsolateGroup::current()->code_pointer_table()->SetEntrypoint(handle, value,
+                                                                tag);
+--- a/src/3rdparty/chromium/v8/src/sandbox/external-pointer-inl.h
++++ b/src/3rdparty/chromium/v8/src/sandbox/external-pointer-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SANDBOX_EXTERNAL_POINTER_INL_H_
+ #define V8_SANDBOX_EXTERNAL_POINTER_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/sandbox/external-pointer.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -63,7 +64,7 @@
+   // Use a Release_Store to ensure that the store of the pointer into the
+   // table is not reordered after the store of the handle. Otherwise, other
+   // threads may access an uninitialized table entry and crash.
+-  auto location = reinterpret_cast<ExternalPointerHandle*>(field_address);
++  auto location = base::AddressToPointer<ExternalPointerHandle>(field_address);
+   base::AsAtomic32::Release_Store(location, handle);
+ #else
+   WriteExternalPointerField<tag>(field_address, isolate, value);
+@@ -80,7 +81,7 @@
+   // be reordered before the load of the handle due to the data dependency
+   // between the two loads and therefore use relaxed memory ordering, but
+   // technically we should use memory_order_consume here.
+-  auto location = reinterpret_cast<ExternalPointerHandle*>(field_address);
++  auto location = base::AddressToPointer<ExternalPointerHandle>(field_address);
+   ExternalPointerHandle handle = base::AsAtomic32::Relaxed_Load(location);
+   return isolate.GetExternalPointerTableFor(tag_range).Get(handle, tag_range);
+ #else
+@@ -95,7 +96,7 @@
+ #ifdef V8_ENABLE_SANDBOX
+   static_assert(tag != kExternalPointerNullTag);
+   // See comment above for why this is a Relaxed_Load.
+-  auto location = reinterpret_cast<ExternalPointerHandle*>(field_address);
++  auto location = base::AddressToPointer<ExternalPointerHandle>(field_address);
+   ExternalPointerHandle handle = base::AsAtomic32::Relaxed_Load(location);
+   isolate.GetExternalPointerTableFor(tag).Set(handle, value, tag);
+ #else
+--- a/src/3rdparty/chromium/v8/src/sandbox/external-pointer-table-inl.h
++++ b/src/3rdparty/chromium/v8/src/sandbox/external-pointer-table-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SANDBOX_EXTERNAL_POINTER_TABLE_INL_H_
+ #define V8_SANDBOX_EXTERNAL_POINTER_TABLE_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/sandbox/external-pointer-table.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -336,7 +337,7 @@
+   DCHECK(!IsManagedExternalPointerType(tag_range));
+ #ifdef DEBUG
+   ExternalPointerHandle handle = base::AsAtomic32::Acquire_Load(
+-      reinterpret_cast<ExternalPointerHandle*>(field_address));
++      base::AddressToPointer<ExternalPointerHandle>(field_address));
+   DCHECK(Contains(HandleToIndex(handle)));
+ #endif
+   AddInvalidatedField(field_address);
+--- a/src/3rdparty/chromium/v8/src/sandbox/indirect-pointer-inl.h
++++ b/src/3rdparty/chromium/v8/src/sandbox/indirect-pointer-inl.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SANDBOX_INDIRECT_POINTER_INL_H_
+ #define V8_SANDBOX_INDIRECT_POINTER_INL_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/sandbox/indirect-pointer.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -45,7 +46,7 @@
+   // Use a Release_Store to ensure that the store of the pointer into the table
+   // is not reordered after the store of the handle. Otherwise, other threads
+   // may access an uninitialized table entry and crash.
+-  auto location = reinterpret_cast<IndirectPointerHandle*>(field_address);
++  auto location = base::AddressToPointer<IndirectPointerHandle>(field_address);
+   base::AsAtomic32::Release_Store(location, handle);
+ #else
+   UNREACHABLE();
+@@ -77,7 +78,7 @@
+   // Load the indirect pointer handle from the object.
+   // Technically, we could use memory_order_consume here as the loads are
+   // dependent, but that appears to be deprecated in favor of acquire ordering.
+-  auto location = reinterpret_cast<IndirectPointerHandle*>(field_address);
++  auto location = base::AddressToPointer<IndirectPointerHandle>(field_address);
+   IndirectPointerHandle handle = base::AsAtomic32::Acquire_Load(location);
+ 
+   // Resolve the handle. The tag implies the pointer table to use.
+@@ -111,7 +112,7 @@
+   static_assert(tag != kIndirectPointerNullTag);
+   IndirectPointerHandle handle = value->self_indirect_pointer_handle();
+   DCHECK_NE(handle, kNullIndirectPointerHandle);
+-  auto location = reinterpret_cast<IndirectPointerHandle*>(field_address);
++  auto location = base::AddressToPointer<IndirectPointerHandle>(field_address);
+   base::AsAtomic32::Release_Store(location, handle);
+ #else
+   UNREACHABLE();
+--- a/src/3rdparty/chromium/v8/src/sandbox/sandbox.cc
++++ b/src/3rdparty/chromium/v8/src/sandbox/sandbox.cc
+@@ -9,6 +9,7 @@
+ #include "src/base/bounded-page-allocator.h"
+ #include "src/base/cpu.h"
+ #include "src/base/emulated-virtual-address-subspace.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/lazy-instance.h"
+ #include "src/base/sys-info.h"
+ #include "src/base/utils/random-number-generator.h"
+@@ -327,6 +328,9 @@
+   end_ = base_ + size_;
+   reservation_size_ = size_to_reserve;
+   initialized_ = true;
++#if defined(__FILC__)
++  base::FilcRegisterAddressRange(reservation, reservation_size_);
++#endif
+   address_space_ = std::make_unique<base::EmulatedVirtualAddressSubspace>(
+       vas, reservation, reservation_size_, size_);
+   sandbox_page_allocator_ =
+@@ -373,6 +377,11 @@
+     }
+ #endif  // V8_ENABLE_WEBASSEMBLY && V8_TRAP_HANDLER_SUPPORTED
+ 
++#if defined(__FILC__)
++    // Only the partially reserved sandbox registers; this is a no-op otherwise.
++    base::FilcUnregisterAddressRange(
++        base::FilcPointerFromAddress(reservation_base_), reservation_size_);
++#endif
+     // This destroys the sub space and frees the underlying reservation.
+     address_space_.reset();
+     sandbox_page_allocator_.reset();
+--- a/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-data.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-data.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/snapshot/embedded/embedded-data.h"
++#include "src/base/filc-address-space.h"
+ 
+ #include "src/codegen/assembler-inl.h"
+ #include "src/codegen/callable.h"
+@@ -147,12 +148,24 @@
+   if (v8_flags.experimental_flush_embedded_blob_icache) {
+     FlushInstructionCache(allocated_code_bytes, d.code_size());
+   }
++#if defined(__FILC__)
++  // Fil-C refuses executable mappings, and the machine code in this blob is
++  // never run: builtins run as Fil-C-compiled C++. Keep it readable, as V8
++  // still looks up builtin metadata here.
++  CHECK(SetPermissions(page_allocator, allocated_code_bytes,
++                       allocation_code_size, PageAllocator::kRead));
++  base::FilcRegisterBuffer(allocated_code_bytes, allocation_code_size);
++#else
+   CHECK(SetPermissions(page_allocator, allocated_code_bytes,
+                        allocation_code_size, PageAllocator::kReadExecute));
++#endif
+ 
+   std::memcpy(allocated_data_bytes, d.data(), d.data_size());
+   CHECK(SetPermissions(page_allocator, allocated_data_bytes,
+                        allocation_data_size, PageAllocator::kRead));
++#if defined(__FILC__)
++  base::FilcRegisterBuffer(allocated_data_bytes, allocation_data_size);
++#endif
+ 
+   *code = allocated_code_bytes;
+   *code_size = d.code_size();
+@@ -168,6 +181,10 @@
+   v8::PageAllocator* page_allocator = v8::internal::GetPlatformPageAllocator();
+   const uint32_t page_size =
+       static_cast<uint32_t>(page_allocator->AllocatePageSize());
++#if defined(__FILC__)
++  base::FilcUnregisterBuffer(code);
++  base::FilcUnregisterBuffer(data);
++#endif
+   FreePages(page_allocator, code, RoundUp(code_size, page_size));
+   FreePages(page_allocator, data, RoundUp(data_size, page_size));
+ }
+@@ -324,6 +341,12 @@
+       IsAligned(FixedDataSize(), InstructionStream::kMetadataAlignment));
+   const uint32_t blob_data_size = FixedDataSize() + raw_data_size;
+   uint8_t* const blob_data = new uint8_t[blob_data_size]();
++#if defined(__FILC__)
++  // RelocInfo and the builtin lookups address the blob by integer.
++  // EmbeddedData::Dispose unregisters both.
++  base::FilcRegisterBuffer(blob_code, blob_code_size);
++  base::FilcRegisterBuffer(blob_data, blob_data_size);
++#endif
+ 
+   // Initially zap the entire blob, effectively padding the alignment area
+   // between two builtins with int3's (on x64/ia32).
+@@ -359,7 +382,7 @@
+     uint8_t* dst = raw_metadata_start + offset;
+     DCHECK_LE(RawMetadataOffset() + offset + code->metadata_size(),
+               blob_data_size);
+-    std::memcpy(dst, reinterpret_cast<uint8_t*>(code->metadata_start()),
++    std::memcpy(dst, base::AddressToPointer<uint8_t>(code->metadata_start()),
+                 code->metadata_size());
+   }
+   CHECK_IMPLIES(
+@@ -377,7 +400,7 @@
+     uint8_t* dst = raw_code_start + offset;
+     DCHECK_LE(RawCodeOffset() + offset + code->instruction_size(),
+               blob_code_size);
+-    std::memcpy(dst, reinterpret_cast<uint8_t*>(code->instruction_start()),
++    std::memcpy(dst, base::AddressToPointer<uint8_t>(code->instruction_start()),
+                 code->instruction_size());
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-data.h
++++ b/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-data.h
+@@ -5,6 +5,7 @@
+ #ifndef V8_SNAPSHOT_EMBEDDED_EMBEDDED_DATA_H_
+ #define V8_SNAPSHOT_EMBEDDED_EMBEDDED_DATA_H_
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/base/macros.h"
+ #include "src/builtins/builtins.h"
+ #include "src/common/globals.h"
+@@ -131,6 +132,10 @@
+   }
+ 
+   void Dispose() {
++#if defined(__FILC__)
++    if (code_) base::FilcUnregisterBuffer(const_cast<uint8_t*>(code_));
++    if (data_) base::FilcUnregisterBuffer(const_cast<uint8_t*>(data_));
++#endif
+     delete[] code_;
+     code_ = nullptr;
+     delete[] data_;
+--- a/src/3rdparty/chromium/v8/src/snapshot/serializer.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/serializer.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/snapshot/serializer.h"
++#include "src/base/filc-address-space.h"
+ 
+ #include "include/v8-internal.h"
+ #include "src/codegen/assembler-inl.h"
+@@ -447,8 +448,8 @@
+   code_buffer_.resize(InstructionStream::kCodeAlignmentMinusCodeHeader);
+   int size = istream->Size();
+   code_buffer_.insert(code_buffer_.end(),
+-                      reinterpret_cast<uint8_t*>(istream.address()),
+-                      reinterpret_cast<uint8_t*>(istream.address() + size));
++                      base::AddressToPointer<uint8_t>(istream.address()),
++                      base::AddressToPointer<uint8_t>(istream.address() + size));
+   // When pointer compression is enabled the checked cast will try to
+   // decompress map field of off-heap InstructionStream object.
+   return UncheckedCast<InstructionStream>(
+@@ -748,7 +749,7 @@
+   sink_->PutUint30(slots_to_output, "length");
+ 
+   // Serialize string header (except for map).
+-  uint8_t* string_start = reinterpret_cast<uint8_t*>(string->address());
++  uint8_t* string_start = base::AddressToPointer<uint8_t>(string->address());
+   for (size_t i = sizeof(HeapObjectLayout); i < sizeof(SeqString); i++) {
+     sink_->Put(string_start[i], "StringHeader");
+   }
+--- a/src/3rdparty/chromium/v8/src/utils/allocation.cc
++++ b/src/3rdparty/chromium/v8/src/utils/allocation.cc
+@@ -13,6 +13,7 @@
+ #include "src/base/address-region.h"
+ #include "src/base/bits.h"
+ #include "src/base/bounded-page-allocator.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/lazy-instance.h"
+ #include "src/base/logging.h"
+ #include "src/base/page-allocator.h"
+@@ -406,6 +407,9 @@
+   size_ = allocatable_base + allocatable_size - base_;
+ 
+ #ifdef __FILC__
++  base::FilcRegisterAddressRange(
++      reservation_.PointerForRange(base_, reservation_.size()),
++      reservation_.size());
+   auto allocatable_start =
+       reservation_.PointerForRange(allocatable_base, allocatable_size);
+ #else
+@@ -420,6 +424,11 @@
+ 
+ void VirtualMemoryCage::Free() {
+   if (IsReserved()) {
++#ifdef __FILC__
++    base::FilcUnregisterAddressRange(
++        reservation_.PointerForRange(base_, reservation_.size()),
++        reservation_.size());
++#endif
+     base_ = kNullAddress;
+     size_ = 0;
+     page_allocator_.reset();
+--- a/src/3rdparty/chromium/v8/src/utils/memcopy.h
++++ b/src/3rdparty/chromium/v8/src/utils/memcopy.h
+@@ -269,8 +269,9 @@
+ #define STOS "stosl"
+ #endif
+ 
+-#if defined(MEMORY_SANITIZER)
+-  // MemorySanitizer does not understand inline assembly.
++#if defined(MEMORY_SANITIZER) || defined(__FILC__)
++  // MemorySanitizer does not understand inline assembly, and Fil-C rejects
++  // inline assembly that writes through a pointer.
+ #undef STOS
+ #endif
+ 
+@@ -297,8 +298,9 @@
+ #define STOS "stosq"
+ #endif
+ 
+-#if defined(MEMORY_SANITIZER)
+-  // MemorySanitizer does not understand inline assembly.
++#if defined(MEMORY_SANITIZER) || defined(__FILC__)
++  // MemorySanitizer does not understand inline assembly, and Fil-C rejects
++  // inline assembly that writes through a pointer.
+ #undef STOS
+ #endif
+ 
+@@ -326,8 +328,13 @@
+   a = b;  // Fake assignment to check assignability.
+   USE(a);
+ #endif  // DEBUG
++#if defined(__FILC__)
++  // Stored as pointers, so each slot keeps the value's capability.
++  for (size_t i = 0; i < counter; i++) dest[i] = value;
++#else
+   MemsetPointer(reinterpret_cast<Address*>(dest),
+                 reinterpret_cast<Address>(value), counter);
++#endif
+ }
+ 
+ template <typename T>
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
+@@ -9,6 +9,7 @@
+ #error This header should only be included if WebAssembly is enabled.
+ #endif  // !V8_ENABLE_WEBASSEMBLY
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/wasm/wasm-objects.h"
+ // Include the non-inl header before the rest of the headers.
+ 
+@@ -146,7 +147,7 @@
+ }
+ 
+ uint8_t* WasmGlobalObject::GetS128RawBytes() {
+-  return reinterpret_cast<uint8_t*>(address());
++  return base::AddressToPointer<uint8_t>(address());
+ }
+ 
+ DirectHandle<Object> WasmGlobalObject::GetRef() {
+--- a/src/3rdparty/chromium/v8/src/zone/zone.h
++++ b/src/3rdparty/chromium/v8/src/zone/zone.h
+@@ -70,7 +70,13 @@
+     DCHECK_LE(position_, limit_);
+     DCHECK_LE(size, limit_ - position_);
+     DCHECK_EQ(0, position_ % kAlignmentInBytes);
++#if defined(__FILC__)
++    // position_ always lies in segment_head_ once a segment exists.
++    void* result =
++        segment_head_ ? segment_head_->PointerTo(position_) : nullptr;
++#else
+     void* result = reinterpret_cast<void*>(position_);
++#endif
+     position_ += size;
+     return result;
+ #endif  // V8_USE_ADDRESS_SANITIZER
+--- a/src/3rdparty/chromium/v8/src/zone/zone-segment.h
++++ b/src/3rdparty/chromium/v8/src/zone/zone-segment.h
+@@ -38,6 +38,14 @@
+   Address start() const { return address(sizeof(Segment)); }
+   Address end() const { return address(size_); }
+ 
++  // Returns a pointer to |address|, which must lie in [start(), end()]. The
++  // pointer is derived from the segment itself, so it keeps the allocation's
++  // Fil-C capability where a cast from the integer would not.
++  void* PointerTo(Address address) const {
++    return reinterpret_cast<char*>(const_cast<Segment*>(this)) +
++           (address - reinterpret_cast<Address>(this));
++  }
++
+   // Zap the contents of the segment (but not the header).
+   void ZapContents();
+   // Zaps the header and makes the segment unusable this way.
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/base/filc-address-space.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_BASE_FILC_ADDRESS_SPACE_H_
++#define V8_BASE_FILC_ADDRESS_SPACE_H_
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "src/base/base-export.h"
++
++namespace v8 {
++namespace base {
++
++#if defined(__FILC__)
++// V8 keeps heap, cage and table addresses as plain integers. In Fil-C a pointer
++// cast from an integer has no capability, so every access through it traps.
++// The large reservations (the sandbox, the pointer-compression cage, the
++// trusted cage and the code range) register their mapping capability here.
++// FilcPointerFromAddress then rebuilds a checked pointer for any address inside
++// one of them. Addresses outside every range come back without a capability,
++// so a stray access still traps.
++V8_BASE_EXPORT void FilcRegisterAddressRange(void* start, size_t size);
++V8_BASE_EXPORT void FilcUnregisterAddressRange(void* start, size_t size);
++V8_BASE_EXPORT void* FilcPointerFromAddress(uintptr_t address);
++
++// Small, short-lived allocations that V8 also addresses by integer, such as
++// assembler buffers. They live in a separate tier so the reservation table
++// stays small; lookups try the reservations first. One past the end resolves
++// too, so end pointers keep the capability (accesses there still trap).
++V8_BASE_EXPORT void FilcRegisterBuffer(void* start, size_t size);
++V8_BASE_EXPORT void FilcUnregisterBuffer(void* start);
++#endif
++
++// Converts an integer address to a pointer. Natively this is a plain cast.
++template <typename T = void>
++inline T* AddressToPointer(uintptr_t address) {
++#if defined(__FILC__)
++  return static_cast<T*>(FilcPointerFromAddress(address));
++#else
++  return reinterpret_cast<T*>(address);
++#endif
++}
++
++}  // namespace base
++}  // namespace v8
++
++#endif  // V8_BASE_FILC_ADDRESS_SPACE_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/base/filc-address-space.cc
+@@ -0,0 +1,153 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "src/base/filc-address-space.h"
++
++#if defined(__FILC__)
++
++#include <stdfil.h>
++
++#include <atomic>
++#include <map>
++#include <mutex>
++#include <shared_mutex>
++
++#include "src/base/logging.h"
++
++namespace v8 {
++namespace base {
++
++namespace {
++
++// Only a handful of reservations exist per process: the sandbox, one cage per
++// isolate group, the trusted cage and the code range.
++constexpr int kMaxRanges = 64;
++
++struct Range {
++  // Published last with release ordering; null marks a free slot.
++  std::atomic<char*> start{nullptr};
++  std::atomic<size_t> size{0};
++};
++
++Range g_ranges[kMaxRanges];
++
++// Marks a slot that a registration has claimed but not yet published.
++char g_claimed;
++
++// One past the highest slot ever claimed, so lookups scan only used slots.
++std::atomic<int> g_used{0};
++
++// The buffer tier, keyed by start address. Constructed on first use and never
++// destroyed, so registrations during static teardown stay safe.
++struct Buffer {
++  char* start;
++  size_t size;
++};
++
++struct BufferTable {
++  std::shared_mutex mutex;
++  std::map<uintptr_t, Buffer> buffers;
++};
++
++BufferTable& Buffers() {
++  static BufferTable* table = new BufferTable();
++  return *table;
++}
++
++// Lets lookups skip the lock while no buffer is registered.
++std::atomic<size_t> g_buffer_count{0};
++
++void* LookupBuffer(uintptr_t address) {
++  if (g_buffer_count.load(std::memory_order_acquire) == 0) return nullptr;
++  BufferTable& table = Buffers();
++  std::shared_lock lock(table.mutex);
++  auto it = table.buffers.upper_bound(address);
++  if (it == table.buffers.begin()) return nullptr;
++  --it;
++  if (address - it->first > it->second.size) return nullptr;
++  return zmkptr(it->second.start, address);
++}
++
++}  // namespace
++
++void FilcRegisterBuffer(void* start, size_t size) {
++  CHECK_NOT_NULL(start);
++  CHECK(zvalinbounds(start, size));
++  BufferTable& table = Buffers();
++  std::unique_lock lock(table.mutex);
++  auto [it, inserted] = table.buffers.insert_or_assign(
++      reinterpret_cast<uintptr_t>(start),
++      Buffer{static_cast<char*>(start), size});
++  if (inserted) g_buffer_count.fetch_add(1, std::memory_order_release);
++}
++
++void FilcUnregisterBuffer(void* start) {
++  BufferTable& table = Buffers();
++  std::unique_lock lock(table.mutex);
++  if (table.buffers.erase(reinterpret_cast<uintptr_t>(start))) {
++    g_buffer_count.fetch_sub(1, std::memory_order_release);
++  }
++}
++
++void FilcRegisterAddressRange(void* start, size_t size) {
++  CHECK_NOT_NULL(start);
++  CHECK(zvalinbounds(start, size));
++  for (int i = 0; i < kMaxRanges; ++i) {
++    Range& range = g_ranges[i];
++    char* expected = nullptr;
++    // Claim the slot with the sentinel so concurrent registrations do not
++    // share it, then publish the size before the real start.
++    if (range.start.compare_exchange_strong(expected, &g_claimed,
++                                            std::memory_order_acq_rel)) {
++      range.size.store(size, std::memory_order_relaxed);
++      int used = g_used.load(std::memory_order_relaxed);
++      while (used < i + 1 && !g_used.compare_exchange_weak(
++                                   used, i + 1, std::memory_order_release)) {
++      }
++      range.start.store(static_cast<char*>(start), std::memory_order_release);
++      return;
++    }
++  }
++  FATAL("Fil-C address range table is full");
++}
++
++void FilcUnregisterAddressRange(void* start, size_t size) {
++  for (Range& range : g_ranges) {
++    if (range.start.load(std::memory_order_acquire) == start &&
++        range.size.load(std::memory_order_relaxed) == size) {
++      range.start.store(nullptr, std::memory_order_release);
++      return;
++    }
++  }
++}
++
++void* FilcPointerFromAddress(uintptr_t address) {
++  if (address == 0) return nullptr;
++  // Ranges may nest (the pointer cage lies inside the sandbox). The smallest
++  // containing range is the most specific mapping.
++  char* best = nullptr;
++  size_t best_size = 0;
++  const int used = g_used.load(std::memory_order_acquire);
++  for (int i = 0; i < used; ++i) {
++    Range& range = g_ranges[i];
++    char* start = range.start.load(std::memory_order_acquire);
++    if (!start || start == &g_claimed) continue;
++    const size_t size = range.size.load(std::memory_order_relaxed);
++    const uintptr_t begin = reinterpret_cast<uintptr_t>(start);
++    if (address - begin < size && (!best || size < best_size)) {
++      best = start;
++      best_size = size;
++    }
++  }
++  if (best) return zmkptr(best, address);
++  if (void* buffer = LookupBuffer(address)) return buffer;
++  // Not inside a registered range or buffer: return a pointer without a capability, so
++  // any access through it traps instead of touching memory.
++  return reinterpret_cast<void*>(address);
++}
++
++}  // namespace base
++}  // namespace v8
++
++#endif  // defined(__FILC__)

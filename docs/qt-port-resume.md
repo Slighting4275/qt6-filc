@@ -4,7 +4,62 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0545` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05.
+The published checkpoint runs through WebEngine patch `0546` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, and `0546` on 2026-12-06.
+
+## Resume from patch 0546
+
+Patch `0546` builds `mksnapshot` with Fil-C and runs it far enough that V8's own compiler and assembler, running as Fil-C code, generate every builtin. This finishes step 1 of the plan in [V8 builtins in Fil-C](v8-filc-builtins.md). The generated builtins are still x64 machine code, which a Fil-C process cannot run. Step 2, emitting them as C++, is next.
+
+**Unvalidated checkpoint.** The patch was saved before a reboot. `validate.sh`-style regressions and `prepare-webengine --check` have not run against `0546`. Run them first. Copy `build/port-tests/webengine-filc-resume-0545/validate.sh` and add a check that the series applies through `0546`.
+
+**How to run.** `build/port-tests/webengine-filc-resume-0546/run-mksnapshot.sh N` takes the `dawn-version/core` profile's `.codex-build.lock`. It builds `mksnapshot` with `ninja -k 0`, stops if the build fails, and then runs `mksnapshot --jitless` with the upstream arguments. Output goes to `mksnapshot-buildN.log` and `mksnapshot-runN.log`. `make-patch.sh` diffs every file under `before/` and adds the two new files. Run 22 was stopped during its rebuild, before the embedded-blob fixes below were exercised.
+
+**Toolchain.** `cmake/QtToolchainHelpers.cmake` sets `v8_snapshot_toolchain` to the target toolchain when cross compiling with `QT_FILC_WEBENGINE`. The profile's `args.gn` was edited by hand to match.
+
+**Integer addresses.** Fil-C drops a pointer's capability when it is cast to an integer, and most of the faults came from V8 doing exactly that. The new `src/base/filc-address-space.{h,cc}` adds a registry with two tiers:
+
+- A lock-free table of the large reservations: the sandbox, and every `VirtualMemoryCage` (pointer cage, trusted cage, code range).
+- A map of smaller buffers under a shared lock. This holds assembler buffers, the temporary embedded blob, and the page-allocated blob copies.
+
+`base::AddressToPointer` rebuilds a checked pointer with `zmkptr` from the smallest range that contains the address. An address outside every range still comes back without a capability, so it traps. The conversions now cover:
+
+- `base::Memory` and the unaligned helpers.
+- `MemoryChunk::FromAddress` and `Tagged<T>::ToRawPtr`.
+- The field macros in `object-macros.h`.
+- The tagged, atomic, external and indirect pointer slots.
+- `WritableJitAllocation`.
+- The code-byte reads on the embedded-blob and serializer paths.
+- The `memset` and `memcpy` sites in the heap and objects code that setup reaches.
+
+On Fil-C, `SlotBase` stores a `char*` instead of an `Address`.
+
+**Pointer round trips.** Code that cast a real pointer to an integer and back now does the arithmetic on `char*` instead: Turboshaft's `OperationBuffer::Get`, `Node` inputs, `FrameDescription`, `Arguments`, `Isolate::FromHeap`, handle allocation, the stub cache and `TracedNodeBlock`. `Assembler::GrowBuffer` on x64 now derives every new-buffer pointer from `new_start`. The backend's `Constant` keeps the handle location as a real pointer. `Operand` byte copies use new pointer overloads of `ReadUnalignedValue` and `WriteUnalignedValue`.
+
+**Other runtime fixes:**
+
+- The FPU control word uses `_mm_getcsr` and `_mm_setcsr`.
+- `SetThreadName` passes the name to `prctl` as a pointer.
+- `FreezeFlags` skips `mprotect` on Fil-C.
+- `platform_` uses pointer atomics.
+- Zone allocation goes through `Segment::PointerTo`.
+- The `rep stos` inline assembly in `MemsetUint32` and `MemsetPointer` is disabled on Fil-C.
+- `base::Mutex` and `base::ConditionVariable` use `std::mutex` and `std::condition_variable`. `absl::Mutex` packs its waiter pointer into an integer word.
+- The off-heap embedded blob is mapped read-only instead of read-execute.
+
+**Progress by run** (logs in `build/port-tests/webengine-filc-resume-0546`):
+
+- Runs 1 to 8: process startup, flags, platform, zone and heap reservation.
+- Runs 9 to 12: read-only heap creation, through every read-only root.
+- Runs 13 to 17: builtin placeholders, ASM builtins, worker threads and the first Turboshaft graph.
+- Runs 18 to 20: instruction selection, register allocation and code generation. Run 20 completed `SetupBuiltins`.
+- Run 21: embedded blob hashing, then a trap patching call targets in the blob. The fix is in `0546` but has not run yet.
+
+**Open items:**
+
+- Resume with `run-mksnapshot.sh 22`. After the embedded blob, `mksnapshot` builds the startup snapshot by running JavaScript. That needs builtins as Fil-C C++, which is step 2 of the builtins plan.
+- `PendingOperand` in `compiler/backend/instruction.h` packs a pointer into an operand word. It has not trapped yet.
+- Other Chromium code still uses `absl::Mutex` and will trap in `QtWebEngineCore`. That probably needs an abseil patch.
+- Every converted heap access scans the registry linearly. Profile this before stage 2.
 
 ## Resume from patch 0545
 

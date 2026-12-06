@@ -2,6 +2,15 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-06
+
+### Checkpoint through WebEngine patch `0546` (not yet validated)
+
+- Built V8's `mksnapshot` with Fil-C in patch `0546`, together with its compiler and assembler. Under `--jitless` it now generates every builtin (ASM, CSA and Torque) and reaches the embedded blob. The builtins are still x64 machine code, so the next step is emitting them as C++. See [V8 builtins in Fil-C](docs/v8-filc-builtins.md).
+- Added an address registry (`v8/src/base/filc-address-space`). V8 keeps heap, cage and buffer addresses as integers, and Fil-C drops a pointer's capability when it is cast to one. `base::AddressToPointer` rebuilds a checked pointer from the registered sandbox, cages, assembler buffers and embedded blob. Addresses outside every range still trap. Object field macros, slots, `Tagged<T>::ToRawPtr`, memory chunks and code-space writes go through it. Pointers that were cast to integers and back now use `char*` arithmetic, including Turboshaft's operation buffer, compiler nodes and the x64 assembler's buffer growth.
+- Replaced runtime constructs that Fil-C rejects. `MemsetUint32` and `MemsetPointer` no longer use their `rep stos` inline assembly on Fil-C. The flags page is no longer `mprotect`ed. On Fil-C, `base::Mutex` and `base::ConditionVariable` use `std::mutex` and `std::condition_variable` instead of `absl::Mutex`, which packs pointers into integers. The off-heap embedded blob is mapped read-only instead of read-execute. Native builds are unchanged.
+- Saved before a reboot. The regressions and `prepare-webengine --check` have not run against `0546`. [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-05
 
 ### Checkpoint through WebEngine patch `0545`
