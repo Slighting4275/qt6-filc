@@ -4,7 +4,21 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0552` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0552` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0553` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0553` on 2026-12-07.
+
+## Resume from patch 0553
+
+Patch `0553` finishes Step 5 of [V8 builtins in Fil-C](v8-filc-builtins.md): all **78 / 78** `ASM` builtins are now implemented in C++ in `v8/src/builtins/filc/filc-asm-builtins.cc` (100% verified against `builtins-definitions.h`). Work is in `build/port-tests/webengine-filc-resume-0553`.
+
+**Verification:**
+
+- Coverage script confirmed 78 / 78 `ASM` builtins defined in `filc-asm-builtins.cc`.
+- `tests/webengine/v8-filc-asm-builtins.cpp` compiled cleanly with `-Wall -Wextra` and passed at `-O0` and `-O2`.
+- `prepare-webengine --check` verified the full series through `0553` (`check-0553.out`).
+
+**Next step (Step 6):**
+
+- Wire the compiled C++ builtins (`filc-builtin-runtime.cc`, `filc-asm-builtins.cc`, the 1,706 emitted C++ builtins, and the generated `filc_builtin_table`) into V8's `BUILD.gn`, hook `Execution::Call` / `GeneratedCode<...>::Call` into `filc_v8_js_entry` and `Interpreter::Initialize` into the Fil-C bytecode handler dispatch table, link `QtWebEngineCore` (replacing `embedded.o`), and run JavaScript.
 
 ## Resume from patch 0552
 

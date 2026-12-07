@@ -4,6 +4,14 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0553`
+
+- Completed Step 5 (all **78 / 78** V8 `ASM` builtins rewritten in C++ for Fil-C) in patch `0553` (`src/builtins/filc/filc-asm-builtins.cc`), adding the final 32 builtins:
+  - **Interpreter push-args, enter, and generator resume (11):** `InterpreterPushArgsThenCall`, `InterpreterPushUndefinedAndArgsThenCall`, `InterpreterPushArgsThenCallWithFinalSpread`, `InterpreterPushArgsThenConstruct`, `InterpreterPushArgsThenFastConstructFunction`, `InterpreterPushArgsThenConstructArrayFunction`, `InterpreterPushArgsThenConstructWithFinalSpread`, `InterpreterForwardAllArgsThenConstruct`, `InterpreterEnterAtBytecode`, `InterpreterEnterAtNextBytecode`, and `ResumeGeneratorTrampoline`.
+  - **RegExp and continuations (6):** `RegExpInterpreterTrampoline`, `RegExpExperimentalTrampoline`, `ContinueToCodeStubBuiltin{,WithResult}`, and `ContinueToJavaScriptBuiltin{,WithResult}`.
+  - **Jitless-only stubs (15):** `DeoptimizationEntry_{Eager,Lazy,LazyAfterFastCall}`, `NotifyDeoptimized`, `RestartFrameTrampoline`, `InterpreterOnStackReplacement{,_ToBaseline}`, `Baseline{OutOfLinePrologue,OutOfLinePrologueDeopt,OnStackReplacement,LeaveFrame}`, `Maglev{FunctionEntryStackCheck_WithoutNewTarget,FunctionEntryStackCheck_WithNewTarget,OptimizeCodeOrTailCallOptimizedCodeSlot}`, and `WasmCEntry`.
+- Verified 100% (78 / 78) symbol coverage against `builtins-definitions.h`, clean Fil-C compilation with `-Wall -Wextra` at `-O0` and `-O2`, and passing `tests/webengine/v8-filc-asm-builtins.cpp` at both optimization levels. [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0552`
 
 - Added the next 28 `ASM` builtins to `src/builtins/filc/filc-asm-builtins.cc` in patch `0552` (now **46 / 78** complete):

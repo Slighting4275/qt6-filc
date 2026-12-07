@@ -1,0 +1,381 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -32,6 +32,7 @@
+ #include "src/objects/bytecode-array-inl.h"
+ #include "src/objects/fixed-array-inl.h"
+ #include "src/objects/js-function-inl.h"
++#include "src/objects/js-generator-inl.h"
+ #include "src/objects/objects-inl.h"
+ #include "src/objects/shared-function-info-inl.h"
+ #include "src/objects/smi.h"
+@@ -1649,6 +1650,370 @@
+       r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
++// ---------------------------------------------------------------------------
++// 7. Interpreter push-args / enter / resume ASM builtins (11)
++// ---------------------------------------------------------------------------
++
++__attribute__((weak)) FILC_BUILTIN_DECL(CallWithSpread);
++__attribute__((weak)) FILC_BUILTIN_DECL(ConstructWithSpread);
++
++static fret FilcInterpreterPushArgsCallImpl(bool push_undefined_receiver,
++                                            bool with_final_spread,
++                                            FILC_BUILTIN_PARAMS) {
++  // r0 (rax): argument count (including receiver)
++  // r3 (rbx): address of first argument in interpreter register file (grows down)
++  // r7 (rdi): target callable
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  const uint64_t argc = filc_v8::u64(r0);
++  fw reg_ptr = r3;
++  fw new_sp = r4 - static_cast<intptr_t>(argc) * 8;
++  uint64_t dst_idx = 0;
++  uint64_t src_idx = 0;
++  if (push_undefined_receiver && argc > 0) {
++    filc_v8::st_w(
++        new_sp,
++        v8::internal::TaggedToWord(
++            ReadOnlyRoots(isolate).undefined_value().ptr()));
++    dst_idx = 1;
++  }
++  while (dst_idx < argc) {
++    filc_v8::st_w(
++        new_sp + static_cast<intptr_t>(dst_idx) * 8,
++        filc_v8::ld_w(reg_ptr - static_cast<intptr_t>(src_idx) * 8));
++    ++dst_idx;
++    ++src_idx;
++  }
++  if (with_final_spread) {
++    if (&filc_builtin_CallWithSpread == nullptr) {
++      filc_v8::filc_v8_unsupported("InterpreterPushArgsThenCallWithFinalSpread",
++                                   "CallWithSpread not linked");
++    }
++    return filc_builtin_CallWithSpread(r0, r1, r2, r3, new_sp, r5, r6, r7, r8,
++                                       r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                       x2, x3, x4, x5, x6, x7);
++  }
++  if (push_undefined_receiver) {
++    return filc_builtin_Call_ReceiverIsNullOrUndefined(
++        r0, r1, r2, r3, new_sp, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14,
++        r15, x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  return filc_builtin_Call_ReceiverIsAny(r0, r1, r2, r3, new_sp, r5, r6, r7, r8,
++                                         r9, r10, r11, r12, r13, r14, r15, x0,
++                                         x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterPushArgsThenCall(FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsCallImpl(false, false, r0, r1, r2, r3, r4, r5,
++                                         r6, r7, r8, r9, r10, r11, r12, r13,
++                                         r14, r15, x0, x1, x2, x3, x4, x5, x6,
++                                         x7);
++}
++
++fret filc_builtin_InterpreterPushUndefinedAndArgsThenCall(FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsCallImpl(true, false, r0, r1, r2, r3, r4, r5,
++                                         r6, r7, r8, r9, r10, r11, r12, r13,
++                                         r14, r15, x0, x1, x2, x3, x4, x5, x6,
++                                         x7);
++}
++
++fret filc_builtin_InterpreterPushArgsThenCallWithFinalSpread(
++    FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsCallImpl(false, true, r0, r1, r2, r3, r4, r5,
++                                         r6, r7, r8, r9, r10, r11, r12, r13,
++                                         r14, r15, x0, x1, x2, x3, x4, x5, x6,
++                                         x7);
++}
++
++enum class FilcInterpConstructKind {
++  kGeneric,
++  kFastFunction,
++  kArrayFunction,
++  kWithFinalSpread,
++};
++
++static fret FilcInterpreterPushArgsConstructImpl(FilcInterpConstructKind kind,
++                                                 FILC_BUILTIN_PARAMS) {
++  // r0 (rax): argument count (including receiver slot)
++  // r1 (rcx): address of first argument in interpreter register file (grows down)
++  // r7 (rdi): constructor
++  // r2 (rdx): new_target
++  // r3 (rbx): allocation site feedback (or undefined)
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  const uint64_t argc = filc_v8::u64(r0);
++  fw reg_ptr = r1;
++  fw new_sp = r4 - static_cast<intptr_t>(argc) * 8;
++  if (argc > 0) {
++    filc_v8::st_w(
++        new_sp,
++        v8::internal::TaggedToWord(
++            ReadOnlyRoots(isolate).undefined_value().ptr()));
++  }
++  for (uint64_t i = 1; i < argc; ++i) {
++    filc_v8::st_w(
++        new_sp + static_cast<intptr_t>(i) * 8,
++        filc_v8::ld_w(reg_ptr - static_cast<intptr_t>(i - 1) * 8));
++  }
++  switch (kind) {
++    case FilcInterpConstructKind::kFastFunction:
++      return filc_builtin_ConstructFunction(r0, r1, r2, r3, new_sp, r5, r6, r7,
++                                            r8, r9, r10, r11, r12, r13, r14,
++                                            r15, x0, x1, x2, x3, x4, x5, x6,
++                                            x7);
++    case FilcInterpConstructKind::kWithFinalSpread:
++      if (&filc_builtin_ConstructWithSpread == nullptr) {
++        filc_v8::filc_v8_unsupported(
++            "InterpreterPushArgsThenConstructWithFinalSpread",
++            "ConstructWithSpread not linked");
++      }
++      return filc_builtin_ConstructWithSpread(
++          r0, r1, r2, r3, new_sp, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14,
++          r15, x0, x1, x2, x3, x4, x5, x6, x7);
++    case FilcInterpConstructKind::kArrayFunction:
++    case FilcInterpConstructKind::kGeneric:
++      return filc_builtin_Construct(r0, r1, r2, r3, new_sp, r5, r6, r7, r8, r9,
++                                    r10, r11, r12, r13, r14, r15, x0, x1, x2,
++                                    x3, x4, x5, x6, x7);
++  }
++}
++
++fret filc_builtin_InterpreterPushArgsThenConstruct(FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsConstructImpl(
++      FilcInterpConstructKind::kGeneric, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++      r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterPushArgsThenFastConstructFunction(
++    FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsConstructImpl(
++      FilcInterpConstructKind::kFastFunction, r0, r1, r2, r3, r4, r5, r6, r7,
++      r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterPushArgsThenConstructArrayFunction(
++    FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsConstructImpl(
++      FilcInterpConstructKind::kArrayFunction, r0, r1, r2, r3, r4, r5, r6, r7,
++      r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterPushArgsThenConstructWithFinalSpread(
++    FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterPushArgsConstructImpl(
++      FilcInterpConstructKind::kWithFinalSpread, r0, r1, r2, r3, r4, r5, r6, r7,
++      r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterForwardAllArgsThenConstruct(FILC_BUILTIN_PARAMS) {
++  return filc_builtin_ConstructForwardAllArgs(r0, r1, r2, r3, r4, r5, r6, r7,
++                                              r8, r9, r10, r11, r12, r13, r14,
++                                              r15, x0, x1, x2, x3, x4, x5, x6,
++                                              x7);
++}
++
++fret filc_builtin_InterpreterEnterAtBytecode(FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  fw bytecode_word = filc_v8::ld_w(r5 - 32);
++  int32_t offset = Smi::ToInt(
++      Tagged<Object>(v8::internal::AddressOf(filc_v8::ld_w(r5 - 40))));
++  fw dispatch_table = v8::base::AddressToPointer<char>(
++      isolate->interpreter()->dispatch_table_address());
++  uint8_t opcode = filc_v8::ld<uint8_t>(
++      filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(offset))));
++  fw handler_word = filc_v8::ld_w(filc_v8::w_add(
++      dispatch_table, filc_v8::w(static_cast<uint64_t>(opcode) * 8)));
++  BuiltinFn handler = reinterpret_cast<BuiltinFn>(handler_word);
++  return handler(r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                 filc_v8::w(static_cast<uint64_t>(offset)), r10, r11,
++                 bytecode_word, r13, r14, dispatch_table, x0, x1, x2, x3, x4,
++                 x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterEnterAtNextBytecode(FILC_BUILTIN_PARAMS) {
++  return filc_builtin_InterpreterEnterAtBytecode(
++      r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++      x1, x2, x3, x4, x5, x6, x7);
++}
++
++DEFINE_FILC_ASM_FRAME_INFO(ResumeGeneratorTrampoline,
++                           kResumeGeneratorTrampoline, 6,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++
++fret filc_builtin_ResumeGeneratorTrampoline(FILC_BUILTIN_PARAMS) {
++  // r0 (rax): value to pass into generator
++  // r2 (rdx): JSGeneratorObject
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  Tagged<v8::internal::JSGeneratorObject> gen =
++      Cast<v8::internal::JSGeneratorObject>(
++          Tagged<Object>(v8::internal::AddressOf(r2)));
++  Tagged<JSFunction> fn = gen->function();
++  Tagged<BytecodeArray> bytecode_array =
++      fn->shared()->GetBytecodeArray(isolate);
++  Tagged<Object> feedback_vector = fn->raw_feedback_cell()->value();
++  Tagged<v8::internal::FixedArray> params_and_regs =
++      gen->parameters_and_registers();
++
++  const uint16_t param_count =
++      fn->shared()->internal_formal_parameter_count_with_receiver();
++  fw sp = r4 - static_cast<intptr_t>(param_count) * 8;
++  // Restore receiver and formal parameters onto incoming argument area.
++  filc_v8::st_w(sp, v8::internal::TaggedToWord(gen->receiver().ptr()));
++  for (uint16_t i = 1; i < param_count; ++i) {
++    filc_v8::st_w(
++        sp + static_cast<intptr_t>(i) * 8,
++        v8::internal::TaggedToWord(params_and_regs->get(i - 1).ptr()));
++  }
++
++  // Build INTERPRETED frame below the restored arguments.
++  sp -= 16;
++  filc_v8::st_w(
++      sp + 8, v8::internal::PointerToWord(const_cast<FilcFrameInfo*>(
++                  &filc_frame_info_ResumeGeneratorTrampoline)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++
++  const int32_t initial_offset =
++      BytecodeArray::kHeaderSize - v8::internal::kHeapObjectTag;
++  fw ctx_word = v8::internal::TaggedToWord(gen->context().ptr());
++  fw fn_word = v8::internal::TaggedToWord(fn.ptr());
++  fw bytecode_word = v8::internal::TaggedToWord(bytecode_array.ptr());
++  fw feedback_word = v8::internal::TaggedToWord(feedback_vector.ptr());
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++
++  filc_v8::st_w(fp - 8, ctx_word);
++  filc_v8::st_w(fp - 16, fn_word);
++  filc_v8::st_w(fp - 24, filc_v8::w(param_count));
++  filc_v8::st_w(fp - 32, bytecode_word);
++  filc_v8::st_w(fp - 40, filc_v8::w(Smi::FromInt(initial_offset).ptr()));
++  filc_v8::st_w(fp - 48, feedback_word);
++  sp = fp - 48;
++
++  const int32_t frame_size = bytecode_array->frame_size();
++  const int32_t reg_count = frame_size / v8::internal::kSystemPointerSize;
++  const int32_t saved_len = params_and_regs->length();
++  const int32_t reg_start = param_count > 0 ? param_count - 1 : 0;
++  for (int32_t i = 0; i < reg_count; ++i) {
++    sp -= 8;
++    fw val = (reg_start + i < saved_len)
++                 ? v8::internal::TaggedToWord(
++                       params_and_regs->get(reg_start + i).ptr())
++                 : undefined_word;
++    filc_v8::st_w(sp, val);
++  }
++
++  // Store generator object in incoming_new_target_or_generator_register.
++  const int32_t gen_reg =
++      bytecode_array->incoming_new_target_or_generator_register().index();
++  if (gen_reg != 0) {
++    filc_v8::st_w(
++        fp + static_cast<intptr_t>(gen_reg) * v8::internal::kSystemPointerSize,
++        r2);
++  }
++
++  fw dispatch_table = v8::base::AddressToPointer<char>(
++      isolate->interpreter()->dispatch_table_address());
++  uint8_t first_bytecode = filc_v8::ld<uint8_t>(filc_v8::w_add(
++      bytecode_word, filc_v8::w(static_cast<uint64_t>(initial_offset))));
++  fw handler_word = filc_v8::ld_w(filc_v8::w_add(
++      dispatch_table, filc_v8::w(static_cast<uint64_t>(first_bytecode) * 8)));
++  BuiltinFn handler = reinterpret_cast<BuiltinFn>(handler_word);
++
++  return handler(r0, nullptr, r2, nullptr, sp, fp, ctx_word, fn_word, nullptr,
++                 filc_v8::w(static_cast<uint64_t>(initial_offset)), nullptr,
++                 nullptr, bytecode_word, r13, r14, dispatch_table, 0.0, 0.0,
++                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++}
++
++// ---------------------------------------------------------------------------
++// 8. RegExp and ContinueTo* ASM builtins (6)
++// ---------------------------------------------------------------------------
++
++fret filc_builtin_RegExpInterpreterTrampoline(FILC_BUILTIN_PARAMS) {
++  // Delegates to Runtime::kRegExpExec / IrregexpInterpreter via CEntry.
++  const v8::internal::Runtime::Function* fn =
++      v8::internal::Runtime::FunctionForId(v8::internal::Runtime::kRegExpExec);
++  return filc_builtin_CEntry_Return1_ArgvOnStack_NoBuiltinExit(
++      filc_v8::w(4), nullptr, nullptr, v8::internal::PointerToWord(fn->entry),
++      r4, r5, r6, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, r13,
++      r14, nullptr, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++}
++
++fret filc_builtin_RegExpExperimentalTrampoline(FILC_BUILTIN_PARAMS) {
++  return filc_builtin_RegExpInterpreterTrampoline(
++      r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++      x1, x2, x3, x4, x5, x6, x7);
++}
++
++static fret FilcContinueToBuiltinImpl(bool with_result, bool is_js,
++                                      FILC_BUILTIN_PARAMS) {
++  (void)with_result;
++  (void)is_js;
++  // Continuation frame stores the target builtin index (Smi) at r4.
++  int32_t builtin_id = Smi::ToInt(
++      Tagged<Object>(v8::internal::AddressOf(filc_v8::ld_w(r4))));
++  BuiltinFn target =
++      filc_v8::filc_v8_builtin_entry(r13, static_cast<uint64_t>(builtin_id));
++  return target(r0, r1, r2, r3, r4 + 8, r5, r6, r7, r8, r9, r10, r11, r12, r13,
++                r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ContinueToCodeStubBuiltin(FILC_BUILTIN_PARAMS) {
++  return FilcContinueToBuiltinImpl(false, false, r0, r1, r2, r3, r4, r5, r6, r7,
++                                   r8, r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                   x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ContinueToCodeStubBuiltinWithResult(FILC_BUILTIN_PARAMS) {
++  return FilcContinueToBuiltinImpl(true, false, r0, r1, r2, r3, r4, r5, r6, r7,
++                                   r8, r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                   x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ContinueToJavaScriptBuiltin(FILC_BUILTIN_PARAMS) {
++  return FilcContinueToBuiltinImpl(false, true, r0, r1, r2, r3, r4, r5, r6, r7,
++                                   r8, r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                   x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ContinueToJavaScriptBuiltinWithResult(FILC_BUILTIN_PARAMS) {
++  return FilcContinueToBuiltinImpl(true, true, r0, r1, r2, r3, r4, r5, r6, r7,
++                                   r8, r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                   x2, x3, x4, x5, x6, x7);
++}
++
++// ---------------------------------------------------------------------------
++// 9. JIT / Deopt / Baseline / Maglev / Wasm-only ASM builtins (15)
++//    Unreachable under --jitless on Fil-C.
++// ---------------------------------------------------------------------------
++
++#define DEFINE_FILC_JITLESS_STUB(Name)                                        \
++  fret filc_builtin_##Name(FILC_BUILTIN_PARAMS) {                             \
++    (void)r0; (void)r1; (void)r2; (void)r3; (void)r4; (void)r5; (void)r6;     \
++    (void)r7; (void)r8; (void)r9; (void)r10; (void)r11; (void)r12; (void)r13; \
++    (void)r14; (void)r15; (void)x0; (void)x1; (void)x2; (void)x3; (void)x4;   \
++    (void)x5; (void)x6; (void)x7;                                             \
++    filc_v8::filc_v8_unsupported(#Name, "not used in jitless Fil-C");         \
++  }
++
++DEFINE_FILC_JITLESS_STUB(DeoptimizationEntry_Eager)
++DEFINE_FILC_JITLESS_STUB(DeoptimizationEntry_Lazy)
++DEFINE_FILC_JITLESS_STUB(DeoptimizationEntry_LazyAfterFastCall)
++DEFINE_FILC_JITLESS_STUB(NotifyDeoptimized)
++DEFINE_FILC_JITLESS_STUB(RestartFrameTrampoline)
++DEFINE_FILC_JITLESS_STUB(InterpreterOnStackReplacement)
++DEFINE_FILC_JITLESS_STUB(InterpreterOnStackReplacement_ToBaseline)
++DEFINE_FILC_JITLESS_STUB(BaselineOutOfLinePrologue)
++DEFINE_FILC_JITLESS_STUB(BaselineOutOfLinePrologueDeopt)
++DEFINE_FILC_JITLESS_STUB(BaselineOnStackReplacement)
++DEFINE_FILC_JITLESS_STUB(BaselineLeaveFrame)
++DEFINE_FILC_JITLESS_STUB(MaglevFunctionEntryStackCheck_WithoutNewTarget)
++DEFINE_FILC_JITLESS_STUB(MaglevFunctionEntryStackCheck_WithNewTarget)
++DEFINE_FILC_JITLESS_STUB(MaglevOptimizeCodeOrTailCallOptimizedCodeSlot)
++DEFINE_FILC_JITLESS_STUB(WasmCEntry)
++
++#undef DEFINE_FILC_JITLESS_STUB
++
+ }  // extern "C"
+ 
+ #endif  // defined(__FILC__)
