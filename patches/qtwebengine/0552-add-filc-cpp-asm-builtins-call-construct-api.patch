@@ -1,0 +1,869 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -19,20 +19,25 @@
+ #include <stdlib.h>
+ #include <string.h>
+ 
++#include "src/api/api-arguments.h"
+ #include "src/base/filc-address-space.h"
+ #include "src/builtins/builtins.h"
++#include "src/execution/execution.h"
+ #include "src/execution/frame-constants.h"
+ #include "src/execution/frames.h"
+ #include "src/execution/isolate-inl.h"
+ #include "src/execution/thread-local-top.h"
+ #include "src/interpreter/interpreter.h"
++#include "src/objects/api-callbacks-inl.h"
+ #include "src/objects/bytecode-array-inl.h"
++#include "src/objects/fixed-array-inl.h"
+ #include "src/objects/js-function-inl.h"
+ #include "src/objects/objects-inl.h"
+ #include "src/objects/shared-function-info-inl.h"
+ #include "src/objects/smi.h"
+ #include "src/roots/roots-inl.h"
+ #include "src/runtime/runtime-utils.h"
++#include "src/runtime/runtime.h"
+ #include "src/utils/utils.h"
+ 
+ namespace v8::internal {
+@@ -810,6 +815,840 @@
+   return fret{r7, nullptr, 0.0, 0.0};
+ }
+ 
++// ---------------------------------------------------------------------------
++// 5. API Callback & Getter ASM builtins (4)
++//    Stores a typed Isolate* in kIsolateIndex so v8::FunctionCallbackInfo /
++//    v8::PropertyCallbackInfo::GetIsolate() keep their Fil-C capability.
++// ---------------------------------------------------------------------------
++
++DEFINE_FILC_ASM_FRAME_INFO(CallApiCallbackGeneric, kCallApiCallbackGeneric, 2,
++                           0);
++DEFINE_FILC_ASM_FRAME_INFO(CallApiCallbackOptimizedNoProfiling,
++                           kCallApiCallbackOptimizedNoProfiling, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CallApiCallbackOptimized, kCallApiCallbackOptimized,
++                           2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CallApiGetter, kCallApiGetter, 2, 0);
++
++static fret FilcCallApiCallbackImpl(const FilcFrameInfo* frame_info,
++                                    bool is_generic, FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r7;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r14;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++
++  using FCA = v8::internal::FunctionCallbackArguments;
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  ThreadLocalTop* top = isolate->thread_local_top();
++
++  const int argc = static_cast<int>(filc_v8::u64(r1));  // excluding receiver
++  fw func_templ_word = r3;
++  fw context_word = r6;
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++
++  fw api_fn_word;
++  if (is_generic) {
++    // Store topmost_script_having_context (r2) into isolate data.
++    filc_v8::st_w(
++        r13 + IsolateData::topmost_script_having_context_offset(), r2);
++    Tagged<v8::internal::FunctionTemplateInfo> fti =
++        Cast<v8::internal::FunctionTemplateInfo>(
++            Tagged<Object>(v8::internal::AddressOf(func_templ_word)));
++    api_fn_word = filc_v8::w(fti->callback(isolate));
++  } else {
++    filc_v8::st_w(
++        r13 + IsolateData::topmost_script_having_context_offset(),
++        context_word);
++    api_fn_word = r2;
++  }
++
++  // Incoming JS arguments live at r4[0] (receiver), r4[8] (arg1), ...
++  // Allocate FCA::kArgsLength (6) implicit_args slots directly below r4:
++  //   [0] kUnusedIndex      = undefined
++  //   [1] kIsolateIndex     = typed Isolate* (keeps Fil-C capability!)
++  //   [2] kContextIndex     = context
++  //   [3] kReturnValueIndex = undefined
++  //   [4] kTargetIndex      = FunctionTemplateInfo
++  //   [5] kNewTargetIndex   = undefined
++  fw values_ptr = r4;
++  fw implicit_args = r4 - FCA::kArgsLength * v8::internal::kSystemPointerSize;
++  filc_v8::st_w(implicit_args + FCA::kUnusedIndex * 8, undefined_word);
++  *reinterpret_cast<Isolate**>(
++      filc_v8::at(implicit_args + FCA::kIsolateIndex * 8, sizeof(Isolate*))) =
++      isolate;
++  filc_v8::st_w(implicit_args + FCA::kContextIndex * 8, context_word);
++  filc_v8::st_w(implicit_args + FCA::kReturnValueIndex * 8, undefined_word);
++  filc_v8::st_w(implicit_args + FCA::kTargetIndex * 8, func_templ_word);
++  filc_v8::st_w(implicit_args + FCA::kNewTargetIndex * 8, undefined_word);
++
++  // Build API_CALLBACK_EXIT frame below implicit_args.
++  fw sp = implicit_args - 16;
++  filc_v8::st_w(
++      sp + 8,
++      v8::internal::PointerToWord(const_cast<FilcFrameInfo*>(frame_info)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++  filc_v8::st_w(fp - 8,
++                filc_v8::w(static_cast<uint64_t>(
++                    StackFrame::TypeToMarker(StackFrame::API_CALLBACK_EXIT))));
++  sp = fp - 16;
++  filc_v8::st_w(fp - 16, sp);
++
++  const Address saved_c_entry_fp = top->c_entry_fp_;
++  const Address saved_c_function = top->c_function_;
++  top->c_entry_fp_ = v8::internal::AddressOf(fp);
++  top->c_function_ = v8::internal::AddressOf(api_fn_word);
++
++  // Construct v8::FunctionCallbackInfo<v8::Value> layout:
++  //   { Address* implicit_args_, Address* values_, int length_ }
++  struct FilcFunctionCallbackInfo {
++    Address* implicit_args;
++    Address* values;
++    int length;
++  };
++  static_assert(sizeof(FilcFunctionCallbackInfo) ==
++                sizeof(v8::FunctionCallbackInfo<v8::Value>));
++  FilcFunctionCallbackInfo info{
++      reinterpret_cast<Address*>(implicit_args),
++      reinterpret_cast<Address*>(values_ptr),
++      argc,
++  };
++
++  using ApiFn = void (*)(const v8::FunctionCallbackInfo<v8::Value>&);
++  ApiFn fn = v8::internal::ResolveCFunction<ApiFn>(api_fn_word);
++  fn(*reinterpret_cast<const v8::FunctionCallbackInfo<v8::Value>*>(&info));
++
++  top->c_entry_fp_ = saved_c_entry_fp;
++  top->c_function_ = saved_c_function;
++
++  if (isolate->has_exception()) {
++    return fret{filc_v8::filc_v8_exception_sentinel(r13), nullptr, 0.0, 0.0};
++  }
++  fw ret = filc_v8::ld_w(implicit_args + FCA::kReturnValueIndex * 8);
++  return fret{ret, nullptr, 0.0, 0.0};
++}
++
++fret filc_builtin_CallApiCallbackGeneric(FILC_BUILTIN_PARAMS) {
++  return FilcCallApiCallbackImpl(&filc_frame_info_CallApiCallbackGeneric, true,
++                                 r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10,
++                                 r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                 x5, x6, x7);
++}
++
++fret filc_builtin_CallApiCallbackOptimizedNoProfiling(FILC_BUILTIN_PARAMS) {
++  return FilcCallApiCallbackImpl(
++      &filc_frame_info_CallApiCallbackOptimizedNoProfiling, false, r0, r1, r2,
++      r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
++      x4, x5, x6, x7);
++}
++
++fret filc_builtin_CallApiCallbackOptimized(FILC_BUILTIN_PARAMS) {
++  return FilcCallApiCallbackImpl(&filc_frame_info_CallApiCallbackOptimized,
++                                 false, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9,
++                                 r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
++                                 x4, x5, x6, x7);
++}
++
++fret filc_builtin_CallApiGetter(FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r6;
++  (void)r7;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r14;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++
++  // Inputs (builtins-x64.cc Generate_CallApiGetter):
++  //   r6 (rsi) : context
++  //   r2 (rdx) : receiver
++  //   r1 (rcx) : holder
++  //   r3 (rbx) : AccessorInfo
++  using PCA = v8::internal::PropertyCallbackArguments;
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  ThreadLocalTop* top = isolate->thread_local_top();
++
++  Tagged<v8::internal::AccessorInfo> accessor_info =
++      Cast<v8::internal::AccessorInfo>(
++          Tagged<Object>(v8::internal::AddressOf(r3)));
++  fw name_word = v8::internal::TaggedToWord(accessor_info->name().ptr());
++  fw data_word = v8::internal::TaggedToWord(accessor_info->data().ptr());
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++  fw getter_addr = filc_v8::w(accessor_info->getter(isolate));
++
++  fw args_base = r4 - PCA::kArgsLength * v8::internal::kSystemPointerSize;
++  filc_v8::st_w(args_base + PCA::kPropertyKeyIndex * 8, name_word);
++  filc_v8::st_w(args_base + PCA::kShouldThrowOnErrorIndex * 8,
++                filc_v8::w(Smi::FromInt(v8::internal::kDontThrow).ptr()));
++  filc_v8::st_w(args_base + PCA::kHolderIndex * 8, r1);
++  *reinterpret_cast<Isolate**>(
++      filc_v8::at(args_base + PCA::kIsolateIndex * 8, sizeof(Isolate*))) =
++      isolate;
++  filc_v8::st_w(args_base + PCA::kHolderV2Index * 8, filc_v8::w(0));
++  filc_v8::st_w(args_base + PCA::kReturnValueIndex * 8, undefined_word);
++  filc_v8::st_w(args_base + PCA::kDataIndex * 8, data_word);
++  filc_v8::st_w(args_base + PCA::kThisIndex * 8, r2);
++
++  fw sp = args_base - 16;
++  filc_v8::st_w(sp + 8,
++                v8::internal::PointerToWord(
++                    const_cast<FilcFrameInfo*>(&filc_frame_info_CallApiGetter)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++  filc_v8::st_w(fp - 8,
++                filc_v8::w(static_cast<uint64_t>(
++                    StackFrame::TypeToMarker(StackFrame::API_ACCESSOR_EXIT))));
++  sp = fp - 16;
++  filc_v8::st_w(fp - 16, sp);
++
++  const Address saved_c_entry_fp = top->c_entry_fp_;
++  const Address saved_c_function = top->c_function_;
++  top->c_entry_fp_ = v8::internal::AddressOf(fp);
++  top->c_function_ = v8::internal::AddressOf(getter_addr);
++
++  static_assert(PCA::kArgsLength * sizeof(Address) ==
++                sizeof(v8::PropertyCallbackInfo<v8::Value>));
++
++  using GetterFn = void (*)(v8::Local<v8::Name>,
++                            const v8::PropertyCallbackInfo<v8::Value>&);
++  GetterFn fn = v8::internal::ResolveCFunction<GetterFn>(getter_addr);
++  v8::Local<v8::Name> local_name;
++  Address* name_slot = reinterpret_cast<Address*>(
++      args_base + PCA::kPropertyKeyIndex * 8);
++  memcpy(&local_name, &name_slot, sizeof(local_name));
++  fn(local_name,
++     *reinterpret_cast<const v8::PropertyCallbackInfo<v8::Value>*>(args_base));
++
++  top->c_entry_fp_ = saved_c_entry_fp;
++  top->c_function_ = saved_c_function;
++
++  if (isolate->has_exception()) {
++    return fret{filc_v8::filc_v8_exception_sentinel(r13), nullptr, 0.0, 0.0};
++  }
++  fw ret = filc_v8::ld_w(args_base + PCA::kReturnValueIndex * 8);
++  return fret{ret, nullptr, 0.0, 0.0};
++}
++
++// ---------------------------------------------------------------------------
++// 6. Call / Construct / Function.prototype / Reflect ASM builtins (24)
++// ---------------------------------------------------------------------------
++
++__attribute__((weak)) FILC_BUILTIN_DECL(CallProxy);
++__attribute__((weak)) FILC_BUILTIN_DECL(CallWrappedFunction);
++__attribute__((weak)) FILC_BUILTIN_DECL(ConstructProxy);
++__attribute__((weak)) FILC_BUILTIN_DECL(FastNewObject);
++__attribute__((weak)) FILC_BUILTIN_DECL(ToObject);
++__attribute__((weak)) FILC_BUILTIN_DECL(ThrowCalledNonCallable);
++__attribute__((weak)) FILC_BUILTIN_DECL(CreateListFromArrayLike);
++
++FILC_BUILTIN_DECL(CallFunction_ReceiverIsNullOrUndefined);
++FILC_BUILTIN_DECL(CallFunction_ReceiverIsNotNullOrUndefined);
++FILC_BUILTIN_DECL(CallFunction_ReceiverIsAny);
++FILC_BUILTIN_DECL(Call_ReceiverIsNullOrUndefined);
++FILC_BUILTIN_DECL(Call_ReceiverIsNotNullOrUndefined);
++FILC_BUILTIN_DECL(Call_ReceiverIsAny);
++FILC_BUILTIN_DECL(CallBoundFunction);
++FILC_BUILTIN_DECL(CallVarargs);
++FILC_BUILTIN_DECL(CallForwardVarargs);
++FILC_BUILTIN_DECL(CallFunctionForwardVarargs);
++FILC_BUILTIN_DECL(ConstructFunction);
++FILC_BUILTIN_DECL(ConstructBoundFunction);
++FILC_BUILTIN_DECL(ConstructedNonConstructable);
++FILC_BUILTIN_DECL(Construct);
++FILC_BUILTIN_DECL(ConstructVarargs);
++FILC_BUILTIN_DECL(ConstructForwardVarargs);
++FILC_BUILTIN_DECL(ConstructForwardAllArgs);
++FILC_BUILTIN_DECL(ConstructFunctionForwardVarargs);
++FILC_BUILTIN_DECL(JSConstructStubGeneric);
++FILC_BUILTIN_DECL(JSBuiltinsConstructStub);
++FILC_BUILTIN_DECL(FunctionPrototypeApply);
++FILC_BUILTIN_DECL(FunctionPrototypeCall);
++FILC_BUILTIN_DECL(ReflectApply);
++FILC_BUILTIN_DECL(ReflectConstruct);
++
++DEFINE_FILC_ASM_FRAME_INFO(JSConstructStubGeneric, kJSConstructStubGeneric, 1,
++                           filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(FunctionPrototypeApply, kFunctionPrototypeApply, 3,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(FunctionPrototypeCall, kFunctionPrototypeCall, 3,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(ReflectApply, kReflectApply, 3,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(ReflectConstruct, kReflectConstruct, 3,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++
++static fret FilcInvokeJSFunction(v8::internal::ConvertReceiverMode mode,
++                                 FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  Tagged<JSFunction> fn =
++      Cast<JSFunction>(Tagged<Object>(v8::internal::AddressOf(r7)));
++  Tagged<v8::internal::SharedFunctionInfo> sfi = fn->shared();
++  fw target_ctx = v8::internal::TaggedToWord(fn->context().ptr());
++  uint64_t argc = filc_v8::u64(r0);
++
++  // Convert receiver for sloppy non-native functions when needed.
++  if (mode != v8::internal::ConvertReceiverMode::kNotNullOrUndefined &&
++      v8::internal::is_sloppy(sfi->language_mode()) && !sfi->native() &&
++      argc >= 1) {
++    fw recv_word = filc_v8::ld_w(r4);
++    Tagged<Object> recv(v8::internal::AddressOf(recv_word));
++    if (v8::internal::IsNullOrUndefined(recv, isolate)) {
++      Tagged<v8::internal::Context> fn_ctx = fn->context();
++      fw global_proxy =
++          v8::internal::TaggedToWord(fn_ctx->global_proxy().ptr());
++      filc_v8::st_w(r4, global_proxy);
++    } else if (mode == v8::internal::ConvertReceiverMode::kAny &&
++               !v8::internal::IsJSReceiver(recv) &&
++               &filc_builtin_ToObject != nullptr) {
++      fret converted = filc_builtin_ToObject(
++          recv_word, nullptr, nullptr, nullptr, r4, r5, target_ctx, nullptr,
++          nullptr, nullptr, nullptr, nullptr, nullptr, r13, r14, nullptr, 0.0,
++          0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++      if (isolate->has_exception()) return converted;
++      filc_v8::st_w(r4, converted.r0);
++    }
++  }
++
++  // Pad missing formal parameters with undefined on the shadow stack.
++  const uint16_t formal_count =
++      sfi->internal_formal_parameter_count_with_receiver();
++  fw call_sp = r4;
++  if (formal_count != v8::internal::kDontAdaptArgumentsSentinel &&
++      argc < formal_count) {
++    const uint64_t missing = formal_count - argc;
++    fw undefined_word = v8::internal::TaggedToWord(
++        ReadOnlyRoots(isolate).undefined_value().ptr());
++    fw new_sp = r4 - static_cast<intptr_t>(missing) * 8;
++    for (uint64_t i = 0; i < argc; ++i) {
++      filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
++                    filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
++    }
++    for (uint64_t i = argc; i < formal_count; ++i) {
++      filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8, undefined_word);
++    }
++    call_sp = new_sp;
++  }
++
++  BuiltinFn entry = filc_v8::filc_v8_builtin_entry(
++      r13, static_cast<uint64_t>(fn->code(isolate)->builtin_id()));
++  return entry(r0, r1, r2, r3, call_sp, r5, target_ctx, r7, r8, r9, r10, r11,
++               r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_CallFunction_ReceiverIsNullOrUndefined(FILC_BUILTIN_PARAMS) {
++  return FilcInvokeJSFunction(
++      v8::internal::ConvertReceiverMode::kNullOrUndefined, r0, r1, r2, r3, r4,
++      r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5,
++      x6, x7);
++}
++
++fret filc_builtin_CallFunction_ReceiverIsNotNullOrUndefined(
++    FILC_BUILTIN_PARAMS) {
++  return FilcInvokeJSFunction(
++      v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++fret filc_builtin_CallFunction_ReceiverIsAny(FILC_BUILTIN_PARAMS) {
++  return FilcInvokeJSFunction(v8::internal::ConvertReceiverMode::kAny, r0, r1,
++                              r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12,
++                              r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++static fret FilcCallImpl(v8::internal::ConvertReceiverMode mode,
++                         FILC_BUILTIN_PARAMS) {
++  Tagged<Object> target(v8::internal::AddressOf(r7));
++  if (v8::internal::IsJSFunction(target)) {
++    return FilcInvokeJSFunction(mode, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9,
++                                r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
++                                x4, x5, x6, x7);
++  }
++  if (v8::internal::IsJSBoundFunction(target)) {
++    return filc_builtin_CallBoundFunction(r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                          r9, r10, r11, r12, r13, r14, r15, x0,
++                                          x1, x2, x3, x4, x5, x6, x7);
++  }
++  if (v8::internal::IsJSWrappedFunction(target) &&
++      &filc_builtin_CallWrappedFunction != nullptr) {
++    return filc_builtin_CallWrappedFunction(r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                            r9, r10, r11, r12, r13, r14, r15,
++                                            x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  if (v8::internal::IsJSProxy(target) && &filc_builtin_CallProxy != nullptr) {
++    return filc_builtin_CallProxy(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10,
++                                  r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                  x5, x6, x7);
++  }
++  if (&filc_builtin_ThrowCalledNonCallable != nullptr) {
++    return filc_builtin_ThrowCalledNonCallable(
++        r7, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
++        x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  filc_v8::filc_v8_unsupported("Call", "non-callable target");
++}
++
++fret filc_builtin_Call_ReceiverIsNullOrUndefined(FILC_BUILTIN_PARAMS) {
++  return FilcCallImpl(v8::internal::ConvertReceiverMode::kNullOrUndefined, r0,
++                      r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13,
++                      r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_Call_ReceiverIsNotNullOrUndefined(FILC_BUILTIN_PARAMS) {
++  return FilcCallImpl(v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0,
++                      r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13,
++                      r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_Call_ReceiverIsAny(FILC_BUILTIN_PARAMS) {
++  return FilcCallImpl(v8::internal::ConvertReceiverMode::kAny, r0, r1, r2, r3,
++                      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++                      x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_CallBoundFunction(FILC_BUILTIN_PARAMS) {
++  Tagged<v8::internal::JSBoundFunction> bound =
++      Cast<v8::internal::JSBoundFunction>(
++          Tagged<Object>(v8::internal::AddressOf(r7)));
++  uint64_t argc = filc_v8::u64(r0);  // includes receiver
++  Tagged<v8::internal::FixedArray> bound_args = bound->bound_arguments();
++  const uint64_t bound_argc = static_cast<uint64_t>(bound_args->length());
++  fw bound_this = v8::internal::TaggedToWord(bound->bound_this().ptr());
++  fw target = v8::internal::TaggedToWord(bound->bound_target_function().ptr());
++
++  // Build new argument list on shadow stack:
++  //   [0] bound_this
++  //   [1 .. bound_argc] bound_args[0 .. bound_argc-1]
++  //   [bound_argc+1 ..] original args[1 .. argc-1]
++  const uint64_t orig_args_no_recv = argc > 0 ? argc - 1 : 0;
++  const uint64_t new_argc = 1 + bound_argc + orig_args_no_recv;
++  fw new_sp = r4 - static_cast<intptr_t>(new_argc) * 8;
++  filc_v8::st_w(new_sp, bound_this);
++  for (uint64_t i = 0; i < bound_argc; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(1 + i) * 8,
++                  v8::internal::TaggedToWord(
++                      bound_args->get(static_cast<int>(i)).ptr()));
++  }
++  for (uint64_t i = 0; i < orig_args_no_recv; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(1 + bound_argc + i) * 8,
++                  filc_v8::ld_w(r4 + static_cast<intptr_t>(1 + i) * 8));
++  }
++
++  return filc_builtin_Call_ReceiverIsAny(
++      filc_v8::w(new_argc), r1, r2, r3, new_sp, r5, r6, target, r8, r9, r10,
++      r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_CallVarargs(FILC_BUILTIN_PARAMS) {
++  // r0 (rax): argc already on stack (includes receiver)
++  // r7 (rdi): target
++  // r1 (rcx): arguments list length (untagged)
++  // r3 (rbx): arguments list (FixedArray)
++  const uint64_t stack_argc = filc_v8::u64(r0);
++  const uint64_t list_len = filc_v8::u64(r1);
++  Tagged<v8::internal::FixedArray> list =
++      Cast<v8::internal::FixedArray>(
++          Tagged<Object>(v8::internal::AddressOf(r3)));
++  const uint64_t total_argc = stack_argc + list_len;
++  fw new_sp = r4 - static_cast<intptr_t>(total_argc) * 8;
++  for (uint64_t i = 0; i < stack_argc; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
++                  filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
++  }
++  for (uint64_t i = 0; i < list_len; ++i) {
++    filc_v8::st_w(
++        new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
++        v8::internal::TaggedToWord(list->get(static_cast<int>(i)).ptr()));
++  }
++  return filc_builtin_Call_ReceiverIsAny(
++      filc_v8::w(total_argc), r1, r2, r3, new_sp, r5, r6, r7, r8, r9, r10, r11,
++      r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++static fret FilcForwardVarargsImpl(bool is_construct, bool is_function,
++                                   FILC_BUILTIN_PARAMS) {
++  // r0 (rax): argc already on stack
++  // r1 (rcx): start_index into caller's incoming arguments
++  // r7 (rdi): target
++  // r2 (rdx): new_target (if construct)
++  const uint64_t stack_argc = filc_v8::u64(r0);
++  const uint64_t start_index = filc_v8::u64(r1);
++  const uint64_t caller_argc = filc_v8::u64(filc_v8::ld_w(r5 - 24));
++  const uint64_t caller_args_no_recv = caller_argc > 0 ? caller_argc - 1 : 0;
++  const uint64_t forward_count =
++      caller_args_no_recv > start_index ? caller_args_no_recv - start_index : 0;
++  const uint64_t total_argc = stack_argc + forward_count;
++  fw new_sp = r4 - static_cast<intptr_t>(total_argc) * 8;
++  for (uint64_t i = 0; i < stack_argc; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
++                  filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
++  }
++  for (uint64_t i = 0; i < forward_count; ++i) {
++    filc_v8::st_w(
++        new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
++        filc_v8::ld_w(r5 + 16 + static_cast<intptr_t>(1 + start_index + i) * 8));
++  }
++  if (is_construct) {
++    return is_function
++               ? filc_builtin_ConstructFunction(
++                     filc_v8::w(total_argc), r1, r2, r3, new_sp, r5, r6, r7, r8,
++                     r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5,
++                     x6, x7)
++               : filc_builtin_Construct(filc_v8::w(total_argc), r1, r2, r3,
++                                        new_sp, r5, r6, r7, r8, r9, r10, r11,
++                                        r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                        x5, x6, x7);
++  }
++  return is_function
++             ? filc_builtin_CallFunction_ReceiverIsAny(
++                   filc_v8::w(total_argc), r1, r2, r3, new_sp, r5, r6, r7, r8,
++                   r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5,
++                   x6, x7)
++             : filc_builtin_Call_ReceiverIsAny(
++                   filc_v8::w(total_argc), r1, r2, r3, new_sp, r5, r6, r7, r8,
++                   r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5,
++                   x6, x7);
++}
++
++fret filc_builtin_CallForwardVarargs(FILC_BUILTIN_PARAMS) {
++  return FilcForwardVarargsImpl(false, false, r0, r1, r2, r3, r4, r5, r6, r7,
++                                r8, r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_CallFunctionForwardVarargs(FILC_BUILTIN_PARAMS) {
++  return FilcForwardVarargsImpl(false, true, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
++                                x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ConstructedNonConstructable(FILC_BUILTIN_PARAMS) {
++  const v8::internal::Runtime::Function* fn =
++      v8::internal::Runtime::FunctionForId(
++          v8::internal::Runtime::kThrowConstructedNonConstructable);
++  fw sp = r4 - 8;
++  filc_v8::st_w(sp, r7);
++  return filc_builtin_CEntry_Return1_ArgvOnStack_NoBuiltinExit(
++      filc_v8::w(1), nullptr, nullptr, v8::internal::PointerToWord(fn->entry),
++      sp, r5, r6, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, r13,
++      r14, nullptr, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++}
++
++fret filc_builtin_JSBuiltinsConstructStub(FILC_BUILTIN_PARAMS) {
++  return FilcInvokeJSFunction(
++      v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++fret filc_builtin_JSConstructStubGeneric(FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  Tagged<JSFunction> fn =
++      Cast<JSFunction>(Tagged<Object>(v8::internal::AddressOf(r7)));
++  Tagged<v8::internal::SharedFunctionInfo> sfi = fn->shared();
++
++  fw sp = r4 - 16;
++  filc_v8::st_w(
++      sp + 8,
++      v8::internal::PointerToWord(
++          const_cast<FilcFrameInfo*>(&filc_frame_info_JSConstructStubGeneric)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++  filc_v8::st_w(
++      fp - 8, filc_v8::w(static_cast<uint64_t>(
++                  StackFrame::TypeToMarker(StackFrame::CONSTRUCT))));
++  sp = fp - 8;
++
++  const uint64_t argc = filc_v8::u64(r0);
++  const bool is_derived = v8::internal::IsDerivedConstructor(sfi->kind());
++  fw receiver_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).the_hole_value().ptr());
++  if (!is_derived) {
++    if (&filc_builtin_FastNewObject != nullptr) {
++      fret obj = filc_builtin_FastNewObject(
++          r0, r1, r2, r3, sp, fp, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
++          x0, x1, x2, x3, x4, x5, x6, x7);
++      if (isolate->has_exception()) return obj;
++      receiver_word = obj.r0;
++    }
++  }
++
++  // Copy incoming args with new receiver at slot 0.
++  fw call_sp = sp - static_cast<intptr_t>(argc) * 8;
++  filc_v8::st_w(call_sp, receiver_word);
++  for (uint64_t i = 1; i < argc; ++i) {
++    filc_v8::st_w(call_sp + static_cast<intptr_t>(i) * 8,
++                  filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
++  }
++
++  fret res = FilcInvokeJSFunction(
++      v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0, r1, r2, r3,
++      call_sp, fp, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
++      x4, x5, x6, x7);
++  if (isolate->has_exception()) return res;
++  if (!is_derived &&
++      !v8::internal::IsJSReceiver(Tagged<Object>(v8::internal::AddressOf(res.r0)))) {
++    return fret{receiver_word, nullptr, 0.0, 0.0};
++  }
++  return res;
++}
++
++fret filc_builtin_ConstructFunction(FILC_BUILTIN_PARAMS) {
++  Tagged<JSFunction> fn =
++      Cast<JSFunction>(Tagged<Object>(v8::internal::AddressOf(r7)));
++  if (!v8::internal::IsConstructor(fn)) {
++    return filc_builtin_ConstructedNonConstructable(
++        r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
++        x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  if (fn->shared()->HasBuiltinId()) {
++    return filc_builtin_JSBuiltinsConstructStub(
++        r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
++        x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  return filc_builtin_JSConstructStubGeneric(r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                             r9, r10, r11, r12, r13, r14, r15,
++                                             x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ConstructBoundFunction(FILC_BUILTIN_PARAMS) {
++  Tagged<v8::internal::JSBoundFunction> bound =
++      Cast<v8::internal::JSBoundFunction>(
++          Tagged<Object>(v8::internal::AddressOf(r7)));
++  uint64_t argc = filc_v8::u64(r0);
++  Tagged<v8::internal::FixedArray> bound_args = bound->bound_arguments();
++  const uint64_t bound_argc = static_cast<uint64_t>(bound_args->length());
++  fw target = v8::internal::TaggedToWord(bound->bound_target_function().ptr());
++  fw new_target = (r2 == r7) ? target : r2;
++
++  const uint64_t orig_args_no_recv = argc > 0 ? argc - 1 : 0;
++  const uint64_t new_argc = 1 + bound_argc + orig_args_no_recv;
++  fw new_sp = r4 - static_cast<intptr_t>(new_argc) * 8;
++  filc_v8::st_w(new_sp, filc_v8::ld_w(r4));
++  for (uint64_t i = 0; i < bound_argc; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(1 + i) * 8,
++                  v8::internal::TaggedToWord(
++                      bound_args->get(static_cast<int>(i)).ptr()));
++  }
++  for (uint64_t i = 0; i < orig_args_no_recv; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(1 + bound_argc + i) * 8,
++                  filc_v8::ld_w(r4 + static_cast<intptr_t>(1 + i) * 8));
++  }
++  return filc_builtin_Construct(filc_v8::w(new_argc), r1, new_target, r3,
++                                new_sp, r5, r6, target, r8, r9, r10, r11, r12,
++                                r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_Construct(FILC_BUILTIN_PARAMS) {
++  Tagged<Object> target(v8::internal::AddressOf(r7));
++  if (v8::internal::IsJSFunction(target)) {
++    return filc_builtin_ConstructFunction(r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                          r9, r10, r11, r12, r13, r14, r15, x0,
++                                          x1, x2, x3, x4, x5, x6, x7);
++  }
++  if (v8::internal::IsJSBoundFunction(target)) {
++    return filc_builtin_ConstructBoundFunction(r0, r1, r2, r3, r4, r5, r6, r7,
++                                               r8, r9, r10, r11, r12, r13, r14,
++                                               r15, x0, x1, x2, x3, x4, x5, x6,
++                                               x7);
++  }
++  if (v8::internal::IsJSProxy(target) &&
++      &filc_builtin_ConstructProxy != nullptr) {
++    return filc_builtin_ConstructProxy(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9,
++                                       r10, r11, r12, r13, r14, r15, x0, x1, x2,
++                                       x3, x4, x5, x6, x7);
++  }
++  return filc_builtin_ConstructedNonConstructable(
++      r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++      x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ConstructVarargs(FILC_BUILTIN_PARAMS) {
++  const uint64_t stack_argc = filc_v8::u64(r0);
++  const uint64_t list_len = filc_v8::u64(r1);
++  Tagged<v8::internal::FixedArray> list =
++      Cast<v8::internal::FixedArray>(
++          Tagged<Object>(v8::internal::AddressOf(r3)));
++  const uint64_t total_argc = stack_argc + list_len;
++  fw new_sp = r4 - static_cast<intptr_t>(total_argc) * 8;
++  for (uint64_t i = 0; i < stack_argc; ++i) {
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
++                  filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
++  }
++  for (uint64_t i = 0; i < list_len; ++i) {
++    filc_v8::st_w(
++        new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
++        v8::internal::TaggedToWord(list->get(static_cast<int>(i)).ptr()));
++  }
++  return filc_builtin_Construct(filc_v8::w(total_argc), r1, r2, r3, new_sp, r5,
++                                r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
++                                x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ConstructForwardVarargs(FILC_BUILTIN_PARAMS) {
++  return FilcForwardVarargsImpl(true, false, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
++                                x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ConstructFunctionForwardVarargs(FILC_BUILTIN_PARAMS) {
++  return FilcForwardVarargsImpl(true, true, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
++                                x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ConstructForwardAllArgs(FILC_BUILTIN_PARAMS) {
++  // Forward all caller arguments starting at index 0 with undefined receiver.
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  fw new_sp = r4 - 8;
++  filc_v8::st_w(new_sp,
++                v8::internal::TaggedToWord(
++                    ReadOnlyRoots(isolate).undefined_value().ptr()));
++  return FilcForwardVarargsImpl(true, false, filc_v8::w(1), filc_v8::w(0), r2,
++                                r3, new_sp, r5, r6, r7, r8, r9, r10, r11, r12,
++                                r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_FunctionPrototypeCall(FILC_BUILTIN_PARAMS) {
++  // Incoming JS stack: [0] target_fn, [1] thisArg (optional), [2..] args...
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  const uint64_t argc = filc_v8::u64(r0);
++  fw target = filc_v8::ld_w(r4);
++  if (argc <= 1) {
++    fw new_sp = r4 - 8;
++    filc_v8::st_w(new_sp,
++                  v8::internal::TaggedToWord(
++                      ReadOnlyRoots(isolate).undefined_value().ptr()));
++    return filc_builtin_Call_ReceiverIsNullOrUndefined(
++        filc_v8::w(1), r1, r2, r3, new_sp, r5, r6, target, r8, r9, r10, r11,
++        r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  return filc_builtin_Call_ReceiverIsAny(
++      filc_v8::w(argc - 1), r1, r2, r3, r4 + 8, r5, r6, target, r8, r9, r10,
++      r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_FunctionPrototypeApply(FILC_BUILTIN_PARAMS) {
++  // Incoming JS stack: [0] target_fn, [1] thisArg, [2] argArray
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  const uint64_t argc = filc_v8::u64(r0);
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++  fw target = filc_v8::ld_w(r4);
++  fw this_arg = argc >= 2 ? filc_v8::ld_w(r4 + 8) : undefined_word;
++  fw arg_array = argc >= 3 ? filc_v8::ld_w(r4 + 16) : undefined_word;
++
++  fw call_sp = r4 - 8;
++  filc_v8::st_w(call_sp, this_arg);
++  Tagged<Object> arg_obj(v8::internal::AddressOf(arg_array));
++  if (v8::internal::IsNullOrUndefined(arg_obj, isolate)) {
++    return filc_builtin_Call_ReceiverIsAny(
++        filc_v8::w(1), r1, r2, r3, call_sp, r5, r6, target, r8, r9, r10, r11,
++        r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++  }
++  if (&filc_builtin_CreateListFromArrayLike == nullptr) {
++    filc_v8::filc_v8_unsupported("FunctionPrototypeApply",
++                                 "CreateListFromArrayLike not linked");
++  }
++  fret list_res = filc_builtin_CreateListFromArrayLike(
++      arg_array, nullptr, nullptr, nullptr, call_sp, r5, r6, nullptr, nullptr,
++      nullptr, nullptr, nullptr, nullptr, r13, r14, nullptr, 0.0, 0.0, 0.0, 0.0,
++      0.0, 0.0, 0.0, 0.0);
++  if (isolate->has_exception()) return list_res;
++  Tagged<v8::internal::FixedArray> list = Cast<v8::internal::FixedArray>(
++      Tagged<Object>(v8::internal::AddressOf(list_res.r0)));
++  return filc_builtin_CallVarargs(
++      filc_v8::w(1), filc_v8::w(static_cast<uint64_t>(list->length())), r2,
++      list_res.r0, call_sp, r5, r6, target, r8, r9, r10, r11, r12, r13, r14,
++      r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ReflectApply(FILC_BUILTIN_PARAMS) {
++  // Incoming JS stack: [0] Reflect, [1] target, [2] thisArgument, [3] argsList
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  const uint64_t argc = filc_v8::u64(r0);
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++  fw target = argc >= 2 ? filc_v8::ld_w(r4 + 8) : undefined_word;
++  fw this_arg = argc >= 3 ? filc_v8::ld_w(r4 + 16) : undefined_word;
++  fw args_list = argc >= 4 ? filc_v8::ld_w(r4 + 24) : undefined_word;
++
++  fw call_sp = r4 - 8;
++  filc_v8::st_w(call_sp, this_arg);
++  if (&filc_builtin_CreateListFromArrayLike == nullptr) {
++    filc_v8::filc_v8_unsupported("ReflectApply",
++                                 "CreateListFromArrayLike not linked");
++  }
++  fret list_res = filc_builtin_CreateListFromArrayLike(
++      args_list, nullptr, nullptr, nullptr, call_sp, r5, r6, nullptr, nullptr,
++      nullptr, nullptr, nullptr, nullptr, r13, r14, nullptr, 0.0, 0.0, 0.0, 0.0,
++      0.0, 0.0, 0.0, 0.0);
++  if (isolate->has_exception()) return list_res;
++  Tagged<v8::internal::FixedArray> list = Cast<v8::internal::FixedArray>(
++      Tagged<Object>(v8::internal::AddressOf(list_res.r0)));
++  return filc_builtin_CallVarargs(
++      filc_v8::w(1), filc_v8::w(static_cast<uint64_t>(list->length())), r2,
++      list_res.r0, call_sp, r5, r6, target, r8, r9, r10, r11, r12, r13, r14,
++      r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_ReflectConstruct(FILC_BUILTIN_PARAMS) {
++  // Incoming JS stack: [0] Reflect, [1] target, [2] argsList, [3] newTarget
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  const uint64_t argc = filc_v8::u64(r0);
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++  fw target = argc >= 2 ? filc_v8::ld_w(r4 + 8) : undefined_word;
++  fw args_list = argc >= 3 ? filc_v8::ld_w(r4 + 16) : undefined_word;
++  fw new_target = argc >= 4 ? filc_v8::ld_w(r4 + 24) : target;
++
++  fw call_sp = r4 - 8;
++  filc_v8::st_w(call_sp, undefined_word);
++  if (&filc_builtin_CreateListFromArrayLike == nullptr) {
++    filc_v8::filc_v8_unsupported("ReflectConstruct",
++                                 "CreateListFromArrayLike not linked");
++  }
++  fret list_res = filc_builtin_CreateListFromArrayLike(
++      args_list, nullptr, nullptr, nullptr, call_sp, r5, r6, nullptr, nullptr,
++      nullptr, nullptr, nullptr, nullptr, r13, r14, nullptr, 0.0, 0.0, 0.0, 0.0,
++      0.0, 0.0, 0.0, 0.0);
++  if (isolate->has_exception()) return list_res;
++  Tagged<v8::internal::FixedArray> list = Cast<v8::internal::FixedArray>(
++      Tagged<Object>(v8::internal::AddressOf(list_res.r0)));
++  return filc_builtin_ConstructVarargs(
++      filc_v8::w(1), filc_v8::w(static_cast<uint64_t>(list->length())),
++      new_target, list_res.r0, call_sp, r5, r6, target, r8, r9, r10, r11, r12,
++      r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
+ }  // extern "C"
+ 
+ #endif  // defined(__FILC__)

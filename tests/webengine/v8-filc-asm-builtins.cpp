@@ -25,6 +25,7 @@ FILC_BUILTIN_DECL(MemMove);
 FILC_BUILTIN_DECL(DirectCEntry);
 FILC_BUILTIN_DECL(CEntry_Return1_ArgvOnStack_NoBuiltinExit);
 FILC_BUILTIN_DECL(CEntry_Return2_ArgvOnStack_NoBuiltinExit);
+FILC_BUILTIN_DECL(CallApiCallbackOptimized);
 
 // Minimal stubs for runtime hooks referenced by filc-asm-builtins.o and
 // ReturnReceiver.cc when linked standalone without full V8.
@@ -42,6 +43,13 @@ IsolateGroup* IsolateGroup::default_isolate_group_ = nullptr;
 std::optional<Tagged<DebugInfo>> SharedFunctionInfo::TryGetDebugInfo(
     Isolate*) const {
   return std::nullopt;
+}
+const Runtime::Function* Runtime::FunctionForId(Runtime::FunctionId) {
+  static Runtime::Function dummy = {};
+  return &dummy;
+}
+Tagged<JSGlobalProxy> Context::global_proxy() const {
+  return Tagged<JSGlobalProxy>();
 }
 }
 
@@ -161,6 +169,28 @@ static ::filc_v8::fw FakeDirectTarget(::filc_v8::fw a, ::filc_v8::fw b,
                       ::filc_v8::u64(c) + ::filc_v8::u64(d));
 }
 
+static bool g_api_callback_ok = false;
+static v8::internal::Isolate* g_expected_isolate = nullptr;
+
+static void FakeApiCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  // Verify info.GetIsolate() returns a capability-bearing Isolate* and can be
+  // dereferenced cleanly under Fil-C!
+  v8::Isolate* v8_iso = info.GetIsolate();
+  auto* i_iso = reinterpret_cast<v8::internal::Isolate*>(v8_iso);
+  if (i_iso == g_expected_isolate && info.Length() == 2 &&
+      i_iso->thread_local_top()->c_entry_fp_ != 0) {
+    g_api_callback_ok = true;
+    // Write a Smi return value (77 << 1 = 154) directly into kReturnValueIndex.
+    struct RawFCI {
+      v8::internal::Address* implicit_args;
+      v8::internal::Address* values;
+      int length;
+    };
+    const auto* raw = reinterpret_cast<const RawFCI*>(&info);
+    raw->implicit_args[3] = static_cast<v8::internal::Address>(77 << 1);
+  }
+}
+
 static int failures = 0;
 static void Expect(bool ok, const char* what) {
   if (!ok) {
@@ -260,6 +290,25 @@ int main() {
       r13, nullptr, nullptr, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
   Expect(::filc_v8::u64(pr.r0) == 10 && ::filc_v8::u64(pr.r2) == 0x42,
          "CEntry_Return2 ObjectPair return");
+
+  // 6. Real CallApiCallbackOptimized: typed Isolate* in kIsolateIndex so
+  //    info.GetIsolate() keeps its Fil-C capability, plus API_CALLBACK_EXIT.
+  iso->thread_local_top()->exception_ =
+      v8::internal::ReadOnlyRoots(iso).the_hole_value();
+  g_expected_isolate = iso;
+  g_api_callback_ok = false;
+  uintptr_t api_addr = v8::base::FunctionToAddress(&FakeApiCallback);
+  ::filc_v8::fret api_res = filc_builtin_CallApiCallbackOptimized(
+      nullptr, ::filc_v8::w(2), ::filc_v8::w(api_addr), nullptr, sp_top,
+      nullptr, reinterpret_cast<::filc_v8::fw>(&g_ctx), nullptr, nullptr,
+      nullptr, nullptr, nullptr, nullptr, r13, nullptr, nullptr, 0.0, 0.0, 0.0,
+      0.0, 0.0, 0.0, 0.0, 0.0);
+  Expect(g_api_callback_ok,
+         "CallApiCallbackOptimized GetIsolate() kept capability & exit frame");
+  Expect(::filc_v8::u64(api_res.r0) == (77 << 1),
+         "CallApiCallbackOptimized returned callback return value");
+  Expect(iso->thread_local_top()->c_entry_fp_ == 0,
+         "c_entry_fp_ cleared after CallApiCallbackOptimized");
 
   filc_v8_shadow_stack_free(stack_base);
   v8::base::FilcUnregisterBuffer(iso_buf);

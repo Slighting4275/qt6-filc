@@ -4,6 +4,13 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0552`
+
+- Added the next 28 `ASM` builtins to `src/builtins/filc/filc-asm-builtins.cc` in patch `0552` (now **46 / 78** complete):
+  - **API callbacks & getters (4):** `CallApiCallbackGeneric`, `CallApiCallbackOptimized`, `CallApiCallbackOptimizedNoProfiling`, and `CallApiGetter`. All four store a typed `Isolate*` in `kIsolateIndex` so `FunctionCallbackInfo::GetIsolate()` and `PropertyCallbackInfo::GetIsolate()` keep their Fil-C capability, build `API_CALLBACK_EXIT` / `API_ACCESSOR_EXIT` frames on the shadow stack, and invoke the C++ callback via `FunctionFromAddress`.
+  - **Call / Construct / Function.prototype / Reflect (24):** `CallFunction_ReceiverIs{NullOrUndefined,NotNullOrUndefined,Any}`, `Call_ReceiverIs{NullOrUndefined,NotNullOrUndefined,Any}`, `CallBoundFunction`, `CallVarargs`, `CallForwardVarargs`, `CallFunctionForwardVarargs`, `Construct`, `ConstructFunction`, `ConstructBoundFunction`, `ConstructedNonConstructable`, `ConstructVarargs`, `ConstructForwardVarargs`, `ConstructForwardAllArgs`, `ConstructFunctionForwardVarargs`, `JSConstructStubGeneric`, `JSBuiltinsConstructStub`, `FunctionPrototypeCall`, `FunctionPrototypeApply`, `ReflectApply`, and `ReflectConstruct`.
+- Extended `tests/webengine/v8-filc-asm-builtins.cpp` to verify `CallApiCallbackOptimized` (`info.GetIsolate()` capability preservation, `API_CALLBACK_EXIT` frame, and callback return value); passes at `-O0` and `-O2`. [Regression](tests/webengine/v8-filc-asm-builtins.cpp) · [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0551`
 
 - Started Step 5 (rewriting V8's 78 `ASM` builtins in C++ for Fil-C) in patch `0551` (`src/builtins/filc/filc-asm-builtins.cc`), implementing the first 18 core builtins:

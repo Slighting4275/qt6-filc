@@ -4,7 +4,21 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0551` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0551` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0552` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0552` on 2026-12-07.
+
+## Resume from patch 0552
+
+Patch `0552` adds the next 28 `ASM` builtins to `v8/src/builtins/filc/filc-asm-builtins.cc` (**46 / 78** complete): all 4 `CallApiCallback*` / `CallApiGetter` builtins (with typed `Isolate*` in `kIsolateIndex`) and all 24 `Call*` / `Construct*` / `Function.prototype` / `Reflect` builtins. Work is in `build/port-tests/webengine-filc-resume-0552`.
+
+**Verification:**
+
+- `tests/webengine/v8-filc-asm-builtins.cpp` passed at `-O0` and `-O2`, now also verifying `CallApiCallbackOptimized` (`info.GetIsolate()` capability preservation, `API_CALLBACK_EXIT` frame, and callback return value).
+- `prepare-webengine --check` verified the full series through `0552` (`check-0552.out`).
+
+**Next steps (remaining 32 `ASM` builtins -> 78 / 78):**
+
+- Interpreter push-args / resume / enter family (11): `InterpreterPushArgsThenCall`, `InterpreterPushUndefinedAndArgsThenCall`, `InterpreterPushArgsThenCallWithFinalSpread`, `InterpreterPushArgsThenConstruct`, `InterpreterPushArgsThenFastConstructFunction`, `InterpreterPushArgsThenConstructArrayFunction`, `InterpreterPushArgsThenConstructWithFinalSpread`, `InterpreterForwardAllArgsThenConstruct`, `InterpreterEnterAtBytecode`, `InterpreterEnterAtNextBytecode`, `ResumeGeneratorTrampoline`.
+- RegExp / ContinueTo* (6) and jitless-only Deopt / Baseline / Maglev / OSR / WasmCEntry stubs (15).
 
 ## Resume from patch 0551
 
