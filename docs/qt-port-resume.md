@@ -4,7 +4,30 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0550` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0550` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0551` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0551` on 2026-12-07.
+
+## Resume from patch 0551
+
+Patch `0551` starts Step 5 of [V8 builtins in Fil-C](v8-filc-builtins.md) by implementing the first 18 of the 78 `ASM` builtins in C++ in `v8/src/builtins/filc/filc-asm-builtins.cc`. Work is in `build/port-tests/webengine-filc-resume-0551`.
+
+**Implemented (18 / 78):**
+
+- `CEntry_Return{1,2}_ArgvOnStack_{NoBuiltinExit,BuiltinExit}`, `CEntry_Return{1,2}_ArgvInRegister_NoBuiltinExit`, `DirectCEntry`
+- `JSEntry`, `JSConstructEntry`, `JSRunMicrotasksEntry`, `JSEntryTrampoline`, `JSConstructEntryTrampoline`, `RunMicrotasksTrampoline`
+- `InterpreterEntryTrampoline`, `InterpreterEntryTrampolineForProfiling`
+- `DoubleToI`, `MemCopyUint8Uint8`, `MemMove`
+
+**Verification:**
+
+- `tests/webengine/v8-filc-asm-builtins.cpp` linked against `filc-asm-builtins.cc`, `filc-address-space.cc`, and emitted `ReturnReceiver.cc` passed at `-O0` and `-O2`, including end-to-end `ReturnReceiver` -> real `CEntry_Return1_ArgvOnStack_NoBuiltinExit` -> `FunctionToAddress`-registered runtime call with `ExitFrame` + shadow-frame GC relocation, `ObjectPair` 2-word `CEntry`, `DirectCEntry`, `DoubleToI`, `MemCopyUint8Uint8`, and overlapping `MemMove`.
+- `prepare-webengine --check` verified the full series through `0551` (`check-0551.out`).
+
+**Next steps (remaining 60 `ASM` builtins):**
+
+- Call / Construct / Function.prototype / Reflect family (24): `CallFunction_*`, `Call_*`, `CallBoundFunction`, `CallVarargs`, `CallForwardVarargs`, `CallFunctionForwardVarargs`, `Construct*`, `JSConstructStubGeneric`, `JSBuiltinsConstructStub`, `FunctionPrototype{Apply,Call}`, `Reflect{Apply,Construct}`.
+- API Callback / Getter family (4): `CallApiCallbackGeneric`, `CallApiCallbackOptimized{,NoProfiling}`, `CallApiGetter` (must store a typed `Isolate*` in `kIsolateIndex`).
+- Interpreter push-args / resume / enter family (11): `InterpreterPushArgs*`, `InterpreterForwardAllArgsThenConstruct`, `InterpreterEnterAt{,Next}Bytecode`, `ResumeGeneratorTrampoline`.
+- RegExp / ContinueTo* (6) and jitless-only Deopt / Baseline / Maglev / OSR / WasmCEntry stubs (15).
 
 ## Resume from patch 0550
 

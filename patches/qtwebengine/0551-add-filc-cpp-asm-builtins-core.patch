@@ -1,0 +1,818 @@
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -0,0 +1,815 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Hand-written C++ implementations of V8's ASM builtins for Fil-C.
++//
++// Under Fil-C, executable code generation is disallowed (mmap/mprotect with
++// PROT_EXEC return EINVAL), so CSA/Torque/bytecode-handler builtins are emitted
++// as C++ by mksnapshot (filc-cpp-emitter.cc) and the hand-written x64 ASM
++// builtins are replaced here using the same register-file ABI
++// (src/builtins/filc/filc-builtin-abi.h) and shadow stack layout.
++
++#if defined(__FILC__)
++
++#include "src/builtins/filc/filc-builtin-abi.h"
++
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "src/base/filc-address-space.h"
++#include "src/builtins/builtins.h"
++#include "src/execution/frame-constants.h"
++#include "src/execution/frames.h"
++#include "src/execution/isolate-inl.h"
++#include "src/execution/thread-local-top.h"
++#include "src/interpreter/interpreter.h"
++#include "src/objects/bytecode-array-inl.h"
++#include "src/objects/js-function-inl.h"
++#include "src/objects/objects-inl.h"
++#include "src/objects/shared-function-info-inl.h"
++#include "src/objects/smi.h"
++#include "src/roots/roots-inl.h"
++#include "src/runtime/runtime-utils.h"
++#include "src/utils/utils.h"
++
++namespace v8::internal {
++namespace {
++
++using filc_v8::BuiltinFn;
++using filc_v8::FilcFrameInfo;
++using filc_v8::fret;
++using filc_v8::fw;
++
++inline Address AddressOf(fw p) { return reinterpret_cast<Address>(p); }
++
++inline Isolate* IsolateOf(fw root) {
++  return reinterpret_cast<Isolate*>(static_cast<char*>(root) -
++                                    Isolate::isolate_root_bias());
++}
++
++inline fw TaggedToWord(Address addr) {
++  if (HAS_SMI_TAG(addr)) return filc_v8::w(addr);
++  return v8::base::AddressToPointer<char>(addr);
++}
++
++inline fw PointerToWord(void* p) { return static_cast<fw>(p); }
++
++// Helper for resolving a C function pointer passed in r3 (rbx).
++template <typename Fn>
++inline Fn ResolveCFunction(fw raw) {
++  if (filc_v8::cap(raw)) return reinterpret_cast<Fn>(raw);
++  return v8::base::FunctionFromAddress<Fn>(filc_v8::u64(raw));
++}
++
++// Per-thread shadow stack for JSEntry invocations. Re-entrant JSEntry calls
++// nest on the active shadow stack via thread_local_top()->js_entry_sp_.
++struct ThreadShadowStack {
++  static constexpr size_t kDefaultSize = 1024 * 1024;  // 1 MiB
++  fw base = nullptr;
++  size_t size = 0;
++
++  fw EnsureTop() {
++    if (!base) {
++      base = filc_v8::filc_v8_shadow_stack_alloc(kDefaultSize);
++      size = kDefaultSize;
++    }
++    return base + size - 64;
++  }
++
++  ~ThreadShadowStack() {
++    if (base) {
++      filc_v8::filc_v8_shadow_stack_free(base);
++      base = nullptr;
++      size = 0;
++    }
++  }
++};
++
++thread_local ThreadShadowStack g_shadow_stack;
++
++// ---------------------------------------------------------------------------
++// CEntry family
++// ---------------------------------------------------------------------------
++
++enum class FilcArgvMode { kStack, kRegister };
++
++using RuntimeFn1 = Address (*)(int, Address*, Isolate*);
++using RuntimeFn2 = ObjectPair (*)(int, Address*, Isolate*);
++
++template <int kResultSize, FilcArgvMode kArgvMode, bool kBuiltinExit>
++fret FilcCEntryImpl(const FilcFrameInfo* frame_info, FILC_BUILTIN_PARAMS) {
++  (void)r1;
++  (void)r2;
++  (void)r6;
++  (void)r7;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r14;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++
++  Isolate* isolate = IsolateOf(r13);
++  ThreadLocalTop* top = isolate->thread_local_top();
++
++  // Build V8 ExitFrame (or BuiltinExitFrame) on the shadow stack:
++  //   fp + 8  : return slot (&FilcFrameInfo)
++  //   fp      : saved caller fp (r5)
++  //   fp - 8  : frame type marker (EXIT or BUILTIN_EXIT)
++  //   fp - 16 : ExitFrameConstants::kSPOffset (points at sp)
++  fw sp = r4 - 16;
++  filc_v8::st_w(sp + 8, PointerToWord(const_cast<FilcFrameInfo*>(frame_info)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++  const StackFrame::Type frame_type =
++      kBuiltinExit ? StackFrame::BUILTIN_EXIT : StackFrame::EXIT;
++  filc_v8::st_w(
++      fp - 8,
++      filc_v8::w(static_cast<uint64_t>(StackFrame::TypeToMarker(frame_type))));
++  sp = fp - 16;
++  filc_v8::st_w(fp - 16, sp);
++
++  const int argc = static_cast<int>(filc_v8::u64(r0));
++  fw argv_ptr;
++  if constexpr (kArgvMode == FilcArgvMode::kStack) {
++    // Matches x64 Generate_CEntry:
++    //   offset = StandardFrameConstants::kFixedFrameSizeAboveFp - kSystemPointerSize
++    //   argv = fp + argc * kSystemPointerSize + offset
++    constexpr intptr_t kOffset =
++        StandardFrameConstants::kFixedFrameSizeAboveFp - kSystemPointerSize;
++    argv_ptr = fp + static_cast<intptr_t>(argc) * kSystemPointerSize + kOffset;
++  } else {
++    argv_ptr = r15;
++  }
++
++  // Publish ExitFrame to ThreadLocalTop so StackFrameIterator starts here.
++  const Address saved_c_entry_fp = top->c_entry_fp_;
++  const Address saved_c_function = top->c_function_;
++  top->c_entry_fp_ = AddressOf(fp);
++  top->c_function_ = AddressOf(r3);
++
++  fw ret0 = nullptr;
++  fw ret2 = nullptr;
++  if constexpr (kResultSize == 1) {
++    RuntimeFn1 fn = ResolveCFunction<RuntimeFn1>(r3);
++    Address res = fn(argc, reinterpret_cast<Address*>(argv_ptr), isolate);
++    ret0 = TaggedToWord(res);
++  } else {
++    RuntimeFn2 fn = ResolveCFunction<RuntimeFn2>(r3);
++    ObjectPair res = fn(argc, reinterpret_cast<Address*>(argv_ptr), isolate);
++    ret0 = TaggedToWord(res.x);
++    ret2 = TaggedToWord(res.y);
++  }
++
++  top->c_entry_fp_ = saved_c_entry_fp;
++  top->c_function_ = saved_c_function;
++  return fret{ret0, ret2, 0.0, 0.0};
++}
++
++// ---------------------------------------------------------------------------
++// JSEntry / JSEntryTrampoline helpers
++// ---------------------------------------------------------------------------
++
++// Weak declarations for Call/Construct ASM builtins (implemented in later
++// batches); JSEntryTrampoline falls back to direct builtin dispatch if a
++// standalone test only links a subset of builtins.
++__attribute__((weak)) FILC_BUILTIN_DECL(Call_ReceiverIsAny);
++__attribute__((weak)) FILC_BUILTIN_DECL(Construct);
++__attribute__((weak)) FILC_BUILTIN_DECL(RunMicrotasks);
++
++fret FilcJSEntryTrampolineImpl(const FilcFrameInfo* frame_info,
++                               bool is_construct, FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r3;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++
++  // Parameters passed by FilcJSEntry:
++  //   r6 (rsi) : new_target
++  //   r2 (rdx) : function (tagged JSFunction)
++  //   r1 (rcx) : receiver
++  //   r8       : argc (raw intptr)
++  //   r9       : argv (Address**)
++  //   r4 (rsp) : shadow stack pointer
++  //   r5 (rbp) : EntryFrame fp
++  //   r13      : isolate root
++  //   r14      : pointer compression cage base
++  Isolate* isolate = IsolateOf(r13);
++  fw new_target = r6;
++  fw function = r2;
++  fw receiver = r1;
++  intptr_t argc = static_cast<intptr_t>(filc_v8::u64(r8));
++  Address** argv = reinterpret_cast<Address**>(r9);
++
++  // Build an INTERNAL frame on the shadow stack.
++  fw sp = r4 - 16;
++  filc_v8::st_w(sp + 8, PointerToWord(const_cast<FilcFrameInfo*>(frame_info)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++  filc_v8::st_w(
++      fp - 8, filc_v8::w(static_cast<uint64_t>(
++                  StackFrame::TypeToMarker(StackFrame::INTERNAL))));
++  sp = fp - 8;
++
++  // Load caller context from isolate.
++  fw context = TaggedToWord(isolate->context().ptr());
++
++  // Push function onto the shadow stack (matches Generate_JSEntryTrampolineHelper).
++  sp -= 8;
++  filc_v8::st_w(sp, function);
++
++  // Push arguments in reverse order (arg[argc-1] .. arg[0]), then receiver at
++  // lowest address so callee sees receiver at fp + 16, arg0 at fp + 24, etc.
++  for (intptr_t i = argc - 1; i >= 0; --i) {
++    sp -= 8;
++    Address arg_val = *argv[i];
++    filc_v8::st_w(sp, TaggedToWord(arg_val));
++  }
++  sp -= 8;
++  filc_v8::st_w(sp, receiver);
++
++  // JS call convention:
++  //   r0 (rax) = argc (including receiver, i.e. JSParameterCount(argc))
++  //   r2 (rdx) = new_target
++  //   r6 (rsi) = context
++  //   r7 (rdi) = function
++  //   r4 (rsp) = sp
++  //   r5 (rbp) = fp
++  fw call_argc = filc_v8::w(static_cast<uint64_t>(argc + 1));
++  BuiltinFn target_fn = nullptr;
++  if (is_construct && &filc_builtin_Construct != nullptr) {
++    target_fn = &filc_builtin_Construct;
++  } else if (!is_construct && &filc_builtin_Call_ReceiverIsAny != nullptr) {
++    target_fn = &filc_builtin_Call_ReceiverIsAny;
++  } else {
++    // Direct dispatch through the JSFunction's Code object when Call/Construct
++    // ASM builtins are not linked.
++    Tagged<JSFunction> js_fn =
++        Cast<JSFunction>(Tagged<Object>(AddressOf(function)));
++    target_fn = filc_v8::filc_v8_builtin_entry(
++        r13, static_cast<uint64_t>(js_fn->code(isolate)->builtin_id()));
++  }
++
++  return target_fn(call_argc, nullptr, new_target, nullptr, sp, fp, context,
++                   function, nullptr, nullptr, nullptr, nullptr, nullptr, r13,
++                   r14, nullptr, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++}
++
++}  // namespace
++}  // namespace v8::internal
++
++extern "C" {
++
++using filc_v8::BuiltinFn;
++using filc_v8::FilcFrameInfo;
++using filc_v8::fret;
++using filc_v8::fw;
++using v8::internal::Address;
++using v8::internal::Builtin;
++using v8::internal::BytecodeArray;
++using v8::internal::Cast;
++using v8::internal::EntryFrameConstants;
++using v8::internal::FilcArgvMode;
++using v8::internal::Isolate;
++using v8::internal::IsolateData;
++using v8::internal::JSFunction;
++using v8::internal::kNullAddress;
++using v8::internal::Object;
++using v8::internal::ReadOnlyRoots;
++using v8::internal::Smi;
++using v8::internal::StackFrame;
++using v8::internal::Tagged;
++using v8::internal::ThreadLocalTop;
++
++#define DEFINE_FILC_ASM_FRAME_INFO(Name, BuiltinEnum, Fixed, Flags) \
++  extern const FilcFrameInfo filc_frame_info_##Name = {             \
++      filc_v8::kFilcFrameInfoMagic,                                 \
++      #Name,                                                        \
++      static_cast<int32_t>(Builtin::BuiltinEnum),                   \
++      Fixed,                                                        \
++      0,                                                            \
++      0,                                                            \
++      Flags}
++
++// ---------------------------------------------------------------------------
++// 1. CEntry family (6 variants) + DirectCEntry
++// ---------------------------------------------------------------------------
++
++DEFINE_FILC_ASM_FRAME_INFO(CEntry_Return1_ArgvOnStack_NoBuiltinExit,
++                           kCEntry_Return1_ArgvOnStack_NoBuiltinExit, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CEntry_Return1_ArgvOnStack_BuiltinExit,
++                           kCEntry_Return1_ArgvOnStack_BuiltinExit, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CEntry_Return2_ArgvOnStack_NoBuiltinExit,
++                           kCEntry_Return2_ArgvOnStack_NoBuiltinExit, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CEntry_Return2_ArgvOnStack_BuiltinExit,
++                           kCEntry_Return2_ArgvOnStack_BuiltinExit, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CEntry_Return1_ArgvInRegister_NoBuiltinExit,
++                           kCEntry_Return1_ArgvInRegister_NoBuiltinExit, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(CEntry_Return2_ArgvInRegister_NoBuiltinExit,
++                           kCEntry_Return2_ArgvInRegister_NoBuiltinExit, 2, 0);
++DEFINE_FILC_ASM_FRAME_INFO(DirectCEntry, kDirectCEntry, 1, 0);
++
++fret filc_builtin_CEntry_Return1_ArgvOnStack_NoBuiltinExit(
++    FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcCEntryImpl<1, FilcArgvMode::kStack, false>(
++      &filc_frame_info_CEntry_Return1_ArgvOnStack_NoBuiltinExit, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++fret filc_builtin_CEntry_Return1_ArgvOnStack_BuiltinExit(FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcCEntryImpl<1, FilcArgvMode::kStack, true>(
++      &filc_frame_info_CEntry_Return1_ArgvOnStack_BuiltinExit, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++fret filc_builtin_CEntry_Return2_ArgvOnStack_NoBuiltinExit(
++    FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcCEntryImpl<2, FilcArgvMode::kStack, false>(
++      &filc_frame_info_CEntry_Return2_ArgvOnStack_NoBuiltinExit, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++fret filc_builtin_CEntry_Return2_ArgvOnStack_BuiltinExit(FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcCEntryImpl<2, FilcArgvMode::kStack, true>(
++      &filc_frame_info_CEntry_Return2_ArgvOnStack_BuiltinExit, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++fret filc_builtin_CEntry_Return1_ArgvInRegister_NoBuiltinExit(
++    FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcCEntryImpl<1, FilcArgvMode::kRegister, false>(
++      &filc_frame_info_CEntry_Return1_ArgvInRegister_NoBuiltinExit, r0, r1, r2,
++      r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
++      x4, x5, x6, x7);
++}
++
++fret filc_builtin_CEntry_Return2_ArgvInRegister_NoBuiltinExit(
++    FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcCEntryImpl<2, FilcArgvMode::kRegister, false>(
++      &filc_frame_info_CEntry_Return2_ArgvInRegister_NoBuiltinExit, r0, r1, r2,
++      r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
++      x4, x5, x6, x7);
++}
++
++fret filc_builtin_DirectCEntry(FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r1;
++  (void)r2;
++  (void)r3;
++  (void)r4;
++  (void)r5;
++  (void)r6;
++  (void)r7;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r13;
++  (void)r14;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++  // DirectCEntry calls the C function in r10 with arguments in C arg regs
++  // (rdi=r7, rsi=r6, rdx=r2, rcx=r1).
++  using DirectFn = fw (*)(fw, fw, fw, fw);
++  DirectFn fn = v8::internal::ResolveCFunction<DirectFn>(r10);
++  fw res = fn(r7, r6, r2, r1);
++  return fret{res, nullptr, 0.0, 0.0};
++}
++
++// ---------------------------------------------------------------------------
++// 2. JSEntry / JSConstructEntry / JSRunMicrotasksEntry + Trampolines
++// ---------------------------------------------------------------------------
++
++DEFINE_FILC_ASM_FRAME_INFO(JSEntry, kJSEntry, 11, 0);
++DEFINE_FILC_ASM_FRAME_INFO(JSConstructEntry, kJSConstructEntry, 11, 0);
++DEFINE_FILC_ASM_FRAME_INFO(JSRunMicrotasksEntry, kJSRunMicrotasksEntry, 11, 0);
++DEFINE_FILC_ASM_FRAME_INFO(JSEntryTrampoline, kJSEntryTrampoline, 1,
++                           filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(JSConstructEntryTrampoline,
++                           kJSConstructEntryTrampoline, 1,
++                           filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(RunMicrotasksTrampoline, kRunMicrotasksTrampoline, 1,
++                           0);
++
++fret filc_builtin_JSEntryTrampoline(FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcJSEntryTrampolineImpl(
++      &filc_frame_info_JSEntryTrampoline, false, r0, r1, r2, r3, r4, r5, r6, r7,
++      r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
++fret filc_builtin_JSConstructEntryTrampoline(FILC_BUILTIN_PARAMS) {
++  return v8::internal::FilcJSEntryTrampolineImpl(
++      &filc_frame_info_JSConstructEntryTrampoline, true, r0, r1, r2, r3, r4, r5,
++      r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6,
++      x7);
++}
++
++fret filc_builtin_RunMicrotasksTrampoline(FILC_BUILTIN_PARAMS) {
++  if (&v8::internal::filc_builtin_RunMicrotasks == nullptr) {
++    filc_v8::filc_v8_unsupported("RunMicrotasksTrampoline",
++                                 "RunMicrotasks not linked");
++  }
++  // kCArgRegs[1] (r6 / rsi) is microtask_queue -> pass in r0 (rax).
++  return v8::internal::filc_builtin_RunMicrotasks(
++      r6, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++      x1, x2, x3, x4, x5, x6, x7);
++}
++
++// C++ entry helper for JSEntry / JSConstructEntry / JSRunMicrotasksEntry.
++// Builds a V8 EntryFrame on the Fil-C shadow stack, saves/restores
++// ThreadLocalTop state, and invokes the corresponding trampoline.
++Address filc_v8_js_entry(Isolate* isolate, int32_t entry_builtin_id,
++                         Address new_target, Address function, Address receiver,
++                         intptr_t argc, Address** argv) {
++  const Builtin entry_builtin = static_cast<Builtin>(entry_builtin_id);
++  const bool is_construct = (entry_builtin == Builtin::kJSConstructEntry);
++  const bool is_microtasks = (entry_builtin == Builtin::kJSRunMicrotasksEntry);
++
++  const FilcFrameInfo* info =
++      is_construct    ? &filc_frame_info_JSConstructEntry
++      : is_microtasks ? &filc_frame_info_JSRunMicrotasksEntry
++                      : &filc_frame_info_JSEntry;
++
++  ThreadLocalTop* top = isolate->thread_local_top();
++  fw r13 = reinterpret_cast<char*>(isolate) + Isolate::isolate_root_bias();
++
++  // If this is a nested JSEntry, continue below the current ExitFrame on the
++  // active shadow stack; otherwise start at the top of the thread shadow stack.
++  fw sp;
++  if (top->c_entry_fp_ != kNullAddress) {
++    sp = v8::base::AddressToPointer<char>(top->c_entry_fp_) - 64;
++  } else {
++    sp = v8::internal::g_shadow_stack.EnsureTop();
++  }
++
++  // Build V8 EntryFrame matching EntryFrameConstants (frame-constants-x64.h):
++  //   fp + 8   : return slot (&FilcFrameInfo)
++  //   fp       : saved fp (0)
++  //   fp - 8   : stack frame marker (ENTRY / CONSTRUCT_ENTRY)
++  //   fp - 16  : context (0)
++  //   fp - 24 .. fp - 56 : 5 callee-saved reg slots (unused in C++)
++  //   fp - 64  : kNextExitFrameFPOffset (-8 * 8) = saved c_entry_fp_
++  //   fp - 72  : kNextFastCallFrameFPOffset (-9 * 8) = saved fast_c_call_fp
++  //   fp - 80  : kNextFastCallFramePCOffset (-10 * 8) = saved fast_c_call_pc
++  //   fp - 88  : outermost marker (1 if outermost, 0 if nested)
++  sp -= 16;
++  filc_v8::st_w(sp + 8,
++                v8::internal::PointerToWord(const_cast<FilcFrameInfo*>(info)));
++  filc_v8::st_w(sp, nullptr);
++  fw fp = sp;
++
++  const StackFrame::Type frame_type =
++      is_construct ? StackFrame::CONSTRUCT_ENTRY : StackFrame::ENTRY;
++  filc_v8::st_w(
++      fp - 8,
++      filc_v8::w(static_cast<uint64_t>(StackFrame::TypeToMarker(frame_type))));
++  filc_v8::st_w(fp - 16, nullptr);
++  for (int i = 3; i <= 7; ++i) {
++    filc_v8::st_w(fp - 8 * i, nullptr);
++  }
++
++  fw fast_fp_slot = r13 + IsolateData::fast_c_call_caller_fp_offset();
++  fw fast_pc_slot = r13 + IsolateData::fast_c_call_caller_pc_offset();
++  const Address saved_c_entry_fp = top->c_entry_fp_;
++  const Address saved_fast_fp = filc_v8::u64(filc_v8::ld_w(fast_fp_slot));
++  const Address saved_fast_pc = filc_v8::u64(filc_v8::ld_w(fast_pc_slot));
++  const Address saved_handler = top->handler_;
++  const Address saved_js_entry_sp = top->js_entry_sp_;
++
++  filc_v8::st_w(fp + EntryFrameConstants::kNextExitFrameFPOffset,
++                filc_v8::w(saved_c_entry_fp));
++  filc_v8::st_w(fp + EntryFrameConstants::kNextFastCallFrameFPOffset,
++                filc_v8::w(saved_fast_fp));
++  filc_v8::st_w(fp + EntryFrameConstants::kNextFastCallFramePCOffset,
++                filc_v8::w(saved_fast_pc));
++
++  const bool is_outermost = (saved_js_entry_sp == kNullAddress);
++  sp = fp + EntryFrameConstants::kNextFastCallFramePCOffset - 8;
++  filc_v8::st_w(sp, filc_v8::w(is_outermost ? 1 : 0));
++  if (is_outermost) {
++    top->js_entry_sp_ = v8::internal::AddressOf(fp);
++  }
++  top->c_entry_fp_ = kNullAddress;
++  filc_v8::st_w(fast_fp_slot, nullptr);
++  filc_v8::st_w(fast_pc_slot, nullptr);
++
++  fw r14 =
++      v8::base::AddressToPointer<char>(v8::internal::V8HeapCompressionScheme::base());
++
++  BuiltinFn trampoline = is_construct    ? &filc_builtin_JSConstructEntryTrampoline
++                         : is_microtasks ? &filc_builtin_RunMicrotasksTrampoline
++                                         : &filc_builtin_JSEntryTrampoline;
++
++  fret res = trampoline(
++      nullptr,                                   // r0
++      v8::internal::TaggedToWord(receiver),      // r1 (rcx)
++      v8::internal::TaggedToWord(function),      // r2 (rdx)
++      nullptr,                                   // r3
++      sp,                                        // r4 (rsp)
++      fp,                                        // r5 (rbp)
++      v8::internal::TaggedToWord(new_target),    // r6 (rsi)
++      r13,                                       // r7 (rdi)
++      filc_v8::w(static_cast<uint64_t>(argc)),   // r8
++      v8::internal::PointerToWord(argv),         // r9
++      nullptr, nullptr, nullptr,                 // r10..r12
++      r13,                                       // r13
++      r14,                                       // r14
++      nullptr,                                   // r15
++      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++
++  // Restore ThreadLocalTop state.
++  top->c_entry_fp_ = saved_c_entry_fp;
++  filc_v8::st_w(fast_fp_slot, filc_v8::w(saved_fast_fp));
++  filc_v8::st_w(fast_pc_slot, filc_v8::w(saved_fast_pc));
++  top->handler_ = saved_handler;
++  if (is_outermost) {
++    top->js_entry_sp_ = kNullAddress;
++  }
++
++  return v8::internal::AddressOf(res.r0);
++}
++
++fret filc_builtin_JSEntry(FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r7);
++  Address ret = filc_v8_js_entry(
++      isolate, static_cast<int32_t>(Builtin::kJSEntry),
++      v8::internal::AddressOf(r6), v8::internal::AddressOf(r2),
++      v8::internal::AddressOf(r1), static_cast<intptr_t>(filc_v8::u64(r8)),
++      reinterpret_cast<Address**>(r9));
++  return fret{v8::internal::TaggedToWord(ret), nullptr, 0.0, 0.0};
++}
++
++fret filc_builtin_JSConstructEntry(FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r7);
++  Address ret = filc_v8_js_entry(
++      isolate, static_cast<int32_t>(Builtin::kJSConstructEntry),
++      v8::internal::AddressOf(r6), v8::internal::AddressOf(r2),
++      v8::internal::AddressOf(r1), static_cast<intptr_t>(filc_v8::u64(r8)),
++      reinterpret_cast<Address**>(r9));
++  return fret{v8::internal::TaggedToWord(ret), nullptr, 0.0, 0.0};
++}
++
++fret filc_builtin_JSRunMicrotasksEntry(FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r7);
++  Address ret = filc_v8_js_entry(
++      isolate, static_cast<int32_t>(Builtin::kJSRunMicrotasksEntry),
++      v8::internal::AddressOf(r6), 0, 0, 0, nullptr);
++  return fret{v8::internal::TaggedToWord(ret), nullptr, 0.0, 0.0};
++}
++
++// ---------------------------------------------------------------------------
++// 3. InterpreterEntryTrampoline (+ ForProfiling)
++// ---------------------------------------------------------------------------
++
++DEFINE_FILC_ASM_FRAME_INFO(InterpreterEntryTrampoline,
++                           kInterpreterEntryTrampoline, 6,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++DEFINE_FILC_ASM_FRAME_INFO(InterpreterEntryTrampolineForProfiling,
++                           kInterpreterEntryTrampolineForProfiling, 6,
++                           filc_v8::kFilcFrameFlagJS |
++                               filc_v8::kFilcFrameFlagTaggedOutgoingParams);
++
++static fret FilcInterpreterEntryImpl(const FilcFrameInfo* frame_info,
++                                     FILC_BUILTIN_PARAMS) {
++  (void)r1;
++  (void)r3;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++
++  // JS call convention in:
++  //   r0 (rax) : argc
++  //   r2 (rdx) : new.target
++  //   r4 (rsp) : shadow sp (incoming args at r4 + 0, ...)
++  //   r5 (rbp) : caller fp
++  //   r6 (rsi) : context
++  //   r7 (rdi) : closure (JSFunction)
++  //   r13      : isolate root
++  //   r14      : cage base
++  Isolate* isolate = v8::internal::IsolateOf(r13);
++  Tagged<JSFunction> closure =
++      Cast<JSFunction>(Tagged<Object>(v8::internal::AddressOf(r7)));
++  Tagged<BytecodeArray> bytecode_array =
++      closure->shared()->GetBytecodeArray(isolate);
++  Tagged<Object> feedback_vector = closure->raw_feedback_cell()->value();
++
++  // Build V8 INTERPRETED frame (matches Generate_InterpreterEntryTrampoline):
++  //   fp + 8   : return slot (&FilcFrameInfo)
++  //   fp       : saved caller fp (r5)
++  //   fp - 8   : context (r6)
++  //   fp - 16  : function (r7)
++  //   fp - 24  : argc (r0)
++  //   fp - 32  : bytecode_array
++  //   fp - 40  : Smi(bytecode_offset)
++  //   fp - 48  : feedback_vector
++  //   fp - 56 .. fp - 48 - frame_size : local register file (initialized to undefined)
++  fw sp = r4 - 16;
++  filc_v8::st_w(sp + 8,
++                v8::internal::PointerToWord(const_cast<FilcFrameInfo*>(frame_info)));
++  filc_v8::st_w(sp, r5);
++  fw fp = sp;
++
++  const int32_t initial_offset =
++      BytecodeArray::kHeaderSize - v8::internal::kHeapObjectTag;
++  fw bytecode_word = v8::internal::TaggedToWord(bytecode_array.ptr());
++  fw feedback_word = v8::internal::TaggedToWord(feedback_vector.ptr());
++  fw undefined_word =
++      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++
++  filc_v8::st_w(fp - 8, r6);
++  filc_v8::st_w(fp - 16, r7);
++  filc_v8::st_w(fp - 24, r0);
++  filc_v8::st_w(fp - 32, bytecode_word);
++  filc_v8::st_w(fp - 40, filc_v8::w(Smi::FromInt(initial_offset).ptr()));
++  filc_v8::st_w(fp - 48, feedback_word);
++  sp = fp - 48;
++
++  const int32_t frame_size = bytecode_array->frame_size();
++  const int32_t reg_count = frame_size / v8::internal::kSystemPointerSize;
++  for (int32_t i = 0; i < reg_count; ++i) {
++    sp -= 8;
++    filc_v8::st_w(sp, undefined_word);
++  }
++
++  // Optional incoming new.target / generator object register.
++  const int32_t new_target_reg =
++      bytecode_array->incoming_new_target_or_generator_register().index();
++  if (new_target_reg != 0) {
++    filc_v8::st_w(
++        fp + static_cast<intptr_t>(new_target_reg) * v8::internal::kSystemPointerSize,
++        r2);
++  }
++
++  // Dispatch to the first bytecode handler in the interpreter dispatch table.
++  //   r0  = accumulator (undefined)
++  //   r4  = sp (bottom of local register file)
++  //   r5  = fp (INTERPRETED frame fp)
++  //   r9  = bytecode offset (BytecodeArray::kHeaderSize - kHeapObjectTag)
++  //   r12 = bytecode_array (tagged pointer)
++  //   r15 = interpreter_dispatch_table
++  fw dispatch_table = v8::base::AddressToPointer<char>(
++      isolate->interpreter()->dispatch_table_address());
++  uint8_t first_bytecode = filc_v8::ld<uint8_t>(
++      filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(initial_offset))));
++  fw handler_word = filc_v8::ld_w(
++      filc_v8::w_add(dispatch_table, filc_v8::w(static_cast<uint64_t>(first_bytecode) * 8)));
++  BuiltinFn handler = reinterpret_cast<BuiltinFn>(handler_word);
++
++  return handler(undefined_word, nullptr, nullptr, nullptr, sp, fp, r6, r7,
++                 nullptr, filc_v8::w(static_cast<uint64_t>(initial_offset)),
++                 nullptr, nullptr, bytecode_word, r13, r14, dispatch_table, 0.0,
++                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++}
++
++fret filc_builtin_InterpreterEntryTrampoline(FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterEntryImpl(&filc_frame_info_InterpreterEntryTrampoline,
++                                  r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10,
++                                  r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                  x5, x6, x7);
++}
++
++fret filc_builtin_InterpreterEntryTrampolineForProfiling(FILC_BUILTIN_PARAMS) {
++  return FilcInterpreterEntryImpl(
++      &filc_frame_info_InterpreterEntryTrampolineForProfiling, r0, r1, r2, r3,
++      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++      x5, x6, x7);
++}
++
++// ---------------------------------------------------------------------------
++// 4. Utility ASM builtins: DoubleToI, MemCopyUint8Uint8, MemMove
++// ---------------------------------------------------------------------------
++
++fret filc_builtin_DoubleToI(FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r1;
++  (void)r2;
++  (void)r3;
++  (void)r4;
++  (void)r5;
++  (void)r6;
++  (void)r7;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r13;
++  (void)r14;
++  (void)r15;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++  uint32_t res = filc_v8::js_trunc32(x0);
++  return fret{filc_v8::w(static_cast<uint64_t>(res)), nullptr, 0.0, 0.0};
++}
++
++fret filc_builtin_MemCopyUint8Uint8(FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r3;
++  (void)r4;
++  (void)r5;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r13;
++  (void)r14;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++  // x64 C-call convention: rdi (r7) = dst, rsi (r6) = src, rdx (r2) = len.
++  size_t len = static_cast<size_t>(filc_v8::u64(r2));
++  if (len > 0) {
++    memcpy(filc_v8::at(r7, len), filc_v8::at(r6, len), len);
++  }
++  return fret{r7, nullptr, 0.0, 0.0};
++}
++
++fret filc_builtin_MemMove(FILC_BUILTIN_PARAMS) {
++  (void)r0;
++  (void)r3;
++  (void)r4;
++  (void)r5;
++  (void)r8;
++  (void)r9;
++  (void)r10;
++  (void)r11;
++  (void)r12;
++  (void)r13;
++  (void)r14;
++  (void)r15;
++  (void)x0;
++  (void)x1;
++  (void)x2;
++  (void)x3;
++  (void)x4;
++  (void)x5;
++  (void)x6;
++  (void)x7;
++  // x64 C-call convention: rdi (r7) = dst, rsi (r6) = src, rdx (r2) = len.
++  size_t len = static_cast<size_t>(filc_v8::u64(r2));
++  if (len > 0) {
++    memmove(filc_v8::at(r7, len), filc_v8::at(r6, len), len);
++  }
++  return fret{r7, nullptr, 0.0, 0.0};
++}
++
++}  // extern "C"
++
++#endif  // defined(__FILC__)

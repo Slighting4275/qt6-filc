@@ -4,6 +4,15 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0551`
+
+- Started Step 5 (rewriting V8's 78 `ASM` builtins in C++ for Fil-C) in patch `0551` (`src/builtins/filc/filc-asm-builtins.cc`), implementing the first 18 core builtins:
+  - All 6 `CEntry_*` variants plus `DirectCEntry`, building V8 `ExitFrame` / `BuiltinExitFrame` records on the Fil-C shadow stack, updating `ThreadLocalTop::c_entry_fp_` / `c_function_`, invoking runtime functions through `FunctionFromAddress`, and returning 1-word or 2-word `ObjectPair` results.
+  - `JSEntry`, `JSConstructEntry`, `JSRunMicrotasksEntry`, `JSEntryTrampoline`, `JSConstructEntryTrampoline`, and `RunMicrotasksTrampoline`, building x64-layout `EntryFrame` and `INTERNAL` frames on a thread-local Fil-C shadow stack.
+  - `InterpreterEntryTrampoline` and `InterpreterEntryTrampolineForProfiling`, building `INTERPRETED` frames and dispatching into the bytecode handler table.
+  - `DoubleToI`, `MemCopyUint8Uint8`, and `MemMove`.
+- Added the `v8-filc-asm-builtins` regression, passing at `-O0` and `-O2` when linked against `filc-asm-builtins.cc`, `filc-address-space.cc`, and the emitted `ReturnReceiver.cc` — including an end-to-end `ReturnReceiver` -> real `CEntry_Return1_ArgvOnStack_NoBuiltinExit` -> registered runtime call with `ExitFrame` + shadow-frame GC relocation. [Regression](tests/webengine/v8-filc-asm-builtins.cpp) · [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0550`
 
 - Implemented Step 3 of the Fil-C V8 builtin ABI (shadow frame record, live-across-call GC root spilling, `StackFrameIterator` integration, and capability-preserving exception unwinding) in patch `0550`.
