@@ -4,7 +4,20 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0553` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0553` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0554` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0554` on 2026-12-07.
+
+## Resume from patch 0554
+
+Patch `0554` wires the Fil-C C++ builtin runtime into V8 (`filc-builtin-table.cc` with all 2,137 entries + `CPP` trampolines, all 91 / 91 `ASM` entries including Wasm, `Execution::Invoke` -> `filc_v8_js_entry` / `filc_v8_js_run_microtasks`, `Interpreter::filc_dispatch_table_`, and pure-C++ `.rodata` `.cc` emission in `EmbeddedFileWriter`). Work is in `build/port-tests/webengine-filc-resume-0554`.
+
+**Verification:**
+
+- `tests/webengine/v8-filc-builtin-table.cpp` passed at `-O0` and `-O2`, verifying `filc_builtin_table_size == Builtins::kBuiltinCount`, all 91 / 91 ASM entries non-null, `DoubleToI` and emitted `ReturnReceiver` dispatch, out-of-range `filc_v8_try_builtin_entry`, and `CPP` builtin trampoline `kEmptyFunction` -> `CEntry_Return1_ArgvOnStack_BuiltinExit` -> `Builtin_EmptyFunction`.
+- `prepare-webengine --check` verified the full series through `0554` (`check-0554.out`).
+
+**Next step (Step 6B):**
+
+- Wire `v8/BUILD.gn` (`v8_snapshot` + stage-1 `mksnapshot` emitting `embedded.cc` + the 1,706 C++ builtins compiled with Fil-C patch `0024` + `filc-builtin-table.cc` + `filc-builtin-runtime.cc` + `filc-asm-builtins.cc`), link `d8` / `QtWebEngineCore`, and run JavaScript!
 
 ## Resume from patch 0553
 

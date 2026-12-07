@@ -1,0 +1,391 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -568,6 +568,64 @@
+   return v8::internal::AddressOf(res.r0);
+ }
+ 
++Address filc_v8_js_run_microtasks(Isolate* isolate, void* microtask_queue) {
++  const FilcFrameInfo* info = &filc_frame_info_JSRunMicrotasksEntry;
++  ThreadLocalTop* top = isolate->thread_local_top();
++  fw r13 = reinterpret_cast<char*>(isolate) + Isolate::isolate_root_bias();
++  fw sp = (top->c_entry_fp_ != kNullAddress)
++              ? v8::base::AddressToPointer<char>(top->c_entry_fp_) - 64
++              : v8::internal::g_shadow_stack.EnsureTop();
++
++  sp -= 16;
++  filc_v8::st_w(sp + 8,
++                v8::internal::PointerToWord(const_cast<FilcFrameInfo*>(info)));
++  filc_v8::st_w(sp, nullptr);
++  fw fp = sp;
++  filc_v8::st_w(fp - 8,
++                filc_v8::w(static_cast<uint64_t>(
++                    StackFrame::TypeToMarker(StackFrame::ENTRY))));
++  filc_v8::st_w(fp - 16, nullptr);
++  for (int i = 3; i <= 7; ++i) filc_v8::st_w(fp - 8 * i, nullptr);
++
++  fw fast_fp_slot = r13 + IsolateData::fast_c_call_caller_fp_offset();
++  fw fast_pc_slot = r13 + IsolateData::fast_c_call_caller_pc_offset();
++  const Address saved_c_entry_fp = top->c_entry_fp_;
++  const Address saved_fast_fp = filc_v8::u64(filc_v8::ld_w(fast_fp_slot));
++  const Address saved_fast_pc = filc_v8::u64(filc_v8::ld_w(fast_pc_slot));
++  const Address saved_handler = top->handler_;
++  const Address saved_js_entry_sp = top->js_entry_sp_;
++
++  filc_v8::st_w(fp + EntryFrameConstants::kNextExitFrameFPOffset,
++                filc_v8::w(saved_c_entry_fp));
++  filc_v8::st_w(fp + EntryFrameConstants::kNextFastCallFrameFPOffset,
++                filc_v8::w(saved_fast_fp));
++  filc_v8::st_w(fp + EntryFrameConstants::kNextFastCallFramePCOffset,
++                filc_v8::w(saved_fast_pc));
++
++  const bool is_outermost = (saved_js_entry_sp == kNullAddress);
++  sp = fp + EntryFrameConstants::kNextFastCallFramePCOffset - 8;
++  filc_v8::st_w(sp, filc_v8::w(is_outermost ? 1 : 0));
++  if (is_outermost) top->js_entry_sp_ = v8::internal::AddressOf(fp);
++  top->c_entry_fp_ = kNullAddress;
++  filc_v8::st_w(fast_fp_slot, nullptr);
++  filc_v8::st_w(fast_pc_slot, nullptr);
++
++  fw r14 = v8::base::AddressToPointer<char>(
++      v8::internal::V8HeapCompressionScheme::base());
++  fret res = filc_builtin_RunMicrotasksTrampoline(
++      nullptr, nullptr, nullptr, nullptr, sp, fp,
++      v8::internal::PointerToWord(microtask_queue), r13, nullptr, nullptr,
++      nullptr, nullptr, nullptr, r13, r14, nullptr, 0.0, 0.0, 0.0, 0.0, 0.0,
++      0.0, 0.0, 0.0);
++
++  top->c_entry_fp_ = saved_c_entry_fp;
++  filc_v8::st_w(fast_fp_slot, filc_v8::w(saved_fast_fp));
++  filc_v8::st_w(fast_pc_slot, filc_v8::w(saved_fast_pc));
++  top->handler_ = saved_handler;
++  if (is_outermost) top->js_entry_sp_ = kNullAddress;
++  return v8::internal::AddressOf(res.r0);
++}
++
+ fret filc_builtin_JSEntry(FILC_BUILTIN_PARAMS) {
+   Isolate* isolate = v8::internal::IsolateOf(r7);
+   Address ret = filc_v8_js_entry(
+@@ -698,8 +756,8 @@
+   //   r9  = bytecode offset (BytecodeArray::kHeaderSize - kHeapObjectTag)
+   //   r12 = bytecode_array (tagged pointer)
+   //   r15 = interpreter_dispatch_table
+-  fw dispatch_table = v8::base::AddressToPointer<char>(
+-      isolate->interpreter()->dispatch_table_address());
++  fw dispatch_table = v8::internal::PointerToWord(
++      isolate->interpreter()->filc_dispatch_table());
+   uint8_t first_bytecode = filc_v8::ld<uint8_t>(
+       filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(initial_offset))));
+   fw handler_word = filc_v8::ld_w(
+@@ -1815,8 +1873,8 @@
+   fw bytecode_word = filc_v8::ld_w(r5 - 32);
+   int32_t offset = Smi::ToInt(
+       Tagged<Object>(v8::internal::AddressOf(filc_v8::ld_w(r5 - 40))));
+-  fw dispatch_table = v8::base::AddressToPointer<char>(
+-      isolate->interpreter()->dispatch_table_address());
++  fw dispatch_table = v8::internal::PointerToWord(
++      isolate->interpreter()->filc_dispatch_table());
+   uint8_t opcode = filc_v8::ld<uint8_t>(
+       filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(offset))));
+   fw handler_word = filc_v8::ld_w(filc_v8::w_add(
+@@ -1911,8 +1969,8 @@
+         r2);
+   }
+ 
+-  fw dispatch_table = v8::base::AddressToPointer<char>(
+-      isolate->interpreter()->dispatch_table_address());
++  fw dispatch_table = v8::internal::PointerToWord(
++      isolate->interpreter()->filc_dispatch_table());
+   uint8_t first_bytecode = filc_v8::ld<uint8_t>(filc_v8::w_add(
+       bytecode_word, filc_v8::w(static_cast<uint64_t>(initial_offset))));
+   fw handler_word = filc_v8::ld_w(filc_v8::w_add(
+@@ -2011,6 +2069,19 @@
+ DEFINE_FILC_JITLESS_STUB(MaglevFunctionEntryStackCheck_WithNewTarget)
+ DEFINE_FILC_JITLESS_STUB(MaglevOptimizeCodeOrTailCallOptimizedCodeSlot)
+ DEFINE_FILC_JITLESS_STUB(WasmCEntry)
++DEFINE_FILC_JITLESS_STUB(JSToWasmWrapperAsm)
++DEFINE_FILC_JITLESS_STUB(WasmReturnPromiseOnSuspendAsm)
++DEFINE_FILC_JITLESS_STUB(JSToWasmStressSwitchStacksAsm)
++DEFINE_FILC_JITLESS_STUB(WasmToJsWrapperAsm)
++DEFINE_FILC_JITLESS_STUB(WasmSuspend)
++DEFINE_FILC_JITLESS_STUB(WasmResume)
++DEFINE_FILC_JITLESS_STUB(WasmReject)
++DEFINE_FILC_JITLESS_STUB(WasmTrapHandlerLandingPad)
++DEFINE_FILC_JITLESS_STUB(WasmCompileLazy)
++DEFINE_FILC_JITLESS_STUB(WasmLiftoffFrameSetup)
++DEFINE_FILC_JITLESS_STUB(WasmDebugBreak)
++DEFINE_FILC_JITLESS_STUB(WasmOnStackReplace)
++DEFINE_FILC_JITLESS_STUB(WasmHandleStackOverflow)
+ 
+ #undef DEFINE_FILC_JITLESS_STUB
+ 
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-abi.h
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-abi.h
+@@ -111,6 +111,7 @@
+ uint64_t filc_v8_encode_sandboxed(fw root, fw pointer);
+ // Entry of a builtin by id, for builtin pointer calls, and of a Code object.
+ BuiltinFn filc_v8_builtin_entry(fw root, uint64_t builtin_id);
++BuiltinFn filc_v8_try_builtin_entry(fw root, uint64_t builtin_id);
+ BuiltinFn filc_v8_code_entry(fw root, fw code);
+ // Exceptions unwind through the C++ frames. A throwing callee leaves the
+ // exception pending on the isolate and returns the exception sentinel.
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
+@@ -118,16 +118,23 @@
+       i::TrustedSpaceCompressionScheme::DecompressTagged(raw));
+ }
+ 
+-BuiltinFn filc_v8_builtin_entry(fw root, uint64_t builtin_id) {
++BuiltinFn filc_v8_try_builtin_entry(fw root, uint64_t builtin_id) {
+   (void)root;
+   if (&filc_builtin_table_size == nullptr ||
+-      builtin_id >= static_cast<uint64_t>(filc_builtin_table_size) ||
+-      filc_builtin_table[builtin_id] == nullptr) {
++      builtin_id >= static_cast<uint64_t>(filc_builtin_table_size)) {
++    return nullptr;
++  }
++  return filc_builtin_table[builtin_id];
++}
++
++BuiltinFn filc_v8_builtin_entry(fw root, uint64_t builtin_id) {
++  BuiltinFn fn = filc_v8_try_builtin_entry(root, builtin_id);
++  if (fn == nullptr) {
+     fprintf(stderr, "filc builtins: no C++ entry for builtin %llu\n",
+             static_cast<unsigned long long>(builtin_id));
+     abort();
+   }
+-  return filc_builtin_table[builtin_id];
++  return fn;
+ }
+ 
+ BuiltinFn filc_v8_code_entry(fw root, fw code) {
+--- a/src/3rdparty/chromium/v8/src/execution/execution.cc
++++ b/src/3rdparty/chromium/v8/src/execution/execution.cc
+@@ -4,6 +4,18 @@
+ 
+ #include "src/execution/execution.h"
+ 
++#if defined(__FILC__)
++extern "C" {
++__attribute__((weak)) v8::internal::Address filc_v8_js_entry(
++    v8::internal::Isolate* isolate, int32_t entry_builtin_id,
++    v8::internal::Address new_target, v8::internal::Address function,
++    v8::internal::Address receiver, intptr_t argc,
++    v8::internal::Address** argv);
++__attribute__((weak)) v8::internal::Address filc_v8_js_run_microtasks(
++    v8::internal::Isolate* isolate, void* microtask_queue);
++}
++#endif
++
+ #include "src/api/api-inl.h"
+ #include "src/debug/debug.h"
+ #include "src/execution/frames.h"
+@@ -438,6 +450,14 @@
+       SealHandleScope shs(isolate);
+ 
+       RCS_SCOPE(isolate, RuntimeCallCounterId::kJS_Execution);
++#if defined(__FILC__)
++      if (&filc_v8_js_entry != nullptr) {
++        value = Tagged<Object>(filc_v8_js_entry(
++            isolate, static_cast<int32_t>(code->builtin_id()), orig_func, func,
++            recv, argc,
++            reinterpret_cast<Address**>(const_cast<Address* const*>(argv))));
++      } else
++#endif
+       value = Tagged<Object>(
+           stub_entry.Call(isolate->isolate_data()->isolate_root(), orig_func,
+                           func, recv, JSParameterCount(argc), argv));
+@@ -457,6 +477,12 @@
+       SealHandleScope shs(isolate);
+ 
+       RCS_SCOPE(isolate, RuntimeCallCounterId::kJS_Execution);
++#if defined(__FILC__)
++      if (&filc_v8_js_run_microtasks != nullptr) {
++        value = Tagged<Object>(
++            filc_v8_js_run_microtasks(isolate, params.microtask_queue));
++      } else
++#endif
+       value = Tagged<Object>(stub_entry.Call(
+           isolate->isolate_data()->isolate_root(), params.microtask_queue));
+     }
+--- a/src/3rdparty/chromium/v8/src/interpreter/interpreter.cc
++++ b/src/3rdparty/chromium/v8/src/interpreter/interpreter.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "src/interpreter/interpreter.h"
++#if defined(__FILC__)
++#include "src/builtins/filc/filc-builtin-abi.h"
++#endif
+ 
+ #include <fstream>
+ #include <memory>
+@@ -124,6 +127,11 @@
+   DCHECK(handler->kind() == CodeKind::BYTECODE_HANDLER);
+   size_t index = GetDispatchTableIndex(bytecode, operand_scale);
+   dispatch_table_[index] = handler->instruction_start();
++#if defined(__FILC__)
++  filc_dispatch_table_[index] = reinterpret_cast<void*>(
++      filc_v8::filc_v8_try_builtin_entry(
++          nullptr, static_cast<uint64_t>(handler->builtin_id())));
++#endif
+ }
+ 
+ // static
+--- a/src/3rdparty/chromium/v8/src/interpreter/interpreter.h
++++ b/src/3rdparty/chromium/v8/src/interpreter/interpreter.h
+@@ -92,6 +92,9 @@
+   Address dispatch_table_address() {
+     return reinterpret_cast<Address>(&dispatch_table_[0]);
+   }
++#if defined(__FILC__)
++  void** filc_dispatch_table() { return filc_dispatch_table_; }
++#endif
+ 
+   Address bytecode_dispatch_counters_table() {
+     return reinterpret_cast<Address>(bytecode_dispatch_counters_table_.get());
+@@ -121,6 +124,9 @@
+ 
+   Isolate* isolate_;
+   Address dispatch_table_[kDispatchTableSize];
++#if defined(__FILC__)
++  void* filc_dispatch_table_[kDispatchTableSize] = {};
++#endif
+   std::unique_ptr<uintptr_t[]> bytecode_dispatch_counters_table_;
+   Address interpreter_entry_trampoline_instruction_start_;
+ };
+--- a/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-file-writer.h
++++ b/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-file-writer.h
+@@ -72,6 +72,18 @@
+ 
+     FILE* fp = GetFileDescriptorOrDie(embedded_src_path_);
+ 
++#if defined(__FILC__)
++    // If the output path ends with ".cc", emit pure C++ .rodata arrays instead
++    // of x64 assembly. Fil-C executes builtins via compiled C++ rather than
++    // executable machine code, and only reads the embedded blob as data.
++    const size_t path_len = strlen(embedded_src_path_);
++    if (path_len >= 3 && strcmp(embedded_src_path_ + path_len - 3, ".cc") == 0) {
++      WriteFilcCppEmbeddedFile(fp, blob);
++      fclose(fp);
++      return;
++    }
++#endif
++
+     std::unique_ptr<PlatformEmbeddedFileWriterBase> writer =
+         NewPlatformEmbeddedFileWriter(target_arch_, target_os_);
+     writer->SetFile(fp);
+@@ -164,6 +176,34 @@
+ 
+   void WriteFileEpilogue(PlatformEmbeddedFileWriterBase* w,
+                          const i::EmbeddedData* blob) const;
++#if defined(__FILC__)
++  void WriteFilcCppEmbeddedFile(FILE* fp, const i::EmbeddedData* blob) const {
++    const char* variant = embedded_variant_;
++    auto write_bytes = [fp](const uint8_t* ptr, uint32_t size) {
++      for (uint32_t i = 0; i < size; ++i) {
++        if (i % 16 == 0) fputs("\n  ", fp);
++        fprintf(fp, "%u,", static_cast<unsigned>(ptr[i]));
++      }
++      if (size == 0) fputs("0", fp);
++    };
++    fprintf(fp, "// Generated by Fil-C mksnapshot. Do not edit.\n");
++    fprintf(fp, "#include <cstdint>\n\n");
++    fprintf(fp, "extern \"C\" {\n");
++    fprintf(fp, "alignas(64) const uint8_t v8_%s_embedded_blob_code_[] = {",
++            variant);
++    write_bytes(blob->code(), blob->code_size());
++    fprintf(fp, "\n};\n");
++    fprintf(fp, "uint32_t v8_%s_embedded_blob_code_size_ = %uu;\n\n", variant,
++            blob->code_size());
++    fprintf(fp, "alignas(64) const uint8_t v8_%s_embedded_blob_data_[] = {",
++            variant);
++    write_bytes(blob->data(), blob->data_size());
++    fprintf(fp, "\n};\n");
++    fprintf(fp, "uint32_t v8_%s_embedded_blob_data_size_ = %uu;\n", variant,
++            blob->data_size());
++    fprintf(fp, "}  // extern \"C\"\n");
++  }
++#endif
+ 
+ #if defined(V8_OS_WIN_X64)
+   void WriteUnwindInfoEntry(PlatformEmbeddedFileWriterBase* w,
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-table.cc
+@@ -0,0 +1,77 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Master dispatch table of all V8 builtins for Fil-C, indexed by Builtin id.
++//
++// - CPP builtins get a C++ trampoline that calls CEntry_Return1_ArgvOnStack_BuiltinExit
++//   with the C++ Builtin_<Name> function pointer in r3 (rbx).
++// - ASM builtins resolve to src/builtins/filc/filc-asm-builtins.cc.
++// - TFJ/TFC/TFS/TFH/BCH builtins resolve to the C++ files emitted by
++//   mksnapshot --filc-emit-builtins-dir (declared weak so standalone tests
++//   linking a subset of emitted builtins also link cleanly).
++
++#if defined(__FILC__)
++
++#include "src/builtins/filc/filc-builtin-abi.h"
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "src/builtins/builtins-definitions.h"
++#include "src/builtins/builtins.h"
++
++namespace v8::internal {
++
++class Isolate;
++
++// Forward-declare all CPP builtins (same signature as src/builtins/builtins.cc).
++#define DECLARE_CPP_BUILTIN(Name, ...) \
++  Address Builtin_##Name(int argc, Address* args, Isolate* isolate);
++BUILTIN_LIST_C(DECLARE_CPP_BUILTIN)
++#undef DECLARE_CPP_BUILTIN
++
++}  // namespace v8::internal
++
++extern "C" {
++
++FILC_BUILTIN_DECL(CEntry_Return1_ArgvOnStack_BuiltinExit);
++
++// Trampolines for CPP builtins: pass Builtin_<Name> in r3 (rbx) to CEntry.
++#define DEFINE_FILC_CPP_TRAMPOLINE(Name, ...)                                \
++  ::filc_v8::fret filc_builtin_##Name(FILC_BUILTIN_PARAMS) {                 \
++    return filc_builtin_CEntry_Return1_ArgvOnStack_BuiltinExit(              \
++        r0, r1, r2,                                                          \
++        reinterpret_cast<::filc_v8::fw>(&v8::internal::Builtin_##Name), r4,  \
++        r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,    \
++        x4, x5, x6, x7);                                                     \
++  }
++BUILTIN_LIST_C(DEFINE_FILC_CPP_TRAMPOLINE)
++#undef DEFINE_FILC_CPP_TRAMPOLINE
++
++// Weak declarations for all non-CPP builtins (emitted C++ + ASM).
++#define DECL_FILC_BUILTIN(Name, ...) \
++  __attribute__((weak)) FILC_BUILTIN_DECL(Name);
++BUILTIN_LIST(IGNORE_BUILTIN, DECL_FILC_BUILTIN, DECL_FILC_BUILTIN,
++             DECL_FILC_BUILTIN, DECL_FILC_BUILTIN, DECL_FILC_BUILTIN,
++             DECL_FILC_BUILTIN, DECL_FILC_BUILTIN, DECL_FILC_BUILTIN,
++             DECL_FILC_BUILTIN)
++#undef DECL_FILC_BUILTIN
++
++// Master table indexed by static_cast<int>(Builtin::k<Name>).
++#define TABLE_ENTRY(Name, ...) &filc_builtin_##Name,
++extern const ::filc_v8::BuiltinFn filc_builtin_table[] = {
++    BUILTIN_LIST(TABLE_ENTRY, TABLE_ENTRY, TABLE_ENTRY, TABLE_ENTRY,
++                 TABLE_ENTRY, TABLE_ENTRY, TABLE_ENTRY, TABLE_ENTRY,
++                 TABLE_ENTRY, TABLE_ENTRY)};
++#undef TABLE_ENTRY
++
++static_assert(sizeof(filc_builtin_table) / sizeof(filc_builtin_table[0]) ==
++              static_cast<size_t>(v8::internal::Builtins::kBuiltinCount));
++
++extern const int filc_builtin_table_size =
++    static_cast<int>(v8::internal::Builtins::kBuiltinCount);
++
++}  // extern "C"
++
++#endif  // defined(__FILC__)

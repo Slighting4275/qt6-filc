@@ -4,6 +4,15 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0554`
+
+- Started Step 6 (wiring V8's Fil-C C++ builtin execution path) in patch `0554`:
+  - Added `src/builtins/filc/filc-builtin-table.cc` defining the master 2,137-entry `filc_builtin_table[]` (exact `Builtins::kBuiltinCount` match), generating C++ trampolines for all `CPP` builtins through `CEntry_Return1_ArgvOnStack_BuiltinExit`, and added the 13 `IF_WASM(ASM, ...)` jitless stubs to `filc-asm-builtins.cc` (now **91 / 91** ASM builtins including Wasm).
+  - Added `filc_v8_try_builtin_entry` (`filc-builtin-abi.h`, `filc-builtin-runtime.cc`) and wired `Interpreter::filc_dispatch_table_` (`interpreter.h`, `interpreter.cc`) so bytecode handlers dispatch directly through capability-bearing `BuiltinFn` pointers.
+  - Hooked `Execution::Invoke` (`execution.cc`) under `#if defined(__FILC__)` to call `filc_v8_js_entry` and `filc_v8_js_run_microtasks` (keeping `MicrotaskQueue*`'s Fil-C capability).
+  - Added pure-C++ `.rodata` embedded-blob emission (`WriteFilcCppEmbeddedFile`) to `EmbeddedFileWriter` (`embedded-file-writer.h`) when `--embedded_src` ends with `.cc`, replacing x64 `embedded.S` assembly on Fil-C.
+- Added `tests/webengine/v8-filc-builtin-table.cpp`, passing at `-O0` and `-O2` (verifying `filc_builtin_table_size == Builtins::kBuiltinCount`, all 91 / 91 ASM entries non-null, `DoubleToI` and emitted `ReturnReceiver` dispatch, out-of-range `filc_v8_try_builtin_entry`, and `CPP` builtin trampoline `kEmptyFunction` -> `CEntry_Return1_ArgvOnStack_BuiltinExit` -> `Builtin_EmptyFunction`). [Regression](tests/webengine/v8-filc-builtin-table.cpp) · [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0553`
 
 - Completed Step 5 (all **78 / 78** V8 `ASM` builtins rewritten in C++ for Fil-C) in patch `0553` (`src/builtins/filc/filc-asm-builtins.cc`), adding the final 32 builtins:
