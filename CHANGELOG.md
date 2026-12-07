@@ -4,6 +4,17 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0555`
+
+- **First end-to-end JavaScript execution in V8 14.0.365 under Fil-C (`--jitless`, zero executable JIT, zero assembly builtins)** in patch `0555`:
+  - Compiled all **1,706 / 1,706** emitted C++ builtins (using staged Fil-C patch `0024` compiler) into `libv8_filc_builtins.a` and linked them (via `--whole-archive`) with pure-C++ `.rodata` `embedded-filc.o`, `snapshot-filc.o`, `filc-builtin-table.o`, `filc-builtin-runtime.o`, and `filc-asm-builtins.o`.
+  - Fixed V8/Fil-C runtime and emitter issues uncovered during live JS execution:
+    - Added `FilcRegisterExternalPointer` / `FilcExternalPointerFromAddress` (`src/base/filc-address-space.{h,cc}`, backed by strong `zexact_ptrtable`) and wired `EXTERNAL_POINTER_ACCESSORS_MAYBE_READ_ONLY_HOST` (`src/objects/object-macros.h`) so sandboxed `ExternalPointerTable` fields such as `NativeContext::microtask_queue` retain Fil-C capabilities.
+    - Fixed `filc-cpp-emitter.cc`: used 32-bit `AsU32` comparisons for `RegisterRepresentation::Tagged()` under `COMPRESS_POINTERS_BOOL` (matching V8's `kX64Cmp32`, fixing 1,058 builtins comparing compressed loads against decompressed tagged pointers) and used `CallDescriptor::GetStackIndexFromSlot` for non-tail `CallOp` stack arguments (matching `instruction-selector.cc:1314`).
+    - Fixed `filc-asm-builtins.cc`: added the `InterpreterEnterAtNextBytecode` continuation loop in `FilcInterpreterEntryImpl` (so `Call*`/`Construct*` handlers that tail-call callees resume the caller's next bytecode), fell back to `undefined_value()` when `raw_feedback_cell()->value()` is not a `FeedbackVector`, guarded `incoming_new_target_or_generator_register().is_valid()`, and passed `fn->dispatch_handle()` in `r15` under `V8_ENABLE_LEAPTIERING`.
+    - Fixed `ExternalReference::interpreter_dispatch_table_address` (`external-reference.cc`) to return `filc_dispatch_table()`, guarded `xgetbv` inline assembly in `assembler-x64.cc` under `__FILC__`, fixed `alignas(64) extern const uint8_t` linkage in `embedded-file-writer.h`, made `filc_v8_try_builtin_entry` weak in `interpreter.cc` for stage-1 `mksnapshot`, and fixed `const_cast<Address**>(argv)` in `execution.cc`.
+- Added `tests/webengine/v8-filc-js-smoke.cpp`, passing all 7 JavaScript evaluations (`1 + 2 * 3 => 7`, `((a, b) => a * a + b * b)(3, 4) => 25`, `[1, 2, 3, 4][2] => 3`, `[1, 2, 3, 4].reduce((a, b) => 42, 7) => 42`, `[1, 2, 3, 4].map(x => x * 10)[0] => 10`, `[1, 2, 3, 4].reduce((a, b) => a + b, 0) => 10`, and `[1, 2, 3, 4].map(x => x * 10).reduce((a, b) => a + b, 0) => 100`) with clean `Isolate::Dispose()` / `V8::Dispose()` (`rc=0`). [Regression](tests/webengine/v8-filc-js-smoke.cpp) · [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0554`
 
 - Started Step 6 (wiring V8's Fil-C C++ builtin execution path) in patch `0554`:

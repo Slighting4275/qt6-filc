@@ -1,0 +1,399 @@
+--- a/src/3rdparty/chromium/v8/src/base/filc-address-space.cc
++++ b/src/3rdparty/chromium/v8/src/base/filc-address-space.cc
+@@ -76,6 +76,14 @@
+   return table;
+ }
+ 
++// External pointers (MicrotaskQueue*, Managed*, embedder pointers) stored as
++// integers in V8's ExternalPointerTable. Strong exact ptrtable keeps the
++// capability alive until the object is freed.
++zexact_ptrtable* ExternalPointers() {
++  static zexact_ptrtable* table = zexact_ptrtable_new();
++  return table;
++}
++
+ // Lets the address lookup skip the function table until something is in it.
+ std::atomic<bool> g_have_functions{false};
+ 
+@@ -94,6 +102,22 @@
+   return zexact_ptrtable_decode(Functions(), address);
+ }
+ 
++uintptr_t FilcRegisterExternalPointer(const void* pointer) {
++  if (!pointer) return 0;
++  void* raw = const_cast<void*>(pointer);
++  if (!zhasvalidcap(raw)) return reinterpret_cast<uintptr_t>(raw);
++  const uintptr_t address = zexact_ptrtable_encode(ExternalPointers(), raw);
++  CHECK_EQ(address, reinterpret_cast<uintptr_t>(raw));
++  return address;
++}
++
++void* FilcExternalPointerFromAddress(uintptr_t address) {
++  if (address == 0) return nullptr;
++  void* ptr = zexact_ptrtable_decode(ExternalPointers(), address);
++  if (zhasvalidcap(ptr)) return ptr;
++  return FilcPointerFromAddress(address);
++}
++
+ void FilcRegisterBuffer(void* start, size_t size) {
+   CHECK_NOT_NULL(start);
+   CHECK(zvalinbounds(start, size));
+--- a/src/3rdparty/chromium/v8/src/base/filc-address-space.h
++++ b/src/3rdparty/chromium/v8/src/base/filc-address-space.h
+@@ -41,6 +41,13 @@
+ V8_BASE_EXPORT uintptr_t FilcRegisterFunction(void* function);
+ V8_BASE_EXPORT void* FilcFunctionFromAddress(uintptr_t address);
+ 
++// External pointers stored as tagged integers in V8's ExternalPointerTable
++// (e.g. NativeContext::microtask_queue, Managed resources, embedder objects).
++// Registered in a strong exact ptrtable that drops entries automatically when
++// the target object is freed, keeping the exact integer address for V8 tagging.
++V8_BASE_EXPORT uintptr_t FilcRegisterExternalPointer(const void* pointer);
++V8_BASE_EXPORT void* FilcExternalPointerFromAddress(uintptr_t address);
++
+ #endif
+ 
+ namespace filc_internal {
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -701,6 +701,9 @@
+   Tagged<BytecodeArray> bytecode_array =
+       closure->shared()->GetBytecodeArray(isolate);
+   Tagged<Object> feedback_vector = closure->raw_feedback_cell()->value();
++  if (!v8::internal::IsFeedbackVector(feedback_vector)) {
++    feedback_vector = ReadOnlyRoots(isolate).undefined_value();
++  }
+ 
+   // Build V8 INTERPRETED frame (matches Generate_InterpreterEntryTrampoline):
+   //   fp + 8   : return slot (&FilcFrameInfo)
+@@ -741,12 +744,12 @@
+   }
+ 
+   // Optional incoming new.target / generator object register.
+-  const int32_t new_target_reg =
+-      bytecode_array->incoming_new_target_or_generator_register().index();
+-  if (new_target_reg != 0) {
+-    filc_v8::st_w(
+-        fp + static_cast<intptr_t>(new_target_reg) * v8::internal::kSystemPointerSize,
+-        r2);
++  const v8::internal::interpreter::Register new_target_reg =
++      bytecode_array->incoming_new_target_or_generator_register();
++  if (new_target_reg.is_valid()) {
++    filc_v8::st_w(fp + static_cast<intptr_t>(new_target_reg.ToOperand()) *
++                           v8::internal::kSystemPointerSize,
++                  r2);
+   }
+ 
+   // Dispatch to the first bytecode handler in the interpreter dispatch table.
+@@ -764,10 +767,54 @@
+       filc_v8::w_add(dispatch_table, filc_v8::w(static_cast<uint64_t>(first_bytecode) * 8)));
+   BuiltinFn handler = reinterpret_cast<BuiltinFn>(handler_word);
+ 
+-  return handler(undefined_word, nullptr, nullptr, nullptr, sp, fp, r6, r7,
+-                 nullptr, filc_v8::w(static_cast<uint64_t>(initial_offset)),
+-                 nullptr, nullptr, bytecode_word, r13, r14, dispatch_table, 0.0,
+-                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++  fret res = handler(undefined_word, nullptr, nullptr, nullptr, sp, fp, r6, r7,
++                     nullptr, filc_v8::w(static_cast<uint64_t>(initial_offset)),
++                     nullptr, nullptr, bytecode_word, r13, r14, dispatch_table,
++                     0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++
++  // On native x64, InterpreterEntryTrampoline pushes InterpreterEnterAtNextBytecode
++  // as the return address so Call*/Construct* handlers that tail-call a callee
++  // return into the next bytecode rather than exiting the interpreted frame.
++  // Replicate that continuation loop here until Return or a pending exception.
++  while (!isolate->has_exception()) {
++    using Bytecode = v8::internal::interpreter::Bytecode;
++    using Bytecodes = v8::internal::interpreter::Bytecodes;
++    using OperandScale = v8::internal::interpreter::OperandScale;
++
++    bytecode_word = filc_v8::ld_w(fp - 32);
++    int32_t offset = Smi::ToInt(
++        Tagged<Smi>(v8::internal::AddressOf(filc_v8::ld_w(fp - 40))));
++    uint8_t bc_byte = filc_v8::ld<uint8_t>(
++        filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(offset))));
++    Bytecode bc = Bytecodes::FromByte(bc_byte);
++    OperandScale scale = OperandScale::kSingle;
++    int32_t prefix_len = 0;
++    if (Bytecodes::IsPrefixScalingBytecode(bc)) {
++      scale = Bytecodes::PrefixBytecodeToOperandScale(bc);
++      prefix_len = 1;
++      bc_byte = filc_v8::ld<uint8_t>(filc_v8::w_add(
++          bytecode_word, filc_v8::w(static_cast<uint64_t>(offset + 1))));
++      bc = Bytecodes::FromByte(bc_byte);
++    }
++    if (bc == Bytecode::kReturn) {
++      return res;
++    }
++
++    int32_t next_offset = offset + prefix_len + Bytecodes::Size(bc, scale);
++    uint8_t next_bc = filc_v8::ld<uint8_t>(filc_v8::w_add(
++        bytecode_word, filc_v8::w(static_cast<uint64_t>(next_offset))));
++    fw next_handler_word = filc_v8::ld_w(filc_v8::w_add(
++        dispatch_table, filc_v8::w(static_cast<uint64_t>(next_bc) * 8)));
++    BuiltinFn next_handler = reinterpret_cast<BuiltinFn>(next_handler_word);
++    fw cur_ctx = filc_v8::ld_w(fp - 8);
++    fw cur_fn = filc_v8::ld_w(fp - 16);
++    res = next_handler(res.r0, nullptr, nullptr, nullptr, sp, fp, cur_ctx,
++                       cur_fn, nullptr,
++                       filc_v8::w(static_cast<uint64_t>(next_offset)),
++                       nullptr, nullptr, bytecode_word, r13, r14,
++                       dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++  }
++  return res;
+ }
+ 
+ fret filc_builtin_InterpreterEntryTrampoline(FILC_BUILTIN_PARAMS) {
+@@ -1216,10 +1263,16 @@
+     call_sp = new_sp;
+   }
+ 
++#ifdef V8_ENABLE_LEAPTIERING
++  fw dispatch_handle =
++      filc_v8::w(static_cast<uint64_t>(fn->dispatch_handle().value()));
++#else
++  fw dispatch_handle = r15;
++#endif
+   BuiltinFn entry = filc_v8::filc_v8_builtin_entry(
+       r13, static_cast<uint64_t>(fn->code(isolate)->builtin_id()));
+   return entry(r0, r1, r2, r3, call_sp, r5, target_ctx, r7, r8, r9, r10, r11,
+-               r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++               r12, r13, r14, dispatch_handle, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_CallFunction_ReceiverIsNullOrUndefined(FILC_BUILTIN_PARAMS) {
+@@ -1961,12 +2014,12 @@
+   }
+ 
+   // Store generator object in incoming_new_target_or_generator_register.
+-  const int32_t gen_reg =
+-      bytecode_array->incoming_new_target_or_generator_register().index();
+-  if (gen_reg != 0) {
+-    filc_v8::st_w(
+-        fp + static_cast<intptr_t>(gen_reg) * v8::internal::kSystemPointerSize,
+-        r2);
++  const v8::internal::interpreter::Register gen_reg =
++      bytecode_array->incoming_new_target_or_generator_register();
++  if (gen_reg.is_valid()) {
++    filc_v8::st_w(fp + static_cast<intptr_t>(gen_reg.ToOperand()) *
++                           v8::internal::kSystemPointerSize,
++                  r2);
+   }
+ 
+   fw dispatch_table = v8::internal::PointerToWord(
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+@@ -393,7 +393,12 @@
+ 
+ ExternalReference ExternalReference::interpreter_dispatch_table_address(
+     Isolate* isolate) {
++#if defined(__FILC__)
++  return ExternalReference(
++      static_cast<void*>(isolate->interpreter()->filc_dispatch_table()));
++#else
+   return ExternalReference(isolate->interpreter()->dispatch_table_address());
++#endif
+ }
+ 
+ ExternalReference ExternalReference::interpreter_dispatch_counters(
+--- a/src/3rdparty/chromium/v8/src/codegen/x64/assembler-x64.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/x64/assembler-x64.cc
+@@ -36,7 +36,10 @@
+ #if V8_HOST_ARCH_IA32 || V8_HOST_ARCH_X64
+ 
+ V8_INLINE uint64_t xgetbv(unsigned int xcr) {
+-#if V8_LIBC_MSVCRT
++#if defined(__FILC__)
++  (void)xcr;
++  return 0;
++#elif V8_LIBC_MSVCRT
+   return _xgetbv(xcr);
+ #else
+   unsigned eax, edx;
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
+@@ -209,7 +209,7 @@
+   // Fills {regs}, {xmms} and the stack argument stores for a call.
+   void PlaceArguments(const CallDescriptor* desc,
+                       base::Vector<const OpIndex> args, const std::string& sp,
+-                      std::vector<std::string>* regs,
++                      bool is_tail_call, std::vector<std::string>* regs,
+                       std::vector<std::string>* xmms);
+   std::string CallExpr(const std::string& callee,
+                        const std::vector<std::string>& regs,
+@@ -554,7 +554,9 @@
+     a = sa = V(op.left());
+     b = sb = V(op.right());
+   } else if (op.rep == RegisterRepresentation::Word32() ||
+-             op.rep == RegisterRepresentation::Compressed()) {
++             op.rep == RegisterRepresentation::Compressed() ||
++             (COMPRESS_POINTERS_BOOL &&
++              op.rep == RegisterRepresentation::Tagged())) {
+     a = AsU32(op.left());
+     b = AsU32(op.right());
+     sa = "(int32_t)" + a;
+@@ -1167,7 +1169,7 @@
+ 
+ void Emitter::PlaceArguments(const CallDescriptor* desc,
+                              base::Vector<const OpIndex> args,
+-                             const std::string& sp,
++                             const std::string& sp, bool is_tail_call,
+                              std::vector<std::string>* regs,
+                              std::vector<std::string>* xmms) {
+   for (size_t i = 0; i < args.size() && i + 1 < desc->InputCount(); ++i) {
+@@ -1184,7 +1186,8 @@
+       continue;
+     }
+     if (loc.IsCallerFrameSlot()) {
+-      int slot = -1 - loc.GetLocation();
++      int slot = is_tail_call ? (-1 - loc.GetLocation())
++                              : desc->GetStackIndexFromSlot(loc.GetLocation());
+       std::string a = "(" + sp + " + " + std::to_string(8 * slot) + ")";
+       if (rep == RegisterRepresentation::Float64()) {
+         Line("  ::filc_v8::st<double>(" + a + ", " + V(arg) + ");");
+@@ -1267,7 +1270,8 @@
+   Line("{ ::filc_v8::fw " + csp + " = sp - " + std::to_string(8 * slots) +
+        ";");
+   regs[kSpCode] = csp;
+-  PlaceArguments(desc, op.arguments(), csp, &regs, &xmms);
++  PlaceArguments(desc, op.arguments(), csp, /*is_tail_call=*/false, &regs,
++                 &xmms);
+   std::string res = "res" + std::to_string(temp_++);
+   auto spill_it = call_live_tagged_.find(idx.id());
+   if (spill_it != call_live_tagged_.end()) {
+@@ -1336,7 +1340,8 @@
+   std::string tsp = "t" + std::to_string(temp_++);
+   Line("{ ::filc_v8::fw " + tsp + " = r4 + " + std::to_string(8 * delta) + ";");
+   regs[kSpCode] = tsp;
+-  PlaceArguments(desc, op.arguments(), tsp, &regs, &xmms);
++  PlaceArguments(desc, op.arguments(), tsp, /*is_tail_call=*/true, &regs,
++                 &xmms);
+   Line("  [[clang::musttail]] return " + CallExpr(callee, regs, xmms) + ";");
+   Line("}");
+ }
+--- a/src/3rdparty/chromium/v8/src/execution/execution.cc
++++ b/src/3rdparty/chromium/v8/src/execution/execution.cc
+@@ -454,8 +454,7 @@
+       if (&filc_v8_js_entry != nullptr) {
+         value = Tagged<Object>(filc_v8_js_entry(
+             isolate, static_cast<int32_t>(code->builtin_id()), orig_func, func,
+-            recv, argc,
+-            reinterpret_cast<Address**>(const_cast<Address* const*>(argv))));
++            recv, argc, const_cast<Address**>(argv)));
+       } else
+ #endif
+       value = Tagged<Object>(
+--- a/src/3rdparty/chromium/v8/src/interpreter/interpreter.cc
++++ b/src/3rdparty/chromium/v8/src/interpreter/interpreter.cc
+@@ -5,6 +5,10 @@
+ #include "src/interpreter/interpreter.h"
+ #if defined(__FILC__)
+ #include "src/builtins/filc/filc-builtin-abi.h"
++extern "C" {
++__attribute__((weak)) ::filc_v8::BuiltinFn filc_v8_try_builtin_entry(
++    ::filc_v8::fw root, uint64_t builtin_id);
++}
+ #endif
+ 
+ #include <fstream>
+@@ -128,9 +132,11 @@
+   size_t index = GetDispatchTableIndex(bytecode, operand_scale);
+   dispatch_table_[index] = handler->instruction_start();
+ #if defined(__FILC__)
+-  filc_dispatch_table_[index] = reinterpret_cast<void*>(
+-      filc_v8::filc_v8_try_builtin_entry(
+-          nullptr, static_cast<uint64_t>(handler->builtin_id())));
++  if (&filc_v8_try_builtin_entry != nullptr) {
++    filc_dispatch_table_[index] = reinterpret_cast<void*>(
++        filc_v8_try_builtin_entry(
++            nullptr, static_cast<uint64_t>(handler->builtin_id())));
++  }
+ #endif
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/object-macros.h
++++ b/src/3rdparty/chromium/v8/src/objects/object-macros.h
+@@ -496,6 +496,46 @@
+   inline void set_##name(i::IsolateForSandbox isolate, const type value);
+ 
+ // Host objects in ReadOnlySpace can't define the isolate-less accessor.
++#if defined(__FILC__)
++#define EXTERNAL_POINTER_ACCESSORS_MAYBE_READ_ONLY_HOST(holder, name, type, \
++                                                        offset, tag)        \
++  type holder::name(i::IsolateForSandbox isolate) const {                   \
++    struct C2440 {};                                                        \
++    Address result =                                                        \
++        HeapObject::ReadExternalPointerField<tag>(offset, isolate);         \
++    if constexpr (std::is_pointer_v<type>) {                                \
++      return reinterpret_cast<type>(                                        \
++          v8::base::FilcExternalPointerFromAddress(result));                \
++    } else {                                                                \
++      return reinterpret_cast<type>(reinterpret_cast<C2440*>(result));      \
++    }                                                                       \
++  }                                                                         \
++  void holder::init_##name(i::IsolateForSandbox isolate,                    \
++                           const type initial_value) {                      \
++    struct C2440 {};                                                        \
++    Address the_value;                                                      \
++    if constexpr (std::is_pointer_v<type>) {                                \
++      the_value = v8::base::FilcRegisterExternalPointer(                    \
++          reinterpret_cast<const C2440*>(initial_value));                   \
++    } else {                                                                \
++      the_value = reinterpret_cast<Address>(                                \
++          reinterpret_cast<const C2440*>(initial_value));                   \
++    }                                                                       \
++    HeapObject::InitExternalPointerField<tag>(offset, isolate, the_value);  \
++  }                                                                         \
++  void holder::set_##name(i::IsolateForSandbox isolate, const type value) { \
++    struct C2440 {};                                                        \
++    Address the_value;                                                      \
++    if constexpr (std::is_pointer_v<type>) {                                \
++      the_value = v8::base::FilcRegisterExternalPointer(                    \
++          reinterpret_cast<const C2440*>(value));                           \
++    } else {                                                                \
++      the_value = reinterpret_cast<Address>(                                \
++          reinterpret_cast<const C2440*>(value));                           \
++    }                                                                       \
++    HeapObject::WriteExternalPointerField<tag>(offset, isolate, the_value); \
++  }
++#else
+ #define EXTERNAL_POINTER_ACCESSORS_MAYBE_READ_ONLY_HOST(holder, name, type, \
+                                                         offset, tag)        \
+   type holder::name(i::IsolateForSandbox isolate) const {                   \
+@@ -523,6 +563,7 @@
+         reinterpret_cast<Address>(reinterpret_cast<const C2440*>(value));   \
+     HeapObject::WriteExternalPointerField<tag>(offset, isolate, the_value); \
+   }
++#endif
+ 
+ #define DECL_EXTERNAL_POINTER_ACCESSORS(name, type) \
+   inline type name() const;                         \
+--- a/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-file-writer.h
++++ b/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-file-writer.h
+@@ -189,18 +189,20 @@
+     fprintf(fp, "// Generated by Fil-C mksnapshot. Do not edit.\n");
+     fprintf(fp, "#include <cstdint>\n\n");
+     fprintf(fp, "extern \"C\" {\n");
+-    fprintf(fp, "alignas(64) const uint8_t v8_%s_embedded_blob_code_[] = {",
++    fprintf(fp,
++            "alignas(64) extern const uint8_t v8_%s_embedded_blob_code_[] = {",
+             variant);
+     write_bytes(blob->code(), blob->code_size());
+     fprintf(fp, "\n};\n");
+-    fprintf(fp, "uint32_t v8_%s_embedded_blob_code_size_ = %uu;\n\n", variant,
+-            blob->code_size());
+-    fprintf(fp, "alignas(64) const uint8_t v8_%s_embedded_blob_data_[] = {",
++    fprintf(fp, "extern uint32_t v8_%s_embedded_blob_code_size_ = %uu;\n\n",
++            variant, blob->code_size());
++    fprintf(fp,
++            "alignas(64) extern const uint8_t v8_%s_embedded_blob_data_[] = {",
+             variant);
+     write_bytes(blob->data(), blob->data_size());
+     fprintf(fp, "\n};\n");
+-    fprintf(fp, "uint32_t v8_%s_embedded_blob_data_size_ = %uu;\n", variant,
+-            blob->data_size());
++    fprintf(fp, "extern uint32_t v8_%s_embedded_blob_data_size_ = %uu;\n",
++            variant, blob->data_size());
+     fprintf(fp, "}  // extern \"C\"\n");
+   }
+ #endif

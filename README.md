@@ -8,7 +8,7 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Qt WebEngine and Qt WebView still need end-to-end browser verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog records the December 6 checkpoint through WebEngine patch `0547` and Fil-C patch `0024`, and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
+The changelog records the December 7 checkpoint through WebEngine patch `0555` (first end-to-end JavaScript execution in V8 14.0.365 under Fil-C with zero executable JIT and zero assembly builtins) and Fil-C patch `0024`, and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 

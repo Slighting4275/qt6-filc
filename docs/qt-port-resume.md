@@ -4,7 +4,28 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0554` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0554` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0555` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0555` on 2026-12-07.
+
+## Resume from patch 0555
+
+Patch `0555` achieves **first end-to-end JavaScript execution in V8 14.0.365 under Fil-C** (`--jitless`, zero executable JIT, zero assembly builtins). Work is in `build/port-tests/webengine-filc-resume-0555`.
+
+**Key fixes in `0555`:**
+
+- `src/base/filc-address-space.{h,cc}` & `src/objects/object-macros.h`: `FilcRegisterExternalPointer` / `FilcExternalPointerFromAddress` (strong `zexact_ptrtable`) wired into `EXTERNAL_POINTER_ACCESSORS_MAYBE_READ_ONLY_HOST` so `ExternalPointerTable` pointers (including `NativeContext::microtask_queue`) keep Fil-C capabilities.
+- `src/compiler/turboshaft/filc-cpp-emitter.cc`: 32-bit `Tagged` comparison (`AsU32`) under `COMPRESS_POINTERS_BOOL` (matching `kX64Cmp32`, updating 1,058 emitted builtins) and `GetStackIndexFromSlot` for non-tail `CallOp` stack arguments (matching `instruction-selector.cc:1314`).
+- `src/builtins/filc/filc-asm-builtins.cc`: `InterpreterEnterAtNextBytecode` continuation loop in `FilcInterpreterEntryImpl`, `IsFeedbackVector` check before populating `fp - 48`, `incoming_new_target_or_generator_register().is_valid()` guard, and `r15 = fn->dispatch_handle()` under `V8_ENABLE_LEAPTIERING`.
+- `src/codegen/external-reference.cc`, `src/codegen/x64/assembler-x64.cc`, `src/snapshot/embedded/embedded-file-writer.h`, `src/interpreter/interpreter.cc`, `src/execution/execution.cc`: return `filc_dispatch_table()` from `interpreter_dispatch_table_address`, guard `xgetbv` inline asm under `__FILC__`, fix `alignas(64) extern const uint8_t` linkage in `embedded.cc`, make `filc_v8_try_builtin_entry` weak for stage-1 `mksnapshot`, and fix `const_cast<Address**>(argv)`.
+
+**Verification:**
+
+- All 1,706 / 1,706 emitted C++ builtins compiled cleanly (staged Fil-C patch `0024` compiler) into `libv8_filc_builtins.a` and linked via `--whole-archive` with pure-C++ `embedded-filc.o`, `snapshot-filc.o`, `filc-builtin-table.o`, `filc-builtin-runtime.o`, and `filc-asm-builtins.o`.
+- `tests/webengine/v8-filc-js-smoke.cpp` passed all 7 JS evaluations (`1 + 2 * 3 => 7`, `((a, b) => a * a + b * b)(3, 4) => 25`, `[1, 2, 3, 4][2] => 3`, `[1, 2, 3, 4].reduce((a, b) => 42, 7) => 42`, `[1, 2, 3, 4].map(x => x * 10)[0] => 10`, `[1, 2, 3, 4].reduce((a, b) => a + b, 0) => 10`, `[1, 2, 3, 4].map(x => x * 10).reduce((a, b) => a + b, 0) => 100`) with clean `Isolate::Dispose()` / `V8::Dispose()` (`rc=0`, using Fil-C patch `0001` `libpizlo.so`).
+- `prepare-webengine --check` verified the full series through `0555`.
+
+**Next step (Step 6C):**
+
+- Wire `v8/BUILD.gn` (`v8_snapshot` on `use_filc` to emit and compile `embedded.cc` + the 1,706 C++ builtins + `filc-builtin-table.cc` + `filc-builtin-runtime.cc` + `filc-asm-builtins.cc` with `--whole-archive`), resume the full `QtWebEngineCore` build, and fix any remaining capability issues surfaced by Blink/WebEngine (note: `ArrayJoinConcatToSequentialString` and `AccessorInfo::getter` snapshot deserialization were spotted during exploratory tests and will be easy follow-ups).
 
 ## Resume from patch 0554
 
