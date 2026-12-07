@@ -4,7 +4,23 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0549` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0550` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0550` on 2026-12-07.
+
+## Resume from patch 0550
+
+Patch `0550` implements Step 3 of [V8 builtins in Fil-C](v8-filc-builtins.md): shadow frame records, live-across-call GC root spilling, `StackFrameIterator` shadow-frame walking, and capability-preserving exception unwinding. Work is in `build/port-tests/webengine-filc-resume-0550`.
+
+**Results:**
+
+- `mksnapshot` rebuilt cleanly and emitted all 1,706 builtins with GC spill/reload slots (`run rc=0`).
+- `tests/webengine/v8-filc-shadow-frame.cpp` passed at `-O0` and `-O2` against the emitted `ReturnReceiver.cc`, covering fast path, moving-GC relocation of a spilled tagged receiver across `CEntry`, exception unwinding via `filc_v8_exception_sentinel`, and negative non-pointer slot lookup.
+- Sampled exception-catching (`filc_v8_take_exception`) and loop-spilled (`gc_spill_slots > 8`) emitted builtins passed Fil-C `-fsyntax-only`.
+- `prepare-webengine --check` verified the full series through `0550` (`check-0550.out`).
+
+**Next steps:**
+
+- Step 5: Rewrite the 78 `ASM` builtins in C++ (starting with `JSEntry`, `CEntry`, and the interpreter entry trampoline), remembering that `CallApiCallback` must store a typed `Isolate*` in the callback slot.
+- Step 6: Wire stage-2 `mksnapshot` with the compiled C++ builtins, link `QtWebEngineCore`, and run JavaScript.
 
 ## Resume from patch 0549
 

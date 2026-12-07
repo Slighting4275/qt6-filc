@@ -1,0 +1,534 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-abi.h
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-abi.h
+@@ -53,16 +53,38 @@
+   double x1;
+ };
+ 
++static constexpr uint64_t kFilcFrameInfoMagic = 0x46494c4346524d31ULL;
++static constexpr int32_t kFilcFrameFlagJS = 1 << 0;
++static constexpr int32_t kFilcFrameFlagTaggedOutgoingParams = 1 << 1;
++
+ // Describes one generated builtin's frames. The return slot of every frame
+ // the builtin builds points at it.
+ struct FilcFrameInfo {
++  uint64_t magic;          // kFilcFrameInfoMagic
+   const char* name;
+   int32_t builtin_id;
+-  int32_t fixed_slots;   // slots between the saved frame pointer and spills
+-  int32_t spill_slots;   // stack slots for StackSlotOp and spilled values
+-  int32_t flags;
++  int32_t fixed_slots;     // slots between saved fp and raw stack slots
++  int32_t raw_slots;       // untagged StackSlotOp slots
++  int32_t gc_spill_slots;  // tagged GC root spill slots below raw_slots
++  int32_t flags;           // kFilcFrameFlag*
+ };
+ 
++// Returns the FilcFrameInfo stored in a shadow frame's return slot (fp + 8),
++// or nullptr if the slot does not hold a valid FilcFrameInfo pointer.
++static inline const FilcFrameInfo* LookupFrameInfoFromSlot(
++    const void* pc_slot) {
++  void* slot = const_cast<void*>(pc_slot);
++  if (!slot || !zhasvalidcap(slot) || !zvalinbounds(slot, sizeof(void*))) {
++    return nullptr;
++  }
++  void* raw = *reinterpret_cast<void* const*>(slot);
++  if (!raw || !zhasvalidcap(raw) || !zvalinbounds(raw, sizeof(FilcFrameInfo))) {
++    return nullptr;
++  }
++  const auto* info = static_cast<const FilcFrameInfo*>(raw);
++  return info->magic == kFilcFrameInfoMagic ? info : nullptr;
++}
++
+ #define FILC_BUILTIN_PARAMS                                                  \
+   ::filc_v8::fw r0, ::filc_v8::fw r1, ::filc_v8::fw r2, ::filc_v8::fw r3,     \
+       ::filc_v8::fw r4, ::filc_v8::fw r5, ::filc_v8::fw r6, ::filc_v8::fw r7, \
+@@ -100,6 +122,10 @@
+ // FloatUnaryOp::Kind.
+ double filc_v8_float_binop(int kind, double a, double b);
+ double filc_v8_float_unary(int kind, double a);
++// Shadow stack allocation registered in V8's Fil-C address registry so
++// StackFrameIterator and Memory<T>(Address) can walk and update GC roots.
++fw filc_v8_shadow_stack_alloc(size_t size);
++void filc_v8_shadow_stack_free(fw base);
+ // Reports an operation the emitter could not translate, then traps.
+ [[noreturn]] void filc_v8_unsupported(const char* builtin, const char* what);
+ [[noreturn]] void filc_v8_unreachable(const char* builtin);
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
+@@ -148,7 +148,7 @@
+ 
+ fw filc_v8_exception_sentinel(fw root) {
+   Isolate* isolate = v8::internal::IsolateOf(root);
+-  return reinterpret_cast<fw>(
++  return v8::base::AddressToPointer<char>(
+       v8::internal::ReadOnlyRoots(isolate).exception().ptr());
+ }
+ 
+@@ -156,7 +156,7 @@
+   Isolate* isolate = v8::internal::IsolateOf(root);
+   Tagged<Object> exception = isolate->exception();
+   isolate->clear_exception();
+-  return reinterpret_cast<fw>(exception.ptr());
++  return v8::base::AddressToPointer<char>(exception.ptr());
+ }
+ 
+ double filc_v8_float_binop(int kind, double a, double b) {
+@@ -231,6 +231,25 @@
+   }
+ }
+ 
++fw filc_v8_shadow_stack_alloc(size_t size) {
++  size_t aligned = (size + 15) & ~size_t{15};
++  void* mem = nullptr;
++  if (posix_memalign(&mem, 16, aligned) != 0 || mem == nullptr) {
++    fprintf(stderr, "filc builtins: failed to allocate %zu-byte shadow stack\n",
++            aligned);
++    abort();
++  }
++  memset(mem, 0, aligned);
++  v8::base::FilcRegisterBuffer(mem, aligned);
++  return static_cast<fw>(mem);
++}
++
++void filc_v8_shadow_stack_free(fw base) {
++  if (!base) return;
++  v8::base::FilcUnregisterBuffer(base);
++  free(base);
++}
++
+ void filc_v8_unsupported(const char* builtin, const char* what) {
+   fprintf(stderr, "filc builtins: %s reached an operation the C++ emitter "
+                   "does not translate yet: %s\n",
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
+@@ -168,8 +168,13 @@
+     Line(V(idx) + " = " + expr + ";");
+   }
+ 
+-  // Declarations.
++  // Declarations and GC root liveness.
+   void DeclareValues();
++  bool IsTaggedVar(OpIndex idx) const;
++  void ComputeGcSpills();
++  int GcSpillOffset(uint32_t op_id) const {
++    return 8 * (fixed_slots_ + 1 + gc_spill_slot_.at(op_id));
++  }
+ 
+   // Operations.
+   void EmitBlock(const Block& block);
+@@ -220,15 +225,150 @@
+   std::ostringstream decls_;
+   std::set<std::string> callees_;
+   std::set<std::string> unsupported_;
+-  // Frame layout: fixed slots below the saved frame pointer, then stack
+-  // slots allocated by StackSlotOp.
++  // Frame layout: fixed slots below the saved frame pointer, then tagged GC
++  // spill slots, then untagged stack slots allocated by StackSlotOp.
+   int fixed_slots_ = 0;
++  int gc_spill_slots_ = 0;
+   int stack_slot_bytes_ = 0;
++  std::map<uint32_t, int> gc_spill_slot_;
++  std::map<uint32_t, std::vector<uint32_t>> call_live_tagged_;
+   // CheckException blocks: the throwing call's catch target.
+   std::map<uint32_t, const CheckExceptionOp*> check_exception_;
+   int temp_ = 0;
+ };
+ 
++bool Emitter::IsTaggedVar(OpIndex idx) const {
++  const Operation& op = graph_.Get(idx);
++  if (op.Is<FrameStateOp>() || op.Is<TupleOp>()) return false;
++  auto reps = op.outputs_rep();
++  if (const CallOp* call = op.TryCast<CallOp>()) reps = call->results_rep();
++  return reps.size() == 1 && reps[0] == RegisterRepresentation::Tagged();
++}
++
++void Emitter::ComputeGcSpills() {
++  const size_t nblocks = graph_.block_count();
++  std::vector<std::set<uint32_t>> live_in(nblocks);
++  std::vector<std::set<uint32_t>> live_out(nblocks);
++  std::vector<std::set<uint32_t>> block_use(nblocks);
++  std::vector<std::set<uint32_t>> block_def(nblocks);
++
++  auto for_each_succ = [&](const Block& block, auto&& fn) {
++    const Operation& last = graph_.Get(graph_.PreviousIndex(block.end()));
++    switch (last.opcode) {
++      case Opcode::kGoto:
++        fn(last.Cast<GotoOp>().destination);
++        break;
++      case Opcode::kBranch: {
++        const BranchOp& b = last.Cast<BranchOp>();
++        fn(b.if_true);
++        fn(b.if_false);
++        break;
++      }
++      case Opcode::kSwitch: {
++        const SwitchOp& s = last.Cast<SwitchOp>();
++        for (const SwitchOp::Case& c : s.cases) fn(c.destination);
++        fn(s.default_case);
++        break;
++      }
++      case Opcode::kCheckException: {
++        const CheckExceptionOp& c = last.Cast<CheckExceptionOp>();
++        fn(c.catch_block);
++        fn(c.didnt_throw_block);
++        break;
++      }
++      default:
++        break;
++    }
++  };
++
++  for (const Block& block : graph_.blocks()) {
++    uint32_t bid = block.index().id();
++    auto& use = block_use[bid];
++    auto& def = block_def[bid];
++    for (OpIndex idx : graph_.OperationIndices(block)) {
++      const Operation& op = graph_.Get(idx);
++      if (op.Is<PhiOp>()) {
++        if (IsTaggedVar(idx)) def.insert(idx.id());
++        continue;
++      }
++      if (!op.Is<FrameStateOp>()) {
++        for (OpIndex in : op.inputs()) {
++          if (IsTaggedVar(in) && !def.count(in.id())) use.insert(in.id());
++        }
++      }
++      if (IsTaggedVar(idx)) def.insert(idx.id());
++    }
++  }
++
++  bool changed = true;
++  while (changed) {
++    changed = false;
++    for (size_t bi = nblocks; bi > 0; --bi) {
++      const Block& block = graph_.Get(BlockIndex(static_cast<uint32_t>(bi - 1)));
++      uint32_t bid = block.index().id();
++      std::set<uint32_t> out;
++      for_each_succ(block, [&](const Block* succ) {
++        uint32_t sid = succ->index().id();
++        for (uint32_t v : live_in[sid]) out.insert(v);
++        int pred_index = succ->GetPredecessorIndex(&block);
++        if (pred_index >= 0) {
++          for (OpIndex sidx : graph_.OperationIndices(*succ)) {
++            const Operation& sop = graph_.Get(sidx);
++            const PhiOp* phi = sop.TryCast<PhiOp>();
++            if (!phi) break;
++            OpIndex pin = phi->input(pred_index);
++            if (IsTaggedVar(pin)) out.insert(pin.id());
++          }
++        }
++      });
++      std::set<uint32_t> in = block_use[bid];
++      for (uint32_t v : out) {
++        if (!block_def[bid].count(v)) in.insert(v);
++      }
++      if (out != live_out[bid] || in != live_in[bid]) {
++        live_out[bid] = std::move(out);
++        live_in[bid] = std::move(in);
++        changed = true;
++      }
++    }
++  }
++
++  for (const Block& block : graph_.blocks()) {
++    uint32_t bid = block.index().id();
++    std::set<uint32_t> live = live_out[bid];
++    std::vector<OpIndex> ops;
++    for (OpIndex idx : graph_.OperationIndices(block)) ops.push_back(idx);
++    for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
++      OpIndex idx = *it;
++      const Operation& op = graph_.Get(idx);
++      if (op.Is<PhiOp>()) {
++        live.erase(idx.id());
++        continue;
++      }
++      live.erase(idx.id());
++      if (const CallOp* call = op.TryCast<CallOp>()) {
++        const CallDescriptor* desc = call->descriptor->descriptor;
++        if (!desc->IsCFunctionCall() || op.Effects().can_allocate) {
++          if (!live.empty()) {
++            std::vector<uint32_t> vars(live.begin(), live.end());
++            for (uint32_t v : vars) {
++              if (!gc_spill_slot_.count(v)) {
++                gc_spill_slot_[v] = gc_spill_slots_++;
++              }
++            }
++            call_live_tagged_[idx.id()] = std::move(vars);
++          }
++        }
++      }
++      if (!op.Is<FrameStateOp>()) {
++        for (OpIndex in : op.inputs()) {
++          if (IsTaggedVar(in)) live.insert(in.id());
++        }
++      }
++    }
++  }
++}
++
+ void Emitter::DeclareValues() {
+   for (OpIndex idx : graph_.AllOperationIndices()) {
+     const Operation& op = graph_.Get(idx);
+@@ -1129,6 +1269,13 @@
+   regs[kSpCode] = csp;
+   PlaceArguments(desc, op.arguments(), csp, &regs, &xmms);
+   std::string res = "res" + std::to_string(temp_++);
++  auto spill_it = call_live_tagged_.find(idx.id());
++  if (spill_it != call_live_tagged_.end()) {
++    for (uint32_t v : spill_it->second) {
++      Line("  ::filc_v8::st_w(fp - " + std::to_string(GcSpillOffset(v)) +
++           ", v" + std::to_string(v) + ");");
++    }
++  }
+   Line("  ::filc_v8::fret " + res + " = " + CallExpr(callee, regs, xmms) + ";");
+   // An exception unwinds through the C++ frames: a call without a catch
+   // returns the sentinel to its own caller.
+@@ -1137,6 +1284,12 @@
+          "return ::filc_v8::fret{::filc_v8::filc_v8_exception_sentinel(r13), "
+          "nullptr, 0.0, 0.0};");
+   }
++  if (spill_it != call_live_tagged_.end()) {
++    for (uint32_t v : spill_it->second) {
++      Line("  v" + std::to_string(v) + " = ::filc_v8::ld_w(fp - " +
++           std::to_string(GcSpillOffset(v)) + ");");
++    }
++  }
+   auto outs = op.descriptor->out_reps;
+   for (size_t i = 0; i < outs.size(); ++i) {
+     if (i >= desc->ReturnCount()) break;
+@@ -1192,7 +1345,9 @@
+   int align = std::max(op.alignment, 8);
+   stack_slot_bytes_ += op.size;
+   stack_slot_bytes_ = (stack_slot_bytes_ + align - 1) & ~(align - 1);
+-  Assign(idx, "fp - " + std::to_string(8 * fixed_slots_ + stack_slot_bytes_));
++  Assign(idx, "fp - " +
++                  std::to_string(8 * (fixed_slots_ + gc_spill_slots_) +
++                                 stack_slot_bytes_));
+ }
+ 
+ void Emitter::EmitAtomicRMW(OpIndex idx, const AtomicRMWOp& op) {
+@@ -1439,10 +1594,14 @@
+   bool js = incoming_->IsJSFunctionCall();
+   fixed_slots_ = js ? 3 : 1;
+ 
++  ComputeGcSpills();
+   DeclareValues();
+   for (const Block& block : graph_.blocks()) EmitBlock(block);
+ 
+-  int frame_bytes = 8 * fixed_slots_ + ((stack_slot_bytes_ + 15) & ~15);
++  int raw_bytes = (stack_slot_bytes_ + 15) & ~15;
++  int frame_bytes = 8 * (fixed_slots_ + gc_spill_slots_) + raw_bytes;
++  int raw_slots = raw_bytes / 8;
++  int32_t flags = (js ? 1 : 0) | 2;
+   std::ostringstream out;
+   out << "// Generated by mksnapshot --filc-emit-builtins-dir. Do not edit.\n"
+       << "// Builtin " << name_ << " (" << Builtins::KindNameOf(builtin_)
+@@ -1459,9 +1618,9 @@
+       << "extern \"C\" const ::filc_v8::FilcFrameInfo filc_frame_info_"
+       << name_ << ";\n"
+       << "extern \"C\" const ::filc_v8::FilcFrameInfo filc_frame_info_"
+-      << name_ << " = {\"" << name_ << "\", "
++      << name_ << " = {::filc_v8::kFilcFrameInfoMagic, \"" << name_ << "\", "
+       << static_cast<int>(builtin_) << ", " << fixed_slots_ << ", "
+-      << (stack_slot_bytes_ + 7) / 8 << ", " << (js ? 1 : 0) << "};\n\n"
++      << raw_slots << ", " << gc_spill_slots_ << ", " << flags << "};\n\n"
+       << "extern \"C\" ::filc_v8::fret filc_builtin_" << name_
+       << "(FILC_BUILTIN_PARAMS) {\n"
+       << decls_.str()
+@@ -1481,6 +1640,19 @@
+                StackFrame::TypeToMarker(StackFrame::STUB)))
+         << "));  // frame type\n";
+   }
++  if (gc_spill_slots_ > 0) {
++    if (gc_spill_slots_ <= 8) {
++      for (int i = 0; i < gc_spill_slots_; ++i) {
++        out << "  ::filc_v8::st_w(fp - " << (8 * (fixed_slots_ + 1 + i))
++            << ", nullptr);\n";
++      }
++    } else {
++      out << "  for (int i = 0; i < " << gc_spill_slots_ << "; ++i) {\n"
++          << "    ::filc_v8::st_w(fp - " << (8 * (fixed_slots_ + 1))
++          << " - 8 * i, nullptr);\n"
++          << "  }\n";
++    }
++  }
+   out << "  sp = fp - " << frame_bytes << ";\n"
+       << "  goto B0;\n"
+       << body_.str() << "}\n";
+--- a/src/3rdparty/chromium/v8/src/execution/frames.cc
++++ b/src/3rdparty/chromium/v8/src/execution/frames.cc
+@@ -12,6 +12,10 @@
+ #include "src/api/api-arguments.h"
+ #include "src/api/api-natives.h"
+ #include "src/base/bits.h"
++#include "src/base/filc-address-space.h"
++#if defined(__FILC__)
++#include "src/builtins/filc/filc-builtin-abi.h"
++#endif
+ #include "src/codegen/interface-descriptors-inl.h"
+ #include "src/codegen/linkage-location.h"
+ #include "src/codegen/macro-assembler.h"
+@@ -250,7 +254,7 @@
+   DCHECK_NE(kNullAddress, pc);
+   state->fp = fp;
+   state->sp = kNullAddress;
+-  state->pc_address = reinterpret_cast<Address*>(pc_address);
++  state->pc_address = base::AddressToPointer<Address>(pc_address);
+   state->callee_pc = kNullAddress;
+   state->constant_pool_address = nullptr;
+ #if V8_ENABLE_WEBASSEMBLY
+@@ -755,6 +759,39 @@
+   return isolate->inner_pointer_to_code_cache()->GetCacheEntry(pc)->code;
+ }
+ 
++#if defined(__FILC__)
++const filc_v8::FilcFrameInfo* LookupFilcFrameInfo(const Address* pc_address) {
++  return filc_v8::LookupFrameInfoFromSlot(pc_address);
++}
++
++void IterateFilcShadowFrame(Address fp, Address sp, bool in_fast_c_call,
++                            RootVisitor* v,
++                            const filc_v8::FilcFrameInfo* info) {
++  // JS-linkage frames store context (fp - 8) and function (fp - 16) as tagged
++  // slots; argc (fp - 24) is an untagged intptr and must not be visited.
++  if (info->flags & filc_v8::kFilcFrameFlagJS) {
++    FullObjectSlot fixed_base(&Memory<Address>(fp - 2 * kSystemPointerSize));
++    FullObjectSlot fixed_limit(&Memory<Address>(fp));
++    v->VisitRootPointers(Root::kStackRoots, nullptr, fixed_base, fixed_limit);
++  }
++  const Address gc_limit = fp - info->fixed_slots * kSystemPointerSize;
++  const Address gc_base = gc_limit - info->gc_spill_slots * kSystemPointerSize;
++  if (info->gc_spill_slots > 0) {
++    v->VisitRootPointers(Root::kStackRoots, nullptr,
++                         FullObjectSlot(&Memory<Address>(gc_base)),
++                         FullObjectSlot(&Memory<Address>(gc_limit)));
++  }
++  const Address params_limit = gc_base - info->raw_slots * kSystemPointerSize;
++  if (!in_fast_c_call &&
++      (info->flags & filc_v8::kFilcFrameFlagTaggedOutgoingParams) &&
++      sp != kNullAddress && sp < params_limit) {
++    v->VisitRootPointers(Root::kStackRoots, nullptr,
++                         FullObjectSlot(&Memory<Address>(sp)),
++                         FullObjectSlot(&Memory<Address>(params_limit)));
++  }
++}
++#endif  // defined(__FILC__)
++
+ }  // namespace
+ 
+ Tagged<GcSafeCode> StackFrame::GcSafeLookupCode() const {
+@@ -763,6 +800,13 @@
+ 
+ std::pair<Tagged<GcSafeCode>, int> StackFrame::GcSafeLookupCodeAndOffset()
+     const {
++#if defined(__FILC__)
++  if (const filc_v8::FilcFrameInfo* info = LookupFilcFrameInfo(pc_address())) {
++    Tagged<Code> code =
++        isolate()->builtins()->code(static_cast<Builtin>(info->builtin_id));
++    return {UncheckedCast<GcSafeCode>(code), 0};
++  }
++#endif
+   const Address pc = maybe_unauthenticated_pc();
+   std::optional<Tagged<GcSafeCode>> result = GetContainingCode(isolate(), pc);
+   return {result.value(),
+@@ -900,6 +944,20 @@
+ 
+   const Address pc = StackFrame::ReadPC(state->pc_address);
+ 
++#if defined(__FILC__)
++  if (const filc_v8::FilcFrameInfo* info =
++          LookupFilcFrameInfo(state->pc_address)) {
++    if (info->flags & filc_v8::kFilcFrameFlagJS) {
++      Tagged<Code> code =
++          isolate()->builtins()->code(static_cast<Builtin>(info->builtin_id));
++      return ComputeBuiltinFrameType(UncheckedCast<GcSafeCode>(code));
++    }
++    const intptr_t marker = Memory<intptr_t>(
++        state->fp + CommonFrameConstants::kContextOrFrameTypeOffset);
++    return SafeStackFrameType(StackFrame::MarkerToType(marker));
++  }
++#endif
++
+ #if V8_ENABLE_WEBASSEMBLY
+   // If the {pc} does not point into WebAssembly code we can rely on the
+   // returned {wasm_code} to be null and fall back to {GetContainingCode}.
+@@ -1058,7 +1116,7 @@
+   state->sp = caller_sp();
+   state->fp = Memory<Address>(fp() + CommonFrameConstants::kCallerFPOffset);
+   state->pc_address = ResolveReturnAddressLocation(
+-      reinterpret_cast<Address*>(fp() + CommonFrameConstants::kCallerPCOffset));
++      base::AddressToPointer<Address>(fp() + CommonFrameConstants::kCallerPCOffset));
+   state->callee_pc = kNullAddress;
+   state->constant_pool_address = nullptr;
+ }
+@@ -1112,7 +1170,7 @@
+   state->sp = caller_sp();
+   state->fp = Memory<Address>(fp() + ExitFrameConstants::kCallerFPOffset);
+   state->pc_address = ResolveReturnAddressLocation(
+-      reinterpret_cast<Address*>(fp() + ExitFrameConstants::kCallerPCOffset));
++      base::AddressToPointer<Address>(fp() + ExitFrameConstants::kCallerPCOffset));
+   state->callee_pc = kNullAddress;
+   if (V8_EMBEDDED_CONSTANT_POOL_BOOL) {
+     state->constant_pool_address = reinterpret_cast<Address*>(
+@@ -1188,7 +1246,7 @@
+   state->sp = sp;
+   state->fp = fp;
+   state->pc_address = ResolveReturnAddressLocation(
+-      reinterpret_cast<Address*>(sp - 1 * kPCOnStackSize));
++      base::AddressToPointer<Address>(sp - 1 * kPCOnStackSize));
+   state->callee_pc = kNullAddress;
+   // The constant pool recorded in the exit frame is not associated
+   // with the pc in this state (the return address into a C entry
+@@ -1485,8 +1543,9 @@
+   }
+ #endif
+   state->sp = caller_sp();
+-  state->pc_address = ResolveReturnAddressLocation(reinterpret_cast<Address*>(
+-      fp() + StandardFrameConstants::kCallerPCOffset));
++  state->pc_address = ResolveReturnAddressLocation(
++      base::AddressToPointer<Address>(fp() +
++                                      StandardFrameConstants::kCallerPCOffset));
+   state->callee_fp = fp();
+   state->callee_pc = maybe_unauthenticated_pc();
+   state->constant_pool_address = reinterpret_cast<Address*>(
+@@ -1949,6 +2008,13 @@
+ void TypedFrame::Iterate(RootVisitor* v) const {
+   DCHECK(!iterator_->IsStackFrameIteratorForProfiler());
+ 
++#if defined(__FILC__)
++  if (const filc_v8::FilcFrameInfo* info = LookupFilcFrameInfo(pc_address())) {
++    IterateFilcShadowFrame(fp(), sp(), false, v, info);
++    return;
++  }
++#endif
++
+   //  ===  TypedFrame ===
+   //  +-----------------+-----------------------------------------
+   //  |   out_param n   |  <-- parameters_base / sp
+@@ -2246,6 +2312,13 @@
+ void CommonFrame::IterateTurbofanJSOptimizedFrame(RootVisitor* v) const {
+   DCHECK(!iterator_->IsStackFrameIteratorForProfiler());
+ 
++#if defined(__FILC__)
++  if (const filc_v8::FilcFrameInfo* info = LookupFilcFrameInfo(pc_address())) {
++    IterateFilcShadowFrame(fp(), sp(), InFastCCall(), v, info);
++    return;
++  }
++#endif
++
+   //  ===  TurbofanJSFrame ===
+   //  +-----------------+-----------------------------------------
+   //  |   out_param n   |  <-- parameters_base / sp
+@@ -4078,6 +4151,12 @@
+ }
+ 
+ void JavaScriptFrame::Iterate(RootVisitor* v) const {
++#if defined(__FILC__)
++  if (const filc_v8::FilcFrameInfo* info = LookupFilcFrameInfo(pc_address())) {
++    IterateFilcShadowFrame(fp(), sp(), false, v, info);
++    return;
++  }
++#endif
+   // The frame contains the actual argument count (intptr) that should not be
+   // visited.
+   FullObjectSlot argc(

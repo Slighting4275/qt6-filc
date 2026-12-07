@@ -4,6 +4,14 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0550`
+
+- Implemented Step 3 of the Fil-C V8 builtin ABI (shadow frame record, live-across-call GC root spilling, `StackFrameIterator` integration, and capability-preserving exception unwinding) in patch `0550`.
+- Added `kFilcFrameInfoMagic`, `raw_slots`, `gc_spill_slots`, `LookupFrameInfoFromSlot`, and registered shadow-stack allocation (`filc_v8_shadow_stack_alloc` / `free`) to `filc-builtin-abi.h` and `filc-builtin-runtime.cc`, and routed `filc_v8_exception_sentinel` and `filc_v8_take_exception` through `base::AddressToPointer`.
+- Added backward liveness analysis over tagged SSA values in `filc-cpp-emitter.cc`, spilling live tagged values to zero-initialized shadow-frame GC slots before every call and reloading them afterward so moving GC updates them cleanly. All 1,706 builtins re-emitted cleanly with `mksnapshot` (`rc=0`).
+- Wired `LookupFilcFrameInfo`, capability-preserving `pc_address` construction, `GcSafeLookupCodeAndOffset`, `ComputeStackFrameType`, and `IterateFilcShadowFrame` into `v8/src/execution/frames.cc`.
+- Added the `v8-filc-shadow-frame` regression against the emitted `ReturnReceiver.cc`, passing at `-O0` and `-O2` for fast path, moving-GC relocation of a spilled receiver, exception unwinding, and negative non-pointer slot lookup. [Regression](tests/webengine/v8-filc-shadow-frame.cpp) · [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0549`
 
 - Kept Fil-C capabilities through V8's snapshot serializer, deserializer, `IdentityMap`, and embedded blob writer in patch `0549`. Fil-C `mksnapshot` now runs to completion under `--jitless` (both standalone and with `--filc-emit-builtins-dir`), writing `embedded-filc.S` (5.32 MB), `snapshot-filc.cc` (818 KB), and all 1,706 emitted C++ builtins, and exits cleanly (`rc=0`) when run with the Fil-C patch `0001` `libpizlo.so` runtime.
