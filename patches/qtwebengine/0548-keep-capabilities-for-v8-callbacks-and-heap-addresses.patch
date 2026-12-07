@@ -1,0 +1,772 @@
+--- a/src/3rdparty/chromium/v8/src/api/api-arguments.cc
++++ b/src/3rdparty/chromium/v8/src/api/api-arguments.cc
+@@ -28,8 +28,7 @@
+   slot_at(T::kThisIndex).store(self);
+   slot_at(T::kHolderIndex).store(holder);
+   slot_at(T::kDataIndex).store(data);
+-  slot_at(T::kIsolateIndex)
+-      .store(Tagged<Object>(reinterpret_cast<Address>(isolate)));
++  StoreIsolate(isolate);
+   int value = Internals::kInferShouldThrowMode;
+   if (should_throw.IsJust()) {
+     value = should_throw.FromJust();
+@@ -47,8 +46,7 @@
+   slot_at(T::kTargetIndex).store(target);
+   slot_at(T::kUnusedIndex).store(ReadOnlyRoots(isolate).undefined_value());
+   slot_at(T::kNewTargetIndex).store(new_target);
+-  slot_at(T::kIsolateIndex)
+-      .store(Tagged<Object>(reinterpret_cast<Address>(isolate)));
++  StoreIsolate(isolate);
+   slot_at(T::kReturnValueIndex).store(ReadOnlyRoots(isolate).undefined_value());
+   slot_at(T::kContextIndex).store(isolate->context());
+   DCHECK(IsSmi(*slot_at(T::kIsolateIndex)));
+--- a/src/3rdparty/chromium/v8/src/api/api-arguments.h
++++ b/src/3rdparty/chromium/v8/src/api/api-arguments.h
+@@ -43,7 +43,27 @@
+   Handle<V> GetReturnValue(Isolate* isolate) const;
+ 
+   inline Isolate* isolate() const {
++#if defined(__FILC__)
++    // The slot holds a typed Isolate* (see StoreIsolate), as the public API's
++    // GetIsolate() reads it, so the capability survives.
++    return *reinterpret_cast<Isolate* const*>(
++        slot_at(T::kIsolateIndex).location());
++#else
+     return reinterpret_cast<Isolate*>((*slot_at(T::kIsolateIndex)).ptr());
++#endif
++  }
++
++  // Stores the isolate in its slot. The bits are those of the raw address
++  // (a Smi to the GC); under Fil-C the store is typed so the pointer keeps
++  // its capability for isolate() and v8::PropertyCallbackInfo::GetIsolate().
++  inline void StoreIsolate(Isolate* isolate) {
++#if defined(__FILC__)
++    *reinterpret_cast<Isolate**>(slot_at(T::kIsolateIndex).location()) =
++        isolate;
++#else
++    slot_at(T::kIsolateIndex)
++        .store(Tagged<Object>(reinterpret_cast<Address>(isolate)));
++#endif
+   }
+ 
+   inline FullObjectSlot slot_at(int index) const {
+--- a/src/3rdparty/chromium/v8/src/api/api-arguments-inl.h
++++ b/src/3rdparty/chromium/v8/src/api/api-arguments-inl.h
+@@ -79,7 +79,7 @@
+   Isolate* isolate = this->isolate();
+   RCS_SCOPE(isolate, RuntimeCallCounterId::kFunctionCallback);
+   v8::FunctionCallback f =
+-      reinterpret_cast<v8::FunctionCallback>(function->callback(isolate));
++      FUNCTION_CAST<v8::FunctionCallback>(function->callback(isolate));
+   if (isolate->should_check_side_effects() &&
+       !isolate->debug()->PerformSideEffectCheckForCallback(
+           handle(function, isolate))) {
+@@ -163,7 +163,7 @@
+   RCS_SCOPE(isolate, RuntimeCallCounterId::kNamedQueryCallback);
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(Smi::FromInt(v8::None));
+-  NamedPropertyQueryCallback f = reinterpret_cast<NamedPropertyQueryCallback>(
++  NamedPropertyQueryCallback f = FUNCTION_CAST<NamedPropertyQueryCallback>(
+       interceptor->named_query(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Integer, interceptor,
+                                     ExceptionContext::kNamedQuery);
+@@ -179,7 +179,7 @@
+   RCS_SCOPE(isolate, RuntimeCallCounterId::kNamedGetterCallback);
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).undefined_value());
+-  NamedPropertyGetterCallback f = reinterpret_cast<NamedPropertyGetterCallback>(
++  NamedPropertyGetterCallback f = FUNCTION_CAST<NamedPropertyGetterCallback>(
+       interceptor->named_getter(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Value, interceptor,
+                                     ExceptionContext::kNamedGetter);
+@@ -196,7 +196,7 @@
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).undefined_value());
+   NamedPropertyDescriptorCallback f =
+-      reinterpret_cast<NamedPropertyDescriptorCallback>(
++      FUNCTION_CAST<NamedPropertyDescriptorCallback>(
+           interceptor->named_descriptor(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Value, interceptor,
+                                     ExceptionContext::kNamedDescriptor);
+@@ -213,7 +213,7 @@
+   RCS_SCOPE(isolate, RuntimeCallCounterId::kNamedSetterCallback);
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
+-  NamedPropertySetterCallback f = reinterpret_cast<NamedPropertySetterCallback>(
++  NamedPropertySetterCallback f = FUNCTION_CAST<NamedPropertySetterCallback>(
+       interceptor->named_setter(isolate));
+   DirectHandle<InterceptorInfo> has_side_effects;
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, void, has_side_effects,
+@@ -232,7 +232,7 @@
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
+   NamedPropertyDefinerCallback f =
+-      reinterpret_cast<NamedPropertyDefinerCallback>(
++      FUNCTION_CAST<NamedPropertyDefinerCallback>(
+           interceptor->named_definer(isolate));
+   DirectHandle<InterceptorInfo> has_side_effects;
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, void, has_side_effects,
+@@ -250,7 +250,7 @@
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
+   NamedPropertyDeleterCallback f =
+-      reinterpret_cast<NamedPropertyDeleterCallback>(
++      FUNCTION_CAST<NamedPropertyDeleterCallback>(
+           interceptor->named_deleter(isolate));
+   DirectHandle<InterceptorInfo> has_side_effects;
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, has_side_effects,
+@@ -280,7 +280,7 @@
+   slot_at(kPropertyKeyIndex).store(Smi::zero());  // indexed callback marker
+   slot_at(kReturnValueIndex).store(Smi::FromInt(v8::None));
+   IndexedPropertyQueryCallbackV2 f =
+-      reinterpret_cast<IndexedPropertyQueryCallbackV2>(
++      FUNCTION_CAST<IndexedPropertyQueryCallbackV2>(
+           interceptor->indexed_query(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Integer, interceptor,
+                                     ExceptionContext::kIndexedQuery);
+@@ -298,7 +298,7 @@
+   slot_at(kPropertyKeyIndex).store(Smi::zero());  // indexed callback marker
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).undefined_value());
+   IndexedPropertyGetterCallbackV2 f =
+-      reinterpret_cast<IndexedPropertyGetterCallbackV2>(
++      FUNCTION_CAST<IndexedPropertyGetterCallbackV2>(
+           interceptor->indexed_getter(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Value, interceptor,
+                                     ExceptionContext::kIndexedGetter);
+@@ -316,7 +316,7 @@
+   slot_at(kPropertyKeyIndex).store(Smi::zero());  // indexed callback marker
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).undefined_value());
+   IndexedPropertyDescriptorCallbackV2 f =
+-      reinterpret_cast<IndexedPropertyDescriptorCallbackV2>(
++      FUNCTION_CAST<IndexedPropertyDescriptorCallbackV2>(
+           interceptor->indexed_descriptor(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Value, interceptor,
+                                     ExceptionContext::kIndexedDescriptor);
+@@ -335,7 +335,7 @@
+   slot_at(kPropertyKeyIndex).store(Smi::zero());  // indexed callback marker
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
+   IndexedPropertySetterCallbackV2 f =
+-      reinterpret_cast<IndexedPropertySetterCallbackV2>(
++      FUNCTION_CAST<IndexedPropertySetterCallbackV2>(
+           interceptor->indexed_setter(isolate));
+   DirectHandle<InterceptorInfo> has_side_effects;
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, void, has_side_effects,
+@@ -355,7 +355,7 @@
+   slot_at(kPropertyKeyIndex).store(Smi::zero());  // indexed callback marker
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
+   IndexedPropertyDefinerCallbackV2 f =
+-      reinterpret_cast<IndexedPropertyDefinerCallbackV2>(
++      FUNCTION_CAST<IndexedPropertyDefinerCallbackV2>(
+           interceptor->indexed_definer(isolate));
+   DirectHandle<InterceptorInfo> has_side_effects;
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, void, has_side_effects,
+@@ -373,7 +373,7 @@
+   slot_at(kPropertyKeyIndex).store(Smi::zero());  // indexed callback marker
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).true_value());
+   IndexedPropertyDeleterCallbackV2 f =
+-      reinterpret_cast<IndexedPropertyDeleterCallbackV2>(
++      FUNCTION_CAST<IndexedPropertyDeleterCallbackV2>(
+           interceptor->indexed_deleter(isolate));
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Boolean, interceptor,
+                                     ExceptionContext::kIndexedDeleter);
+@@ -396,10 +396,10 @@
+   // whether the result was set or not.
+   IndexedPropertyEnumeratorCallback f;
+   if (interceptor->is_named()) {
+-    f = reinterpret_cast<NamedPropertyEnumeratorCallback>(
++    f = FUNCTION_CAST<NamedPropertyEnumeratorCallback>(
+         interceptor->named_enumerator(isolate));
+   } else {
+-    f = reinterpret_cast<IndexedPropertyEnumeratorCallback>(
++    f = FUNCTION_CAST<IndexedPropertyEnumeratorCallback>(
+         interceptor->indexed_enumerator(isolate));
+   }
+   PREPARE_CALLBACK_INFO_INTERCEPTOR(isolate, f, v8::Array, interceptor,
+@@ -424,7 +424,7 @@
+   slot_at(kPropertyKeyIndex).store(*name);
+   slot_at(kReturnValueIndex).store(ReadOnlyRoots(isolate).undefined_value());
+   AccessorNameGetterCallback f =
+-      reinterpret_cast<AccessorNameGetterCallback>(info->getter(isolate));
++      FUNCTION_CAST<AccessorNameGetterCallback>(info->getter(isolate));
+   PREPARE_CALLBACK_INFO_ACCESSOR(
+       isolate, f, v8::Value, info, direct_handle(receiver(), isolate),
+       ACCESSOR_GETTER, ExceptionContext::kAttributeGet);
+@@ -452,7 +452,7 @@
+   // (the undefined value).
+   // TODO(ishell, 348660658): update V8 Api to allow setter callbacks provide
+   // the result of [[Set]] operation according to JavaScript semantics.
+-  AccessorNameSetterCallback f = reinterpret_cast<AccessorNameSetterCallback>(
++  AccessorNameSetterCallback f = FUNCTION_CAST<AccessorNameSetterCallback>(
+       accessor_info->setter(isolate));
+   PREPARE_CALLBACK_INFO_ACCESSOR(
+       isolate, f, void, accessor_info, direct_handle(receiver(), isolate),
+--- a/src/3rdparty/chromium/v8/src/api/api.cc
++++ b/src/3rdparty/chromium/v8/src/api/api.cc
+@@ -1259,7 +1259,7 @@
+   i::HandleScope scope(i_isolate);
+   info->set_has_side_effects(side_effect_type !=
+                              SideEffectType::kHasNoSideEffect);
+-  info->set_callback(i_isolate, reinterpret_cast<i::Address>(callback));
++  info->set_callback(i_isolate, FUNCTION_ADDR(callback));
+   if (data.IsEmpty()) {
+     data = v8::Undefined(reinterpret_cast<v8::Isolate*>(i_isolate));
+   }
+@@ -1302,12 +1302,12 @@
+                                                   bool replace_on_access) {
+   i::DirectHandle<i::AccessorInfo> obj =
+       i_isolate->factory()->NewAccessorInfo();
+-  obj->set_getter(i_isolate, reinterpret_cast<i::Address>(getter));
++  obj->set_getter(i_isolate, FUNCTION_ADDR(getter));
+   DCHECK_IMPLIES(replace_on_access, setter == nullptr);
+   if (setter == nullptr) {
+     setter = reinterpret_cast<Setter>(&i::Accessors::ReconfigureToDataProperty);
+   }
+-  obj->set_setter(i_isolate, reinterpret_cast<i::Address>(setter));
++  obj->set_setter(i_isolate, FUNCTION_ADDR(setter));
+ 
+   auto accessor_name = Utils::OpenDirectHandle(*name);
+   if (!IsUniqueName(*accessor_name)) {
+@@ -1518,9 +1518,9 @@
+ #define SET_CALLBACK_FIELD(Name, name)                                        \
+   if (name != nullptr) {                                                      \
+     if constexpr (property_type == PropertyType::kNamed) {                    \
+-      obj->set_named_##name(i_isolate, reinterpret_cast<i::Address>(name));   \
++      obj->set_named_##name(i_isolate, FUNCTION_ADDR(name));         \
+     } else {                                                                  \
+-      obj->set_indexed_##name(i_isolate, reinterpret_cast<i::Address>(name)); \
++      obj->set_indexed_##name(i_isolate, FUNCTION_ADDR(name));       \
+     }                                                                         \
+   }
+   INTERCEPTOR_INFO_CALLBACK_LIST(SET_CALLBACK_FIELD)
+@@ -12235,7 +12235,7 @@
+     DCHECK(IsAccessorInfo(Tagged<Object>(arg)));
+     Tagged<AccessorInfo> accessor_info =
+         Cast<AccessorInfo>(Tagged<Object>(arg));
+-    getter = reinterpret_cast<v8::AccessorNameGetterCallback>(
++    getter = FUNCTION_CAST<v8::AccessorNameGetterCallback>(
+         accessor_info->getter(i_isolate));
+ 
+     if (V8_UNLIKELY(i_isolate->should_check_side_effects())) {
+@@ -12269,7 +12269,7 @@
+ 
+   Tagged<FunctionTemplateInfo> fti = GetTargetFunctionTemplateInfo(info);
+   v8::FunctionCallback callback =
+-      reinterpret_cast<v8::FunctionCallback>(fti->callback(i_isolate));
++      FUNCTION_CAST<v8::FunctionCallback>(fti->callback(i_isolate));
+   switch (mode) {
+     case CallApiCallbackMode::kGeneric: {
+       if (V8_UNLIKELY(i_isolate->should_check_side_effects())) {
+--- a/src/3rdparty/chromium/v8/src/api/api-inl.h
++++ b/src/3rdparty/chromium/v8/src/api/api-inl.h
+@@ -25,7 +25,7 @@
+ inline T ToCData(i::Isolate* isolate, i::Tagged<i::Object> obj) {
+   static_assert(sizeof(T) == sizeof(i::Address));
+   if (obj == i::Smi::zero()) return nullptr;
+-  return reinterpret_cast<T>(
++  return base::AddressToAnyPointer<T>(
+       i::Cast<i::Foreign>(obj)->foreign_address<tag>(isolate));
+ }
+ 
+@@ -40,7 +40,8 @@
+     i::Isolate* isolate, T obj) {
+   static_assert(sizeof(T) == sizeof(i::Address));
+   if (obj == nullptr) return direct_handle(i::Smi::zero(), isolate);
+-  return isolate->factory()->NewForeign<tag>(reinterpret_cast<i::Address>(obj));
++  return isolate->factory()->NewForeign<tag>(
++      static_cast<i::Address>(base::AnyPointerToAddress(obj)));
+ }
+ 
+ template <internal::ExternalPointerTag tag>
+--- a/src/3rdparty/chromium/v8/src/base/atomic-utils.h
++++ b/src/3rdparty/chromium/v8/src/base/atomic-utils.h
+@@ -67,71 +67,141 @@
+  public:
+   using AtomicStorageType = TAtomicStorageType;
+ 
++  // A pointer round-tripped through an integer AtomicWord loses its Fil-C
++  // capability. Under Fil-C, pointer-typed values are accessed as
++  // std::atomic<T> on the same memory instead, which Fil-C performs as
++  // capability-preserving atomic pointer operations. Other types, and all
++  // types in native builds, keep the integer path.
++#if defined(__FILC__)
++  template <typename T>
++  static constexpr bool kTypedAtomic = std::is_pointer_v<T>;
++#else
++  template <typename T>
++  static constexpr bool kTypedAtomic = false;
++#endif
++
++  template <typename T>
++  static std::atomic<T>* typed_addr(T* addr) {
++    static_assert(sizeof(T) == sizeof(std::atomic<T>));
++    return reinterpret_cast<std::atomic<T>*>(addr);
++  }
++
++  // Returns the value seen in memory, like base::*_CompareAndSwap.
++  template <typename T>
++  static T TypedCompareAndSwap(T* addr, T old_value, T new_value,
++                               std::memory_order success,
++                               std::memory_order failure) {
++    typed_addr(addr)->compare_exchange_strong(old_value, new_value, success,
++                                              failure);
++    return old_value;
++  }
++#define V8_FILC_TYPED_ATOMIC(T) if constexpr (kTypedAtomic<T>)
++
+   template <typename T>
+   static T SeqCst_Load(T* addr) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(
+-        base::SeqCst_Load(to_storage_addr(addr)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return typed_addr(addr)->load(std::memory_order_seq_cst);
++    } else {
++      return cast_helper<T>::to_return_type(
++          base::SeqCst_Load(to_storage_addr(addr)));
++    }
+   }
+ 
+   template <typename T>
+   static T Acquire_Load(T* addr) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(
+-        base::Acquire_Load(to_storage_addr(addr)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return typed_addr(addr)->load(std::memory_order_acquire);
++    } else {
++      return cast_helper<T>::to_return_type(
++          base::Acquire_Load(to_storage_addr(addr)));
++    }
+   }
+ 
+   template <typename T>
+   static T Relaxed_Load(T* addr) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(
+-        base::Relaxed_Load(to_storage_addr(addr)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return typed_addr(addr)->load(std::memory_order_relaxed);
++    } else {
++      return cast_helper<T>::to_return_type(
++          base::Relaxed_Load(to_storage_addr(addr)));
++    }
+   }
+ 
+   template <typename T>
+   static void SeqCst_Store(T* addr, std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    base::SeqCst_Store(to_storage_addr(addr),
+-                       cast_helper<T>::to_storage_type(new_value));
++    V8_FILC_TYPED_ATOMIC(T) {
++      typed_addr(addr)->store(new_value, std::memory_order_seq_cst);
++    } else {
++      base::SeqCst_Store(to_storage_addr(addr),
++                         cast_helper<T>::to_storage_type(new_value));
++    }
+   }
+ 
+   template <typename T>
+   static void Release_Store(T* addr, std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    base::Release_Store(to_storage_addr(addr),
+-                        cast_helper<T>::to_storage_type(new_value));
++    V8_FILC_TYPED_ATOMIC(T) {
++      typed_addr(addr)->store(new_value, std::memory_order_release);
++    } else {
++      base::Release_Store(to_storage_addr(addr),
++                          cast_helper<T>::to_storage_type(new_value));
++    }
+   }
+ 
+   template <typename T>
+   static void Relaxed_Store(T* addr, std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    base::Relaxed_Store(to_storage_addr(addr),
+-                        cast_helper<T>::to_storage_type(new_value));
++    V8_FILC_TYPED_ATOMIC(T) {
++      typed_addr(addr)->store(new_value, std::memory_order_relaxed);
++    } else {
++      base::Relaxed_Store(to_storage_addr(addr),
++                          cast_helper<T>::to_storage_type(new_value));
++    }
+   }
+ 
+   template <typename T>
+   static T SeqCst_Swap(T* addr, std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return base::SeqCst_AtomicExchange(
+-        to_storage_addr(addr), cast_helper<T>::to_storage_type(new_value));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return typed_addr(addr)->exchange(new_value, std::memory_order_seq_cst);
++    } else {
++      return base::SeqCst_AtomicExchange(
++          to_storage_addr(addr), cast_helper<T>::to_storage_type(new_value));
++    }
+   }
+ 
+   template <typename T>
+   static T Release_CompareAndSwap(T* addr, std::remove_reference_t<T> old_value,
+                                   std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(base::Release_CompareAndSwap(
+-        to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
+-        cast_helper<T>::to_storage_type(new_value)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return TypedCompareAndSwap<T>(addr, old_value, new_value,
++                                    std::memory_order_release,
++                                    std::memory_order_relaxed);
++    } else {
++      return cast_helper<T>::to_return_type(base::Release_CompareAndSwap(
++          to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
++          cast_helper<T>::to_storage_type(new_value)));
++    }
+   }
+ 
+   template <typename T>
+   static T Relaxed_CompareAndSwap(T* addr, std::remove_reference_t<T> old_value,
+                                   std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(base::Relaxed_CompareAndSwap(
+-        to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
+-        cast_helper<T>::to_storage_type(new_value)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return TypedCompareAndSwap<T>(addr, old_value, new_value,
++                                    std::memory_order_relaxed,
++                                    std::memory_order_relaxed);
++    } else {
++      return cast_helper<T>::to_return_type(base::Relaxed_CompareAndSwap(
++          to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
++          cast_helper<T>::to_storage_type(new_value)));
++    }
+   }
+ 
+   template <typename T>
+@@ -139,19 +209,32 @@
+                                          std::remove_reference_t<T> old_value,
+                                          std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(base::AcquireRelease_CompareAndSwap(
+-        to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
+-        cast_helper<T>::to_storage_type(new_value)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return TypedCompareAndSwap<T>(addr, old_value, new_value,
++                                    std::memory_order_acq_rel,
++                                    std::memory_order_acquire);
++    } else {
++      return cast_helper<T>::to_return_type(base::AcquireRelease_CompareAndSwap(
++          to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
++          cast_helper<T>::to_storage_type(new_value)));
++    }
+   }
+ 
+   template <typename T>
+   static T SeqCst_CompareAndSwap(T* addr, std::remove_reference_t<T> old_value,
+                                  std::remove_reference_t<T> new_value) {
+     static_assert(sizeof(T) <= sizeof(AtomicStorageType));
+-    return cast_helper<T>::to_return_type(base::SeqCst_CompareAndSwap(
+-        to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
+-        cast_helper<T>::to_storage_type(new_value)));
++    V8_FILC_TYPED_ATOMIC(T) {
++      return TypedCompareAndSwap<T>(addr, old_value, new_value,
++                                    std::memory_order_seq_cst,
++                                    std::memory_order_seq_cst);
++    } else {
++      return cast_helper<T>::to_return_type(base::SeqCst_CompareAndSwap(
++          to_storage_addr(addr), cast_helper<T>::to_storage_type(old_value),
++          cast_helper<T>::to_storage_type(new_value)));
++    }
+   }
++#undef V8_FILC_TYPED_ATOMIC
+ 
+   // Atomically sets bits selected by the mask to the given value.
+   // Returns false if the bits are already set as needed.
+--- a/src/3rdparty/chromium/v8/src/base/filc-address-space.cc
++++ b/src/3rdparty/chromium/v8/src/base/filc-address-space.cc
+@@ -69,8 +69,31 @@
+   return zmkptr(it->second.start, address);
+ }
+ 
++// Functions are never freed, so a strong table never drops an entry. Created
++// on first use and never destroyed, like the buffer table.
++zexact_ptrtable* Functions() {
++  static zexact_ptrtable* table = zexact_ptrtable_new();
++  return table;
++}
++
++// Lets the address lookup skip the function table until something is in it.
++std::atomic<bool> g_have_functions{false};
++
+ }  // namespace
+ 
++uintptr_t FilcRegisterFunction(void* function) {
++  if (!function) return 0;
++  const uintptr_t address = zexact_ptrtable_encode(Functions(), function);
++  CHECK_EQ(address, reinterpret_cast<uintptr_t>(function));
++  g_have_functions.store(true, std::memory_order_release);
++  return address;
++}
++
++void* FilcFunctionFromAddress(uintptr_t address) {
++  if (address == 0) return nullptr;
++  return zexact_ptrtable_decode(Functions(), address);
++}
++
+ void FilcRegisterBuffer(void* start, size_t size) {
+   CHECK_NOT_NULL(start);
+   CHECK(zvalinbounds(start, size));
+@@ -142,6 +165,11 @@
+   }
+   if (best) return zmkptr(best, address);
+   if (void* buffer = LookupBuffer(address)) return buffer;
++  // A registered function address, read through a generic pointer.
++  if (g_have_functions.load(std::memory_order_acquire)) {
++    void* function = zexact_ptrtable_decode(Functions(), address);
++    if (zhasvalidcap(function)) return function;
++  }
+   // Not inside a registered range or buffer: return a pointer without a capability, so
+   // any access through it traps instead of touching memory.
+   return reinterpret_cast<void*>(address);
+--- a/src/3rdparty/chromium/v8/src/base/filc-address-space.h
++++ b/src/3rdparty/chromium/v8/src/base/filc-address-space.h
+@@ -31,7 +31,77 @@
+ // too, so end pointers keep the capability (accesses there still trap).
+ V8_BASE_EXPORT void FilcRegisterBuffer(void* start, size_t size);
+ V8_BASE_EXPORT void FilcUnregisterBuffer(void* start);
++
++// V8 also keeps C++ function pointers as integers: accessor and interceptor
++// callbacks, external references and runtime entries. A function lies in no
++// registered range, so these go in an exact table instead. Registering returns
++// the function's own address, and FilcFunctionFromAddress returns the function
++// with its capability for exactly that address. Any other address comes back
++// without a capability, so calling it traps.
++V8_BASE_EXPORT uintptr_t FilcRegisterFunction(void* function);
++V8_BASE_EXPORT void* FilcFunctionFromAddress(uintptr_t address);
++
++#endif
++
++namespace filc_internal {
++template <typename T>
++struct IsFunctionPointer {
++  static constexpr bool value = false;
++};
++template <typename R, typename... A>
++struct IsFunctionPointer<R (*)(A...)> {
++  static constexpr bool value = true;
++};
++template <typename R, typename... A>
++struct IsFunctionPointer<R (*)(A...) noexcept> {
++  static constexpr bool value = true;
++};
++}  // namespace filc_internal
++
++// Converts a function pointer to an integer address that FunctionFromAddress
++// can turn back into a callable pointer. Natively both are plain casts.
++template <typename F>
++inline uintptr_t FunctionToAddress(F function) {
++  static_assert(filc_internal::IsFunctionPointer<F>::value,
++                "FunctionToAddress takes a function pointer");
++#if defined(__FILC__)
++  if (function == nullptr) return 0;
++  return FilcRegisterFunction(reinterpret_cast<void*>(function));
++#else
++  return reinterpret_cast<uintptr_t>(function);
+ #endif
++}
++
++template <typename F>
++inline F FunctionFromAddress(uintptr_t address) {
++  static_assert(filc_internal::IsFunctionPointer<F>::value,
++                "FunctionFromAddress returns a function pointer");
++#if defined(__FILC__)
++  return reinterpret_cast<F>(FilcFunctionFromAddress(address));
++#else
++  return reinterpret_cast<F>(address);
++#endif
++}
++
++// Pointer-or-function conversions for templates that handle both, such as the
++// API's ToCData and FromCData. Data pointers keep the plain cast.
++template <typename T>
++inline uintptr_t AnyPointerToAddress(T pointer) {
++  if constexpr (filc_internal::IsFunctionPointer<T>::value) {
++    return FunctionToAddress(pointer);
++  } else {
++    return reinterpret_cast<uintptr_t>(pointer);
++  }
++}
++
++template <typename T>
++inline T AddressToAnyPointer(uintptr_t address) {
++  if constexpr (filc_internal::IsFunctionPointer<T>::value) {
++    return FunctionFromAddress<T>(address);
++  } else {
++    return reinterpret_cast<T>(address);
++  }
++}
+ 
+ // Converts an integer address to a pointer. Natively this is a plain cast.
+ template <typename T = void>
+--- a/src/3rdparty/chromium/v8/src/builtins/accessors.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/accessors.cc
+@@ -41,9 +41,9 @@
+     raw->set_getter_side_effect_type(SideEffectType::kHasSideEffect);
+     raw->set_setter_side_effect_type(SideEffectType::kHasSideEffect);
+     raw->set_name(*name);
+-    raw->set_getter(isolate, reinterpret_cast<Address>(getter));
++    raw->set_getter(isolate, FUNCTION_ADDR(getter));
+     if (setter == nullptr) setter = &ReconfigureToDataProperty;
+-    raw->set_setter(isolate, reinterpret_cast<Address>(setter));
++    raw->set_setter(isolate, FUNCTION_ADDR(setter));
+   }
+   return info;
+ }
+--- a/src/3rdparty/chromium/v8/src/common/globals.h
++++ b/src/3rdparty/chromium/v8/src/common/globals.h
+@@ -16,6 +16,7 @@
+ #include "src/base/atomic-utils.h"
+ #include "src/base/build_config.h"
+ #include "src/base/enum-set.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/flags.h"
+ #include "src/base/logging.h"
+ #include "src/base/macros.h"
+@@ -699,8 +700,10 @@
+ // 256 bit SIMD value size.
+ constexpr int kSimd256Size = 32;
+ 
+-// FUNCTION_ADDR(f) gets the address of a C function f.
+-#define FUNCTION_ADDR(f) (reinterpret_cast<v8::internal::Address>(f))
++// FUNCTION_ADDR(f) gets the address of a C function f. Under Fil-C the
++// function is registered so that FUNCTION_CAST can return it callable.
++#define FUNCTION_ADDR(f) \
++  (static_cast<v8::internal::Address>(v8::base::AnyPointerToAddress(f)))
+ 
+ // FUNCTION_CAST<F>(addr) casts an address into a function
+ // of type F. Used to invoke generated code from within C.
+@@ -711,7 +714,7 @@
+ 
+ template <typename F>
+ F FUNCTION_CAST(Address addr) {
+-  return reinterpret_cast<F>(addr);
++  return v8::base::AddressToAnyPointer<F>(addr);
+ }
+ 
+ // Determine whether the architecture uses function descriptors
+--- a/src/3rdparty/chromium/v8/src/execution/isolate.cc
++++ b/src/3rdparty/chromium/v8/src/execution/isolate.cc
+@@ -627,17 +627,19 @@
+   for (v8::TryCatch* block = thread->try_catch_handler_; block != nullptr;
+        block = block->next_) {
+     // TODO(3770): Make TryCatch::exception_ an Address (and message_obj_ too).
++    // The slots are built from pointers, not integer addresses, so they keep
++    // their capability under Fil-C.
+     v->VisitRootPointer(
+         Root::kStackRoots, nullptr,
+-        FullObjectSlot(reinterpret_cast<Address>(&(block->exception_))));
+-    v->VisitRootPointer(
+-        Root::kStackRoots, nullptr,
+-        FullObjectSlot(reinterpret_cast<Address>(&(block->message_obj_))));
++        FullObjectSlot(reinterpret_cast<const Address*>(&(block->exception_))));
++    v->VisitRootPointer(Root::kStackRoots, nullptr,
++                        FullObjectSlot(reinterpret_cast<const Address*>(
++                            &(block->message_obj_))));
+   }
+ 
+   v->VisitRootPointer(
+       Root::kStackRoots, nullptr,
+-      FullObjectSlot(continuation_preserved_embedder_data_address()));
++      FullObjectSlot(&isolate_data_.continuation_preserved_embedder_data_));
+   v->VisitRootPointer(Root::kStackRoots, nullptr,
+                       FullObjectSlot(&isolate_data()->active_suspender_));
+ 
+--- a/src/3rdparty/chromium/v8/src/heap/cppgc/sweeper.cc
++++ b/src/3rdparty/chromium/v8/src/heap/cppgc/sweeper.cc
+@@ -133,8 +133,10 @@
+                   page_allocator_.CommitPageSize());
+     if (aligned_begin_unused < aligned_end_unused) {
+       const size_t discarded_size = aligned_end_unused - aligned_begin_unused;
++      // Offset from the range's own pointer so the capability is kept.
+       page_allocator_.DiscardSystemPages(
+-          reinterpret_cast<void*>(aligned_begin_unused),
++          unused_range.first + (aligned_begin_unused -
++                                reinterpret_cast<uintptr_t>(unused_range.first)),
+           aligned_end_unused - aligned_begin_unused);
+       page_.IncrementDiscardedMemory(discarded_size);
+       page_.space()
+--- a/src/3rdparty/chromium/v8/src/heap/factory.cc
++++ b/src/3rdparty/chromium/v8/src/heap/factory.cc
+@@ -3511,7 +3511,7 @@
+       ObjectHashTable::New(isolate(), static_cast<int>(export_names->length()));
+   DirectHandle<Foreign> evaluation_steps_foreign =
+       NewForeign<kSyntheticModuleTag>(
+-          reinterpret_cast<Address>(evaluation_steps));
++          FUNCTION_ADDR(evaluation_steps));
+ 
+   Tagged<SyntheticModule> module =
+       Cast<SyntheticModule>(New(synthetic_module_map(), AllocationType::kOld));
+--- a/src/3rdparty/chromium/v8/src/heap/memory-allocator.cc
++++ b/src/3rdparty/chromium/v8/src/heap/memory-allocator.cc
+@@ -8,6 +8,7 @@
+ #include <optional>
+ 
+ #include "src/base/address-region.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/macros.h"
+ #include "src/common/globals.h"
+ #include "src/execution/isolate.h"
+@@ -90,7 +91,7 @@
+ 
+ void MemoryAllocator::FreeMemoryRegion(v8::PageAllocator* page_allocator,
+                                        Address base, size_t size) {
+-  FreePages(page_allocator, reinterpret_cast<void*>(base), size);
++  FreePages(page_allocator, base::AddressToPointer<void>(base), size);
+ }
+ 
+ namespace {
+--- a/src/3rdparty/chromium/v8/src/heap/sweeper.cc
++++ b/src/3rdparty/chromium/v8/src/heap/sweeper.cc
+@@ -1057,7 +1057,7 @@
+           heap_->memory_allocator()->page_allocator(page->owner_identity());
+       DiscardSealedMemoryScope discard_scope("Discard unused memory");
+       CHECK(page_allocator->DiscardSystemPages(
+-          reinterpret_cast<void*>(discard_area->begin()),
++          base::AddressToPointer<void>(discard_area->begin()),
+           discard_area->size()));
+     }
+ 
+--- a/src/3rdparty/chromium/v8/src/objects/slots-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/slots-inl.h
+@@ -489,8 +489,9 @@
+ // |src| and |dst| must be kTaggedSize-aligned.
+ inline void CopyTagged(Address dst, const Address src, size_t num_tagged) {
+   static const size_t kBlockCopyLimit = 16;
+-  CopyImpl<kBlockCopyLimit>(reinterpret_cast<Tagged_t*>(dst),
+-                            reinterpret_cast<const Tagged_t*>(src), num_tagged);
++  CopyImpl<kBlockCopyLimit>(base::AddressToPointer<Tagged_t>(dst),
++                            base::AddressToPointer<const Tagged_t>(src),
++                            num_tagged);
+ }
+ 
+ // Sets |counter| number of kTaggedSize-sized values starting at |start| slot.
+--- a/src/3rdparty/chromium/v8/src/utils/memcopy.h
++++ b/src/3rdparty/chromium/v8/src/utils/memcopy.h
+@@ -12,6 +12,7 @@
+ #include <algorithm>
+ 
+ #include "src/base/bits.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/logging.h"
+ #include "src/base/macros.h"
+ #include "src/utils/utils.h"
+@@ -252,8 +253,9 @@
+ // must not overlap. |src| and |dst| must be kSystemPointerSize-aligned.
+ inline void CopyWords(Address dst, const Address src, size_t num_words) {
+   static const size_t kBlockCopyLimit = 16;
+-  CopyImpl<kBlockCopyLimit>(reinterpret_cast<Address*>(dst),
+-                            reinterpret_cast<const Address*>(src), num_words);
++  CopyImpl<kBlockCopyLimit>(base::AddressToPointer<Address>(dst),
++                            base::AddressToPointer<const Address>(src),
++                            num_words);
+ }
+ 
+ // Copies data from |src| to |dst|.  The data spans must not overlap.

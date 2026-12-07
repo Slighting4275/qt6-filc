@@ -4,7 +4,30 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0546` and Fil-C patch `0023`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, and `0546` on 2026-12-06.
+The published checkpoint runs through WebEngine patch `0548` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, and `0546` on 2026-12-06.
+
+## Resume from patch 0548
+
+Patch `0548` keeps Fil-C capabilities on pointers that V8 handles as integers. Work is in `build/port-tests/webengine-filc-resume-0548`. `run-noemit.sh N` runs `mksnapshot` without builtin emission; set `NOBUILD=1` to skip the ninja step. `before/` holds the pre-0548 files.
+
+**Runs, in order:**
+
+1. Function table only: still trapped in `CallAccessorSetter`. Temporary traces showed the fault was the `Isolate*` read from the callback argument slot, before the setter was even loaded from the external pointer table.
+2. Typed isolate slot: two accessor setters ran through the function table and returned. The next trap was a GC root slot built from `continuation_preserved_embedder_data_address()`.
+3. Pointer-built root slots: marking completed. `StringForwardingTable::Reset` freed a block whose pointer had gone through `AsAtomicPointer`.
+4. Typed atomic pointers: clearing completed. The sweeper passed `madvise` a page pointer cast from an integer.
+5. Sweeper, cppgc sweeper and `FreeMemoryRegion` fixes: the full GC completed. `ReadOnlyPromotion::Promote` faulted in `Heap::CopyBlock`.
+6. `CopyTagged` and `CopyWords` now use `AddressToPointer`. Run 11, the first with this fix, was still building when the patch was saved.
+
+**Finding faults without a debugger.** ptrace is blocked on this kernel and `core_pattern` discards cores. Fil-C's panic report prints file and line for frames with line tables. Rebuild one jumbo unit with `-gline-tables-only` and relink by hand. Ninja deletes the link response file unless run once with `-d keeprsp`.
+
+**Open items:**
+
+- Confirm run 11 gets past `CopyBlock`, then continue through `CreateBlob`.
+- Wasm stacks (`src/wasm/stacks.cc`) still build a root slot from an integer. Jitless V8 does not run them.
+- The x64 `CallApiCallback` assembly builtin writes the isolate slot as an integer. Its C++ replacement must store a typed `Isolate*`.
+- The function table lookup takes a lock on each callback call.
+- The step 3 and step 5 items from patch `0547` remain.
 
 ## Resume from patch 0547
 

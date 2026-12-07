@@ -4,6 +4,14 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-06
 
+### Checkpoint through WebEngine patch `0548`
+
+- Kept Fil-C capabilities on pointers that V8 passes around as integers, in patch `0548`. `mksnapshot` now gets past `Genesis`, completes a full garbage collection, and reaches read-only promotion in `SnapshotCreatorImpl::CreateBlob`.
+- Added an exact function table to the address registry, built on Fil-C's `zexact_ptrtable`. `FUNCTION_ADDR` registers a function as it becomes an integer, and `FUNCTION_CAST` returns it callable. Any other address comes back without a capability, so a stray call still traps. Accessor, interceptor and API function callbacks, `ToCData` and `FromCData` for function pointers, and synthetic module steps go through it. [Regression](tests/filc/function-address-roundtrip.cc)
+- Stored the isolate in API callback argument slots as a typed `Isolate*`, so `PropertyCallbackArguments::isolate()` and the public `GetIsolate()` keep its capability. The bits in the slot are unchanged.
+- Made `AsAtomicPointer` and the rest of `AsAtomicImpl` use `std::atomic<T*>` for pointer types on Fil-C, instead of round-tripping pointers through an integer `AtomicWord`. The regression passes at `-O0` and `-O2` and traps against the original header. [Regression](tests/webengine/v8-atomic-pointers.cpp)
+- Built GC root slots in `Isolate::Iterate`, page discards in both sweepers, `MemoryAllocator::FreeMemoryRegion`, and the `CopyTagged` and `CopyWords` block copies from capability-carrying pointers. The block copy fix has not yet been exercised by a full `mksnapshot` run. [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0547` and Fil-C patch `0024`
 
 - Made `mksnapshot` emit V8's builtins as Fil-C C++ in patch `0547`. With `--filc-emit-builtins-dir`, every CSA, Torque and bytecode-handler builtin is written as C++ from its lowered Turboshaft graph. Of 1,706 builtins, 1,688 translate completely, and the rest are 18 Wasm stack-switching builtins that jitless V8 does not run, plus one. All 1,706 pass a Fil-C syntax check, and with Fil-C patch `0024` all 1,706 compile at `-O2`. See [V8 builtins in Fil-C](docs/v8-filc-builtins.md).
