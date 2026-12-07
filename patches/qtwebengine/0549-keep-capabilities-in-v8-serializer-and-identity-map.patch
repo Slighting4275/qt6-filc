@@ -1,0 +1,394 @@
+--- a/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-file-writer.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/embedded/embedded-file-writer.cc
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/codegen/source-position-table.h"
+ #include "src/flags/flags.h"  // For ENABLE_CONTROL_FLOW_INTEGRITY_BOOL
+ #include "src/objects/code-inl.h"
+@@ -89,7 +90,7 @@
+   auto label = current_labels.begin();
+ 
+   const uint8_t* data =
+-      reinterpret_cast<const uint8_t*>(blob->InstructionStartOf(builtin));
++      base::AddressToPointer<const uint8_t>(blob->InstructionStartOf(builtin));
+   uint32_t size = blob->PaddedInstructionSizeOf(builtin);
+   uint32_t i = 0;
+   uint32_t next_source_pos_offset =
+--- a/src/3rdparty/chromium/v8/src/snapshot/read-only-deserializer.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/read-only-deserializer.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "src/snapshot/read-only-deserializer.h"
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/handles/handles-inl.h"
+ #include "src/heap/heap-inl.h"
+ #include "src/heap/read-only-heap.h"
+@@ -84,7 +85,7 @@
+     Address start = page->area_start() + source_->GetUint30();
+     int size_in_bytes = source_->GetUint30();
+     CHECK_LE(start + size_in_bytes, page->area_end());
+-    source_->CopyRaw(reinterpret_cast<void*>(start), size_in_bytes);
++    source_->CopyRaw(base::AddressToPointer<void>(start), size_in_bytes);
+ 
+     if (!V8_STATIC_ROOTS_BOOL) {
+       uint8_t relocate_marker_bytecode = source_->Get();
+@@ -115,7 +116,7 @@
+       Address obj_addr = Decode(ro::EncodedTagged::FromAddress(slot_addr));
+       Address obj_ptr = obj_addr + kHeapObjectTag;
+ 
+-      Tagged_t* dst = reinterpret_cast<Tagged_t*>(slot_addr);
++      Tagged_t* dst = base::AddressToPointer<Tagged_t>(slot_addr);
+       *dst = COMPRESS_POINTERS_BOOL
+                  ? V8HeapCompressionScheme::CompressObject(obj_ptr)
+                  : static_cast<Tagged_t>(obj_ptr);
+--- a/src/3rdparty/chromium/v8/src/snapshot/read-only-serializer-deserializer.h
++++ b/src/3rdparty/chromium/v8/src/snapshot/read-only-serializer-deserializer.h
+@@ -109,10 +109,10 @@
+     return *reinterpret_cast<const uint32_t*>(this);
+   }
+   static EncodedTagged FromUint32(uint32_t v) {
+-    return FromAddress(reinterpret_cast<Address>(&v));
++    return *reinterpret_cast<EncodedTagged*>(&v);
+   }
+   static EncodedTagged FromAddress(Address address) {
+-    return *reinterpret_cast<EncodedTagged*>(address);
++    return *base::AddressToPointer<EncodedTagged>(address);
+   }
+ 
+   const unsigned int page_index : kPageIndexBits;
+--- a/src/3rdparty/chromium/v8/src/snapshot/read-only-serializer.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/read-only-serializer.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "src/snapshot/read-only-serializer.h"
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/common/globals.h"
+ #include "src/heap/heap-inl.h"
+ #include "src/heap/read-only-heap.h"
+@@ -149,12 +150,28 @@
+     CHECK_LT(isolate->read_only_heap()->read_only_space()->IndexOf(page),
+              1UL << ro::EncodedTagged::kPageIndexBits);
+ 
+-    MemCopy(contents.get(), reinterpret_cast<void*>(segment_start),
++#if defined(__FILC__)
++    // The copy is visited as heap objects through integer addresses
++    // (PreProcessSegment, EncodeTaggedSlots), so it must resolve through the
++    // address registry while the segment lives.
++    base::FilcRegisterBuffer(contents.get(), segment_size);
++#endif
++    MemCopy(contents.get(), base::AddressToPointer<void>(segment_start),
+             segment_size);
+     PreProcessSegment(pre_processor);
+     if (!V8_STATIC_ROOTS_BOOL) EncodeTaggedSlots(isolate);
+   }
+ 
++#if defined(__FILC__)
++  ~ReadOnlySegmentForSerialization() {
++    base::FilcUnregisterBuffer(contents.get());
++  }
++#endif
++  ReadOnlySegmentForSerialization(const ReadOnlySegmentForSerialization&) =
++      delete;
++  ReadOnlySegmentForSerialization& operator=(
++      const ReadOnlySegmentForSerialization&) = delete;
++
+   void PreProcessSegment(ObjectPreProcessor* pre_processor) {
+     // Iterate the RO page and the contents copy in lockstep, preprocessing
+     // objects as we go along.
+--- a/src/3rdparty/chromium/v8/src/snapshot/serializer.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/serializer.cc
+@@ -626,8 +626,9 @@
+ 
+         // We need to calculate the backing store from the data pointer
+         // because the ArrayBuffer may already have been serialized.
+-        void* backing_store = reinterpret_cast<void*>(
+-            reinterpret_cast<Address>(typed_array->DataPtr()) - byte_offset);
++        // Pointer arithmetic keeps the data pointer's capability.
++        void* backing_store =
++            static_cast<uint8_t*>(typed_array->DataPtr()) - byte_offset;
+ 
+         uint32_t ref =
+             SerializeBackingStore(backing_store, byte_length, max_byte_length);
+@@ -1345,15 +1346,15 @@
+   int offset = field_offset - written_so_far;
+   if (0 <= offset && offset < bytes_to_write) {
+     DCHECK_GE(bytes_to_write, offset + field_size);
+-    sink->PutRaw(reinterpret_cast<uint8_t*>(object_start + written_so_far),
++    sink->PutRaw(base::AddressToPointer<uint8_t>(object_start + written_so_far),
+                  offset, "Bytes");
+     sink->PutRaw(field_value, field_size, "Bytes");
+     written_so_far += offset + field_size;
+     bytes_to_write -= offset + field_size;
+-    sink->PutRaw(reinterpret_cast<uint8_t*>(object_start + written_so_far),
++    sink->PutRaw(base::AddressToPointer<uint8_t>(object_start + written_so_far),
+                  bytes_to_write, "Bytes");
+   } else {
+-    sink->PutRaw(reinterpret_cast<uint8_t*>(object_start + written_so_far),
++    sink->PutRaw(base::AddressToPointer<uint8_t>(object_start + written_so_far),
+                  bytes_to_write, "Bytes");
+   }
+ }
+@@ -1426,11 +1427,11 @@
+           Cast<SeqString>(*object_)->GetDataAndPaddingSizes();
+       DCHECK_EQ(bytes_to_output, sizes.data_size - base + sizes.padding_size);
+       int data_bytes_to_output = sizes.data_size - base;
+-      sink_->PutRaw(reinterpret_cast<uint8_t*>(object_start + base),
++      sink_->PutRaw(base::AddressToPointer<uint8_t>(object_start + base),
+                     data_bytes_to_output, "SeqStringData");
+       sink_->PutN(sizes.padding_size, 0, "SeqStringPadding");
+     } else {
+-      sink_->PutRaw(reinterpret_cast<uint8_t*>(object_start + base),
++      sink_->PutRaw(base::AddressToPointer<uint8_t>(object_start + base),
+                     bytes_to_output, "Bytes");
+     }
+   }
+--- a/src/3rdparty/chromium/v8/src/snapshot/snapshot-data.h
++++ b/src/3rdparty/chromium/v8/src/snapshot/snapshot-data.h
+@@ -48,13 +48,21 @@
+ 
+  protected:
+   void SetHeaderValue(uint32_t offset, uint32_t value) {
++#if defined(V8_TARGET_LITTLE_ENDIAN)
++    base::WriteUnalignedValue(data_ + offset, value);
++#else
+     base::WriteLittleEndianValue(reinterpret_cast<Address>(data_) + offset,
+                                  value);
++#endif
+   }
+ 
+   uint32_t GetHeaderValue(uint32_t offset) const {
++#if defined(V8_TARGET_LITTLE_ENDIAN)
++    return base::ReadUnalignedValue<uint32_t>(data_ + offset);
++#else
+     return base::ReadLittleEndianValue<uint32_t>(
+         reinterpret_cast<Address>(data_) + offset);
++#endif
+   }
+ 
+   void AllocateData(uint32_t size);
+--- a/src/3rdparty/chromium/v8/src/snapshot/snapshot.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/snapshot.cc
+@@ -60,12 +60,21 @@
+   static uint32_t GetHeaderValue(const v8::StartupData* data, uint32_t offset) {
+     DCHECK_NOT_NULL(data);
+     DCHECK_LT(offset, static_cast<uint32_t>(data->raw_size));
++#if defined(V8_TARGET_LITTLE_ENDIAN)
++    return base::ReadUnalignedValue<uint32_t>(
++        reinterpret_cast<const uint8_t*>(data->data) + offset);
++#else
+     return base::ReadLittleEndianValue<uint32_t>(
+         reinterpret_cast<Address>(data->data) + offset);
++#endif
+   }
+   static void SetHeaderValue(char* data, uint32_t offset, uint32_t value) {
++#if defined(V8_TARGET_LITTLE_ENDIAN)
++    base::WriteUnalignedValue(reinterpret_cast<uint8_t*>(data) + offset, value);
++#else
+     base::WriteLittleEndianValue(reinterpret_cast<Address>(data) + offset,
+                                  value);
++#endif
+   }
+ 
+   static void CheckVersion(const v8::StartupData* data);
+--- a/src/3rdparty/chromium/v8/src/utils/identity-map.cc
++++ b/src/3rdparty/chromium/v8/src/utils/identity-map.cc
+@@ -27,7 +27,7 @@
+     DCHECK_NOT_NULL(strong_roots_entry_);
+     heap_->UnregisterStrongRoots(strong_roots_entry_);
+     DeletePointerArray(reinterpret_cast<uintptr_t*>(keys_), capacity_);
+-    DeletePointerArray(values_, capacity_);
++    DeleteValueArray(values_, capacity_);
+     keys_ = nullptr;
+     strong_roots_entry_ = nullptr;
+     values_ = nullptr;
+@@ -96,13 +96,13 @@
+   }
+ }
+ 
+-bool IdentityMapBase::DeleteIndex(int index, uintptr_t* deleted_value) {
++bool IdentityMapBase::DeleteIndex(int index, void** deleted_value) {
+   DCHECK_NE(heap_->gc_state(), Heap::MARK_COMPACT);
+   if (deleted_value != nullptr) *deleted_value = values_[index];
+   Address not_mapped = ReadOnlyRoots(heap_).not_mapped_symbol().ptr();
+   DCHECK_NE(keys_[index], not_mapped);
+   keys_[index] = not_mapped;
+-  values_[index] = 0;
++  values_[index] = nullptr;
+   size_--;
+   DCHECK_GE(size_, 0);
+ 
+@@ -128,7 +128,7 @@
+     }
+ 
+     DCHECK_EQ(not_mapped, keys_[index]);
+-    DCHECK_EQ(values_[index], 0);
++    DCHECK_EQ(values_[index], nullptr);
+     std::swap(keys_[index], keys_[next_index]);
+     std::swap(values_[index], values_[next_index]);
+     index = next_index;
+@@ -189,7 +189,7 @@
+ // as the identity, returning:
+ //    found => a pointer to the storage location for the value, true
+ //    not found => a pointer to a new storage location for the value, false
+-IdentityMapFindResult<uintptr_t> IdentityMapBase::FindOrInsertEntry(
++IdentityMapFindResult<void*> IdentityMapBase::FindOrInsertEntry(
+     Address key) {
+   DCHECK_NE(heap_->gc_state(), Heap::MARK_COMPACT);
+   CHECK(!is_iterable());  // Don't allow insertion while iterable.
+@@ -228,7 +228,7 @@
+     uintptr_t not_mapped = ReadOnlyRoots(heap_).not_mapped_symbol().ptr();
+     keys_ = reinterpret_cast<Address*>(NewPointerArray(capacity_, not_mapped));
+     for (int i = 0; i < capacity_; i++) keys_[i] = not_mapped;
+-    values_ = NewPointerArray(capacity_, 0);
++    values_ = NewValueArray(capacity_);
+ 
+     strong_roots_entry_ =
+         heap_->RegisterStrongRoots("IdentityMapBase", FullObjectSlot(keys_),
+@@ -248,7 +248,7 @@
+ // Deletes the given key from the map using the object's address as the
+ // identity, returning true iff the key was found (in which case, the value
+ // argument will be set to the deleted entry's value).
+-bool IdentityMapBase::DeleteEntry(Address key, uintptr_t* deleted_value) {
++bool IdentityMapBase::DeleteEntry(Address key, void** deleted_value) {
+   CHECK(!is_iterable());  // Don't allow deletion by key while iterable.
+   if (size_ == 0) return false;
+   int index = Lookup(key);
+@@ -291,7 +291,7 @@
+   // Record the current GC counter.
+   gc_counter_ = heap_->gc_count();
+   // Assume that most objects won't be moved.
+-  std::vector<std::pair<Address, uintptr_t>> reinsert;
++  std::vector<std::pair<Address, void*>> reinsert;
+   // Search the table looking for keys that wouldn't be found with their
+   // current hashcode and evacuate them.
+   int last_empty = -1;
+@@ -303,9 +303,9 @@
+       int pos = Hash(keys_[i]) & mask_;
+       if (pos <= last_empty || pos > i) {
+         // Evacuate an entry that is in the wrong place.
+-        reinsert.push_back(std::pair<Address, uintptr_t>(keys_[i], values_[i]));
++        reinsert.push_back(std::pair<Address, void*>(keys_[i], values_[i]));
+         keys_[i] = not_mapped;
+-        values_[i] = 0;
++        values_[i] = nullptr;
+         last_empty = i;
+         size_--;
+       }
+@@ -326,7 +326,7 @@
+   DCHECK_GT(new_capacity, size_);
+   int old_capacity = capacity_;
+   Address* old_keys = keys_;
+-  uintptr_t* old_values = values_;
++  void** old_values = values_;
+ 
+   capacity_ = new_capacity;
+   mask_ = capacity_ - 1;
+@@ -335,7 +335,7 @@
+ 
+   Address not_mapped = ReadOnlyRoots(heap_).not_mapped_symbol().ptr();
+   keys_ = reinterpret_cast<Address*>(NewPointerArray(capacity_, not_mapped));
+-  values_ = NewPointerArray(capacity_, 0);
++  values_ = NewValueArray(capacity_);
+ 
+   for (int i = 0; i < old_capacity; i++) {
+     if (old_keys[i] == not_mapped) continue;
+@@ -351,7 +351,7 @@
+ 
+   // Delete old storage;
+   DeletePointerArray(reinterpret_cast<uintptr_t*>(old_keys), old_capacity);
+-  DeletePointerArray(old_values, old_capacity);
++  DeleteValueArray(old_values, old_capacity);
+ }
+ 
+ }  // namespace internal
+--- a/src/3rdparty/chromium/v8/src/utils/identity-map.h
++++ b/src/3rdparty/chromium/v8/src/utils/identity-map.h
+@@ -40,7 +40,7 @@
+   // within the {keys_} array in order to simulate a moving GC.
+   friend class IdentityMapTester;
+ 
+-  using RawEntry = uintptr_t*;
++  using RawEntry = void**;
+ 
+   explicit IdentityMapBase(Heap* heap)
+       : heap_(heap),
+@@ -54,10 +54,10 @@
+         is_iterable_(false) {}
+   virtual ~IdentityMapBase();
+ 
+-  IdentityMapFindResult<uintptr_t> FindOrInsertEntry(Address key);
++  IdentityMapFindResult<void*> FindOrInsertEntry(Address key);
+   RawEntry FindEntry(Address key) const;
+   RawEntry InsertEntry(Address key);
+-  bool DeleteEntry(Address key, uintptr_t* deleted_value);
++  bool DeleteEntry(Address key, void** deleted_value);
+   void Clear();
+ 
+   Address KeyAtIndex(int index) const;
+@@ -70,6 +70,10 @@
+ 
+   virtual uintptr_t* NewPointerArray(size_t length, uintptr_t value) = 0;
+   virtual void DeletePointerArray(uintptr_t* array, size_t length) = 0;
++  // Values may be pointers; store them as void* so Fil-C capabilities survive
++  // Resize, Rehash, and Delete.
++  virtual void** NewValueArray(size_t length) = 0;
++  virtual void DeleteValueArray(void** array, size_t length) = 0;
+ 
+  private:
+   // Internal implementation should not be called directly by subclasses.
+@@ -81,7 +85,7 @@
+   std::pair<int, bool> InsertKey(Address address, uint32_t hash);
+   int Lookup(Address key) const;
+   std::pair<int, bool> LookupOrInsert(Address key);
+-  bool DeleteIndex(int index, uintptr_t* deleted_value);
++  bool DeleteIndex(int index, void** deleted_value);
+   void Rehash();
+   void Resize(int new_capacity);
+   uint32_t Hash(Address address) const;
+@@ -95,7 +99,7 @@
+   int mask_;
+   Address* keys_;
+   StrongRootsEntry* strong_roots_entry_;
+-  uintptr_t* values_;
++  void** values_;
+   bool is_iterable_;
+ };
+ 
+@@ -115,7 +119,7 @@
+ template <typename V, class AllocationPolicy>
+ class IdentityMap : public IdentityMapBase {
+  public:
+-  static_assert(sizeof(V) <= sizeof(uintptr_t));
++  static_assert(sizeof(V) <= sizeof(void*));
+   static_assert(std::is_trivially_copyable_v<V>);
+   static_assert(std::is_trivially_destructible_v<V>);
+ 
+@@ -158,7 +162,7 @@
+     return Delete(*key, deleted_value);
+   }
+   bool Delete(Tagged<Object> key, V* deleted_value) {
+-    uintptr_t v;
++    void* v;
+     bool deleted_something = DeleteEntry(key.ptr(), &v);
+     if (deleted_value != nullptr && deleted_something) {
+       *deleted_value = *reinterpret_cast<V*>(&v);
+@@ -239,6 +243,14 @@
+   void DeletePointerArray(uintptr_t* array, size_t length) override {
+     allocator_.template DeleteArray<uintptr_t, Buffer>(array, length);
+   }
++  void** NewValueArray(size_t length) override {
++    void** result = allocator_.template AllocateArray<void*, Buffer>(length);
++    std::uninitialized_fill_n(result, length, nullptr);
++    return result;
++  }
++  void DeleteValueArray(void** array, size_t length) override {
++    allocator_.template DeleteArray<void*, Buffer>(array, length);
++  }
+ 
+  private:
+   AllocationPolicy allocator_;

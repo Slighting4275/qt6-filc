@@ -4,7 +4,25 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0548` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, and `0546` on 2026-12-06.
+The published checkpoint runs through WebEngine patch `0549` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549` on 2026-12-07.
+
+## Resume from patch 0549
+
+Patch `0549` keeps Fil-C capabilities through V8's snapshot serializer, deserializer, `IdentityMap`, snapshot header helpers, and `EmbeddedFileWriter`. Work is in `build/port-tests/webengine-filc-resume-0549`.
+
+**Runs, in order:**
+
+1. Serializer and deserializer fixes (`read-only-serializer.cc`, `read-only-deserializer.cc`, `serializer.cc`): confirmed 0548's `CopyBlock` fix and entered `ReadOnlySerializer::Serialize`. `ReadOnlySegmentForSerialization` faulted when visiting its temporary `contents` copy through integer addresses.
+2. Registered the `ReadOnlySegmentForSerialization` buffer for its lifetime: `ReadOnlySerializer::Serialize` completed and `mksnapshot` entered `ContextSerializer::Serialize`, where `Serializer::ObjectSerializer::SerializePrologue` (inlined `ResolvePendingObject`) faulted reading a `std::vector<int>*` deleted from `IdentityMap` (`values_` was `uintptr_t*`, dropping pointer capabilities).
+3. Switched `IdentityMapBase::values_` to `void**` (`NewValueArray` / `DeleteValueArray`): all of `ReadOnlySerializer`, `SharedHeapSerializer`, `StartupSerializer`, and `ContextSerializer` completed. `SnapshotData::SnapshotData` faulted in `SerializedData::SetHeaderValue` because it cast `uint8_t* data_` through `Address`.
+4. Fixed `SerializedData` (`snapshot-data.h`), `SnapshotImpl` (`snapshot.cc`), `ro::EncodedTagged` (`read-only-serializer-deserializer.h`), and `EmbeddedFileWriter` (`embedded-file-writer.cc`): `mksnapshot` wrote both `embedded-filc.S` (5,320,952 bytes) and `snapshot-filc.cc` (818,223 bytes) completely, then panicked during `v8::V8::Dispose()` teardown in stock `/opt/fil/lib/libpizlo.so`'s `filc_unmap` (missing Fil-C patch `0001` `MAP_NORESERVE` retry on large reservation teardown).
+5. Re-ran with `LD_LIBRARY_PATH=~/src/hv-filc/build/port-tests/filc-signal-context-snapshot/runtime/lib` (which includes Fil-C patch `0001`): `mksnapshot` exited `0` cleanly, both standalone and with `--filc-emit-builtins-dir` (emitting all 1,706 `.cc` builtins plus identical `embedded-filc.S` and `snapshot-filc.cc`).
+
+**Next steps (see [V8 builtins in Fil-C](v8-filc-builtins.md)):**
+
+- Step 3: Define the shadow frame record, `StackFrameIterator` shadow-stack walker, and exception protocol.
+- Step 5: Rewrite the 78 `ASM` builtins in C++ (starting with `JSEntry`, `CEntry`, and the interpreter entry trampoline), remembering that `CallApiCallback` must write a typed `Isolate*` into the callback slot.
+- Step 6: Wire stage-2 `mksnapshot` with the compiled C++ builtins, link `QtWebEngineCore`, and run JavaScript.
 
 ## Resume from patch 0548
 

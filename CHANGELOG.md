@@ -2,6 +2,15 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-07
+
+### Checkpoint through WebEngine patch `0549`
+
+- Kept Fil-C capabilities through V8's snapshot serializer, deserializer, `IdentityMap`, and embedded blob writer in patch `0549`. Fil-C `mksnapshot` now runs to completion under `--jitless` (both standalone and with `--filc-emit-builtins-dir`), writing `embedded-filc.S` (5.32 MB), `snapshot-filc.cc` (818 KB), and all 1,706 emitted C++ builtins, and exits cleanly (`rc=0`) when run with the Fil-C patch `0001` `libpizlo.so` runtime.
+- Stored `IdentityMapBase::values_` as `void**` instead of `uintptr_t*` (via `NewValueArray` / `DeleteValueArray`), so pointer-valued maps such as `Serializer::forward_refs_per_pending_object_` (`std::vector<int>*`), `CanonicalHandlesMap`, and `SharedToJobMap` keep their Fil-C capabilities across `Resize`, `Rehash`, and `Delete`.
+- Routed raw object-body copies and read-only segment copies in `serializer.cc`, `read-only-serializer.cc`, `read-only-deserializer.cc`, and `embedded-file-writer.cc` through `base::AddressToPointer`, registered the temporary `ReadOnlySegmentForSerialization` copy buffer for its lifetime, and kept typed-array backing-store calculations as pointer arithmetic.
+- Fixed `SerializedData` (`snapshot-data.h`), `SnapshotImpl` (`snapshot.cc`), and `ro::EncodedTagged` (`read-only-serializer-deserializer.h`) so header reads/writes and stack-value decoding keep their pointer capabilities instead of round-tripping through `Address`. [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-06
 
 ### Checkpoint through WebEngine patch `0548`
