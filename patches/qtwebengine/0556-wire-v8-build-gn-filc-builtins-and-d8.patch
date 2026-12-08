@@ -1,0 +1,453 @@
+--- a/src/3rdparty/chromium/v8/BUILD.gn
++++ b/src/3rdparty/chromium/v8/BUILD.gn
+@@ -2483,6 +2483,19 @@
+ #   args: additional flags for mksnapshots
+ #   embedded_suffix: a camel case suffix for method names in the embedded
+ #       snapshot.
++if (use_filc) {
++  v8_filc_builtin_shards = [
++    "00", "01", "02", "03", "04", "05", "06", "07",
++    "08", "09", "10", "11", "12", "13", "14", "15",
++    "16", "17", "18", "19", "20", "21", "22", "23",
++    "24", "25", "26", "27", "28", "29", "30", "31",
++    "32", "33", "34", "35", "36", "37", "38", "39",
++    "40", "41", "42", "43", "44", "45", "46", "47",
++    "48", "49", "50", "51", "52", "53", "54", "55",
++    "56", "57", "58", "59", "60", "61", "62", "63",
++  ]
++}
++
+ template("run_mksnapshot") {
+   name = target_name
+   if (name == "default") {
+@@ -2530,7 +2543,9 @@
+ 
+     data = []
+ 
+-    if (current_os != "zos") {
++    if (use_filc) {
++      ext = "cc"
++    } else if (current_os != "zos") {
+       ext = "S"
+     } else {
+       ext = "s"
+@@ -2637,6 +2652,18 @@
+     args += invoker.args
+ 
+     outputs += [ "$target_gen_dir/embedded${suffix}.${ext}" ]
++    if (use_filc) {
++      args += [
++        "--jitless",
++        "--filc-emit-builtins-dir",
++        rebase_path("$target_gen_dir/filc_builtins${suffix}", root_build_dir),
++      ]
++      foreach(shard, v8_filc_builtin_shards) {
++        outputs += [
++          "$target_gen_dir/filc_builtins${suffix}/filc_builtins_shard_${shard}.cc",
++        ]
++      }
++    }
+     if (invoker.embedded_variant != "") {
+       args += [
+         "--embedded_variant",
+@@ -2979,6 +3006,28 @@
+ # Source Sets (aka static libraries)
+ #
+ 
++if (use_filc) {
++  # Separate non-jumbo source_set so the 64 emitted builtin shards compile
++  # independently and stay within memory limits while linking directly as
++  # object files (no static archive stripping of weak-referenced builtins).
++  source_set("v8_filc_builtins") {
++    visibility = [ ":*" ]
++    deps = [
++      ":run_mksnapshot_default",
++      ":v8_internal_headers",
++    ]
++    sources = []
++    foreach(shard, v8_filc_builtin_shards) {
++      sources += [ "$target_gen_dir/filc_builtins/filc_builtins_shard_${shard}.cc" ]
++    }
++    configs += [ ":internal_config" ]
++    cflags_cc = [
++      "-O1",
++      "-Wno-shadow",
++    ]
++  }
++}
++
+ v8_source_set("v8_snapshot") {
+   # Let external targets depend on v8_snapshot.
+   if (v8_use_external_startup_data) {
+@@ -3001,7 +3050,15 @@
+   public = []
+ 
+   sources = [ "src/init/setup-isolate-deserialize.cc" ]
+-  if (emit_builtins_as_inline_asm) {
++  if (use_filc) {
++    deps += [ ":v8_filc_builtins" ]
++    sources += [
++      "$target_gen_dir/embedded.cc",
++      "src/builtins/filc/filc-asm-builtins.cc",
++      "src/builtins/filc/filc-builtin-runtime.cc",
++      "src/builtins/filc/filc-builtin-table.cc",
++    ]
++  } else if (emit_builtins_as_inline_asm) {
+     deps += [ ":asm_to_inline_asm_default" ]
+     sources += [ "$target_gen_dir/embedded.cc" ]
+   } else {
+--- a/src/3rdparty/chromium/v8/include/v8-internal.h
++++ b/src/3rdparty/chromium/v8/include/v8-internal.h
+@@ -36,6 +36,12 @@
+ 
+ namespace v8 {
+ 
++#if defined(__FILC__)
++namespace base {
++void* FilcPointerFromAddress(uintptr_t address);
++}  // namespace base
++#endif
++
+ class Array;
+ class Context;
+ class Data;
+@@ -1279,6 +1285,17 @@
+   template <typename T>
+   V8_INLINE static T ReadRawField(Address heap_object_ptr, int offset) {
+     Address addr = heap_object_ptr + offset - kHeapObjectTag;
++#if defined(__FILC__)
++    const void* ptr = v8::base::FilcPointerFromAddress(addr);
++#ifdef V8_COMPRESS_POINTERS
++    if constexpr (sizeof(T) > kApiTaggedSize) {
++      T r;
++      memcpy(&r, ptr, sizeof(T));
++      return r;
++    }
++#endif
++    return *static_cast<const T*>(ptr);
++#else
+ #ifdef V8_COMPRESS_POINTERS
+     if constexpr (sizeof(T) > kApiTaggedSize) {
+       // TODO(ishell, v8:8875): When pointer compression is enabled 8-byte size
+@@ -1291,6 +1308,7 @@
+     }
+ #endif
+     return *reinterpret_cast<const T*>(addr);
++#endif
+   }
+ 
+   V8_INLINE static Address ReadTaggedPointerField(Address heap_object_ptr,
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -989,7 +989,9 @@
+   //   [3] kReturnValueIndex = undefined
+   //   [4] kTargetIndex      = FunctionTemplateInfo
+   //   [5] kNewTargetIndex   = undefined
+-  fw values_ptr = r4;
++  // FunctionCallbackInfo::values_ points to arg0 (r4 + 8), so values_[-1] is
++  // the receiver (r4 + 0) and values_[0..argc-1] are the JS arguments.
++  fw values_ptr = r4 + v8::internal::kSystemPointerSize;
+   fw implicit_args = r4 - FCA::kArgsLength * v8::internal::kSystemPointerSize;
+   filc_v8::st_w(implicit_args + FCA::kUnusedIndex * 8, undefined_word);
+   *reinterpret_cast<Isolate**>(
+@@ -1269,10 +1271,15 @@
+ #else
+   fw dispatch_handle = r15;
+ #endif
++  // Call* (non-construct) always enters JS functions with new.target = undefined
++  // in r2 (rdx); HandleApiCallOrConstruct branches on r2 == undefined.
++  fw new_target = v8::internal::TaggedToWord(
++      ReadOnlyRoots(isolate).undefined_value().ptr());
+   BuiltinFn entry = filc_v8::filc_v8_builtin_entry(
+       r13, static_cast<uint64_t>(fn->code(isolate)->builtin_id()));
+-  return entry(r0, r1, r2, r3, call_sp, r5, target_ctx, r7, r8, r9, r10, r11,
+-               r12, r13, r14, dispatch_handle, x0, x1, x2, x3, x4, x5, x6, x7);
++  return entry(r0, r1, new_target, r3, call_sp, r5, target_ctx, r7, r8, r9, r10,
++               r11, r12, r13, r14, dispatch_handle, x0, x1, x2, x3, x4, x5, x6,
++               x7);
+ }
+ 
+ fret filc_builtin_CallFunction_ReceiverIsNullOrUndefined(FILC_BUILTIN_PARAMS) {
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
+@@ -34,9 +34,9 @@
+ using filc_v8::BuiltinFn;
+ using filc_v8::fw;
+ 
+-Address AddressOf(fw p) { return reinterpret_cast<Address>(p); }
++Address FilcRuntimeAddressOf(fw p) { return reinterpret_cast<Address>(p); }
+ 
+-Isolate* IsolateOf(fw root) {
++Isolate* FilcRuntimeIsolateOf(fw root) {
+   return reinterpret_cast<Isolate*>(
+       static_cast<char*>(root) - Isolate::isolate_root_bias());
+ }
+@@ -73,8 +73,8 @@
+   using i::compiler::WriteBarrierKind;
+   (void)root;
+   Tagged<i::HeapObject> h =
+-      i::Cast<i::HeapObject>(Tagged<Object>(i::AddressOf(host)));
+-  Tagged<Object> v(i::AddressOf(value));
++      i::Cast<i::HeapObject>(Tagged<Object>(i::FilcRuntimeAddressOf(host)));
++  Tagged<Object> v(i::FilcRuntimeAddressOf(value));
+   switch (static_cast<WriteBarrierKind>(kind)) {
+     case WriteBarrierKind::kNoWriteBarrier:
+     case WriteBarrierKind::kAssertNoWriteBarrier:
+@@ -82,12 +82,12 @@
+     case WriteBarrierKind::kEphemeronKeyWriteBarrier:
+       i::WriteBarrier::ForEphemeronHashTable(
+           i::Cast<i::EphemeronHashTable>(h),
+-          i::ObjectSlot(i::AddressOf(slot)), v,
++          i::ObjectSlot(i::FilcRuntimeAddressOf(slot)), v,
+           i::UPDATE_WRITE_BARRIER);
+       return;
+     default:
+       i::WriteBarrier::ForValue(
+-          h, i::MaybeObjectSlot(i::AddressOf(slot)), v,
++          h, i::MaybeObjectSlot(i::FilcRuntimeAddressOf(slot)), v,
+           i::UPDATE_WRITE_BARRIER);
+       return;
+   }
+@@ -140,7 +140,7 @@
+ BuiltinFn filc_v8_code_entry(fw root, fw code) {
+   namespace i = v8::internal;
+   Tagged<i::Code> c =
+-      i::Cast<i::Code>(Tagged<Object>(i::AddressOf(code)));
++      i::Cast<i::Code>(Tagged<Object>(i::FilcRuntimeAddressOf(code)));
+   if (!c->is_builtin()) {
+     fprintf(stderr, "filc builtins: call to a Code object that is not a "
+                     "builtin\n");
+@@ -150,17 +150,17 @@
+ }
+ 
+ bool filc_v8_exception_pending(fw root) {
+-  return v8::internal::IsolateOf(root)->has_exception();
++  return v8::internal::FilcRuntimeIsolateOf(root)->has_exception();
+ }
+ 
+ fw filc_v8_exception_sentinel(fw root) {
+-  Isolate* isolate = v8::internal::IsolateOf(root);
++  Isolate* isolate = v8::internal::FilcRuntimeIsolateOf(root);
+   return v8::base::AddressToPointer<char>(
+       v8::internal::ReadOnlyRoots(isolate).exception().ptr());
+ }
+ 
+ fw filc_v8_take_exception(fw root) {
+-  Isolate* isolate = v8::internal::IsolateOf(root);
++  Isolate* isolate = v8::internal::FilcRuntimeIsolateOf(root);
+   Tagged<Object> exception = isolate->exception();
+   isolate->clear_exception();
+   return v8::base::AddressToPointer<char>(exception.ptr());
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference-table.cc
+@@ -297,6 +297,9 @@
+ #undef ACCESSOR_ENTRY
+ 
+   for (Entry accessor : accessors) {
++#if defined(__FILC__)
++    base::FilcRegisterFunction(accessor);
++#endif
+     AddIsolateIndependent(accessor, index, shared_external_references);
+   }
+ 
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
+@@ -15,6 +15,7 @@
+ 
+ #include "src/compiler/turboshaft/filc-cpp-emitter.h"
+ 
++#include <algorithm>
+ #include <cinttypes>
+ #include <cstdio>
+ #include <fstream>
+@@ -22,6 +23,7 @@
+ #include <set>
+ #include <sstream>
+ #include <string>
++#include <sys/stat.h>
+ #include <vector>
+ 
+ #include "src/base/platform/mutex.h"
+@@ -46,6 +48,11 @@
+ 
+ base::LazyMutex g_coverage_mutex = LAZY_MUTEX_INITIALIZER;
+ 
++std::vector<std::string>& EmittedBuiltins() {
++  static std::vector<std::string>* names = new std::vector<std::string>();
++  return *names;
++}
++
+ // x64 register codes with a fixed role in the ABI.
+ constexpr int kSpCode = 4;
+ constexpr int kFpCode = 5;
+@@ -1667,6 +1674,7 @@
+   file << out.str();
+ 
+   base::MutexGuard guard(g_coverage_mutex.Pointer());
++  EmittedBuiltins().push_back(name_);
+   std::ofstream coverage(dir + "/coverage.txt", std::ios::app);
+   coverage << name_ << (unsupported_.empty() ? " ok" : " unsupported:");
+   for (const std::string& u : unsupported_) coverage << " [" << u << "]";
+@@ -1676,6 +1684,35 @@
+ 
+ }  // namespace
+ 
++void PrepareFilcBuiltinEmitDir(const char* dir) {
++  if (dir == nullptr || *dir == '\0') return;
++  mkdir(dir, 0755);
++  base::MutexGuard guard(g_coverage_mutex.Pointer());
++  EmittedBuiltins().clear();
++  std::ofstream coverage(std::string(dir) + "/coverage.txt", std::ios::trunc);
++}
++
++void WriteFilcBuiltinShards(const char* dir, int num_shards) {
++  if (dir == nullptr || *dir == '\0' || num_shards <= 0) return;
++  std::vector<std::string> names;
++  {
++    base::MutexGuard guard(g_coverage_mutex.Pointer());
++    names = EmittedBuiltins();
++  }
++  std::sort(names.begin(), names.end());
++  names.erase(std::unique(names.begin(), names.end()), names.end());
++  for (int s = 0; s < num_shards; ++s) {
++    char shard_name[64];
++    snprintf(shard_name, sizeof(shard_name), "/filc_builtins_shard_%02d.cc", s);
++    std::ofstream out(std::string(dir) + shard_name, std::ios::trunc);
++    out << "// Generated by Fil-C mksnapshot. Do not edit.\n";
++    for (size_t i = static_cast<size_t>(s); i < names.size();
++         i += static_cast<size_t>(num_shards)) {
++      out << "#include \"" << names[i] << ".cc\"\n";
++    }
++  }
++}
++
+ bool ShouldEmitFilcBuiltinCpp(Builtin builtin) {
+   const char* dir = v8_flags.filc_emit_builtins_dir.value();
+   if (dir == nullptr || *dir == '\0') return false;
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.h
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.h
+@@ -28,6 +28,15 @@
+ // --filc-emit-builtins-filter.
+ bool ShouldEmitFilcBuiltinCpp(Builtin builtin);
+ 
++// Creates the output directory (if needed) and clears coverage.txt before
++// builtin generation starts.
++void PrepareFilcBuiltinEmitDir(const char* dir);
++
++// Writes |num_shards| deterministic shard files
++// (filc_builtins_shard_00.cc .. filc_builtins_shard_<N-1>.cc) in |dir|,
++// each #including its assigned emitted builtin .cc files.
++void WriteFilcBuiltinShards(const char* dir, int num_shards);
++
+ }  // namespace v8::internal::compiler::turboshaft
+ 
+ #endif  // V8_COMPILER_TURBOSHAFT_FILC_CPP_EMITTER_H_
+--- a/src/3rdparty/chromium/v8/src/objects/managed-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/managed-inl.h
+@@ -36,7 +36,12 @@
+       reinterpret_cast<v8::Isolate*>(isolate), estimated_size);
+   DirectHandle<Managed<CppType>> handle =
+       Cast<Managed<CppType>>(isolate->factory()->NewForeign<kTag>(
+-          reinterpret_cast<Address>(destructor), allocation_type));
++#if defined(__FILC__)
++          base::FilcRegisterExternalPointer(destructor),
++#else
++          reinterpret_cast<Address>(destructor),
++#endif
++          allocation_type));
+   IndirectHandle<Object> global_handle =
+       isolate->global_handles()->Create(*handle);
+   destructor->global_handle_location_ = global_handle.location();
+--- a/src/3rdparty/chromium/v8/src/objects/managed.h
++++ b/src/3rdparty/chromium/v8/src/objects/managed.h
+@@ -126,7 +126,12 @@
+   // ManagedPtrDestructor, which again stores the std::shared_ptr.
+   ManagedPtrDestructor* GetDestructor() const {
+     static constexpr ExternalPointerTag kTag = TagForManaged<CppType>::value;
++#if defined(__FILC__)
++    return reinterpret_cast<ManagedPtrDestructor*>(
++        base::FilcExternalPointerFromAddress(foreign_address<kTag>()));
++#else
+     return reinterpret_cast<ManagedPtrDestructor*>(foreign_address<kTag>());
++#endif
+   }
+ 
+   std::shared_ptr<CppType>* GetSharedPtrPtr() {
+@@ -169,8 +174,13 @@
+   // Internally the {TrustedForeign} stores a pointer to the
+   // {std::shared_ptr<CppType>}.
+   std::shared_ptr<CppType>* GetSharedPtrPtr() {
++#if defined(__FILC__)
++    auto destructor = reinterpret_cast<ManagedPtrDestructor*>(
++        base::FilcExternalPointerFromAddress(foreign_address()));
++#else
+     auto destructor =
+         reinterpret_cast<ManagedPtrDestructor*>(foreign_address());
++#endif
+     return reinterpret_cast<std::shared_ptr<CppType>*>(
+         destructor->shared_ptr_ptr_);
+   }
+--- a/src/3rdparty/chromium/v8/src/sandbox/external-pointer-table-inl.h
++++ b/src/3rdparty/chromium/v8/src/sandbox/external-pointer-table-inl.h
+@@ -353,7 +353,12 @@
+ void ExternalPointerTable::TakeOwnershipOfManagedResourceIfNecessary(
+     Address value, ExternalPointerHandle handle, ExternalPointerTag tag) {
+   if (IsManagedExternalPointerType(tag) && value != kNullAddress) {
++#if defined(__FILC__)
++    ManagedResource* resource = reinterpret_cast<ManagedResource*>(
++        base::FilcExternalPointerFromAddress(value));
++#else
+     ManagedResource* resource = reinterpret_cast<ManagedResource*>(value);
++#endif
+     DCHECK_EQ(resource->ept_entry_, kNullExternalPointerHandle);
+     resource->owning_table_ = this;
+     resource->ept_entry_ = handle;
+@@ -366,7 +371,12 @@
+   // instead set the resource's handle to the null handle so that the resource
+   // does not attempt to zap its entry when it is eventually destroyed.
+   if (Address addr = at(entry_index).ExtractManagedResourceOrNull()) {
++#if defined(__FILC__)
++    ManagedResource* resource = reinterpret_cast<ManagedResource*>(
++        base::FilcExternalPointerFromAddress(addr));
++#else
+     ManagedResource* resource = reinterpret_cast<ManagedResource*>(addr);
++#endif
+ 
+     // This can currently only happen during snapshot stress mode as we cannot
+     // normally serialized managed resources. In snapshot stress mode, the new
+--- a/src/3rdparty/chromium/v8/src/snapshot/mksnapshot.cc
++++ b/src/3rdparty/chromium/v8/src/snapshot/mksnapshot.cc
+@@ -18,6 +18,7 @@
+ #include "src/builtins/builtins-effects-analyzer.h"
+ #include "src/codegen/cpu-features.h"
+ #include "src/common/globals.h"
++#include "src/compiler/turboshaft/filc-cpp-emitter.h"
+ #include "src/flags/flags.h"
+ #include "src/snapshot/embedded/embedded-file-writer.h"
+ #include "src/snapshot/snapshot.h"
+@@ -252,6 +253,12 @@
+   v8::V8::InitializeICUDefaultLocation(argv[0]);
+   std::unique_ptr<v8::Platform> platform = v8::platform::NewDefaultPlatform();
+   v8::V8::InitializePlatform(platform.get());
++  if (i::v8_flags.filc_emit_builtins_dir.value() != nullptr &&
++      i::v8_flags.filc_emit_builtins_dir.value()[0] != '\0') {
++    i::compiler::turboshaft::PrepareFilcBuiltinEmitDir(
++        i::v8_flags.filc_emit_builtins_dir.value());
++  }
++
+   v8::V8::Initialize();
+ 
+   {
+@@ -303,6 +310,12 @@
+ 
+         WriteEmbeddedFile(&embedded_writer);
+ 
++        if (i::v8_flags.filc_emit_builtins_dir.value() != nullptr &&
++            i::v8_flags.filc_emit_builtins_dir.value()[0] != '\0') {
++          i::compiler::turboshaft::WriteFilcBuiltinShards(
++              i::v8_flags.filc_emit_builtins_dir.value(), 64);
++        }
++
+ #if V8_STATIC_ROOTS_GENERATION_BOOL
+         if (i::v8_flags.static_roots_src) {
+           i::StaticRootsTableGen::write(i_isolate,

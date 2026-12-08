@@ -4,7 +4,31 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0555` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0555` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0556` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0556` on 2026-12-07.
+
+## Resume from patch 0556
+
+Patch `0556` wires the Fil-C C++ builtin pipeline into `v8/BUILD.gn` and brings up the full V8 **`d8`** shell under Fil-C (`--jitless --no-wasm-trap-handler`). Work is in `build/port-tests/webengine-filc-resume-0556` and `build/port-tests/webengine-filc-dawn-version/core`.
+
+**Key changes in `0556`:**
+
+- `v8/src/compiler/turboshaft/filc-cpp-emitter.{h,cc}` & `v8/src/snapshot/mksnapshot.cc`: `PrepareFilcBuiltinEmitDir` and `WriteFilcBuiltinShards(dir, 64)` emit 64 deterministic shard `.cc` files alongside `embedded.cc` and `snapshot.cc`.
+- `v8/BUILD.gn`: wired `run_mksnapshot` (`ext = "cc"`, `--jitless`, `--filc-emit-builtins-dir`, 64 shard outputs), non-jumbo `source_set("v8_filc_builtins")` (`-O1 -Wno-shadow`), and `v8_snapshot` (`embedded.cc`, `filc-asm-builtins.cc`, `filc-builtin-runtime.cc`, `filc-builtin-table.cc`, `:v8_filc_builtins`) under `use_filc`.
+- `v8/include/v8-internal.h`: routed `Internals::ReadRawField` through `v8::base::FilcPointerFromAddress` on `__FILC__` (fixing inline V8 API helpers such as `Context::GetEmbedderData` used across `d8` and Blink).
+- `v8/src/codegen/external-reference-table.cc`: registered built-in accessors via `base::FilcRegisterFunction` in `AddAccessors`.
+- `v8/src/objects/managed.{h,-inl.h}` & `v8/src/sandbox/external-pointer-table-inl.h`: registered/decoded `Managed<T>` / `ManagedResource` pointers through `FilcRegisterExternalPointer` / `FilcExternalPointerFromAddress`.
+- `v8/src/builtins/filc/filc-asm-builtins.cc` & `filc-builtin-runtime.cc`: passed `undefined_value` in `r2` (`new.target`) in `FilcInvokeJSFunction`, fixed `FilcCallApiCallbackImpl` `values_ptr = r4 + 8`, and renamed `FilcRuntimeAddressOf` / `FilcRuntimeIsolateOf` for jumbo compatibility.
+
+**Verification:**
+
+- `ninja v8:run_mksnapshot_default` built `./mksnapshot` and generated `gen/v8/embedded.cc` (6.9 MB), `gen/v8/snapshot.cc` (800 KB), and 64 shard files (`rc=0`).
+- `v8_snapshot_jumbo_1.o` and all 64 `v8_filc_builtins` shards compiled cleanly (staged Fil-C patch `0024` compiler) and linked `./d8-filc` from `d8.ninja`'s exact inputs.
+- `./d8-filc --jitless --no-wasm-trap-handler` ran `fib(15) = 610`, `[10, 20, 30, 40].length = 4`, `[1,2,3,4].map(x => x * 10).reduce((a,b) => a + b, 0) = 100`, and `print(...)` with clean teardown (`rc=0`).
+- `prepare-webengine --check` verified the full series through `0556`.
+
+**Next steps:**
+
+- Fix the parser/runtime capability bugs surfaced by broader JS features in `d8` (`ObjectLiteral::CalculateEmitStore`, `ArrayJoinConcatToSequentialString`, etc.) and resume the full `QtWebEngineCore` build & link.
 
 ## Resume from patch 0555
 

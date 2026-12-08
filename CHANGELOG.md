@@ -4,6 +4,19 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0556`
+
+- Wired the Fil-C C++ builtin pipeline into `v8/BUILD.gn` and ran the full V8 **`d8`** shell under Fil-C (`--jitless --no-wasm-trap-handler`, zero executable JIT, zero assembly builtins) in patch `0556`:
+  - Added `PrepareFilcBuiltinEmitDir` and `WriteFilcBuiltinShards(dir, 64)` (`filc-cpp-emitter.{h,cc}`, `mksnapshot.cc`) so `run_mksnapshot_default` deterministically emits 64 shard files (`filc_builtins_shard_{00..63}.cc`) alongside pure-C++ `embedded.cc` and `snapshot.cc`.
+  - Wired `run_mksnapshot`, `source_set("v8_filc_builtins")` (non-jumbo, `-O1 -Wno-shadow`, linked directly as object files), and `v8_snapshot` (`embedded.cc`, `filc-asm-builtins.cc`, `filc-builtin-runtime.cc`, `filc-builtin-table.cc`, and `:v8_filc_builtins`) in `v8/BUILD.gn` under `use_filc`.
+  - Fixed jumbo-build symbol collisions in `filc-builtin-runtime.cc` (`FilcRuntimeAddressOf` / `FilcRuntimeIsolateOf`).
+  - Fixed V8 public API and embedder capability issues uncovered by `d8`:
+    - Routed `v8::internal::Internals::ReadRawField` (`v8/include/v8-internal.h`) through `v8::base::FilcPointerFromAddress` on `__FILC__` (fixing `Context::GetEmbedderData`, `Object::GetInternalField`, and other inline V8 API helpers used by `d8` and Blink).
+    - Registered built-in accessors in `ExternalReferenceTable::AddAccessors` (`external-reference-table.cc`) via `base::FilcRegisterFunction` so deserialized `AccessorInfo::getter` callbacks (such as `Array.length` and `Function.prototype`) keep Fil-C capabilities.
+    - Registered/decoded `Managed<T>` / `ManagedResource` pointers through `FilcRegisterExternalPointer` / `FilcExternalPointerFromAddress` (`managed.h`, `managed-inl.h`, `external-pointer-table-inl.h`).
+    - Fixed `FilcInvokeJSFunction` (`filc-asm-builtins.cc`) to pass `undefined_value` in `r2` (`new.target`) for non-construct calls (so `HandleApiCallOrConstruct` enters the call path) and fixed `FilcCallApiCallbackImpl`'s `values_ptr` to `r4 + 8` (arg0, with `values_[-1]` as receiver).
+- Verified: Ninja built `mksnapshot`, ran `//v8:run_mksnapshot_default` (`embedded.cc` 6.9 MB, `snapshot.cc` 800 KB, 64 shards), compiled `v8_snapshot_jumbo_1.o` + all 64 shards (staged Fil-C patch `0024` compiler), linked `./d8-filc` from `d8.ninja`'s exact inputs, and ran recursive `fib(15) = 610`, `[10, 20, 30, 40].length = 4`, `[1,2,3,4].map(x => x * 10).reduce((a,b) => a + b, 0) = 100`, and `print(...)` (`rc=0`). `prepare-webengine --check` passed through `0556`. [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0555`
 
 - **First end-to-end JavaScript execution in V8 14.0.365 under Fil-C (`--jitless`, zero executable JIT, zero assembly builtins)** in patch `0555`:
