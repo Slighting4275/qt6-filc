@@ -1,0 +1,650 @@
+--- a/src/3rdparty/chromium/v8/src/base/pointer-with-payload.h
++++ b/src/3rdparty/chromium/v8/src/base/pointer-with-payload.h
+@@ -7,6 +7,9 @@
+ 
+ #include <cstdint>
+ #include <type_traits>
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
+ 
+ #include "src/base/logging.h"
+ 
+@@ -42,13 +45,23 @@
+   PointerWithPayload() = default;
+ 
+   explicit PointerWithPayload(PointerType* pointer)
++#if defined(__FILC__)
++      : pointer_with_payload_(reinterpret_cast<char*>(
++            const_cast<std::remove_const_t<PointerType>*>(pointer))) {
++#else
+       : pointer_with_payload_(reinterpret_cast<uintptr_t>(pointer)) {
++#endif
+     DCHECK_EQ(GetPointer(), pointer);
+     DCHECK_EQ(GetPayload(), static_cast<PayloadType>(0));
+   }
+ 
+   explicit PointerWithPayload(PayloadType payload)
++#if defined(__FILC__)
++      : pointer_with_payload_(
++            reinterpret_cast<char*>(static_cast<uintptr_t>(payload))) {
++#else
+       : pointer_with_payload_(static_cast<uintptr_t>(payload)) {
++#endif
+     DCHECK_EQ(GetPointer(), nullptr);
+     DCHECK_EQ(GetPayload(), payload);
+   }
+@@ -58,45 +71,84 @@
+   }
+ 
+   V8_INLINE PointerType* GetPointer() const {
++#if defined(__FILC__)
++    return reinterpret_cast<PointerType*>(
++        zandptr(pointer_with_payload_, kPointerMask));
++#else
+     return reinterpret_cast<PointerType*>(pointer_with_payload_ & kPointerMask);
++#endif
+   }
+ 
+   // An optimized version of GetPointer for when we know the payload value.
+   V8_INLINE PointerType* GetPointerWithKnownPayload(PayloadType payload) const {
+     DCHECK_EQ(GetPayload(), payload);
++#if defined(__FILC__)
+     return reinterpret_cast<PointerType*>(pointer_with_payload_ -
+                                           static_cast<uintptr_t>(payload));
++#else
++    return reinterpret_cast<PointerType*>(pointer_with_payload_ -
++                                          static_cast<uintptr_t>(payload));
++#endif
+   }
+ 
+   V8_INLINE PointerType* operator->() const { return GetPointer(); }
+ 
+   V8_INLINE void Update(PointerType* new_pointer, PayloadType new_payload) {
++#if defined(__FILC__)
++    pointer_with_payload_ = static_cast<char*>(
++        zorptr(const_cast<std::remove_const_t<PointerType>*>(new_pointer),
++               static_cast<uintptr_t>(new_payload)));
++#else
+     pointer_with_payload_ = reinterpret_cast<uintptr_t>(new_pointer) |
+                             static_cast<uintptr_t>(new_payload);
++#endif
+     DCHECK_EQ(GetPayload(), new_payload);
+     DCHECK_EQ(GetPointer(), new_pointer);
+   }
+ 
+   V8_INLINE void SetPointer(PointerType* newptr) {
+     DCHECK_EQ(reinterpret_cast<uintptr_t>(newptr) & kPayloadMask, 0);
++#if defined(__FILC__)
++    pointer_with_payload_ = static_cast<char*>(
++        zorptr(const_cast<std::remove_const_t<PointerType>*>(newptr),
++               reinterpret_cast<uintptr_t>(pointer_with_payload_) &
++                   kPayloadMask));
++#else
+     pointer_with_payload_ = reinterpret_cast<uintptr_t>(newptr) |
+                             (pointer_with_payload_ & kPayloadMask);
++#endif
+     DCHECK_EQ(GetPointer(), newptr);
+   }
+ 
+   V8_INLINE PayloadType GetPayload() const {
++#if defined(__FILC__)
++    return static_cast<PayloadType>(
++        reinterpret_cast<uintptr_t>(pointer_with_payload_) & kPayloadMask);
++#else
+     return static_cast<PayloadType>(pointer_with_payload_ & kPayloadMask);
++#endif
+   }
+ 
+   V8_INLINE void SetPayload(PayloadType new_payload) {
+     uintptr_t new_payload_ptr = static_cast<uintptr_t>(new_payload);
+     DCHECK_EQ(new_payload_ptr & kPayloadMask, new_payload_ptr);
++#if defined(__FILC__)
++    pointer_with_payload_ = static_cast<char*>(
++        zorptr(zandptr(pointer_with_payload_, kPointerMask), new_payload_ptr));
++#else
+     pointer_with_payload_ =
+         (pointer_with_payload_ & kPointerMask) | new_payload_ptr;
++#endif
+     DCHECK_EQ(GetPayload(), new_payload);
+   }
+ 
+-  uintptr_t raw() const { return pointer_with_payload_; }
++  uintptr_t raw() const {
++#if defined(__FILC__)
++    return reinterpret_cast<uintptr_t>(pointer_with_payload_);
++#else
++    return pointer_with_payload_;
++#endif
++  }
+ 
+  private:
+   static constexpr int kAvailableBits = PointerWithPayloadTraits<
+@@ -111,7 +163,11 @@
+       (uintptr_t{1} << NumPayloadBits) - 1;
+   static constexpr uintptr_t kPointerMask = ~kPayloadMask;
+ 
++#if defined(__FILC__)
++  char* pointer_with_payload_ = nullptr;
++#else
+   uintptr_t pointer_with_payload_ = 0;
++#endif
+ };
+ 
+ template <typename PointerType, typename PayloadType, int NumPayloadBits>
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -22,6 +22,7 @@
+ #include "src/api/api-arguments.h"
+ #include "src/base/filc-address-space.h"
+ #include "src/builtins/builtins.h"
++#include "src/codegen/handler-table.h"
+ #include "src/execution/execution.h"
+ #include "src/execution/frame-constants.h"
+ #include "src/execution/frames.h"
+@@ -129,12 +130,44 @@
+   Isolate* isolate = IsolateOf(r13);
+   ThreadLocalTop* top = isolate->thread_local_top();
+ 
++  const int argc = static_cast<int>(filc_v8::u64(r0));
++  fw frame_top = r4;
++  fw argv_ptr;
++  int call_argc = argc;
++  if constexpr (kBuiltinExit && kArgvMode == FilcArgvMode::kStack) {
++    // CPP builtins expect BuiltinArguments (upward-indexed Arguments<kJS>):
++    //   argv[0] = new_target (r2)
++    //   argv[1] = target JSFunction (r7)
++    //   argv[2] = Smi(argc)
++    //   argv[3] = undefined (padding)
++    //   argv[4] = receiver (r4[0])
++    //   argv[5] = arg0     (r4[8]) ...
++    // Push the 4 extra slots directly below r4 so argv[4..] lands on r4[0..].
++    constexpr int kExtra = BuiltinArguments::kNumExtraArgs;
++    fw extra = r4 - static_cast<intptr_t>(kExtra) * kSystemPointerSize;
++    fw undefined_word =
++        TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
++    fw new_target = (r2 != nullptr) ? r2 : undefined_word;
++    filc_v8::st_w(extra + BuiltinArguments::kNewTargetIndex * 8, new_target);
++    filc_v8::st_w(extra + BuiltinArguments::kTargetIndex * 8, r7);
++    filc_v8::st_w(extra + BuiltinArguments::kArgcIndex * 8,
++                  filc_v8::w(Smi::FromInt(argc).ptr()));
++    filc_v8::st_w(extra + BuiltinArguments::kPaddingIndex * 8, undefined_word);
++    frame_top = extra;
++    call_argc = argc + kExtra;
++    // Arguments<kJS>::address_of_arg_at(i) computes
++    //   arguments_ - (length_ - i - 1) * 8,
++    // so arguments_ must point to the highest slot (extra + (call_argc - 1)*8).
++    argv_ptr =
++        extra + static_cast<intptr_t>(call_argc - 1) * kSystemPointerSize;
++  }
++
+   // Build V8 ExitFrame (or BuiltinExitFrame) on the shadow stack:
+   //   fp + 8  : return slot (&FilcFrameInfo)
+   //   fp      : saved caller fp (r5)
+   //   fp - 8  : frame type marker (EXIT or BUILTIN_EXIT)
+   //   fp - 16 : ExitFrameConstants::kSPOffset (points at sp)
+-  fw sp = r4 - 16;
++  fw sp = frame_top - 16;
+   filc_v8::st_w(sp + 8, PointerToWord(const_cast<FilcFrameInfo*>(frame_info)));
+   filc_v8::st_w(sp, r5);
+   fw fp = sp;
+@@ -146,17 +179,17 @@
+   sp = fp - 16;
+   filc_v8::st_w(fp - 16, sp);
+ 
+-  const int argc = static_cast<int>(filc_v8::u64(r0));
+-  fw argv_ptr;
+-  if constexpr (kArgvMode == FilcArgvMode::kStack) {
+-    // Matches x64 Generate_CEntry:
+-    //   offset = StandardFrameConstants::kFixedFrameSizeAboveFp - kSystemPointerSize
+-    //   argv = fp + argc * kSystemPointerSize + offset
+-    constexpr intptr_t kOffset =
+-        StandardFrameConstants::kFixedFrameSizeAboveFp - kSystemPointerSize;
+-    argv_ptr = fp + static_cast<intptr_t>(argc) * kSystemPointerSize + kOffset;
+-  } else {
+-    argv_ptr = r15;
++  if constexpr (!kBuiltinExit) {
++    if constexpr (kArgvMode == FilcArgvMode::kStack) {
++      // Matches x64 Generate_CEntry for RuntimeArguments (downward-indexed):
++      //   offset = StandardFrameConstants::kFixedFrameSizeAboveFp - kSystemPointerSize
++      //   argv = fp + argc * kSystemPointerSize + offset
++      constexpr intptr_t kOffset =
++          StandardFrameConstants::kFixedFrameSizeAboveFp - kSystemPointerSize;
++      argv_ptr = fp + static_cast<intptr_t>(argc) * kSystemPointerSize + kOffset;
++    } else {
++      argv_ptr = r15;
++    }
+   }
+ 
+   // Publish ExitFrame to ThreadLocalTop so StackFrameIterator starts here.
+@@ -169,11 +202,12 @@
+   fw ret2 = nullptr;
+   if constexpr (kResultSize == 1) {
+     RuntimeFn1 fn = ResolveCFunction<RuntimeFn1>(r3);
+-    Address res = fn(argc, reinterpret_cast<Address*>(argv_ptr), isolate);
++    Address res = fn(call_argc, reinterpret_cast<Address*>(argv_ptr), isolate);
+     ret0 = TaggedToWord(res);
+   } else {
+     RuntimeFn2 fn = ResolveCFunction<RuntimeFn2>(r3);
+-    ObjectPair res = fn(argc, reinterpret_cast<Address*>(argv_ptr), isolate);
++    ObjectPair res =
++        fn(call_argc, reinterpret_cast<Address*>(argv_ptr), isolate);
+     ret0 = TaggedToWord(res.x);
+     ret2 = TaggedToWord(res.y);
+   }
+@@ -775,8 +809,9 @@
+   // On native x64, InterpreterEntryTrampoline pushes InterpreterEnterAtNextBytecode
+   // as the return address so Call*/Construct* handlers that tail-call a callee
+   // return into the next bytecode rather than exiting the interpreted frame.
+-  // Replicate that continuation loop here until Return or a pending exception.
+-  while (!isolate->has_exception()) {
++  // Also handle try/catch/finally via BytecodeArray's HandlerTable when an
++  // exception unwinds into this interpreted frame.
++  for (;;) {
+     using Bytecode = v8::internal::interpreter::Bytecode;
+     using Bytecodes = v8::internal::interpreter::Bytecodes;
+     using OperandScale = v8::internal::interpreter::OperandScale;
+@@ -784,6 +819,43 @@
+     bytecode_word = filc_v8::ld_w(fp - 32);
+     int32_t offset = Smi::ToInt(
+         Tagged<Smi>(v8::internal::AddressOf(filc_v8::ld_w(fp - 40))));
++
++    if (isolate->has_exception()) {
++      if (isolate->is_execution_terminating()) return res;
++      Tagged<BytecodeArray> cur_bc = Cast<BytecodeArray>(
++          Tagged<Object>(v8::internal::AddressOf(bytecode_word)));
++      v8::internal::HandlerTable table(cur_bc);
++      int handler_index =
++          table.LookupHandlerIndexForRange(offset - initial_offset);
++      if (handler_index == v8::internal::HandlerTable::kNoHandlerFound) {
++        return res;
++      }
++      int context_reg_index = table.GetRangeData(handler_index);
++      int handler_bc_offset = table.GetRangeHandler(handler_index);
++      table.MarkHandlerUsed(handler_index);
++      v8::internal::interpreter::Register context_reg(context_reg_index);
++      fw catch_ctx = filc_v8::ld_w(
++          fp + static_cast<intptr_t>(context_reg.ToOperand()) *
++                   v8::internal::kSystemPointerSize);
++      filc_v8::st_w(fp - 8, catch_ctx);
++      fw ex_word = filc_v8::filc_v8_take_exception(r13);
++      int32_t next_offset = initial_offset + handler_bc_offset;
++      filc_v8::st_w(fp - 40, filc_v8::w(Smi::FromInt(next_offset).ptr()));
++      uint8_t next_bc = filc_v8::ld<uint8_t>(filc_v8::w_add(
++          bytecode_word, filc_v8::w(static_cast<uint64_t>(next_offset))));
++      fw next_handler_word = filc_v8::ld_w(filc_v8::w_add(
++          dispatch_table, filc_v8::w(static_cast<uint64_t>(next_bc) * 8)));
++      BuiltinFn next_handler = reinterpret_cast<BuiltinFn>(next_handler_word);
++      fw cur_fn = filc_v8::ld_w(fp - 16);
++      res = next_handler(ex_word, nullptr, nullptr, nullptr, sp, fp, catch_ctx,
++                         cur_fn, nullptr,
++                         filc_v8::w(static_cast<uint64_t>(next_offset)),
++                         nullptr, nullptr, bytecode_word, r13, r14,
++                         dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
++                         0.0);
++      continue;
++    }
++
+     uint8_t bc_byte = filc_v8::ld<uint8_t>(
+         filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(offset))));
+     Bytecode bc = Bytecodes::FromByte(bc_byte);
+@@ -814,7 +886,6 @@
+                        nullptr, nullptr, bytecode_word, r13, r14,
+                        dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+   }
+-  return res;
+ }
+ 
+ fret filc_builtin_InterpreterEntryTrampoline(FILC_BUILTIN_PARAMS) {
+@@ -1214,7 +1285,7 @@
+                                filc_v8::kFilcFrameFlagTaggedOutgoingParams);
+ 
+ static fret FilcInvokeJSFunction(v8::internal::ConvertReceiverMode mode,
+-                                 FILC_BUILTIN_PARAMS) {
++                                 bool is_construct, FILC_BUILTIN_PARAMS) {
+   Isolate* isolate = v8::internal::IsolateOf(r13);
+   Tagged<JSFunction> fn =
+       Cast<JSFunction>(Tagged<Object>(v8::internal::AddressOf(r7)));
+@@ -1272,9 +1343,11 @@
+   fw dispatch_handle = r15;
+ #endif
+   // Call* (non-construct) always enters JS functions with new.target = undefined
+-  // in r2 (rdx); HandleApiCallOrConstruct branches on r2 == undefined.
+-  fw new_target = v8::internal::TaggedToWord(
+-      ReadOnlyRoots(isolate).undefined_value().ptr());
++  // in r2 (rdx); Construct* preserves new.target in r2.
++  fw new_target = is_construct
++                      ? r2
++                      : v8::internal::TaggedToWord(
++                            ReadOnlyRoots(isolate).undefined_value().ptr());
+   BuiltinFn entry = filc_v8::filc_v8_builtin_entry(
+       r13, static_cast<uint64_t>(fn->code(isolate)->builtin_id()));
+   return entry(r0, r1, new_target, r3, call_sp, r5, target_ctx, r7, r8, r9, r10,
+@@ -1284,32 +1357,33 @@
+ 
+ fret filc_builtin_CallFunction_ReceiverIsNullOrUndefined(FILC_BUILTIN_PARAMS) {
+   return FilcInvokeJSFunction(
+-      v8::internal::ConvertReceiverMode::kNullOrUndefined, r0, r1, r2, r3, r4,
+-      r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5,
+-      x6, x7);
++      v8::internal::ConvertReceiverMode::kNullOrUndefined,
++      /*is_construct=*/false, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11,
++      r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_CallFunction_ReceiverIsNotNullOrUndefined(
+     FILC_BUILTIN_PARAMS) {
+   return FilcInvokeJSFunction(
+-      v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0, r1, r2, r3,
+-      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
+-      x5, x6, x7);
++      v8::internal::ConvertReceiverMode::kNotNullOrUndefined,
++      /*is_construct=*/false, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11,
++      r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_CallFunction_ReceiverIsAny(FILC_BUILTIN_PARAMS) {
+-  return FilcInvokeJSFunction(v8::internal::ConvertReceiverMode::kAny, r0, r1,
+-                              r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12,
+-                              r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++  return FilcInvokeJSFunction(v8::internal::ConvertReceiverMode::kAny,
++                              /*is_construct=*/false, r0, r1, r2, r3, r4, r5,
++                              r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++                              x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
+ static fret FilcCallImpl(v8::internal::ConvertReceiverMode mode,
+                          FILC_BUILTIN_PARAMS) {
+   Tagged<Object> target(v8::internal::AddressOf(r7));
+   if (v8::internal::IsJSFunction(target)) {
+-    return FilcInvokeJSFunction(mode, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9,
+-                                r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
+-                                x4, x5, x6, x7);
++    return FilcInvokeJSFunction(mode, /*is_construct=*/false, r0, r1, r2, r3,
++                                r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14,
++                                r15, x0, x1, x2, x3, x4, x5, x6, x7);
+   }
+   if (v8::internal::IsJSBoundFunction(target)) {
+     return filc_builtin_CallBoundFunction(r0, r1, r2, r3, r4, r5, r6, r7, r8,
+@@ -1483,9 +1557,9 @@
+ 
+ fret filc_builtin_JSBuiltinsConstructStub(FILC_BUILTIN_PARAMS) {
+   return FilcInvokeJSFunction(
+-      v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0, r1, r2, r3,
+-      r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
+-      x5, x6, x7);
++      v8::internal::ConvertReceiverMode::kNotNullOrUndefined,
++      /*is_construct=*/true, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11,
++      r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_JSConstructStubGeneric(FILC_BUILTIN_PARAMS) {
+@@ -1529,9 +1603,9 @@
+   }
+ 
+   fret res = FilcInvokeJSFunction(
+-      v8::internal::ConvertReceiverMode::kNotNullOrUndefined, r0, r1, r2, r3,
+-      call_sp, fp, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,
+-      x4, x5, x6, x7);
++      v8::internal::ConvertReceiverMode::kNotNullOrUndefined,
++      /*is_construct=*/true, r0, r1, r2, r3, call_sp, fp, r6, r7, r8, r9, r10,
++      r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+   if (isolate->has_exception()) return res;
+   if (!is_derived &&
+       !v8::internal::IsJSReceiver(Tagged<Object>(v8::internal::AddressOf(res.r0)))) {
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-runtime.cc
+@@ -64,8 +64,8 @@
+ 
+ fw filc_v8_recover(fw address, uint64_t size) {
+   (void)size;
+-  return static_cast<fw>(
+-      v8::base::FilcPointerFromAddress(reinterpret_cast<uintptr_t>(address)));
++  return static_cast<fw>(v8::base::FilcExternalPointerFromAddress(
++      reinterpret_cast<uintptr_t>(address)));
+ }
+ 
+ void filc_v8_write_barrier(fw root, fw host, fw slot, fw value, int kind) {
+--- a/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
++++ b/src/3rdparty/chromium/v8/src/codegen/external-reference.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "src/codegen/external-reference.h"
+ 
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
++
+ #include <optional>
+ 
+ #include "include/cppgc/allocation.h"
+@@ -1265,19 +1269,44 @@
+                              BUILTIN_FP_CALL)
+ #endif
+ 
++#if defined(__FILC__)
++namespace {
++template <typename T>
++inline T* FilcRecoverExternalRefPointer(T* ptr) {
++  void* raw = const_cast<void*>(static_cast<const volatile void*>(ptr));
++  if (raw != nullptr && !zhasvalidcap(raw)) {
++    return static_cast<T*>(
++        base::AddressToPointer<void>(reinterpret_cast<uintptr_t>(raw)));
++  }
++  return ptr;
++}
++}  // namespace
++#endif
++
+ void* libc_memchr(void* string, int character, size_t search_length) {
++#if defined(__FILC__)
++  string = FilcRecoverExternalRefPointer(string);
++#endif
+   return memchr(string, character, search_length);
+ }
+ 
+ FUNCTION_REFERENCE(libc_memchr_function, libc_memchr)
+ 
+ void* libc_memcpy(void* dest, const void* src, size_t n) {
++#if defined(__FILC__)
++  dest = FilcRecoverExternalRefPointer(dest);
++  src = FilcRecoverExternalRefPointer(src);
++#endif
+   return memcpy(dest, src, n);
+ }
+ 
+ FUNCTION_REFERENCE(libc_memcpy_function, libc_memcpy)
+ 
+ void* libc_memmove(void* dest, const void* src, size_t n) {
++#if defined(__FILC__)
++  dest = FilcRecoverExternalRefPointer(dest);
++  src = FilcRecoverExternalRefPointer(src);
++#endif
+   return memmove(dest, src, n);
+ }
+ 
+@@ -1285,6 +1314,9 @@
+ 
+ void* libc_memset(void* dest, int value, size_t n) {
+   DCHECK_EQ(static_cast<uint8_t>(value), value);
++#if defined(__FILC__)
++  dest = FilcRecoverExternalRefPointer(dest);
++#endif
+   return memset(dest, value, n);
+ }
+ 
+@@ -1292,6 +1324,10 @@
+ 
+ void relaxed_memcpy(volatile base::Atomic8* dest,
+                     volatile const base::Atomic8* src, size_t n) {
++#if defined(__FILC__)
++  dest = FilcRecoverExternalRefPointer(dest);
++  src = FilcRecoverExternalRefPointer(src);
++#endif
+   base::Relaxed_Memcpy(dest, src, n);
+ }
+ 
+@@ -1299,6 +1335,10 @@
+ 
+ void relaxed_memmove(volatile base::Atomic8* dest,
+                      volatile const base::Atomic8* src, size_t n) {
++#if defined(__FILC__)
++  dest = FilcRecoverExternalRefPointer(dest);
++  src = FilcRecoverExternalRefPointer(src);
++#endif
+   base::Relaxed_Memmove(dest, src, n);
+ }
+ 
+@@ -1355,12 +1395,18 @@
+ 
+ void StringWriteToFlatOneByte(Address source, uint8_t* sink, int32_t start,
+                               int32_t length) {
++#if defined(__FILC__)
++  sink = FilcRecoverExternalRefPointer(sink);
++#endif
+   return String::WriteToFlat<uint8_t>(Cast<String>(Tagged<Object>(source)),
+                                       sink, start, length);
+ }
+ 
+ void StringWriteToFlatTwoByte(Address source, uint16_t* sink, int32_t start,
+                               int32_t length) {
++#if defined(__FILC__)
++  sink = FilcRecoverExternalRefPointer(sink);
++#endif
+   return String::WriteToFlat<uint16_t>(Cast<String>(Tagged<Object>(source)),
+                                        sink, start, length);
+ }
+--- a/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
++++ b/src/3rdparty/chromium/v8/src/compiler/turboshaft/filc-cpp-emitter.cc
+@@ -1230,7 +1230,10 @@
+                    ? "float"
+                    : "double";
+       }
+-      if (ElementSizeInBytes(t.representation()) <= 4) return "uint32_t";
++      if (!IsAnyTagged(t.representation()) &&
++          ElementSizeInBytes(t.representation()) <= 4) {
++        return "uint32_t";
++      }
+       return "::filc_v8::fw";
+     };
+     size_t params = desc->ParameterCount();
+--- a/src/3rdparty/chromium/v8/src/execution/frames.cc
++++ b/src/3rdparty/chromium/v8/src/execution/frames.cc
+@@ -801,7 +801,15 @@
+ std::pair<Tagged<GcSafeCode>, int> StackFrame::GcSafeLookupCodeAndOffset()
+     const {
+ #if defined(__FILC__)
+-  if (const filc_v8::FilcFrameInfo* info = LookupFilcFrameInfo(pc_address())) {
++  const filc_v8::FilcFrameInfo* info = nullptr;
++  if (fp() != kNullAddress) {
++    info = LookupFilcFrameInfo(base::AddressToPointer<Address>(
++        fp() + StandardFrameConstants::kCallerPCOffset));
++  }
++  if (info == nullptr) {
++    info = LookupFilcFrameInfo(pc_address());
++  }
++  if (info != nullptr) {
+     Tagged<Code> code =
+         isolate()->builtins()->code(static_cast<Builtin>(info->builtin_id));
+     return {UncheckedCast<GcSafeCode>(code), 0};
+@@ -945,16 +953,27 @@
+   const Address pc = StackFrame::ReadPC(state->pc_address);
+ 
+ #if defined(__FILC__)
+-  if (const filc_v8::FilcFrameInfo* info =
+-          LookupFilcFrameInfo(state->pc_address)) {
+-    if (info->flags & filc_v8::kFilcFrameFlagJS) {
+-      Tagged<Code> code =
+-          isolate()->builtins()->code(static_cast<Builtin>(info->builtin_id));
+-      return ComputeBuiltinFrameType(UncheckedCast<GcSafeCode>(code));
+-    }
++  const filc_v8::FilcFrameInfo* info = nullptr;
++  if (state->fp != kNullAddress) {
++    info = LookupFilcFrameInfo(base::AddressToPointer<Address>(
++        state->fp + StandardFrameConstants::kCallerPCOffset));
++  }
++  if (info == nullptr) {
++    info = LookupFilcFrameInfo(state->pc_address);
++  }
++  if (info != nullptr) {
+     const intptr_t marker = Memory<intptr_t>(
+         state->fp + CommonFrameConstants::kContextOrFrameTypeOffset);
+-    return SafeStackFrameType(StackFrame::MarkerToType(marker));
++    if (StackFrame::IsTypeMarker(marker)) {
++      return SafeStackFrameType(StackFrame::MarkerToType(marker));
++    }
++    const Builtin builtin = static_cast<Builtin>(info->builtin_id);
++    if (builtin == Builtin::kInterpreterEntryTrampoline ||
++        builtin == Builtin::kInterpreterEntryTrampolineForProfiling) {
++      return StackFrame::INTERPRETED;
++    }
++    Tagged<Code> code = isolate()->builtins()->code(builtin);
++    return ComputeBuiltinFrameType(UncheckedCast<GcSafeCode>(code));
+   }
+ #endif
+ 
+--- a/src/3rdparty/chromium/v8/src/execution/isolate-data.h
++++ b/src/3rdparty/chromium/v8/src/execution/isolate-data.h
+@@ -325,9 +325,15 @@
+   Address api_callback_thunk_argument() const {
+     return api_callback_thunk_argument_;
+   }
++#if defined(__FILC__)
++  void* regexp_exec_vector_argument() const {
++    return regexp_exec_vector_argument_;
++  }
++#else
+   Address regexp_exec_vector_argument() const {
+     return regexp_exec_vector_argument_;
+   }
++#endif
+   Tagged<Object> continuation_preserved_embedder_data() const {
+     return continuation_preserved_embedder_data_;
+   }
+@@ -539,7 +545,11 @@
+   // Storage for an additional (untagged) argument for
+   // Runtime::kRegExpExecInternal2, required since runtime functions only
+   // accept tagged arguments.
++#if defined(__FILC__)
++  void* regexp_exec_vector_argument_ = nullptr;
++#else
+   Address regexp_exec_vector_argument_ = kNullAddress;
++#endif
+ 
+   // This is data that should be preserved on newly created continuations.
+   Tagged<Object> continuation_preserved_embedder_data_ = Smi::zero();
+--- a/src/3rdparty/chromium/v8/src/execution/microtask-queue.cc
++++ b/src/3rdparty/chromium/v8/src/execution/microtask-queue.cc
+@@ -57,9 +57,16 @@
+   return microtask_queue;
+ }
+ 
+-MicrotaskQueue::MicrotaskQueue() = default;
++MicrotaskQueue::MicrotaskQueue() {
++#if defined(__FILC__)
++  base::FilcRegisterBuffer(this, sizeof(MicrotaskQueue));
++#endif
++}
+ 
+ MicrotaskQueue::~MicrotaskQueue() {
++#if defined(__FILC__)
++  base::FilcUnregisterBuffer(this);
++#endif
+   if (next_ != this) {
+     DCHECK_NE(prev_, this);
+     next_->prev_ = prev_;
+@@ -73,8 +80,14 @@
+                                              intptr_t microtask_queue_pointer,
+                                              Address raw_microtask) {
+   Tagged<Microtask> microtask = Cast<Microtask>(Tagged<Object>(raw_microtask));
++#if defined(__FILC__)
++  base::AddressToPointer<MicrotaskQueue>(
++      static_cast<uintptr_t>(microtask_queue_pointer))
++      ->EnqueueMicrotask(microtask);
++#else
+   reinterpret_cast<MicrotaskQueue*>(microtask_queue_pointer)
+       ->EnqueueMicrotask(microtask);
++#endif
+   return Smi::zero().ptr();
+ }
+ 

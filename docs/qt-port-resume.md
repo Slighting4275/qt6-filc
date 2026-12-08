@@ -4,7 +4,30 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0556` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0556` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0557` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0557` on 2026-12-07.
+
+## Resume from patch 0557
+
+Patch `0557` fixes the core JS runtime, parser, exception, microtask, RegExp, and C-call capability bugs in V8 14.0.365 under Fil-C (`--jitless --no-wasm-trap-handler`). Work is in `build/port-tests/webengine-filc-resume-0557` and `build/port-tests/webengine-filc-dawn-version/core`.
+
+**Key changes in `0557`:**
+
+- `v8/src/base/pointer-with-payload.h`: stored `pointer_with_payload_` as `char*` with Fil-C `zandptr`/`zorptr`, keeping capabilities across V8 AST/parser/compiler `PointerWithPayload`s (fixes `ObjectLiteral::CalculateEmitStore` and `ClassBoilerplate::New`).
+- `v8/src/builtins/filc/filc-asm-builtins.cc`: fixed `FilcCEntryImpl` (`kBuiltinExit == true`) `BuiltinArguments` extra slots and highest-slot `argv_ptr` (fixing all 339 `CPP` builtins including `JSON.stringify` and `ErrorConstructor`), added `is_construct` to `FilcInvokeJSFunction` so `ConstructFunction` preserves `new.target`, and added `HandlerTable`-based `try`/`catch`/`finally` dispatch in `FilcInterpreterEntryImpl`.
+- `v8/src/execution/frames.cc`: looked up each frame's `FilcFrameInfo` at `fp + kCallerPCOffset` first in `GcSafeLookupCodeAndOffset` and `ComputeStackFrameType`, and guarded `MarkerToType` with `StackFrame::IsTypeMarker`, fixing `Error` stack trace capture and formatting.
+- `v8/src/compiler/turboshaft/filc-cpp-emitter.cc`: stopped truncating `IsAnyTagged` C-call arguments to `uint32_t` under `V8_COMPRESS_POINTERS` (re-emitted and recompiled all 63 affected shards).
+- `v8/src/execution/microtask-queue.cc` & `v8/src/builtins/filc/filc-builtin-runtime.cc`: registered `MicrotaskQueue` in `FilcRegisterBuffer`/`FilcUnregisterBuffer`, decoded `microtask_queue_pointer` in `CallEnqueueMicrotask`, and routed `filc_v8_recover` through `FilcExternalPointerFromAddress`.
+- `v8/src/execution/isolate-data.h`: changed `regexp_exec_vector_argument_` to `void*` under `__FILC__`.
+- `v8/src/codegen/external-reference.cc`: recovered capabilities via `FilcRecoverExternalRefPointer` in `libc_mem{chr,cpy,move,set}`, `relaxed_mem{cpy,move}`, and `StringWriteToFlat{One,Two}Byte`.
+
+**Verification:**
+
+- `./d8-filc --jitless --no-wasm-trap-handler` passed `fib(15) = 610`, `new Point(3, 4).dist2() = 25`, `[10, 20, 30, 40].length = 4`, `[10, 20, 30, 40].join("-") = "10-20-30-40"`, `JSON.stringify({a: 1, b: [2, 3]})`, `JSON.parse(...)`, `Map`/`Set`, `try`/`catch`/`finally`, `/hello (\w+)/.exec("hello filc")[1] = "filc"`, and `Promise.resolve(42).then(...)` with clean teardown (`rc=0`).
+- `prepare-webengine --check` verified the full series through `0557`.
+
+**Next steps:**
+
+- Resume the full `QtWebEngineCore` build & link, and fix `ResumeGeneratorTrampoline` for generators / `async`/`await` as a follow-up.
 
 ## Resume from patch 0556
 

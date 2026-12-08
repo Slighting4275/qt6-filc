@@ -4,6 +4,21 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-07
 
+### Checkpoint through WebEngine patch `0557`
+
+- Expanded V8 14.0.365 JavaScript runtime support under Fil-C (`--jitless --no-wasm-trap-handler`) in patch `0557` so `d8` passes classes, object literals, `JSON.stringify`/`JSON.parse`, `Array.prototype.join`, `try`/`catch`/`finally` with formatted JS stack traces, `RegExp.prototype.exec`, `Map`/`Set`, and `Promise.resolve().then(...)` microtasks:
+  - `src/base/pointer-with-payload.h`: stored `pointer_with_payload_` as `char*` using Fil-C `zandptr`/`zorptr` (preserving 8-byte size while keeping pointer capabilities across V8 AST/parser/compiler `PointerWithPayload` users, fixing `ObjectLiteral::CalculateEmitStore` and `ClassBoilerplate::New`).
+  - `src/builtins/filc/filc-asm-builtins.cc`:
+    - Updated `FilcCEntryImpl` for `kBuiltinExit == true` to push the 4 `BuiltinArguments` extra slots (`new_target`, `target`, `Smi(argc)`, `undefined`) directly below `r4`, with `call_argc = argc + 4` and `argv_ptr = extra + (call_argc - 1) * 8` (matching `Arguments<ArgumentsType::kJS>::address_of_arg_at(i)` downward indexing — fixing all 339 `CPP` builtins including `JSON.stringify` and `ErrorConstructor`).
+    - Added `bool is_construct` to `FilcInvokeJSFunction` so `ConstructFunction` preserves `r2` (`new.target`) while `Call*` passes `undefined_value`.
+    - Added `HandlerTable`-based `try`/`catch`/`finally` exception dispatch in `FilcInterpreterEntryImpl`.
+  - `src/execution/frames.cc`: updated `GcSafeLookupCodeAndOffset` and `ComputeStackFrameType` to look up each frame's own `FilcFrameInfo` at `fp + StandardFrameConstants::kCallerPCOffset` first and check `StackFrame::IsTypeMarker(marker)` before calling `MarkerToType`, fixing `Error` stack trace capture and formatting.
+  - `src/compiler/turboshaft/filc-cpp-emitter.cc`: stopped truncating `IsAnyTagged(t.representation())` C-call arguments to `uint32_t` under `V8_COMPRESS_POINTERS` (fixing `CallEnqueueMicrotask` and `ArrayJoinConcatToSequentialString` across 63 re-emitted builtin shards).
+  - `src/execution/microtask-queue.cc` & `src/builtins/filc/filc-builtin-runtime.cc`: registered `MicrotaskQueue` in `FilcRegisterBuffer`/`FilcUnregisterBuffer`, decoded `microtask_queue_pointer` via `base::AddressToPointer<MicrotaskQueue>` in `CallEnqueueMicrotask`, and routed `filc_v8_recover` through `FilcExternalPointerFromAddress`.
+  - `src/execution/isolate-data.h`: stored `regexp_exec_vector_argument_` as `void*` under `__FILC__` so `RegExp` exec result vectors retain their capability.
+  - `src/codegen/external-reference.cc`: added capability recovery (`FilcRecoverExternalRefPointer`) in `libc_memchr`, `libc_memcpy`, `libc_memmove`, `libc_memset`, `relaxed_memcpy`, `relaxed_memmove`, `StringWriteToFlatOneByte`, and `StringWriteToFlatTwoByte` for raw heap pointers passed from emitted builtins.
+- Verified: re-emitted and recompiled all 63 affected `v8_filc_builtins` shards + `v8_snapshot` + `v8_base_without_compiler`, relinked `./d8-filc`, and passed `fib(15) = 610`, `new Point(3, 4).dist2() = 25`, `[10, 20, 30, 40].length = 4`, `[10, 20, 30, 40].join("-") = "10-20-30-40"`, `JSON.stringify({a: 1, b: [2, 3]})`, `JSON.parse(...)`, `Map`/`Set`, `try`/`catch`/`finally` (`caught = boom`, `finally = 1 err`), `/hello (\w+)/.exec("hello filc")[1] = "filc"`, and `Promise.resolve(42).then(...)` (`rc=0`). `prepare-webengine --check` passed through `0557`. [Development checkpoint](docs/qt-port-resume.md)
+
 ### Checkpoint through WebEngine patch `0556`
 
 - Wired the Fil-C C++ builtin pipeline into `v8/BUILD.gn` and ran the full V8 **`d8`** shell under Fil-C (`--jitless --no-wasm-trap-handler`, zero executable JIT, zero assembly builtins) in patch `0556`:
