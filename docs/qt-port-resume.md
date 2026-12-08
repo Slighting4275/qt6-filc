@@ -4,7 +4,30 @@ The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. Th
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0557` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, and `0549`–`0557` on 2026-12-07.
+The published checkpoint runs through WebEngine patch `0558` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, and `0558` on 2026-12-08.
+
+## Resume from patch 0558
+
+Patch `0558` achieves the **first clean Fil-C link of `libQt6WebEngineCore.so.6.12.1`** (2.4 GB, `SONAME libQt6WebEngineCore.so.6`) with zero undefined symbols, zero duplicate symbols, zero executable JIT, zero V8 assembly builtins, and zero media-codec assembly. Work is in `build/port-tests/webengine-filc-resume-0558`, `build/port-tests/webengine-filc-dawn-version/core`, and `build/qt-addons/webengine-config-resumed`.
+
+**Key changes in `0558`:**
+
+- `third_party/dav1d/BUILD.gn`, `third_party/libvpx/BUILD.gn`, `third_party/libaom/BUILD.gn`, `third_party/ffmpeg/ffmpeg_options.gni`: enabled Chromium's existing `is_msan` pure-C (`linux-noasm` / `generic`) paths under `use_filc`.
+- `third_party/blink/renderer/platform/wtf/stack_util.cc`: guarded `__libc_stack_end` with `!defined(__FILC__)`.
+- `services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics_linux.cc`: guarded `__ehdr_start` in `GetMainModuleData()` with `!defined(__FILC__)`.
+- `third_party/blink/public/mojom/BUILD.gn`: omitted duplicate `traits_sources` from `policy_value_blink` and `preferences_blink` (`policy_value_blink_typemap`, `blink_preferences_blink_typemaps`).
+
+**Verification:**
+
+- `QtWebEngineCore.stamp` built 100% cleanly in `dawn-version/core` (all 5,072 objects and 1,304 archives, including `v8_snapshot_jumbo_1.o` and all 64 `v8_filc_builtins` shards compiled with the staged Fil-C patch `0024` compiler).
+- All 41 Qt API `.o` files compiled in `webengine-config-resumed`, and `lib/libQt6WebEngineCore.so.6.12.1` linked cleanly with `ld.lld` (`-Wl,--no-undefined`, no `--allow-multiple-definition`, `rc=0`).
+- `readelf -d` confirmed Fil-C linkage (`libc.so.6666`, `libm.so.6666`, `libpizlo.so`, `ld-fil1-x86_64.so`, `SONAME libQt6WebEngineCore.so.6`).
+- `prepare-webengine --check` verified the full series through `0558`.
+
+**Next steps:**
+
+- Build `QtWebEngineProcess`, `libQt6WebEngineWidgets.so`, and `libQt6WebEngineQuick.so`, and run the first end-to-end Qt WebEngine smoke test (`QWebEnginePage` / `QWebEngineView` rendering HTML + executing JavaScript under Fil-C).
+- Fix `ResumeGeneratorTrampoline` for JS generators / `async`/`await` as a follow-up.
 
 ## Resume from patch 0557
 

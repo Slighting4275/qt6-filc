@@ -2,6 +2,17 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-08
+
+### Checkpoint through WebEngine patch `0558`
+
+- **First clean Fil-C link of `libQt6WebEngineCore.so.6.12.1`** (2.4 GB, `SONAME libQt6WebEngineCore.so.6`, `libc.so.6666` / `libpizlo.so` / `ld-fil1-x86_64.so`) — zero undefined symbols, zero duplicate symbols, zero executable JIT, zero V8 assembly builtins, and zero media-codec assembly:
+  - `third_party/dav1d/BUILD.gn`, `third_party/libvpx/BUILD.gn`, `third_party/libaom/BUILD.gn`, and `third_party/ffmpeg/ffmpeg_options.gni`: switched `use_filc` onto Chromium's existing pure-C (`is_msan` / `linux-noasm` / `generic`) media codec configurations, eliminating all 2,077 x86 NASM assembly symbol references.
+  - `third_party/blink/renderer/platform/wtf/stack_util.cc`: guarded the glibc `__libc_stack_end` fallback with `!defined(__FILC__)` (Fil-C's `pthread_getattr_np` succeeds for all threads).
+  - `services/resource_coordinator/public/cpp/memory_instrumentation/os_metrics_linux.cc`: guarded raw linker symbol `__ehdr_start` in `GetMainModuleData()` with `!defined(__FILC__)`.
+  - `third_party/blink/public/mojom/BUILD.gn`: omitted duplicate `traits_sources` from `policy_value_blink` and `preferences_blink` (`policy_value_blink_typemap` and `blink_preferences_blink_typemaps`) so jumbo non-component builds do not emit duplicate `PolicyValue` and `UserAgent*` mojom traits.
+- Verified: `QtWebEngineCore.stamp` completed (all 5,072 objects and 1,304 archives present, including all 64 `v8_filc_builtins` shards and `v8_snapshot_jumbo_1.o`), all 41 Qt API `.o` files compiled, `libQt6WebEngineCore.so.6.12.1` linked cleanly with `ld.lld` (`rc=0`), `readelf -d` confirmed Fil-C dynamic dependencies (`libc.so.6666`, `libpizlo.so`, `ld-fil1-x86_64.so`), and `prepare-webengine --check` passed through `0558`. [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-07
 
 ### Checkpoint through WebEngine patch `0557`
