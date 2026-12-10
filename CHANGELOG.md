@@ -2,6 +2,25 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-10
+
+### Checkpoint through WebEngine patch `0568`
+
+- **First live Fil-C `QWebEnginePage`:** the smoke test loads an HTML page in the Fil-C build of `libQt6WebEngineCore.so.6.12.1`. The page's inline script runs in a Fil-C renderer, and `runJavaScript()` returns `Fil-C 42 | 10,20,30` (`loadFinished ok=1`, exit code 0, no Fil-C traps, three runs in a row).
+- Patches `0559` to `0568` fix the traps that the smoke test hit in order, from browser startup to script execution:
+  - `0559`: Chromium stored pointers as integers in `LazyInstance`/`Singleton`, `WeakPtrFactory`, ipcz and Mojo handles, and the histogram caches. These now keep their capabilities through `std::atomic<void*>` storage or a Fil-C `zexact_ptrtable`. The child processes skip signals that the Fil-C runtime owns, and thread isolation stays off.
+  - `0560`: the Clang plugin annotation macros are empty under Fil-C. They emit `llvm.ptr.annotation`, which the runtime rejects. BoringSSL skips its `madvise(-1)` qemu probe.
+  - `0561`: the sandbox's libc interceptor, its capability and rlimit wrappers, and the `xgetbv` reads in cpuinfo, libwebp and Highway use calls and instructions that Fil-C supports.
+  - `0562`: PartitionAlloc roots forward to the Fil-C libc heap.
+  - `0563`: gin uses V8's own page allocator, and `base::bits::AlignUp`/`AlignDown` move the original pointer.
+  - `0564`: Blink's heap collections copy pointer-sized words as `void*`.
+  - `0565`: V8 registers the C++ pointers it keeps as integers: external string resources, embedder data, and C++ wrappables. The public inline API looks them up in both the sandbox and the compressed-pointer branches.
+  - `0566`: the Fil-C `CEntry` builtin publishes the caller's context, as x64 `EnterExitFrame` does. Before this, every closure after a function's first one got the native context.
+  - `0567`: `v8::PersistentValueMap`/`GlobalValueMap` register the global handle slots they keep as integers. Blink's string cache uses these maps.
+  - `0568`: `Internals::GetSharedExternalPointerTableBase()` loads the shared table as a pointer.
+- Each fix was checked with a Fil-C probe (`filcc`/`fil++`) under `build/port-tests/webengine-filc-resume-0559/`. Only the objects whose code changed were recompiled, and the library was relinked. Its runtime dependencies are `libm.so.6666`, `libc.so.6666`, `libpizlo.so` and `ld-fil1-x86_64.so`.
+- Verified: `smoke/run22.log` to `run24.log` pass. Applying `0559` to `0568` reproduces all 60 changed files byte for byte, and `prepare-webengine --check` passed through `0568`. [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-08
 
 ### Checkpoint through WebEngine patch `0558`

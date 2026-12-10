@@ -6,9 +6,9 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 ## Project status
 
-The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Qt WebEngine and Qt WebView still need end-to-end browser verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
+The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for 41 of 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. A Fil-C Qt WebEngine page loads HTML and runs JavaScript in a Fil-C renderer (an offscreen smoke test). Wider browser coverage and Qt WebView still need verification, and the native QV4 JIT remains open. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog records the December 8 checkpoint through WebEngine patch `0558` (**first clean Fil-C link of `libQt6WebEngineCore.so.6.12.1`** — full Chromium, Blink, Skia, Dawn, V8 14.0.365 with 100% Fil-C C++ builtins, pure-C `dav1d`/`libvpx`/`libaom`/`ffmpeg`, and QtWebEngineCore with zero undefined/duplicate symbols, zero executable JIT, and zero assembly) and Fil-C patch `0024`, and indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
+The changelog records the December 10 checkpoint through WebEngine patch `0568`: the **first live Fil-C `QWebEnginePage`**. The page loads, its inline script runs, and `runJavaScript()` returns the expected result with no Fil-C traps. It also records the December 8 checkpoint through `0558`, the first clean Fil-C link of `libQt6WebEngineCore.so.6.12.1`, and Fil-C patch `0024`, and it indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 

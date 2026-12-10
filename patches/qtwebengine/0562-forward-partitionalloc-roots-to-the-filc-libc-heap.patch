@@ -1,0 +1,191 @@
+--- a/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/partition_root.h
++++ b/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/partition_root.h
+@@ -41,6 +41,13 @@
+ #include <limits>
+ #include <utility>
+ 
++#if defined(__FILC__)
++#include <malloc.h>
++#include <stdlib.h>
++
++#include <cstring>
++#endif
++
+ #include "partition_alloc/address_pool_manager_types.h"
+ #include "partition_alloc/allocation_guard.h"
+ #include "partition_alloc/bucket_lookup.h"
+@@ -984,6 +991,39 @@
+     return true;  // Allocation should proceed
+   }
+ 
++#if defined(__FILC__)
++  // PartitionAlloc places objects by integer arithmetic on addresses inside
++  // pools that it reserves with fixed mmap() hints. Fil-C refuses those hints,
++  // and a pointer rebuilt from an integer has no capability. Under Fil-C every
++  // root therefore forwards to the Fil-C libc heap, whatever the flags. This is
++  // what memory-tool builds do for most allocations.
++  //
++  // The Fil-C heap's largest supported alignment (zgc_aligned_alloc).
++  static constexpr size_t kFilcMaxAlignment = size_t{256} * 1024;
++
++  template <AllocFlags flags>
++  PA_ALWAYS_INLINE static void* FilcAlloc(size_t alignment, size_t size) {
++    if (!AllocWithMemoryToolProlog<flags>(size)) {
++      return nullptr;
++    }
++    constexpr bool zero_fill = ContainsFlags(flags, AllocFlags::kZeroFill);
++    void* result = nullptr;
++    if (alignment <= alignof(std::max_align_t)) {
++      result = zero_fill ? calloc(1, size) : malloc(size);
++    } else if (alignment <= kFilcMaxAlignment) {
++      if (posix_memalign(&result, alignment, size) != 0) {
++        result = nullptr;
++      } else if (zero_fill) {
++        std::memset(result, 0, size);
++      }
++    }
++    if constexpr (!ContainsFlags(flags, AllocFlags::kReturnNull)) {
++      PA_CHECK(result);
++    }
++    return result;
++  }
++#endif  // defined(__FILC__)
++
+   bool TryReallocInPlaceForNormalBuckets(void* object,
+                                          SlotSpanMetadata* slot_span,
+                                          size_t new_size)
+@@ -1314,6 +1354,11 @@
+ PA_ALWAYS_INLINE bool PartitionRoot::FreeProlog(void* object,
+                                                 const PartitionRoot* root) {
+   static_assert(AreValidFlags(flags));
++#if defined(__FILC__)
++  // Every object came from the Fil-C libc heap (see FilcAlloc()).
++  free(object);
++  return true;
++#else
+   if constexpr (ContainsFlags(flags, FreeFlags::kNoHooks)) {
+     return false;
+   }
+@@ -1343,6 +1388,7 @@
+   }
+ 
+   return false;
++#endif  // defined(__FILC__)
+ }
+ 
+ PA_ALWAYS_INLINE bool PartitionRoot::IsMemoryTaggingEnabled() const {
+@@ -1934,6 +1980,10 @@
+   if (!ptr) {
+     return 0;
+   }
++#if defined(__FILC__)
++  // The object came from the Fil-C libc heap (see FilcAlloc()).
++  return malloc_usable_size(const_cast<void*>(ptr));
++#else
+ #if PA_CONFIG(MOVE_METADATA_OUT_OF_GIGACAGE)
+   std::ptrdiff_t offset =
+       internal::PartitionAddressSpace::MetadataOffsetFromAddr(
+@@ -1944,6 +1994,7 @@
+   auto* slot_span = SlotSpanMetadata::FromObjectInnerPtr(ptr, offset);
+   auto* root = FromSlotSpanMetadata(slot_span);
+   return root->GetSlotUsableSize(slot_span);
++#endif  // defined(__FILC__)
+ }
+ 
+ // Returns the page configuration to use when mapping slot spans for a given
+@@ -2022,6 +2073,10 @@
+   static_assert(!ContainsFlags(
+       flags, AllocFlags::kMemoryShouldBeTaggedForMte));  // Internal only.
+ 
++#if defined(__FILC__)
++  // AlignedAllocInline() handles alignments above the malloc() guarantee.
++  return FilcAlloc<flags>(alignof(std::max_align_t), requested_size);
++#else
+   constexpr bool no_hooks = ContainsFlags(flags, AllocFlags::kNoHooks);
+   bool hooks_enabled;
+ 
+@@ -2078,6 +2133,7 @@
+   }
+ 
+   return object;
++#endif  // defined(__FILC__)
+ }
+ 
+ template <AllocFlags flags>
+@@ -2288,6 +2344,9 @@
+   PA_CHECK(internal::base::bits::HasSingleBit(alignment));
+   // Catch unsupported alignment requests early.
+   PA_CHECK(alignment <= internal::kMaxSupportedAlignment);
++#if defined(__FILC__)
++  return FilcAlloc<flags>(alignment, requested_size);
++#else
+   size_t raw_size = AdjustSizeForExtrasAdd(requested_size);
+ 
+   size_t adjusted_size = requested_size;
+@@ -2338,13 +2397,15 @@
+   PA_CHECK(!(reinterpret_cast<uintptr_t>(object) & (alignment - 1)));
+ 
+   return object;
++#endif  // defined(__FILC__)
+ }
+ 
+ template <AllocFlags alloc_flags, FreeFlags free_flags>
+ void* PartitionRoot::ReallocInline(void* ptr,
+                                    size_t new_size,
+                                    const char* type_name) {
+-#if defined(MEMORY_TOOL_REPLACES_ALLOCATOR)
++// Under Fil-C the object came from the Fil-C libc heap (see FilcAlloc()).
++#if defined(MEMORY_TOOL_REPLACES_ALLOCATOR) || defined(__FILC__)
+   if (!PartitionRoot::AllocWithMemoryToolProlog<alloc_flags>(new_size)) {
+     // Early return if AllocWithMemoryToolProlog returns false
+     return nullptr;
+@@ -2456,7 +2517,7 @@
+ // allocation with |size|.
+ PA_ALWAYS_INLINE size_t
+ PartitionRoot::AllocationCapacityFromRequestedSize(size_t size) const {
+-#if defined(MEMORY_TOOL_REPLACES_ALLOCATOR)
++#if defined(MEMORY_TOOL_REPLACES_ALLOCATOR) || defined(__FILC__)
+   return size;
+ #else
+   PA_DCHECK(PartitionRoot::initialized);
+--- a/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
++++ b/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/partition_root.cc
+@@ -1020,8 +1020,10 @@
+       return;
+     }
+ 
+-#if PA_BUILDFLAG(HAS_64_BIT_POINTERS)
+-    // Reserve address space for PartitionAlloc.
++#if PA_BUILDFLAG(HAS_64_BIT_POINTERS) && !defined(__FILC__)
++    // Reserve address space for PartitionAlloc. Under Fil-C every root uses
++    // the Fil-C libc heap (see PartitionRoot::FilcAlloc()), so no pool is
++    // reserved.
+     internal::PartitionAddressSpace::Init();
+ #endif
+ 
+@@ -1131,8 +1133,10 @@
+       buckets[bucket_index].Init(slot_size);
+     }
+ 
+-#if !PA_CONFIG(THREAD_CACHE_SUPPORTED)
+-    // TLS in ThreadCache not supported on other OSes.
++#if !PA_CONFIG(THREAD_CACHE_SUPPORTED) || defined(__FILC__)
++    // TLS in ThreadCache not supported on other OSes. Under Fil-C no slot is
++    // allocated from PartitionAlloc's own buckets, so there is nothing to
++    // cache.
+     settings.with_thread_cache = false;
+ #else
+     ThreadCache::EnsureThreadSpecificDataInitialized();
+@@ -1153,10 +1157,10 @@
+     internal::PartitionRootEnumerator::Instance().Register(this);
+ #endif
+ 
+-#if PA_CONFIG(MOVE_METADATA_OUT_OF_GIGACAGE)
++#if PA_CONFIG(MOVE_METADATA_OUT_OF_GIGACAGE) && !defined(__FILC__)
+     settings.metadata_offset_ =
+         internal::PartitionAddressSpace::MetadataOffset(settings.pool_handle);
+-#endif  // PA_CONFIG(MOVE_METADATA_OUT_OF_GIGACAGE)
++#endif  // PA_CONFIG(MOVE_METADATA_OUT_OF_GIGACAGE) && !defined(__FILC__)
+ 
+     initialized = true;
+   }

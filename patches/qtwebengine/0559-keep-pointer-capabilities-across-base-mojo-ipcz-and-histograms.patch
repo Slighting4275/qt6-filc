@@ -1,0 +1,1101 @@
+--- a/src/3rdparty/chromium/base/lazy_instance.h
++++ b/src/3rdparty/chromium/base/lazy_instance.h
+@@ -167,7 +167,8 @@
+     // created right now (i.e. |private_instance_| has value of
+     // internal::kLazyInstanceStateCreating) or was already created (i.e.
+     // |private_instance_| has any other non-zero value).
+-    return 0 != private_instance_.load(std::memory_order_relaxed);
++    return internal::LazyInstanceState{} !=
++           private_instance_.load(std::memory_order_relaxed);
+   }
+ 
+   // MSVC gives a warning that the alignment expands the size of the
+@@ -181,7 +182,7 @@
+   // Effectively private: member data is only public to allow the linker to
+   // statically initialize it and to maintain a POD class. DO NOT USE FROM
+   // OUTSIDE THIS CLASS.
+-  std::atomic<uintptr_t> private_instance_;
++  std::atomic<internal::LazyInstanceState> private_instance_;
+ 
+   // Preallocated space for the Type instance.
+   alignas(Type) char private_buf_[sizeof(Type)];
+@@ -203,7 +204,8 @@
+     LazyInstance<Type, Traits>* me =
+         reinterpret_cast<LazyInstance<Type, Traits>*>(lazy_instance);
+     Traits::Delete(me->instance());
+-    me->private_instance_.store(0, std::memory_order_relaxed);
++    me->private_instance_.store(internal::LazyInstanceState{},
++                                std::memory_order_relaxed);
+   }
+ };
+ 
+--- a/src/3rdparty/chromium/base/lazy_instance_helpers.cc
++++ b/src/3rdparty/chromium/base/lazy_instance_helpers.cc
+@@ -11,14 +11,15 @@
+ 
+ namespace base::internal {
+ 
+-bool NeedsLazyInstance(std::atomic<uintptr_t>& state) {
++bool NeedsLazyInstance(std::atomic<LazyInstanceState>& state) {
+   // Try to create the instance, if we're the first, will go from 0 to
+   // kLazyInstanceStateCreating, otherwise we've already been beaten here.
+   // The memory access has no memory ordering as state 0 and
+   // kLazyInstanceStateCreating have no associated data (memory barriers are
+   // all about ordering of memory accesses to *associated* data).
+-  uintptr_t expected = 0;
+-  if (state.compare_exchange_strong(expected, kLazyInstanceStateCreating,
++  LazyInstanceState expected = {};
++  const LazyInstanceState creating = LazyInstanceStateCreating();
++  if (state.compare_exchange_strong(expected, creating,
+                                     std::memory_order_relaxed,
+                                     std::memory_order_relaxed)) {
+     // Caller must create instance
+@@ -30,7 +31,7 @@
+   // state_ == STATE_CREATED needs to acquire visibility over
+   // the associated data (buf_). Pairing Release_Store is in
+   // CompleteLazyInstance().
+-  if (state.load(std::memory_order_acquire) == kLazyInstanceStateCreating) {
++  if (state.load(std::memory_order_acquire) == creating) {
+     const base::TimeTicks start = base::TimeTicks::Now();
+     do {
+       const base::TimeDelta elapsed = base::TimeTicks::Now() - start;
+@@ -43,15 +44,14 @@
+       } else {
+         PlatformThread::Sleep(Milliseconds(1));
+       }
+-    } while (state.load(std::memory_order_acquire) ==
+-             kLazyInstanceStateCreating);
++    } while (state.load(std::memory_order_acquire) == creating);
+   }
+   // Someone else created the instance.
+   return false;
+ }
+ 
+-void CompleteLazyInstance(std::atomic<uintptr_t>& state,
+-                          uintptr_t new_instance,
++void CompleteLazyInstance(std::atomic<LazyInstanceState>& state,
++                          LazyInstanceState new_instance,
+                           void (*destructor)(void*),
+                           void* destructor_arg) {
+   // Instance is created, go from CREATING to CREATED (or reset it if
+--- a/src/3rdparty/chromium/base/lazy_instance_helpers.h
++++ b/src/3rdparty/chromium/base/lazy_instance_helpers.h
+@@ -21,16 +21,34 @@
+ // kLazyInstanceStateCreating means the spinlock is being held for creation.
+ constexpr uintptr_t kLazyInstanceStateCreating = 1;
+ 
++#if defined(__FILC__)
++using LazyInstanceState = void*;
++inline LazyInstanceState LazyInstanceStateCreating() {
++  return reinterpret_cast<void*>(kLazyInstanceStateCreating);
++}
++inline bool IsLazyInstanceCreated(LazyInstanceState state) {
++  return state != nullptr && state != LazyInstanceStateCreating();
++}
++#else
++using LazyInstanceState = uintptr_t;
++constexpr LazyInstanceState LazyInstanceStateCreating() {
++  return kLazyInstanceStateCreating;
++}
++constexpr bool IsLazyInstanceCreated(LazyInstanceState state) {
++  return (state & ~kLazyInstanceStateCreating) != 0;
++}
++#endif
++
+ // Helper for GetOrCreateLazyPointer(). Checks if instance needs to be created.
+ // If so returns true otherwise if another thread has beat us, waits for
+ // instance to be created and returns false.
+-BASE_EXPORT bool NeedsLazyInstance(std::atomic<uintptr_t>& state);
++BASE_EXPORT bool NeedsLazyInstance(std::atomic<LazyInstanceState>& state);
+ 
+ // Helper for GetOrCreateLazyPointer(). After creating an instance, this is
+ // called to register the dtor to be called at program exit and to update the
+ // atomic state to hold the |new_instance|
+-BASE_EXPORT void CompleteLazyInstance(std::atomic<uintptr_t>& state,
+-                                      uintptr_t new_instance,
++BASE_EXPORT void CompleteLazyInstance(std::atomic<LazyInstanceState>& state,
++                                      LazyInstanceState new_instance,
+                                       void (*destructor)(void*),
+                                       void* destructor_arg);
+ 
+@@ -57,30 +75,30 @@
+ // worsened by https://chromium-review.googlesource.com/c/chromium/src/+/868013
+ // and caught then as https://crbug.com/804034.
+ template <typename Type>
+-Type* GetOrCreateLazyPointer(std::atomic<uintptr_t>& state,
++Type* GetOrCreateLazyPointer(std::atomic<internal::LazyInstanceState>& state,
+                              Type* (*creator_func)(void*),
+                              void* creator_arg,
+                              void (*destructor)(void*),
+                              void* destructor_arg) {
+   DCHECK(creator_func);
+ 
+-  // If any bit in the created mask is true, the instance has already been
+-  // fully constructed.
+-  constexpr uintptr_t kLazyInstanceCreatedMask =
+-      ~internal::kLazyInstanceStateCreating;
+-
+   // We will hopefully have fast access when the instance is already created.
+   // Since a thread sees |state| == 0 or kLazyInstanceStateCreating at most
+   // once, the load is taken out of NeedsLazyInstance() as a fast-path. The load
+   // has acquire memory ordering as a thread which sees |state| > creating needs
+   // to acquire visibility over the associated data. Pairing Release_Store is in
+   // CompleteLazyInstance().
+-  uintptr_t instance = state.load(std::memory_order_acquire);
+-  if (!(instance & kLazyInstanceCreatedMask)) {
++  internal::LazyInstanceState instance = state.load(std::memory_order_acquire);
++  if (!internal::IsLazyInstanceCreated(instance)) {
+     if (internal::NeedsLazyInstance(state)) {
+       // This thread won the race and is now responsible for creating the
+       // instance and storing it back into |state|.
++#if defined(__FILC__)
++      instance = const_cast<void*>(
++          static_cast<const void*>((*creator_func)(creator_arg)));
++#else
+       instance = reinterpret_cast<uintptr_t>((*creator_func)(creator_arg));
++#endif
+       internal::CompleteLazyInstance(state, instance, destructor,
+                                      destructor_arg);
+     } else {
+@@ -88,10 +106,14 @@
+       // instance (NeedsLazyInstance() doesn't return until the constructing
+       // thread releases the instance via CompleteLazyInstance()).
+       instance = state.load(std::memory_order_acquire);
+-      DCHECK(instance & kLazyInstanceCreatedMask);
++      DCHECK(internal::IsLazyInstanceCreated(instance));
+     }
+   }
++#if defined(__FILC__)
++  return static_cast<Type*>(instance);
++#else
+   return reinterpret_cast<Type*>(instance);
++#endif
+ }
+ 
+ }  // namespace subtle
+--- a/src/3rdparty/chromium/base/memory/singleton.h
++++ b/src/3rdparty/chromium/base/memory/singleton.h
+@@ -272,14 +272,14 @@
+     // created.  We should only ever get here with a valid instance_ pointer.
+     Traits::Delete(
+         reinterpret_cast<Type*>(instance_.load(std::memory_order_relaxed)));
+-    instance_.store(0, std::memory_order_relaxed);
++    instance_.store(internal::LazyInstanceState{}, std::memory_order_relaxed);
+   }
+-  static std::atomic<uintptr_t> instance_;
++  static std::atomic<internal::LazyInstanceState> instance_;
+ };
+ 
+ template <typename Type, typename Traits, typename DifferentiatingType>
+-std::atomic<uintptr_t> Singleton<Type, Traits, DifferentiatingType>::instance_ =
+-    0;
++std::atomic<internal::LazyInstanceState>
++    Singleton<Type, Traits, DifferentiatingType>::instance_ = {};
+ 
+ }  // namespace base
+ 
+--- a/src/3rdparty/chromium/base/memory/weak_ptr.cc
++++ b/src/3rdparty/chromium/base/memory/weak_ptr.cc
+@@ -119,12 +119,12 @@
+ #endif
+ }
+ 
+-WeakPtrFactoryBase::WeakPtrFactoryBase(uintptr_t ptr) : ptr_(ptr) {
++WeakPtrFactoryBase::WeakPtrFactoryBase(StoredPtr ptr) : ptr_(ptr) {
+   DCHECK(ptr_);
+ }
+ 
+ WeakPtrFactoryBase::~WeakPtrFactoryBase() {
+-  ptr_ = 0;
++  ptr_ = {};
+ }
+ 
+ }  // namespace base::internal
+--- a/src/3rdparty/chromium/base/memory/weak_ptr.h
++++ b/src/3rdparty/chromium/base/memory/weak_ptr.h
+@@ -332,10 +332,33 @@
+ namespace internal {
+ class BASE_EXPORT WeakPtrFactoryBase {
+  protected:
+-  WeakPtrFactoryBase(uintptr_t ptr);
++#if defined(__FILC__)
++  // Fil-C drops the capability of a pointer that round-trips through an
++  // integer, so keep the owner as a real pointer.
++  using StoredPtr = void*;
++  template <class U>
++  static StoredPtr ToStoredPtr(U* ptr) {
++    return const_cast<void*>(static_cast<const void*>(ptr));
++  }
++  template <class U>
++  static U* FromStoredPtr(StoredPtr ptr) {
++    return static_cast<U*>(ptr);
++  }
++#else
++  using StoredPtr = uintptr_t;
++  template <class U>
++  static StoredPtr ToStoredPtr(U* ptr) {
++    return reinterpret_cast<uintptr_t>(ptr);
++  }
++  template <class U>
++  static U* FromStoredPtr(StoredPtr ptr) {
++    return reinterpret_cast<U*>(ptr);
++  }
++#endif
++  WeakPtrFactoryBase(StoredPtr ptr);
+   ~WeakPtrFactoryBase();
+   internal::WeakReferenceOwner weak_reference_owner_;
+-  uintptr_t ptr_;
++  StoredPtr ptr_;
+ };
+ }  // namespace internal
+ 
+@@ -364,7 +387,7 @@
+   WeakPtrFactory() = delete;
+ 
+   explicit WeakPtrFactory(T* ptr)
+-      : WeakPtrFactoryBase(reinterpret_cast<uintptr_t>(ptr)) {}
++      : WeakPtrFactoryBase(ToStoredPtr(ptr)) {}
+ 
+   WeakPtrFactory(const WeakPtrFactory&) = delete;
+   WeakPtrFactory& operator=(const WeakPtrFactory&) = delete;
+@@ -373,21 +396,21 @@
+ 
+   WeakPtr<const T> GetWeakPtr() const {
+     return WeakPtr<const T>(weak_reference_owner_.GetRef(),
+-                            reinterpret_cast<const T*>(ptr_));
++                            FromStoredPtr<const T>(ptr_));
+   }
+ 
+   WeakPtr<T> GetWeakPtr()
+     requires(!std::is_const_v<T>)
+   {
+     return WeakPtr<T>(weak_reference_owner_.GetRef(),
+-                      reinterpret_cast<T*>(ptr_));
++                      FromStoredPtr<T>(ptr_));
+   }
+ 
+   WeakPtr<T> GetMutableWeakPtr() const
+     requires(!std::is_const_v<T>)
+   {
+     return WeakPtr<T>(weak_reference_owner_.GetRef(),
+-                      reinterpret_cast<T*>(ptr_));
++                      FromStoredPtr<T>(ptr_));
+   }
+ 
+   // Returns a smart pointer that is valid until the WeakPtrFactory is
+@@ -400,7 +423,7 @@
+   // checked for at runtime.
+   SafeRef<T> GetSafeRef() const {
+     return internal::MakeSafeRefFromWeakPtrInternals(
+-        weak_reference_owner_.GetRef(), reinterpret_cast<T*>(ptr_));
++        weak_reference_owner_.GetRef(), FromStoredPtr<T>(ptr_));
+   }
+ 
+   // Invalidates all existing weak pointers.
+@@ -415,7 +438,7 @@
+   void InvalidateWeakPtrsAndDoom() {
+     DCHECK(ptr_);
+     weak_reference_owner_.InvalidateAndDoom();
+-    ptr_ = 0;
++    ptr_ = {};
+   }
+ 
+   // Call this method to determine if any weak pointers exist.
+--- a/src/3rdparty/chromium/base/metrics/histogram_macros.h
++++ b/src/3rdparty/chromium/base/metrics/histogram_macros.h
+@@ -438,7 +438,8 @@
+     constant_histogram_name, index, constant_maximum,                       \
+     histogram_add_method_invocation, histogram_factory_get_invocation)      \
+   do {                                                                      \
+-    static std::array<std::atomic_uintptr_t, constant_maximum>              \
++    static std::array<base::internal::AtomicHistogramPointer,               \
++                      constant_maximum>                                     \
+         atomic_histograms;                                                  \
+     DCHECK_LE(0, index);                                                    \
+     DCHECK_LT(index, constant_maximum);                                     \
+--- a/src/3rdparty/chromium/base/metrics/histogram_macros_internal.h
++++ b/src/3rdparty/chromium/base/metrics/histogram_macros_internal.h
+@@ -13,6 +13,7 @@
+ #include <type_traits>
+ 
+ #include "base/dcheck_is_on.h"
++#include "base/metrics/atomic_histogram_pointer.h"
+ #include "base/metrics/histogram.h"
+ #include "base/metrics/sparse_histogram.h"
+ #include "base/no_destructor.h"
+@@ -66,8 +67,8 @@
+     histogram_add_method_invocation, histogram_factory_get_invocation)   \
+   do {                                                                   \
+     base::HistogramBase* histogram_pointer(                              \
+-        reinterpret_cast<base::HistogramBase*>(                          \
+-            atomic_histogram_pointer->load(std::memory_order_acquire))); \
++        base::internal::LoadAtomicHistogramPointer(                      \
++            atomic_histogram_pointer));                                  \
+     if (!histogram_pointer) {                                            \
+       /*                                                                 \
+        * This is the slow path, which will construct OR find the         \
+@@ -82,9 +83,8 @@
+        * entered and exited a lock after construction, but this barrier  \
+        * makes things clear.                                             \
+        */                                                                \
+-      atomic_histogram_pointer->store(                                   \
+-          reinterpret_cast<uintptr_t>(histogram_pointer),                \
+-          std::memory_order_release);                                    \
++      base::internal::StoreAtomicHistogramPointer(atomic_histogram_pointer, \
++                                                  histogram_pointer);   \
+     }                                                                    \
+     if (DCHECK_IS_ON())                                                  \
+       histogram_pointer->CheckName(constant_histogram_name);             \
+@@ -102,7 +102,7 @@
+      * The pointer's presence indicates that the initialization is complete.  \
+      * Initialization is idempotent, so it can safely be atomically repeated. \
+      */                                                                       \
+-    static std::atomic_uintptr_t atomic_histogram_pointer;                    \
++    static base::internal::AtomicHistogramPointer atomic_histogram_pointer;   \
+     HISTOGRAM_POINTER_USE(                                                    \
+         std::addressof(atomic_histogram_pointer), constant_histogram_name,    \
+         histogram_add_method_invocation, histogram_factory_get_invocation);   \
+--- a/src/3rdparty/chromium/base/metrics/sample_vector.cc
++++ b/src/3rdparty/chromium/base/metrics/sample_vector.cc
+@@ -652,12 +652,12 @@
+ }
+ 
+ // static
+-constinit std::atomic_uintptr_t
+-    PersistentSampleVector::atomic_histogram_pointer{0};
++constinit internal::AtomicHistogramPointer
++    PersistentSampleVector::atomic_histogram_pointer{};
+ 
+ // static
+ void PersistentSampleVector::ResetMountExistingCountsStorageResultForTesting() {
+-  atomic_histogram_pointer.store(0, std::memory_order_release);
++  internal::StoreAtomicHistogramPointer(&atomic_histogram_pointer, nullptr);
+ }
+ 
+ // static
+--- a/src/3rdparty/chromium/base/metrics/sample_vector.h
++++ b/src/3rdparty/chromium/base/metrics/sample_vector.h
+@@ -20,6 +20,7 @@
+ #include "base/base_export.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/span.h"
++#include "base/metrics/atomic_histogram_pointer.h"
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/bucket_ranges.h"
+@@ -237,7 +238,7 @@
+   // implementation detail hidden in the use of the UMA_HISTOGRAM_ENUMERATION
+   // macro, but PersistentSampleVector is a special case where we need to be
+   // able to reset the histogram pointer for testing.
+-  static std::atomic_uintptr_t atomic_histogram_pointer;
++  static internal::AtomicHistogramPointer atomic_histogram_pointer;
+ 
+   static void RecordMountExistingCountsStorageResult(
+       MountExistingCountsStorageResult result);
+--- a/src/3rdparty/chromium/base/process/launch_posix.cc
++++ b/src/3rdparty/chromium/base/process/launch_posix.cc
+@@ -107,7 +107,10 @@
+   return old_sigmask;
+ }
+ 
+-#if (!BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_AIX) && !BUILDFLAG(IS_CHROMEOS)) || \
++// Fil-C exposes rt_sigaction only through libc, so it uses signal().
++#if defined(__FILC__) ||                                                   \
++    (!BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_AIX) &&                         \
++     !BUILDFLAG(IS_CHROMEOS)) ||                                           \
+     (!defined(__i386__) && !defined(__x86_64__) && !defined(__arm__))
+ void ResetChildSignalHandlersToDefaults() {
+   // The previous signal handlers are likely to be meaningless in the child's
+--- a/src/3rdparty/chromium/base/task/lazy_thread_pool_task_runner.cc
++++ b/src/3rdparty/chromium/base/task/lazy_thread_pool_task_runner.cc
+@@ -21,9 +21,9 @@
+ 
+ template <typename TaskRunnerType, bool com_sta>
+ void LazyThreadPoolTaskRunner<TaskRunnerType, com_sta>::Reset() {
+-  uintptr_t state = state_.load(std::memory_order_acquire);
++  LazyInstanceState state = state_.load(std::memory_order_acquire);
+ 
+-  DCHECK_NE(state, kLazyInstanceStateCreating) << "Race: all threads should be "
++  DCHECK_NE(state, LazyInstanceStateCreating()) << "Race: all threads should be "
+                                                   "unwound in unittests before "
+                                                   "resetting TaskRunners.";
+ 
+@@ -37,7 +37,7 @@
+   task_runner->Release();
+ 
+   // Clear the state.
+-  state_.store(0, std::memory_order_relaxed);
++  state_.store(LazyInstanceState{}, std::memory_order_relaxed);
+ }
+ 
+ template <>
+--- a/src/3rdparty/chromium/base/task/lazy_thread_pool_task_runner.h
++++ b/src/3rdparty/chromium/base/task/lazy_thread_pool_task_runner.h
+@@ -9,6 +9,7 @@
+ #include <vector>
+ 
+ #include "base/base_export.h"
++#include "base/lazy_instance_helpers.h"
+ #include "base/functional/callback.h"
+ #include "base/macros/uniquify.h"
+ #include "base/task/common/checked_lock.h"
+@@ -169,7 +170,7 @@
+   // - This instance is creating a TaskRunner: kLazyInstanceStateCreating
+   // - This instance holds a TaskRunner: Pointer to the TaskRunner.
+   // LazyInstance's internals are reused to handle transition between states.
+-  std::atomic<uintptr_t> state_ = 0;
++  std::atomic<LazyInstanceState> state_ = {};
+ 
+   // No DISALLOW_COPY_AND_ASSIGN since that prevents static initialization with
+   // Visual Studio (warning C4592: 'symbol will be dynamically initialized
+--- a/src/3rdparty/chromium/content/app/content_main.cc
++++ b/src/3rdparty/chromium/content/app/content_main.cc
+@@ -111,9 +111,16 @@
+   struct sigaction sigact;
+   memset(&sigact, 0, sizeof(sigact));
+   sigact.sa_handler = SIG_DFL;
++#if defined(__FILC__)
++  // The Fil-C runtime owns SIGILL, SIGFPE, SIGSEGV, SIGBUS and SIGTRAP, and
++  // sigaction() on them fails with ENOSYS.
++  static const int signals_to_reset[] = {SIGHUP,  SIGINT,  SIGQUIT, SIGABRT,
++                                         SIGALRM, SIGTERM, SIGCHLD};
++#else
+   static const int signals_to_reset[] = {SIGHUP,  SIGINT,  SIGQUIT, SIGILL,
+                                          SIGABRT, SIGFPE,  SIGSEGV, SIGALRM,
+                                          SIGTERM, SIGCHLD, SIGBUS,  SIGTRAP};
++#endif
+   for (int signal_to_reset : signals_to_reset)
+     CHECK_EQ(0, sigaction(signal_to_reset, &sigact, nullptr));
+ }
+--- a/src/3rdparty/chromium/gin/thread_isolation.cc
++++ b/src/3rdparty/chromium/gin/thread_isolation.cc
+@@ -46,6 +46,12 @@
+ }
+ 
+ int PkeyAlloc(int access_rights) {
++#if defined(__FILC__)
++  // Fil-C V8 runs jitless with no executable memory, and PartitionAlloc's
++  // reserved address space is not available under Fil-C, so thread isolation
++  // stays off, as it does on hardware without memory protection keys.
++  return -1;
++#else
+   if (!pkey_alloc) {
+     return -1;
+   }
+@@ -56,6 +62,7 @@
+   }
+ 
+   return pkey_alloc(0, access_rights);
++#endif
+ }
+ 
+ uint32_t Rdpkru() {
+--- a/src/3rdparty/chromium/mojo/core/core_ipcz.cc
++++ b/src/3rdparty/chromium/mojo/core/core_ipcz.cc
+@@ -39,6 +39,7 @@
+ #include "mojo/core/ipcz_driver/shared_buffer_mapping.h"
+ #include "mojo/core/ipcz_driver/wrapped_platform_handle.h"
+ #include "mojo/public/cpp/platform/platform_handle.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
+ 
+ namespace mojo::core {
+@@ -374,7 +375,7 @@
+         std::make_unique<std::string>(base::StrCat({kPrefix, error_string}));
+     const IpczResult result = GetIpczAPI().Reject(
+         message->parcel(),
+-        reinterpret_cast<uintptr_t>(prefixed_error_message.get()),
++        ::ipcz::filc::PtrToBits(prefixed_error_message.get()),
+         IPCZ_NO_FLAGS, nullptr);
+     if (result == IPCZ_RESULT_OK) {
+       // Ownership taken by driver.
+--- a/src/3rdparty/chromium/mojo/core/ipcz_driver/driver.cc
++++ b/src/3rdparty/chromium/mojo/core/ipcz_driver/driver.cc
+@@ -19,6 +19,7 @@
+ #include "mojo/core/ipcz_driver/transmissible_platform_handle.h"
+ #include "mojo/core/ipcz_driver/transport.h"
+ #include "mojo/public/cpp/platform/platform_handle.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
+ 
+ namespace mojo::core::ipcz_driver {
+@@ -224,7 +225,7 @@
+   }
+ 
+   std::unique_ptr<std::string> error_message(
+-      reinterpret_cast<std::string*>(context));
++      ::ipcz::filc::BitsToPtr<std::string>(context));
+   transport->ReportBadActivity(*error_message);
+   return IPCZ_RESULT_OK;
+ }
+--- a/src/3rdparty/chromium/mojo/core/ipcz_driver/mojo_message.h
++++ b/src/3rdparty/chromium/mojo/core/ipcz_driver/mojo_message.h
+@@ -16,6 +16,7 @@
+ #include "mojo/core/scoped_ipcz_handle.h"
+ #include "mojo/public/c/system/message_pipe.h"
+ #include "mojo/public/c/system/types.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
+ 
+ namespace mojo::core::ipcz_driver {
+@@ -37,7 +38,7 @@
+   ~MojoMessage();
+ 
+   static MojoMessage* FromHandle(MojoMessageHandle handle) {
+-    return reinterpret_cast<MojoMessage*>(handle);
++    return ::ipcz::filc::BitsToPtr<MojoMessage>(handle);
+   }
+ 
+   static std::unique_ptr<MojoMessage> TakeFromHandle(MojoMessageHandle handle) {
+@@ -45,7 +46,7 @@
+   }
+ 
+   MojoMessageHandle handle() const {
+-    return reinterpret_cast<MojoMessageHandle>(this);
++    return ::ipcz::filc::PtrToBits(this);
+   }
+ 
+   base::span<const uint8_t> data() const { return data_; }
+--- a/src/3rdparty/chromium/mojo/core/ipcz_driver/mojo_trap.cc
++++ b/src/3rdparty/chromium/mojo/core/ipcz_driver/mojo_trap.cc
+@@ -18,6 +18,7 @@
+ #include "base/threading/thread_restrictions.h"
+ #include "mojo/core/ipcz_api.h"
+ #include "mojo/core/ipcz_driver/data_pipe.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
+ 
+ namespace mojo::core::ipcz_driver {
+@@ -173,10 +174,10 @@
+         signals(signals),
+         trigger_context(trigger_context) {}
+ 
+-  uintptr_t ipcz_context() const { return reinterpret_cast<uintptr_t>(this); }
++  uintptr_t ipcz_context() const { return ::ipcz::filc::PtrToBits(this); }
+ 
+   static Trigger& FromEvent(const IpczTrapEvent& event) {
+-    return *reinterpret_cast<Trigger*>(event.context);
++    return *::ipcz::filc::BitsToPtr<Trigger>(event.context);
+   }
+ 
+   const scoped_refptr<MojoTrap> mojo_trap;
+--- a/src/3rdparty/chromium/mojo/core/ipcz_driver/object.h
++++ b/src/3rdparty/chromium/mojo/core/ipcz_driver/object.h
+@@ -16,6 +16,7 @@
+ #include "mojo/core/ipcz_api.h"
+ #include "mojo/core/system_impl_export.h"
+ #include "mojo/public/cpp/platform/platform_handle.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
+ 
+ namespace mojo::core::ipcz_driver {
+@@ -76,15 +77,15 @@
+   Type type() const { return type_; }
+ 
+   IpczDriverHandle handle() const {
+-    return reinterpret_cast<IpczDriverHandle>(this);
++    return ::ipcz::filc::PtrToBits(this);
+   }
+ 
+   static ObjectBase* FromHandle(IpczDriverHandle handle) {
+-    return reinterpret_cast<ObjectBase*>(handle);
++    return ::ipcz::filc::BitsToPtr<ObjectBase>(handle);
+   }
+ 
+   static IpczDriverHandle ReleaseAsHandle(scoped_refptr<ObjectBase> object) {
+-    return reinterpret_cast<IpczDriverHandle>(object.release());
++    return ::ipcz::filc::PtrToBits(object.release());
+   }
+ 
+   static scoped_refptr<ObjectBase> TakeFromHandle(IpczDriverHandle handle) {
+--- a/src/3rdparty/chromium/mojo/public/cpp/bindings/direct_receiver.cc
++++ b/src/3rdparty/chromium/mojo/public/cpp/bindings/direct_receiver.cc
+@@ -20,6 +20,7 @@
+ #include "mojo/core/ipcz_driver/transport.h"
+ #include "mojo/public/cpp/system/handle.h"
+ #include "third_party/ipcz/include/ipcz/ipcz.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ 
+ namespace mojo::internal {
+ 
+@@ -227,7 +228,7 @@
+   for (;;) {
+     const IpczResult trap_result =
+         ipcz.Trap(local_portal_->value(), &conditions, &OnTrapEvent,
+-                  reinterpret_cast<uintptr_t>(context.get()), IPCZ_NO_FLAGS,
++                  ::ipcz::filc::PtrToBits(context.get()), IPCZ_NO_FLAGS,
+                   nullptr, nullptr, nullptr);
+     if (trap_result == IPCZ_RESULT_OK) {
+       context.release();
+@@ -248,7 +249,7 @@
+   // we know I/O (and therefore this event) is happening on the same thread
+   // that owns the the ThreadLocalNode, it's safe to test the WeakPtr here.
+   auto weak_node_ptr = base::WrapUnique(
+-      reinterpret_cast<base::WeakPtr<ThreadLocalNode>*>(event->context));
++      ::ipcz::filc::BitsToPtr<base::WeakPtr<ThreadLocalNode>>(event->context));
+   const base::WeakPtr<ThreadLocalNode>& weak_node = *weak_node_ptr;
+   if (!weak_node) {
+     return;
+--- a/src/3rdparty/chromium/mojo/public/cpp/bindings/lib/message.cc
++++ b/src/3rdparty/chromium/mojo/public/cpp/bindings/lib/message.cc
+@@ -30,6 +30,7 @@
+ #include "mojo/public/cpp/bindings/lib/array_internal.h"
+ #include "mojo/public/cpp/bindings/lib/message_fragment.h"
+ #include "mojo/public/cpp/bindings/lib/unserialized_message_context.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ 
+ namespace mojo {
+ 
+@@ -179,7 +180,7 @@
+ void SerializeUnserializedContext(MojoMessageHandle message,
+                                   uintptr_t context_value) {
+   auto* context =
+-      reinterpret_cast<internal::UnserializedMessageContext*>(context_value);
++      ::ipcz::filc::BitsToPtr<internal::UnserializedMessageContext>(context_value);
+ 
+   // Note that `message` is merely borrowed here. Ownership is released below.
+   Message new_message(ScopedMessageHandle(MessageHandle(message)),
+@@ -196,7 +197,7 @@
+ }
+ 
+ void DestroyUnserializedContext(uintptr_t context) {
+-  delete reinterpret_cast<internal::UnserializedMessageContext*>(context);
++  delete ::ipcz::filc::BitsToPtr<internal::UnserializedMessageContext>(context);
+ }
+ 
+ Message CreateUnserializedMessage(
+@@ -210,7 +211,7 @@
+   DCHECK(handle.is_valid());
+ 
+   rv = MojoSetMessageContext(
+-      handle->value(), reinterpret_cast<uintptr_t>(context.release()),
++      handle->value(), ::ipcz::filc::PtrToBits(context.release()),
+       &SerializeUnserializedContext, &DestroyUnserializedContext, nullptr);
+   DCHECK_EQ(MOJO_RESULT_OK, rv);
+ 
+@@ -406,7 +407,7 @@
+ 
+   DCHECK_EQ(MOJO_RESULT_OK, get_context_result);
+   auto* context =
+-      reinterpret_cast<internal::UnserializedMessageContext*>(context_value);
++      ::ipcz::filc::BitsToPtr<internal::UnserializedMessageContext>(context_value);
+   // Dummy data address so common header accessors still behave properly. The
+   // choice is V1 reflects unserialized message capabilities: we may or may
+   // not need to support request IDs (which require at least V1), but we never
+@@ -629,7 +630,7 @@
+   DCHECK_EQ(MOJO_RESULT_OK, rv);
+ 
+   auto* context =
+-      reinterpret_cast<internal::UnserializedMessageContext*>(context_value);
++      ::ipcz::filc::BitsToPtr<internal::UnserializedMessageContext>(context_value);
+   if (context->tag() != tag)
+     return nullptr;
+ 
+--- a/src/3rdparty/chromium/mojo/public/cpp/system/invitation.cc
++++ b/src/3rdparty/chromium/mojo/public/cpp/system/invitation.cc
+@@ -15,6 +15,8 @@
+ #include "mojo/public/c/system/platform_handle.h"
+ #include "mojo/public/cpp/system/platform_handle.h"
+ 
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
++
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
+ #endif
+@@ -55,7 +57,7 @@
+ 
+ void RunErrorCallback(uintptr_t context,
+                       const MojoProcessErrorDetails* details) {
+-  auto* callback = reinterpret_cast<ProcessErrorCallback*>(context);
++  auto* callback = ::ipcz::filc::BitsToPtr<ProcessErrorCallback>(context);
+   std::string error_message;
+   if (details->error_message) {
+     error_message =
+@@ -94,7 +96,7 @@
+     // which will delete it on the final invocation for this context (i.e.
+     // process disconnection).
+     error_handler_context =
+-        reinterpret_cast<uintptr_t>(new ProcessErrorCallback(error_callback));
++        ::ipcz::filc::PtrToBits(new ProcessErrorCallback(error_callback));
+   }
+ 
+   MojoSendInvitationOptions options;
+--- a/src/3rdparty/chromium/mojo/public/cpp/system/simple_watcher.cc
++++ b/src/3rdparty/chromium/mojo/public/cpp/system/simple_watcher.cc
+@@ -15,6 +15,7 @@
+ #include "base/trace_event/typed_macros.h"
+ #include "mojo/public/c/system/trap.h"
+ #include "third_party/perfetto/protos/perfetto/trace/track_event/chrome_mojo_event_info.pbzero.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ 
+ namespace mojo {
+ 
+@@ -57,7 +58,7 @@
+   Context& operator=(const Context&) = delete;
+ 
+   static void CallNotify(const MojoTrapEvent* event) {
+-    auto* context = reinterpret_cast<Context*>(event->trigger_context);
++    auto* context = ::ipcz::filc::BitsToPtr<Context>(event->trigger_context);
+     context->Notify(event->result, event->signals_state, event->flags);
+ 
+     // The trigger was removed. We can release the ref it owned, which in turn
+@@ -66,7 +67,7 @@
+       context->Release();
+   }
+ 
+-  uintptr_t value() const { return reinterpret_cast<uintptr_t>(this); }
++  uintptr_t value() const { return ::ipcz::filc::PtrToBits(this); }
+ 
+  private:
+   friend class base::RefCountedThreadSafe<Context>;
+--- a/src/3rdparty/chromium/mojo/public/cpp/system/wait.cc
++++ b/src/3rdparty/chromium/mojo/public/cpp/system/wait.cc
+@@ -13,6 +13,7 @@
+ #include "base/synchronization/waitable_event.h"
+ #include "mojo/public/c/system/trap.h"
+ #include "mojo/public/cpp/system/trap.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ 
+ namespace mojo {
+ namespace {
+@@ -29,10 +30,10 @@
+   base::WaitableEvent& event() { return event_; }
+   MojoResult wait_result() const { return wait_result_; }
+   MojoHandleSignalsState wait_state() const { return wait_state_; }
+-  uintptr_t context_value() const { return reinterpret_cast<uintptr_t>(this); }
++  uintptr_t context_value() const { return ::ipcz::filc::PtrToBits(this); }
+ 
+   static void OnNotification(const MojoTrapEvent* event) {
+-    auto* context = reinterpret_cast<TriggerContext*>(event->trigger_context);
++    auto* context = ::ipcz::filc::BitsToPtr<TriggerContext>(event->trigger_context);
+     context->Notify(event->result, event->signals_state);
+     if (event->result == MOJO_RESULT_CANCELLED) {
+       // Balanced in Wait() or WaitMany().
+--- a/src/3rdparty/chromium/mojo/public/cpp/system/wait_set.cc
++++ b/src/3rdparty/chromium/mojo/public/cpp/system/wait_set.cc
+@@ -20,6 +20,7 @@
+ #include "base/synchronization/waitable_event.h"
+ #include "mojo/public/cpp/system/trap.h"
+ #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
++#include "third_party/ipcz/include/ipcz/filc_ptr.h"
+ 
+ namespace mojo {
+ 
+@@ -245,11 +246,11 @@
+     Handle handle() const { return handle_; }
+ 
+     uintptr_t context_value() const {
+-      return reinterpret_cast<uintptr_t>(this);
++      return ::ipcz::filc::PtrToBits(this);
+     }
+ 
+     static void OnNotification(const MojoTrapEvent* event) {
+-      reinterpret_cast<Context*>(event->trigger_context)
++      ::ipcz::filc::BitsToPtr<Context>(event->trigger_context)
+           ->Notify(event->result, event->signals_state);
+     }
+ 
+--- a/src/3rdparty/chromium/skia/ext/skia_histogram.cc
++++ b/src/3rdparty/chromium/skia/ext/skia_histogram.cc
+@@ -11,7 +11,7 @@
+ 
+ // Wrapper around HISTOGRAM_POINTER_USE - mimics UMA_HISTOGRAM_BOOLEAN but
+ // allows for an external atomic_histogram_pointer.
+-void HistogramBoolean(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramBoolean(AtomicHistogramPointer* atomic_histogram_pointer,
+                       const char* name,
+                       bool sample) {
+   HISTOGRAM_POINTER_USE(
+@@ -22,7 +22,7 @@
+ 
+ // Wrapper around HISTOGRAM_POINTER_USE - mimics UMA_HISTOGRAM_ENUMERATION but
+ // allows for an external atomic_histogram_pointer.
+-void HistogramEnumeration(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramEnumeration(AtomicHistogramPointer* atomic_histogram_pointer,
+                           const char* name,
+                           int sample,
+                           int enum_size) {
+@@ -34,7 +34,7 @@
+ 
+ // Wrapper around HISTOGRAM_POINTER_USE - mimics UMA_HISTOGRAM_EXACT_LINEAR but
+ // allows for an external atomic_histogram_pointer.
+-void HistogramExactLinear(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramExactLinear(AtomicHistogramPointer* atomic_histogram_pointer,
+                           const char* name,
+                           int sample,
+                           int value_max) {
+@@ -46,7 +46,7 @@
+ 
+ // Wrapper around HISTOGRAM_POINTER_USE - mimics UMA_HISTOGRAM_EXACT_LINEAR but
+ // allows for an external atomic_histogram_pointer.
+-void HistogramCustomExactLinear(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramCustomExactLinear(AtomicHistogramPointer* atomic_histogram_pointer,
+                                 const char* name,
+                                 int sample,
+                                 int value_min,
+@@ -60,7 +60,7 @@
+ 
+ // Wrapper around HISTOGRAM_POINTER_USE - mimics UMA_HISTOGRAM_MEMORY_KB but
+ // allows for an external atomic_histogram_pointer.
+-void HistogramMemoryKB(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramMemoryKB(AtomicHistogramPointer* atomic_histogram_pointer,
+                        const char* name,
+                        int sample) {
+   HISTOGRAM_POINTER_USE(atomic_histogram_pointer, name, Add(sample),
+@@ -72,7 +72,7 @@
+ // Wrapper around HISTOGRAM_POINTER_USE - mimics
+ // UMA_HISTOGRAM_CUSTOM_COUNTS but allows for an external
+ // atomic_histogram_pointer.
+-void HistogramCustomCounts(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramCustomCounts(AtomicHistogramPointer* atomic_histogram_pointer,
+                            const char* name,
+                            int sample,
+                            int min_count,
+@@ -88,7 +88,7 @@
+ // UMA_HISTOGRAM_CUSTOM_MICROSECONDS_TIMES but allows for an external
+ // atomic_histogram_pointer.
+ void HistogramCustomMicrosecondsTimes(
+-    std::atomic_uintptr_t* atomic_histogram_pointer,
++    AtomicHistogramPointer* atomic_histogram_pointer,
+     const char* name,
+     int64_t sample_usec,
+     unsigned min_usec,
+--- a/src/3rdparty/chromium/skia/ext/skia_histogram.h
++++ b/src/3rdparty/chromium/skia/ext/skia_histogram.h
+@@ -11,6 +11,16 @@
+ #include <atomic>
+ #include <memory>
+ 
++namespace skia {
++// Fil-C drops a pointer's capability when it is stored as an integer, so the
++// histogram cache holds a pointer under Fil-C.
++#if defined(__FILC__)
++using AtomicHistogramPointer = std::atomic<void*>;
++#else
++using AtomicHistogramPointer = std::atomic_uintptr_t;
++#endif
++}  // namespace skia
++
+ // This file exposes Chrome's histogram functionality to Skia, without bringing
+ // in any Chrome specific headers. To achieve the same level of optimization as
+ // is present in Chrome, we need to use an inlined atomic pointer. This macro
+@@ -18,7 +28,7 @@
+ // placeholder is passed to the actual histogram logic in Chrome.
+ #define SK_HISTOGRAM_POINTER_HELPER(function, ...)                   \
+   do {                                                               \
+-    static std::atomic_uintptr_t atomic_histogram_pointer;           \
++    static skia::AtomicHistogramPointer atomic_histogram_pointer;    \
+     function(std::addressof(atomic_histogram_pointer), __VA_ARGS__); \
+   } while (0)
+ 
+@@ -54,34 +64,34 @@
+ 
+ namespace skia {
+ 
+-void HistogramBoolean(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramBoolean(AtomicHistogramPointer* atomic_histogram_pointer,
+                       const char* name,
+                       bool sample);
+-void HistogramEnumeration(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramEnumeration(AtomicHistogramPointer* atomic_histogram_pointer,
+                           const char* name,
+                           int sample,
+                           int enum_size);
+-void HistogramExactLinear(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramExactLinear(AtomicHistogramPointer* atomic_histogram_pointer,
+                           const char* name,
+                           int sample,
+                           int value_max);
+-void HistogramCustomExactLinear(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramCustomExactLinear(AtomicHistogramPointer* atomic_histogram_pointer,
+                                 const char* name,
+                                 int sample,
+                                 int value_min,
+                                 int value_max,
+                                 size_t bucket_count);
+-void HistogramMemoryKB(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramMemoryKB(AtomicHistogramPointer* atomic_histogram_pointer,
+                        const char* name,
+                        int sample);
+-void HistogramCustomCounts(std::atomic_uintptr_t* atomic_histogram_pointer,
++void HistogramCustomCounts(AtomicHistogramPointer* atomic_histogram_pointer,
+                            const char* name,
+                            int sample,
+                            int min_count,
+                            int max_count,
+                            size_t bucket_count);
+ void HistogramCustomMicrosecondsTimes(
+-    std::atomic_uintptr_t* atomic_histogram_pointer,
++    AtomicHistogramPointer* atomic_histogram_pointer,
+     const char* name,
+     int64_t sample_usec,
+     unsigned min_usec,
+--- a/src/3rdparty/chromium/third_party/ipcz/src/ipcz/api_object.h
++++ b/src/3rdparty/chromium/third_party/ipcz/src/ipcz/api_object.h
+@@ -5,6 +5,7 @@
+ #ifndef IPCZ_SRC_IPCZ_API_OBJECT_H_
+ #define IPCZ_SRC_IPCZ_API_OBJECT_H_
+ 
++#include "ipcz/filc_ptr.h"
+ #include "ipcz/ipcz.h"
+ #include "third_party/abseil-cpp/absl/base/macros.h"
+ #include "util/ref_counted.h"
+@@ -32,24 +33,23 @@
+   ObjectType object_type() const { return type_; }
+ 
+   static APIObject* FromHandle(IpczHandle handle) {
+-    return reinterpret_cast<APIObject*>(static_cast<uintptr_t>(handle));
++    return filc::BitsToPtr<APIObject>(static_cast<uintptr_t>(handle));
+   }
+ 
+   // Takes ownership of an APIObject from an existing `handle`.
+   static Ref<APIObject> TakeFromHandle(IpczHandle handle) {
+     return AdoptRef(
+-        reinterpret_cast<APIObject*>(static_cast<uintptr_t>(handle)));
++        filc::BitsToPtr<APIObject>(static_cast<uintptr_t>(handle)));
+   }
+ 
+   // Returns an IpczHandle which can be used to reference this object. The
+   // reference is not owned by the caller.
+-  IpczHandle handle() const { return reinterpret_cast<uintptr_t>(this); }
++  IpczHandle handle() const { return filc::PtrToBits(this); }
+ 
+   // Releases ownership of a Ref<APIObject> to produce a new IpczHandle which
+   // implicilty owns the released reference.
+   static IpczHandle ReleaseAsHandle(Ref<APIObject> object) {
+-    return static_cast<IpczHandle>(
+-        reinterpret_cast<uintptr_t>(object.release()));
++    return static_cast<IpczHandle>(filc::PtrToBits(object.release()));
+   }
+ 
+   // Closes this underlying object, ceasing its operations and freeing its
+--- /dev/null
++++ b/src/3rdparty/chromium/base/metrics/atomic_histogram_pointer.h
+@@ -0,0 +1,67 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef BASE_METRICS_ATOMIC_HISTOGRAM_POINTER_H_
++#define BASE_METRICS_ATOMIC_HISTOGRAM_POINTER_H_
++
++#include <stdint.h>
++
++#include <atomic>
++
++namespace base {
++
++class HistogramBase;
++
++namespace internal {
++
++// The histogram macros cache each histogram in a static atomic. Fil-C drops a
++// pointer's capability when it is stored as an integer, so under Fil-C the
++// cache holds a pointer. Other compilers keep the original integer cache.
++#if defined(__FILC__)
++using AtomicHistogramPointer = std::atomic<HistogramBase*>;
++#else
++using AtomicHistogramPointer = std::atomic_uintptr_t;
++#endif
++
++inline HistogramBase* LoadAtomicHistogramPointer(
++    const std::atomic_uintptr_t* atomic_histogram_pointer) {
++  return reinterpret_cast<HistogramBase*>(
++      atomic_histogram_pointer->load(std::memory_order_acquire));
++}
++
++inline void StoreAtomicHistogramPointer(
++    std::atomic_uintptr_t* atomic_histogram_pointer,
++    HistogramBase* histogram) {
++  atomic_histogram_pointer->store(reinterpret_cast<uintptr_t>(histogram),
++                                  std::memory_order_release);
++}
++
++inline HistogramBase* LoadAtomicHistogramPointer(
++    const std::atomic<HistogramBase*>* atomic_histogram_pointer) {
++  return atomic_histogram_pointer->load(std::memory_order_acquire);
++}
++
++inline void StoreAtomicHistogramPointer(
++    std::atomic<HistogramBase*>* atomic_histogram_pointer,
++    HistogramBase* histogram) {
++  atomic_histogram_pointer->store(histogram, std::memory_order_release);
++}
++
++// Used by code, such as Skia, that cannot name HistogramBase.
++inline HistogramBase* LoadAtomicHistogramPointer(
++    const std::atomic<void*>* atomic_histogram_pointer) {
++  return static_cast<HistogramBase*>(
++      atomic_histogram_pointer->load(std::memory_order_acquire));
++}
++
++inline void StoreAtomicHistogramPointer(
++    std::atomic<void*>* atomic_histogram_pointer,
++    HistogramBase* histogram) {
++  atomic_histogram_pointer->store(histogram, std::memory_order_release);
++}
++
++}  // namespace internal
++}  // namespace base
++
++#endif  // BASE_METRICS_ATOMIC_HISTOGRAM_POINTER_H_
+--- /dev/null
++++ b/src/3rdparty/chromium/third_party/ipcz/include/ipcz/filc_ptr.h
+@@ -0,0 +1,57 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef IPCZ_INCLUDE_IPCZ_FILC_PTR_H_
++#define IPCZ_INCLUDE_IPCZ_FILC_PTR_H_
++
++// ipcz and Mojo pass objects across their C APIs as integer handles and
++// contexts. Fil-C drops a pointer's capability when it becomes an integer, so
++// under Fil-C these helpers record each encoded pointer in an exact pointer
++// table and recover the capability when the integer is decoded. The encoded
++// value is the pointer's own address, so handle values and comparisons are
++// unchanged. Other compilers keep the plain casts.
++
++#include <stdint.h>
++
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
++
++namespace ipcz::filc {
++
++#if defined(__FILC__)
++inline zexact_ptrtable* PtrTable() {
++  static zexact_ptrtable* const table = zexact_ptrtable_new();
++  return table;
++}
++#endif
++
++template <typename T>
++inline uintptr_t PtrToBits(T* ptr) {
++#if defined(__FILC__)
++  if (!ptr) {
++    return 0;
++  }
++  return zexact_ptrtable_encode(
++      PtrTable(), const_cast<void*>(static_cast<const volatile void*>(ptr)));
++#else
++  return reinterpret_cast<uintptr_t>(ptr);
++#endif
++}
++
++template <typename T>
++inline T* BitsToPtr(uintptr_t bits) {
++#if defined(__FILC__)
++  if (!bits) {
++    return nullptr;
++  }
++  return static_cast<T*>(zexact_ptrtable_decode(PtrTable(), bits));
++#else
++  return reinterpret_cast<T*>(bits);
++#endif
++}
++
++}  // namespace ipcz::filc
++
++#endif  // IPCZ_INCLUDE_IPCZ_FILC_PTR_H_

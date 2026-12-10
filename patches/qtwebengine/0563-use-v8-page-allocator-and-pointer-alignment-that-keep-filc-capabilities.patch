@@ -1,0 +1,103 @@
+--- a/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/bits.h
++++ b/src/3rdparty/chromium/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_base/bits.h
+@@ -50,8 +50,17 @@
+ // of two. Defined for types where sizeof(T) is one byte.
+ template <typename T>
+ inline T* AlignDown(T* ptr, size_t alignment) {
++#if defined(__FILC__)
++  // A pointer cast from an integer has no Fil-C capability, so move the
++  // original pointer by the distance to the aligned address instead.
++  using Byte = std::conditional_t<std::is_const_v<T>, const char, char>;
++  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
++  return reinterpret_cast<T*>(reinterpret_cast<Byte*>(ptr) -
++                              (address - AlignDown(address, alignment)));
++#else
+   return reinterpret_cast<T*>(
+       AlignDown(reinterpret_cast<uintptr_t>(ptr), alignment));
++#endif
+ }
+ 
+ // Round up |size| to a multiple of alignment, which must be a power of two.
+@@ -66,8 +75,16 @@
+ // two. Defined for types where sizeof(T) is one byte.
+ template <typename T>
+ inline T* AlignUp(T* ptr, size_t alignment) {
++#if defined(__FILC__)
++  // See AlignDown(T*): keep the capability by offsetting the pointer.
++  using Byte = std::conditional_t<std::is_const_v<T>, const char, char>;
++  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
++  return reinterpret_cast<T*>(reinterpret_cast<Byte*>(ptr) +
++                              (AlignUp(address, alignment) - address));
++#else
+   return reinterpret_cast<T*>(
+       AlignUp(reinterpret_cast<size_t>(ptr), alignment));
++#endif
+ }
+ 
+ // Backport of C++20 std::countl_zero in <bit>.
+--- a/src/3rdparty/chromium/base/bits.h
++++ b/src/3rdparty/chromium/base/bits.h
+@@ -63,8 +63,15 @@
+ template <typename T>
+   requires(sizeof(T) == 1)
+ inline T* AlignDown(T* ptr, uintptr_t alignment) {
++#if defined(__FILC__)
++  // A pointer cast from an integer has no Fil-C capability, so move the
++  // original pointer by the distance to the aligned address instead.
++  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
++  return ptr - (address - AlignDown(address, alignment));
++#else
+   return reinterpret_cast<T*>(
+       AlignDown(reinterpret_cast<uintptr_t>(ptr), alignment));
++#endif
+ }
+ 
+ // Round up |size| to a multiple of alignment, which must be a power of two.
+@@ -92,8 +99,14 @@
+ template <typename T>
+   requires(sizeof(T) == 1)
+ inline T* AlignUp(T* ptr, uintptr_t alignment) {
++#if defined(__FILC__)
++  // See AlignDown(T*): keep the capability by offsetting the pointer.
++  const uintptr_t address = reinterpret_cast<uintptr_t>(ptr);
++  return ptr + (AlignUp(address, alignment) - address);
++#else
+   return reinterpret_cast<T*>(
+       AlignUp(reinterpret_cast<uintptr_t>(ptr), alignment));
++#endif
+ }
+ 
+ // Returns the integer i such as 2^i <= n < 2^(i+1).
+--- a/src/3rdparty/chromium/gin/v8_platform.cc
++++ b/src/3rdparty/chromium/gin/v8_platform.cc
+@@ -62,12 +62,12 @@
+ };
+ 
+ 
+-#if PA_BUILDFLAG(USE_PARTITION_ALLOC)
++#if PA_BUILDFLAG(USE_PARTITION_ALLOC) && !defined(__FILC__)
+ 
+ base::LazyInstance<gin::PageAllocator>::Leaky g_page_allocator =
+     LAZY_INSTANCE_INITIALIZER;
+ 
+-#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC)
++#endif  // PA_BUILDFLAG(USE_PARTITION_ALLOC) && !defined(__FILC__)
+ 
+ base::TaskPriority ToBaseTaskPriority(v8::TaskPriority priority) {
+   switch (priority) {
+@@ -193,7 +193,15 @@
+ 
+ #if PA_BUILDFLAG(USE_PARTITION_ALLOC)
+ PageAllocator* V8Platform::GetPageAllocator() {
++#if defined(__FILC__)
++  // gin::PageAllocator hands out pages through PartitionAlloc, which passes
++  // addresses as integers. A pointer cast from an integer has no Fil-C
++  // capability. With no platform allocator, V8 and cppgc use
++  // v8::base::PageAllocator, which keeps the mmap capability under Fil-C.
++  return nullptr;
++#else
+   return g_page_allocator.Pointer();
++#endif
+ }
+ 
+ #if PA_BUILDFLAG(ENABLE_THREAD_ISOLATION)

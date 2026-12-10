@@ -1,0 +1,93 @@
+--- a/src/3rdparty/chromium/v8/include/v8-internal.h
++++ b/src/3rdparty/chromium/v8/include/v8-internal.h
+@@ -40,6 +40,7 @@
+ namespace base {
+ void* FilcPointerFromAddress(uintptr_t address);
+ void* FilcExternalPointerFromAddress(uintptr_t address);
++uintptr_t FilcRegisterExternalPointer(const void* pointer);
+ }  // namespace base
+ #endif
+ 
+--- a/src/3rdparty/chromium/v8/include/v8-util.h
++++ b/src/3rdparty/chromium/v8/include/v8-util.h
+@@ -240,9 +240,7 @@
+         : value_(other.value_) { }
+ 
+     Local<V> NewLocal(Isolate* isolate) const {
+-      return Local<V>::New(isolate,
+-                           internal::ValueHelper::SlotAsValue<V>(
+-                               reinterpret_cast<internal::Address*>(value_)));
++      return Local<V>::New(isolate, FromVal(value_));
+     }
+     bool IsEmpty() const {
+       return value_ == kPersistentContainerNotFound;
+@@ -298,19 +296,37 @@
+   Isolate* isolate() { return isolate_; }
+   typename Traits::Impl* impl() { return &impl_; }
+ 
++  // The backing map keeps each value's global handle slot as an integer
++  // (PersistentContainerValue). In Fil-C a pointer cast from an integer has no
++  // capability, so the slot is registered when it becomes a container value
++  // and looked up when it becomes a pointer again; see
++  // src/base/filc-address-space.h. The integer is the slot's address either
++  // way. Natively these are plain casts.
++  static PersistentContainerValue SlotToVal(internal::Address* slot) {
++#if defined(__FILC__)
++    return v8::base::FilcRegisterExternalPointer(slot);
++#else
++    return reinterpret_cast<PersistentContainerValue>(slot);
++#endif
++  }
++
++  static internal::Address* ValToSlot(PersistentContainerValue v) {
++    return internal::Internals::EmbedderPointerFromAddress<internal::Address>(
++        v);
++  }
++
+   static V* FromVal(PersistentContainerValue v) {
+-    return internal::ValueHelper::SlotAsValue<V>(
+-        reinterpret_cast<internal::Address*>(v));
++    return internal::ValueHelper::SlotAsValue<V>(ValToSlot(v));
+   }
+ 
+   static PersistentContainerValue ClearAndLeak(Global<V>* persistent) {
+     internal::Address* address = persistent->slot();
+     persistent->Clear();
+-    return reinterpret_cast<PersistentContainerValue>(address);
++    return SlotToVal(address);
+   }
+ 
+   static PersistentContainerValue Leak(Global<V>* persistent) {
+-    return reinterpret_cast<PersistentContainerValue>(persistent->slot());
++    return SlotToVal(persistent->slot());
+   }
+ 
+   /**
+@@ -320,7 +336,7 @@
+    */
+   static Global<V> Release(PersistentContainerValue v) {
+     Global<V> p;
+-    p.slot() = reinterpret_cast<internal::Address*>(v);
++    p.slot() = ValToSlot(v);
+     if (Traits::kCallbackType != kNotWeak && p.IsWeak()) {
+       Traits::DisposeCallbackData(
+           p.template ClearWeak<typename Traits::WeakCallbackDataType>());
+@@ -330,8 +346,7 @@
+ 
+   void RemoveWeak(const K& key) {
+     Global<V> p;
+-    p.slot() =
+-        reinterpret_cast<internal::Address*>(Traits::Remove(&impl_, key));
++    p.slot() = ValToSlot(Traits::Remove(&impl_, key));
+     p.Reset();
+   }
+ 
+@@ -347,7 +362,7 @@
+                                     PersistentContainerValue value) {
+     bool hasValue = value != kPersistentContainerNotFound;
+     if (hasValue) {
+-      returnValue->SetInternal(*reinterpret_cast<internal::Address*>(value));
++      returnValue->SetInternal(*ValToSlot(value));
+     }
+     return hasValue;
+   }

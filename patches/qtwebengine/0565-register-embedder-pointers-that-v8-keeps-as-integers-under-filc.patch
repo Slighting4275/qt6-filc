@@ -1,0 +1,373 @@
+--- a/src/3rdparty/chromium/v8/include/v8-context.h
++++ b/src/3rdparty/chromium/v8/include/v8-context.h
+@@ -471,7 +471,7 @@
+   int value_offset = I::kEmbedderDataArrayHeaderSize +
+                      (I::kEmbedderDataSlotSize * index) +
+                      I::kEmbedderDataSlotExternalPointerOffset;
+-  return reinterpret_cast<void*>(
++  return I::EmbedderPointerFromAddress<void>(
+       I::ReadExternalPointerField<internal::kEmbedderDataSlotPayloadTag>(
+           isolate, embedder_data, value_offset));
+ #else
+@@ -490,7 +490,7 @@
+                      (I::kEmbedderDataSlotSize * index) +
+                      I::kEmbedderDataSlotExternalPointerOffset;
+   Isolate* isolate = I::GetCurrentIsolateForSandbox();
+-  return reinterpret_cast<void*>(
++  return I::EmbedderPointerFromAddress<void>(
+       I::ReadExternalPointerField<internal::kEmbedderDataSlotPayloadTag>(
+           isolate, embedder_data, value_offset));
+ #else
+--- a/src/3rdparty/chromium/v8/include/v8-internal.h
++++ b/src/3rdparty/chromium/v8/include/v8-internal.h
+@@ -39,6 +39,7 @@
+ #if defined(__FILC__)
+ namespace base {
+ void* FilcPointerFromAddress(uintptr_t address);
++void* FilcExternalPointerFromAddress(uintptr_t address);
+ }  // namespace base
+ #endif
+ 
+@@ -1357,6 +1358,20 @@
+ #endif
+   }
+ 
++  // Turns an embedder pointer read from a heap object (an external string
++  // resource, an embedder data slot or a C++ wrappable) back into a pointer.
++  // In Fil-C a pointer cast from an integer has no capability, so V8 registers
++  // these pointers when it stores them and this looks them up; see
++  // src/base/filc-address-space.h. Natively it is a plain cast.
++  template <typename T>
++  V8_INLINE static T* EmbedderPointerFromAddress(Address value) {
++#if defined(__FILC__)
++    return static_cast<T*>(v8::base::FilcExternalPointerFromAddress(value));
++#else
++    return reinterpret_cast<T*>(value);
++#endif
++  }
++
+   template <ExternalPointerTagRange tag_range>
+   V8_INLINE static Address ReadExternalPointerField(v8::Isolate* isolate,
+                                                     Address heap_object_ptr,
+--- a/src/3rdparty/chromium/v8/include/v8-object.h
++++ b/src/3rdparty/chromium/v8/include/v8-object.h
+@@ -966,7 +966,7 @@
+     A value =
+         I::ReadExternalPointerField<internal::kEmbedderDataSlotPayloadTag>(
+             isolate, obj, offset);
+-    return reinterpret_cast<void*>(value);
++    return I::EmbedderPointerFromAddress<void>(value);
+   }
+ #endif
+   return SlowGetAlignedPointerFromInternalField(isolate, index);
+@@ -988,7 +988,7 @@
+     A value =
+         I::ReadExternalPointerField<internal::kEmbedderDataSlotPayloadTag>(
+             isolate, obj, offset);
+-    return reinterpret_cast<void*>(value);
++    return I::EmbedderPointerFromAddress<void>(value);
+   }
+ #endif
+   return SlowGetAlignedPointerFromInternalField(index);
+--- a/src/3rdparty/chromium/v8/include/v8-primitive.h
++++ b/src/3rdparty/chromium/v8/include/v8-primitive.h
+@@ -1010,7 +1010,8 @@
+     Isolate* isolate = I::GetCurrentIsolateForSandbox();
+     A value = I::ReadExternalPointerField<internal::kExternalStringResourceTag>(
+         isolate, obj, I::kStringResourceOffset);
+-    result = reinterpret_cast<String::ExternalStringResource*>(value);
++    result =
++        I::EmbedderPointerFromAddress<String::ExternalStringResource>(value);
+   } else {
+     result = GetExternalStringResourceSlow();
+   }
+@@ -1032,7 +1033,7 @@
+       type == I::kExternalTwoByteRepresentationTag) {
+     A value = I::ReadExternalPointerField<internal::kExternalStringResourceTag>(
+         isolate, obj, I::kStringResourceOffset);
+-    resource = reinterpret_cast<ExternalStringResourceBase*>(value);
++    resource = I::EmbedderPointerFromAddress<ExternalStringResourceBase>(value);
+   } else {
+     resource = GetExternalStringResourceBaseSlow(encoding_out);
+   }
+@@ -1055,7 +1056,7 @@
+     Isolate* isolate = I::GetCurrentIsolateForSandbox();
+     A value = I::ReadExternalPointerField<internal::kExternalStringResourceTag>(
+         isolate, obj, I::kStringResourceOffset);
+-    resource = reinterpret_cast<ExternalStringResourceBase*>(value);
++    resource = I::EmbedderPointerFromAddress<ExternalStringResourceBase>(value);
+   } else {
+     resource = GetExternalStringResourceBaseSlow(encoding_out);
+   }
+--- a/src/3rdparty/chromium/v8/include/v8-sandbox.h
++++ b/src/3rdparty/chromium/v8/include/v8-sandbox.h
+@@ -176,9 +176,9 @@
+     //     `csel x0, x10, x8, lo` instruction.
+     pointer = 0;
+   }
+-  return reinterpret_cast<T*>(pointer);
++  return Internals::EmbedderPointerFromAddress<T>(pointer);
+ #else   // !V8_COMPRESS_POINTERS
+-  return reinterpret_cast<T*>(
++  return Internals::EmbedderPointerFromAddress<T>(
+       Internals::ReadRawField<Address>(heap_object_ptr, offset));
+ #endif  // !V8_COMPRESS_POINTERS
+ }
+--- a/src/3rdparty/chromium/v8/src/api/api.cc
++++ b/src/3rdparty/chromium/v8/src/api/api.cc
+@@ -6066,7 +6066,8 @@
+     i::Address value =
+         i::Internals::ReadExternalPointerField<i::kExternalStringResourceTag>(
+             isolate, str.ptr(), i::Internals::kStringResourceOffset);
+-    return reinterpret_cast<String::ExternalStringResource*>(value);
++    return i::Internals::EmbedderPointerFromAddress<
++        String::ExternalStringResource>(value);
+   } else {
+     uint32_t raw_hash_field = str->raw_hash_field(kAcquireLoad);
+     if (i::String::IsExternalForwardingIndex(raw_hash_field)) {
+@@ -6120,7 +6121,9 @@
+     i::Address value =
+         i::Internals::ReadExternalPointerField<i::kExternalStringResourceTag>(
+             isolate, string, i::Internals::kStringResourceOffset);
+-    resource = reinterpret_cast<ExternalStringResourceBase*>(value);
++    resource =
++        i::Internals::EmbedderPointerFromAddress<ExternalStringResourceBase>(
++            value);
+   } else {
+     uint32_t raw_hash_field = str->raw_hash_field();
+     if (i::String::IsExternalForwardingIndex(raw_hash_field)) {
+--- a/src/3rdparty/chromium/v8/src/objects/cpp-heap-object-wrapper-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/cpp-heap-object-wrapper-inl.h
+@@ -13,6 +13,18 @@
+ 
+ namespace v8::internal {
+ 
++// The wrappable is kept in the heap object as an integer. In Fil-C a pointer
++// cast from an integer has no capability, so under Fil-C it is registered here
++// and looked up by Internals::EmbedderPointerFromAddress when read back (see
++// src/base/filc-address-space.h). The address is unchanged.
++inline Address CppHeapWrappableToAddress(void* instance) {
++#if defined(__FILC__)
++  return base::FilcRegisterExternalPointer(instance);
++#else
++  return reinterpret_cast<Address>(instance);
++#endif
++}
++
+ // static
+ CppHeapObjectWrapper CppHeapObjectWrapper::From(
+     Tagged<CppHeapPointerWrapperObjectT> object) {
+@@ -44,7 +56,7 @@
+ template <CppHeapPointerTag lower_bound, CppHeapPointerTag upper_bound>
+ void* CppHeapObjectWrapper::GetCppHeapWrappable(
+     IsolateForPointerCompression isolate) const {
+-  return reinterpret_cast<void*>(
++  return Internals::EmbedderPointerFromAddress<void>(
+       object_->ReadCppHeapPointerField<lower_bound, upper_bound>(offset_,
+                                                                  isolate));
+ }
+@@ -52,7 +64,7 @@
+ void* CppHeapObjectWrapper::GetCppHeapWrappable(
+     IsolateForPointerCompression isolate,
+     CppHeapPointerTagRange tag_range) const {
+-  return reinterpret_cast<void*>(
++  return Internals::EmbedderPointerFromAddress<void>(
+       object_->ReadCppHeapPointerField(offset_, isolate, tag_range));
+ }
+ 
+@@ -60,7 +72,7 @@
+ void CppHeapObjectWrapper::SetCppHeapWrappable(
+     IsolateForPointerCompression isolate, void* instance) {
+   object_->WriteLazilyInitializedCppHeapPointerField<tag>(
+-      offset_, isolate, reinterpret_cast<Address>(instance));
++      offset_, isolate, CppHeapWrappableToAddress(instance));
+   WriteBarrier::ForCppHeapPointer(
+       object_, object_->RawCppHeapPointerField(offset_), instance);
+ }
+@@ -69,7 +81,7 @@
+     IsolateForPointerCompression isolate, void* instance,
+     CppHeapPointerTag tag) {
+   object_->WriteLazilyInitializedCppHeapPointerField(
+-      offset_, isolate, reinterpret_cast<Address>(instance), tag);
++      offset_, isolate, CppHeapWrappableToAddress(instance), tag);
+   WriteBarrier::ForCppHeapPointer(
+       object_, object_->RawCppHeapPointerField(offset_), instance);
+ }
+--- a/src/3rdparty/chromium/v8/src/objects/embedder-data-slot-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/embedder-data-slot-inl.h
+@@ -104,7 +104,9 @@
+   // at the tagged part of the embedder slot but read-only access is ok).
+ #ifdef V8_ENABLE_SANDBOX
+   // The raw part must always contain a valid external pointer table index.
+-  *out_pointer = reinterpret_cast<void*>(
++  // Under Fil-C the pointer was registered when stored; see
++  // Internals::EmbedderPointerFromAddress.
++  *out_pointer = Internals::EmbedderPointerFromAddress<void>(
+       ReadExternalPointerField<kEmbedderDataSlotPayloadTag>(
+           address() + kExternalPointerOffset, isolate));
+   return true;
+@@ -119,7 +121,9 @@
+   } else {
+     raw_value = *location();
+   }
+-  *out_pointer = reinterpret_cast<void*>(raw_value);
++  // Under Fil-C the pointer was registered when stored; see
++  // Internals::EmbedderPointerFromAddress.
++  *out_pointer = Internals::EmbedderPointerFromAddress<void>(raw_value);
+   return HAS_SMI_TAG(raw_value);
+ #endif  // V8_ENABLE_SANDBOX
+ }
+@@ -127,7 +131,14 @@
+ bool EmbedderDataSlot::store_aligned_pointer(IsolateForSandbox isolate,
+                                              Tagged<HeapObject> host,
+                                              void* ptr) {
++#if defined(__FILC__)
++  // The slot keeps the pointer as an integer, so register its capability for
++  // ToAlignedPointer (see src/base/filc-address-space.h). The address is
++  // unchanged.
++  Address value = base::FilcRegisterExternalPointer(ptr);
++#else
+   Address value = reinterpret_cast<Address>(ptr);
++#endif
+   if (!HAS_SMI_TAG(value)) return false;
+ #ifdef V8_ENABLE_SANDBOX
+   // When the sandbox is enabled, the external pointer handles in
+--- a/src/3rdparty/chromium/v8/src/objects/string-forwarding-table-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/string-forwarding-table-inl.h
+@@ -147,7 +147,8 @@
+   *is_one_byte = (address & kExternalResourceEncodingMask) ==
+                  kExternalResourceIsOneByteTag;
+   address &= kExternalResourceAddressMask;
+-  return reinterpret_cast<v8::String::ExternalStringResourceBase*>(address);
++  return reinterpret_cast<v8::String::ExternalStringResourceBase*>(
++      ExternalStringAddressToPointer(address));
+ }
+ 
+ void StringForwardingTable::Record::set_raw_hash_if_empty(uint32_t raw_hash) {
+@@ -162,7 +163,7 @@
+ void StringForwardingTable::Record::set_external_resource(
+     v8::String::ExternalStringResourceBase* resource, bool is_one_byte) {
+   DCHECK_NOT_NULL(resource);
+-  Address address = reinterpret_cast<Address>(resource);
++  Address address = ExternalStringPointerToAddress(resource);
+   if (is_one_byte && address != kNullAddress) {
+     address |= kExternalResourceIsOneByteTag;
+   }
+@@ -187,7 +188,7 @@
+ bool StringForwardingTable::Record::TryUpdateExternalResource(
+     v8::String::ExternalStringResourceBase* resource, bool is_one_byte) {
+   DCHECK_NOT_NULL(resource);
+-  Address address = reinterpret_cast<Address>(resource);
++  Address address = ExternalStringPointerToAddress(resource);
+   if (is_one_byte && address != kNullAddress) {
+     address |= kExternalResourceIsOneByteTag;
+   }
+--- a/src/3rdparty/chromium/v8/src/objects/string-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/string-inl.h
+@@ -45,6 +45,28 @@
+ 
+ namespace v8::internal {
+ 
++// An external string's resource is a C++ object, and the string keeps both the
++// resource and its data pointer as integer addresses. In Fil-C a pointer cast
++// from an integer has no capability, so under Fil-C the pointers are
++// registered when stored and looked up when loaded (see
++// src/base/filc-address-space.h). The address stays the pointer's own value,
++// so comparisons and tagging are unchanged. Natively both are plain casts.
++inline Address ExternalStringPointerToAddress(const void* pointer) {
++#if defined(__FILC__)
++  return base::FilcRegisterExternalPointer(pointer);
++#else
++  return reinterpret_cast<Address>(pointer);
++#endif
++}
++
++inline void* ExternalStringAddressToPointer(Address address) {
++#if defined(__FILC__)
++  return base::FilcExternalPointerFromAddress(address);
++#else
++  return reinterpret_cast<void*>(address);
++#endif
++}
++
+ class V8_NODISCARD SharedStringAccessGuardIfNeeded {
+  public:
+   // Creates no MutexGuard for the string access since it was
+@@ -1473,7 +1495,8 @@
+ void ExternalString::DisposeResource(Isolate* isolate) {
+   Address value = resource_.load(isolate);
+   v8::String::ExternalStringResourceBase* resource =
+-      reinterpret_cast<v8::String::ExternalStringResourceBase*>(value);
++      reinterpret_cast<v8::String::ExternalStringResourceBase*>(
++          ExternalStringAddressToPointer(value));
+ 
+   // Dispose of the C++ object if it has not already been disposed.
+   if (resource != nullptr) {
+@@ -1486,11 +1509,13 @@
+ }
+ 
+ const ExternalOneByteString::Resource* ExternalOneByteString::resource() const {
+-  return reinterpret_cast<const Resource*>(resource_as_address());
++  return reinterpret_cast<const Resource*>(
++      ExternalStringAddressToPointer(resource_as_address()));
+ }
+ 
+ ExternalOneByteString::Resource* ExternalOneByteString::mutable_resource() {
+-  return reinterpret_cast<Resource*>(resource_as_address());
++  return reinterpret_cast<Resource*>(
++      ExternalStringAddressToPointer(resource_as_address()));
+ }
+ 
+ void ExternalOneByteString::update_data_cache(Isolate* isolate) {
+@@ -1499,7 +1524,7 @@
+     if (resource()->IsCacheable()) mutable_resource()->UpdateDataCache();
+   } else {
+     resource_data_.store(isolate,
+-                         reinterpret_cast<Address>(resource()->data()));
++                         ExternalStringPointerToAddress(resource()->data()));
+   }
+ }
+ 
+@@ -1514,7 +1539,7 @@
+ 
+ void ExternalOneByteString::set_resource(
+     Isolate* isolate, const ExternalOneByteString::Resource* resource) {
+-  resource_.store(isolate, reinterpret_cast<Address>(resource));
++  resource_.store(isolate, ExternalStringPointerToAddress(resource));
+   if (resource != nullptr) update_data_cache(isolate);
+ }
+ 
+@@ -1549,11 +1574,13 @@
+ }
+ 
+ const ExternalTwoByteString::Resource* ExternalTwoByteString::resource() const {
+-  return reinterpret_cast<const Resource*>(resource_as_address());
++  return reinterpret_cast<const Resource*>(
++      ExternalStringAddressToPointer(resource_as_address()));
+ }
+ 
+ ExternalTwoByteString::Resource* ExternalTwoByteString::mutable_resource() {
+-  return reinterpret_cast<Resource*>(resource_as_address());
++  return reinterpret_cast<Resource*>(
++      ExternalStringAddressToPointer(resource_as_address()));
+ }
+ 
+ void ExternalTwoByteString::update_data_cache(Isolate* isolate) {
+@@ -1562,7 +1589,7 @@
+     if (resource()->IsCacheable()) mutable_resource()->UpdateDataCache();
+   } else {
+     resource_data_.store(isolate,
+-                         reinterpret_cast<Address>(resource()->data()));
++                         ExternalStringPointerToAddress(resource()->data()));
+   }
+ }
+ 
+@@ -1577,7 +1604,7 @@
+ 
+ void ExternalTwoByteString::set_resource(
+     Isolate* isolate, const ExternalTwoByteString::Resource* resource) {
+-  resource_.store(isolate, reinterpret_cast<Address>(resource));
++  resource_.store(isolate, ExternalStringPointerToAddress(resource));
+   if (resource != nullptr) update_data_cache(isolate);
+ }
+ 
