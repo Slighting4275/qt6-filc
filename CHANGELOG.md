@@ -4,6 +4,19 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-10
 
+### Checkpoint through WebEngine patch `0576`
+
+- **Page smoke test past one inline script:** the new Fil-C C++ test `tests/webengine/page-smoke.cpp` serves pages and data from a `filc-smoke://` scheme handler and checks 33 results in three stages. It covers DOM events, timers and microtask order, `await`, `fetch` of JSON, text and a missing resource, typed arrays, a second navigation and `history.back()`. It passed 10 of 10 runs, and the original smoke test still passes.
+- `0569`: `Function.prototype.apply` and `Reflect.apply` with an array-like now tail-call `CallWithArrayLike`, and `Reflect.construct` tail-calls `ConstructWithArrayLike`, as x64 does. Before, `apply` stopped in `d8` because `CreateListFromArrayLike` is a runtime function, not a builtin. Spread calls pass the spread value. Calling a class without `new` or calling a non-function throws a `TypeError` instead of aborting.
+- `0570`: Torque builtin pointers are Smi builtin ids, and the emitted calls now untag them. `join` on an array of strings and the TypedArray sort builtins had trapped.
+- `0571`: `ArrayBuffer` and `TypedArray` data pointers, backing stores, `DataView` pointers and buffer extensions recover their Fil-C capabilities.
+- `0572`: sequence-local storage keeps inline values as pointers. A struct of only chars passed by value drops a pointer's capability, which trapped `sessionStorage`.
+- `0573`: `ToCData`/`FromCData` and the C++ microtask queue register data pointers that a `Foreign` keeps as integers.
+- `0574`: the full V8 sandbox registers its reservation, and the sandboxed `ArrayBuffer` allocator returns pointers with capabilities.
+- `0575`: generators and `async` functions stop at `SuspendGenerator`, and resuming stores the sent value and enters through the interpreter entry, as on x64. Before, `g()` returned `undefined` and `await 5` produced `67`.
+- `0576`: `absl::Mutex` and `absl::CondVar` decode their packed waiter pointers through a Fil-C exact pointer table. This fixes an intermittent trap in contended unlocks.
+- Verified: applying `0559` to `0576` reproduces all 70 changed files byte for byte, and `prepare-webengine --check` passed through `0576`. The test and every probe are Fil-C. [Development checkpoint](docs/qt-port-resume.md#resume-from-patch-0569)
+
 ### Checkpoint through WebEngine patch `0568`
 
 - **First live Fil-C `QWebEnginePage`:** the smoke test loads an HTML page in the Fil-C build of `libQt6WebEngineCore.so.6.12.1`. The page's inline script runs in a Fil-C renderer, and `runJavaScript()` returns `Fil-C 42 | 10,20,30` (`loadFinished ok=1`, exit code 0, no Fil-C traps, three runs in a row).

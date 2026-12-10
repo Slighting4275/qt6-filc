@@ -1,0 +1,109 @@
+--- a/src/3rdparty/chromium/third_party/abseil-cpp/absl/synchronization/mutex.cc
++++ b/src/3rdparty/chromium/third_party/abseil-cpp/absl/synchronization/mutex.cc
+@@ -60,6 +60,10 @@
+ #include "absl/synchronization/internal/per_thread_sem.h"
+ #include "absl/time/time.h"
+ 
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
++
+ using absl::base_internal::CurrentThreadIdentityIfPresent;
+ using absl::base_internal::CycleClock;
+ using absl::base_internal::PerThreadSynch;
+@@ -552,8 +556,30 @@
+ }
+ 
+ // Return the PerThreadSynch-struct for this thread.
++#if defined(__FILC__)
++// The Mutex and CondVar words pack a PerThreadSynch pointer with flag bits in
++// an intptr_t. A pointer rebuilt from that integer has no Fil-C capability.
++// Every waiter's PerThreadSynch comes from Synch_GetPerThread(), which
++// registers it here, and the words are decoded through this table. The
++// PerThreadSynch lives in its ThreadIdentity, which is never freed.
++static zexact_ptrtable* FilcPerThreadSynchTable() {
++  static zexact_ptrtable* table = zexact_ptrtable_new();
++  return table;
++}
++
++static PerThreadSynch* FilcPerThreadSynchFromAddress(intptr_t address) {
++  if (address == 0) return nullptr;
++  return static_cast<PerThreadSynch*>(zexact_ptrtable_decode(
++      FilcPerThreadSynchTable(), static_cast<uintptr_t>(address)));
++}
++#endif
++
+ static PerThreadSynch* Synch_GetPerThread() {
+   ThreadIdentity* identity = GetOrCreateCurrentThreadIdentity();
++#if defined(__FILC__)
++  zexact_ptrtable_encode(FilcPerThreadSynchTable(),
++                         &identity->per_thread_synch);
++#endif
+   return &identity->per_thread_synch;
+ }
+ 
+@@ -810,7 +836,11 @@
+ // Given the contents of a mutex word containing a PerThreadSynch pointer,
+ // return the pointer.
+ static inline PerThreadSynch* GetPerThreadSynch(intptr_t v) {
++#if defined(__FILC__)
++  return FilcPerThreadSynchFromAddress(v & kMuHigh);
++#else
+   return reinterpret_cast<PerThreadSynch*>(v & kMuHigh);
++#endif
+ }
+ 
+ // The next several routines maintain the per-thread next and skip fields
+@@ -2515,6 +2545,16 @@
+ 
+ static const intptr_t kCvLow = 0x0003L;  // low order bits of CV
+ 
++// Given the contents of a condition variable word containing a
++// PerThreadSynch pointer, return the pointer.
++static inline PerThreadSynch* GetCvPerThreadSynch(intptr_t v) {
++#if defined(__FILC__)
++  return FilcPerThreadSynchFromAddress(v & ~kCvLow);
++#else
++  return reinterpret_cast<PerThreadSynch*>(v & ~kCvLow);
++#endif
++}
++
+ // Hack to make constant values available to gdb pretty printer
+ enum {
+   kGdbCvSpin = kCvSpin,
+@@ -2541,7 +2581,7 @@
+     if ((v & kCvSpin) == 0 &&  // attempt to acquire spinlock
+         cv_.compare_exchange_strong(v, v | kCvSpin, std::memory_order_acquire,
+                                     std::memory_order_relaxed)) {
+-      PerThreadSynch* h = reinterpret_cast<PerThreadSynch*>(v & ~kCvLow);
++      PerThreadSynch* h = GetCvPerThreadSynch(v);
+       if (h != nullptr) {
+         PerThreadSynch* w = h;
+         while (w->next != s && w->next != h) {  // search for thread
+@@ -2600,7 +2640,7 @@
+   }
+   ABSL_RAW_CHECK(waitp->thread->waitp == nullptr, "waiting when shouldn't be");
+   waitp->thread->waitp = waitp;  // prepare ourselves for waiting
+-  PerThreadSynch* h = reinterpret_cast<PerThreadSynch*>(v & ~kCvLow);
++  PerThreadSynch* h = GetCvPerThreadSynch(v);
+   if (h == nullptr) {  // add this thread to waiter list
+     waitp->thread->next = waitp->thread;
+   } else {
+@@ -2691,7 +2731,7 @@
+     if ((v & kCvSpin) == 0 &&  // attempt to acquire spinlock
+         cv_.compare_exchange_strong(v, v | kCvSpin, std::memory_order_acquire,
+                                     std::memory_order_relaxed)) {
+-      PerThreadSynch* h = reinterpret_cast<PerThreadSynch*>(v & ~kCvLow);
++      PerThreadSynch* h = GetCvPerThreadSynch(v);
+       PerThreadSynch* w = nullptr;
+       if (h != nullptr) {  // remove first waiter
+         w = h->next;
+@@ -2734,7 +2774,7 @@
+     if ((v & kCvSpin) == 0 &&
+         cv_.compare_exchange_strong(v, v & kCvEvent, std::memory_order_acquire,
+                                     std::memory_order_relaxed)) {
+-      PerThreadSynch* h = reinterpret_cast<PerThreadSynch*>(v & ~kCvLow);
++      PerThreadSynch* h = GetCvPerThreadSynch(v);
+       if (h != nullptr) {
+         PerThreadSynch* w;
+         PerThreadSynch* n = h->next;

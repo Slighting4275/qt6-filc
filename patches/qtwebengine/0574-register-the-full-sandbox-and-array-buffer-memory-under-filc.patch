@@ -1,0 +1,48 @@
+--- a/src/3rdparty/chromium/v8/src/init/isolate-group.cc
++++ b/src/3rdparty/chromium/v8/src/init/isolate-group.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ 
+ #include "src/base/bounded-page-allocator.h"
++#include "src/base/filc-address-space.h"
+ #include "src/base/once.h"
+ #include "src/base/platform/memory.h"
+ #include "src/base/platform/mutex.h"
+@@ -503,7 +504,10 @@
+     end_of_accessible_region_ = new_end_of_accessible_region;
+   }
+ 
+-  void* mem = reinterpret_cast<void*>(region);
++  // The region allocator hands out integer addresses. On Fil-C, recover the
++  // sandbox mapping's capability so the memset and later users of the
++  // backing store can access it.
++  void* mem = base::AddressToPointer<void>(region);
+   memset(mem, 0, length_to_memset);
+   return mem;
+ }
+--- a/src/3rdparty/chromium/v8/src/sandbox/sandbox.cc
++++ b/src/3rdparty/chromium/v8/src/sandbox/sandbox.cc
+@@ -227,6 +227,13 @@
+                             kSandboxMaxPermissions, sandbox_pkey);
+   if (!address_space_) return false;
+ 
++#if defined(__FILC__)
++  // Sandbox memory outside the pointer cage, such as ArrayBuffer backing
++  // stores, is addressed by integer. Register the whole reservation so those
++  // addresses recover the subspace mapping's capability. TearDown unregisters.
++  base::FilcRegisterAddressRange(address_space_->ReservationBasePointer(),
++                                 reservation_size);
++#endif
+   reservation_base_ = address_space_->base();
+   base_ = reservation_base_ + (use_guard_regions ? kSandboxGuardRegionSize : 0);
+   size_ = size;
+@@ -378,7 +385,8 @@
+ #endif  // V8_ENABLE_WEBASSEMBLY && V8_TRAP_HANDLER_SUPPORTED
+ 
+ #if defined(__FILC__)
+-    // Only the partially reserved sandbox registers; this is a no-op otherwise.
++    // Both the full and the partially reserved sandbox register their
++    // reservation.
+     base::FilcUnregisterAddressRange(
+         base::FilcPointerFromAddress(reservation_base_), reservation_size_);
+ #endif

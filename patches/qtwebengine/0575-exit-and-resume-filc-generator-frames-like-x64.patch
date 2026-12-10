@@ -1,0 +1,286 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -706,6 +706,98 @@
+                            filc_v8::kFilcFrameFlagJS |
+                                filc_v8::kFilcFrameFlagTaggedOutgoingParams);
+ 
++// Runs an INTERPRETED frame after one of its bytecode handlers returned.
++// On native x64, InterpreterEntryTrampoline pushes
++// InterpreterEnterAtNextBytecode as the return address so Call*/Construct*
++// handlers that tail-call a callee return into the next bytecode rather than
++// exiting the interpreted frame. The Fil-C handlers return here instead, and
++// this loop continues at the next bytecode. Return and SuspendGenerator leave
++// the frame. The loop also handles try/catch/finally via the BytecodeArray's
++// HandlerTable when an exception unwinds into this interpreted frame.
++static fret FilcInterpreterDispatchLoop(Isolate* isolate, fret res, fw sp,
++                                        fw fp, fw dispatch_table,
++                                        int32_t initial_offset, fw r13,
++                                        fw r14) {
++  for (;;) {
++    using Bytecode = v8::internal::interpreter::Bytecode;
++    using Bytecodes = v8::internal::interpreter::Bytecodes;
++    using OperandScale = v8::internal::interpreter::OperandScale;
++
++    fw bytecode_word = filc_v8::ld_w(fp - 32);
++    int32_t offset = Smi::ToInt(
++        Tagged<Smi>(v8::internal::AddressOf(filc_v8::ld_w(fp - 40))));
++
++    if (isolate->has_exception()) {
++      if (isolate->is_execution_terminating()) return res;
++      Tagged<BytecodeArray> cur_bc = Cast<BytecodeArray>(
++          Tagged<Object>(v8::internal::AddressOf(bytecode_word)));
++      v8::internal::HandlerTable table(cur_bc);
++      int handler_index =
++          table.LookupHandlerIndexForRange(offset - initial_offset);
++      if (handler_index == v8::internal::HandlerTable::kNoHandlerFound) {
++        return res;
++      }
++      int context_reg_index = table.GetRangeData(handler_index);
++      int handler_bc_offset = table.GetRangeHandler(handler_index);
++      table.MarkHandlerUsed(handler_index);
++      v8::internal::interpreter::Register context_reg(context_reg_index);
++      fw catch_ctx = filc_v8::ld_w(
++          fp + static_cast<intptr_t>(context_reg.ToOperand()) *
++                   v8::internal::kSystemPointerSize);
++      filc_v8::st_w(fp - 8, catch_ctx);
++      fw ex_word = filc_v8::filc_v8_take_exception(r13);
++      int32_t next_offset = initial_offset + handler_bc_offset;
++      filc_v8::st_w(fp - 40, filc_v8::w(Smi::FromInt(next_offset).ptr()));
++      uint8_t next_bc = filc_v8::ld<uint8_t>(filc_v8::w_add(
++          bytecode_word, filc_v8::w(static_cast<uint64_t>(next_offset))));
++      fw next_handler_word = filc_v8::ld_w(filc_v8::w_add(
++          dispatch_table, filc_v8::w(static_cast<uint64_t>(next_bc) * 8)));
++      BuiltinFn next_handler = reinterpret_cast<BuiltinFn>(next_handler_word);
++      fw cur_fn = filc_v8::ld_w(fp - 16);
++      res = next_handler(ex_word, nullptr, nullptr, nullptr, sp, fp, catch_ctx,
++                         cur_fn, nullptr,
++                         filc_v8::w(static_cast<uint64_t>(next_offset)),
++                         nullptr, nullptr, bytecode_word, r13, r14,
++                         dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
++                         0.0);
++      continue;
++    }
++
++    uint8_t bc_byte = filc_v8::ld<uint8_t>(
++        filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(offset))));
++    Bytecode bc = Bytecodes::FromByte(bc_byte);
++    OperandScale scale = OperandScale::kSingle;
++    int32_t prefix_len = 0;
++    if (Bytecodes::IsPrefixScalingBytecode(bc)) {
++      scale = Bytecodes::PrefixBytecodeToOperandScale(bc);
++      prefix_len = 1;
++      bc_byte = filc_v8::ld<uint8_t>(filc_v8::w_add(
++          bytecode_word, filc_v8::w(static_cast<uint64_t>(offset + 1))));
++      bc = Bytecodes::FromByte(bc_byte);
++    }
++    // SuspendGenerator saves the registers into the generator and returns
++    // the accumulator to the caller, exactly like Return. Continuing here
++    // would run the generator body past its suspension point.
++    if (bc == Bytecode::kReturn || bc == Bytecode::kSuspendGenerator) {
++      return res;
++    }
++
++    int32_t next_offset = offset + prefix_len + Bytecodes::Size(bc, scale);
++    uint8_t next_bc = filc_v8::ld<uint8_t>(filc_v8::w_add(
++        bytecode_word, filc_v8::w(static_cast<uint64_t>(next_offset))));
++    fw next_handler_word = filc_v8::ld_w(filc_v8::w_add(
++        dispatch_table, filc_v8::w(static_cast<uint64_t>(next_bc) * 8)));
++    BuiltinFn next_handler = reinterpret_cast<BuiltinFn>(next_handler_word);
++    fw cur_ctx = filc_v8::ld_w(fp - 8);
++    fw cur_fn = filc_v8::ld_w(fp - 16);
++    res = next_handler(res.r0, nullptr, nullptr, nullptr, sp, fp, cur_ctx,
++                       cur_fn, nullptr,
++                       filc_v8::w(static_cast<uint64_t>(next_offset)),
++                       nullptr, nullptr, bytecode_word, r13, r14,
++                       dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++  }
++}
++
+ static fret FilcInterpreterEntryImpl(const FilcFrameInfo* frame_info,
+                                      FILC_BUILTIN_PARAMS) {
+   (void)r1;
+@@ -811,86 +903,8 @@
+                      nullptr, nullptr, bytecode_word, r13, r14, dispatch_table,
+                      0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+ 
+-  // On native x64, InterpreterEntryTrampoline pushes InterpreterEnterAtNextBytecode
+-  // as the return address so Call*/Construct* handlers that tail-call a callee
+-  // return into the next bytecode rather than exiting the interpreted frame.
+-  // Also handle try/catch/finally via BytecodeArray's HandlerTable when an
+-  // exception unwinds into this interpreted frame.
+-  for (;;) {
+-    using Bytecode = v8::internal::interpreter::Bytecode;
+-    using Bytecodes = v8::internal::interpreter::Bytecodes;
+-    using OperandScale = v8::internal::interpreter::OperandScale;
+-
+-    bytecode_word = filc_v8::ld_w(fp - 32);
+-    int32_t offset = Smi::ToInt(
+-        Tagged<Smi>(v8::internal::AddressOf(filc_v8::ld_w(fp - 40))));
+-
+-    if (isolate->has_exception()) {
+-      if (isolate->is_execution_terminating()) return res;
+-      Tagged<BytecodeArray> cur_bc = Cast<BytecodeArray>(
+-          Tagged<Object>(v8::internal::AddressOf(bytecode_word)));
+-      v8::internal::HandlerTable table(cur_bc);
+-      int handler_index =
+-          table.LookupHandlerIndexForRange(offset - initial_offset);
+-      if (handler_index == v8::internal::HandlerTable::kNoHandlerFound) {
+-        return res;
+-      }
+-      int context_reg_index = table.GetRangeData(handler_index);
+-      int handler_bc_offset = table.GetRangeHandler(handler_index);
+-      table.MarkHandlerUsed(handler_index);
+-      v8::internal::interpreter::Register context_reg(context_reg_index);
+-      fw catch_ctx = filc_v8::ld_w(
+-          fp + static_cast<intptr_t>(context_reg.ToOperand()) *
+-                   v8::internal::kSystemPointerSize);
+-      filc_v8::st_w(fp - 8, catch_ctx);
+-      fw ex_word = filc_v8::filc_v8_take_exception(r13);
+-      int32_t next_offset = initial_offset + handler_bc_offset;
+-      filc_v8::st_w(fp - 40, filc_v8::w(Smi::FromInt(next_offset).ptr()));
+-      uint8_t next_bc = filc_v8::ld<uint8_t>(filc_v8::w_add(
+-          bytecode_word, filc_v8::w(static_cast<uint64_t>(next_offset))));
+-      fw next_handler_word = filc_v8::ld_w(filc_v8::w_add(
+-          dispatch_table, filc_v8::w(static_cast<uint64_t>(next_bc) * 8)));
+-      BuiltinFn next_handler = reinterpret_cast<BuiltinFn>(next_handler_word);
+-      fw cur_fn = filc_v8::ld_w(fp - 16);
+-      res = next_handler(ex_word, nullptr, nullptr, nullptr, sp, fp, catch_ctx,
+-                         cur_fn, nullptr,
+-                         filc_v8::w(static_cast<uint64_t>(next_offset)),
+-                         nullptr, nullptr, bytecode_word, r13, r14,
+-                         dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+-                         0.0);
+-      continue;
+-    }
+-
+-    uint8_t bc_byte = filc_v8::ld<uint8_t>(
+-        filc_v8::w_add(bytecode_word, filc_v8::w(static_cast<uint64_t>(offset))));
+-    Bytecode bc = Bytecodes::FromByte(bc_byte);
+-    OperandScale scale = OperandScale::kSingle;
+-    int32_t prefix_len = 0;
+-    if (Bytecodes::IsPrefixScalingBytecode(bc)) {
+-      scale = Bytecodes::PrefixBytecodeToOperandScale(bc);
+-      prefix_len = 1;
+-      bc_byte = filc_v8::ld<uint8_t>(filc_v8::w_add(
+-          bytecode_word, filc_v8::w(static_cast<uint64_t>(offset + 1))));
+-      bc = Bytecodes::FromByte(bc_byte);
+-    }
+-    if (bc == Bytecode::kReturn) {
+-      return res;
+-    }
+-
+-    int32_t next_offset = offset + prefix_len + Bytecodes::Size(bc, scale);
+-    uint8_t next_bc = filc_v8::ld<uint8_t>(filc_v8::w_add(
+-        bytecode_word, filc_v8::w(static_cast<uint64_t>(next_offset))));
+-    fw next_handler_word = filc_v8::ld_w(filc_v8::w_add(
+-        dispatch_table, filc_v8::w(static_cast<uint64_t>(next_bc) * 8)));
+-    BuiltinFn next_handler = reinterpret_cast<BuiltinFn>(next_handler_word);
+-    fw cur_ctx = filc_v8::ld_w(fp - 8);
+-    fw cur_fn = filc_v8::ld_w(fp - 16);
+-    res = next_handler(res.r0, nullptr, nullptr, nullptr, sp, fp, cur_ctx,
+-                       cur_fn, nullptr,
+-                       filc_v8::w(static_cast<uint64_t>(next_offset)),
+-                       nullptr, nullptr, bytecode_word, r13, r14,
+-                       dispatch_table, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+-  }
++  return FilcInterpreterDispatchLoop(isolate, res, sp, fp, dispatch_table,
++                                     initial_offset, r13, r14);
+ }
+ 
+ fret filc_builtin_InterpreterEntryTrampoline(FILC_BUILTIN_PARAMS) {
+@@ -2049,14 +2063,14 @@
+ fret filc_builtin_ResumeGeneratorTrampoline(FILC_BUILTIN_PARAMS) {
+   // r0 (rax): value to pass into generator
+   // r2 (rdx): JSGeneratorObject
+-  Isolate* isolate = v8::internal::IsolateOf(r13);
+   Tagged<v8::internal::JSGeneratorObject> gen =
+       Cast<v8::internal::JSGeneratorObject>(
+           Tagged<Object>(v8::internal::AddressOf(r2)));
++  // Store the input value into the generator, as x64 does. The
++  // ResumeGenerator bytecode returns input_or_debug_pos, which otherwise
++  // still holds the bytecode offset written by SuspendGenerator.
++  gen->set_input_or_debug_pos(Tagged<Object>(v8::internal::AddressOf(r0)));
+   Tagged<JSFunction> fn = gen->function();
+-  Tagged<BytecodeArray> bytecode_array =
+-      fn->shared()->GetBytecodeArray(isolate);
+-  Tagged<Object> feedback_vector = fn->raw_feedback_cell()->value();
+   Tagged<v8::internal::FixedArray> params_and_regs =
+       gen->parameters_and_registers();
+ 
+@@ -2071,65 +2085,19 @@
+         v8::internal::TaggedToWord(params_and_regs->get(i - 1).ptr()));
+   }
+ 
+-  // Build INTERPRETED frame below the restored arguments.
+-  sp -= 16;
+-  filc_v8::st_w(
+-      sp + 8, v8::internal::PointerToWord(const_cast<FilcFrameInfo*>(
+-                  &filc_frame_info_ResumeGeneratorTrampoline)));
+-  filc_v8::st_w(sp, r5);
+-  fw fp = sp;
+-
+-  const int32_t initial_offset =
+-      BytecodeArray::kHeaderSize - v8::internal::kHeapObjectTag;
++  // Enter the function like x64 does: through the interpreter entry with the
++  // generator as new.target. The entry builds the INTERPRETED frame and
++  // stores the generator into incoming_new_target_or_generator_register.
++  // SwitchOnGeneratorState then jumps to the resume point, and the
++  // ResumeGenerator bytecode restores the register file.
+   fw ctx_word = v8::internal::TaggedToWord(gen->context().ptr());
+   fw fn_word = v8::internal::TaggedToWord(fn.ptr());
+-  fw bytecode_word = v8::internal::TaggedToWord(bytecode_array.ptr());
+-  fw feedback_word = v8::internal::TaggedToWord(feedback_vector.ptr());
+-  fw undefined_word =
+-      v8::internal::TaggedToWord(ReadOnlyRoots(isolate).undefined_value().ptr());
+-
+-  filc_v8::st_w(fp - 8, ctx_word);
+-  filc_v8::st_w(fp - 16, fn_word);
+-  filc_v8::st_w(fp - 24, filc_v8::w(param_count));
+-  filc_v8::st_w(fp - 32, bytecode_word);
+-  filc_v8::st_w(fp - 40, filc_v8::w(Smi::FromInt(initial_offset).ptr()));
+-  filc_v8::st_w(fp - 48, feedback_word);
+-  sp = fp - 48;
+-
+-  const int32_t frame_size = bytecode_array->frame_size();
+-  const int32_t reg_count = frame_size / v8::internal::kSystemPointerSize;
+-  const int32_t saved_len = params_and_regs->length();
+-  const int32_t reg_start = param_count > 0 ? param_count - 1 : 0;
+-  for (int32_t i = 0; i < reg_count; ++i) {
+-    sp -= 8;
+-    fw val = (reg_start + i < saved_len)
+-                 ? v8::internal::TaggedToWord(
+-                       params_and_regs->get(reg_start + i).ptr())
+-                 : undefined_word;
+-    filc_v8::st_w(sp, val);
+-  }
+-
+-  // Store generator object in incoming_new_target_or_generator_register.
+-  const v8::internal::interpreter::Register gen_reg =
+-      bytecode_array->incoming_new_target_or_generator_register();
+-  if (gen_reg.is_valid()) {
+-    filc_v8::st_w(fp + static_cast<intptr_t>(gen_reg.ToOperand()) *
+-                           v8::internal::kSystemPointerSize,
+-                  r2);
+-  }
+-
+-  fw dispatch_table = v8::internal::PointerToWord(
+-      isolate->interpreter()->filc_dispatch_table());
+-  uint8_t first_bytecode = filc_v8::ld<uint8_t>(filc_v8::w_add(
+-      bytecode_word, filc_v8::w(static_cast<uint64_t>(initial_offset))));
+-  fw handler_word = filc_v8::ld_w(filc_v8::w_add(
+-      dispatch_table, filc_v8::w(static_cast<uint64_t>(first_bytecode) * 8)));
+-  BuiltinFn handler = reinterpret_cast<BuiltinFn>(handler_word);
+-
+-  return handler(r0, nullptr, r2, nullptr, sp, fp, ctx_word, fn_word, nullptr,
+-                 filc_v8::w(static_cast<uint64_t>(initial_offset)), nullptr,
+-                 nullptr, bytecode_word, r13, r14, dispatch_table, 0.0, 0.0,
+-                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++  return FilcInterpreterEntryImpl(&filc_frame_info_ResumeGeneratorTrampoline,
++                                  filc_v8::w(param_count), nullptr, r2,
++                                  nullptr, sp, r5, ctx_word, fn_word, nullptr,
++                                  nullptr, nullptr, nullptr, nullptr, r13, r14,
++                                  nullptr, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
++                                  0.0);
+ }
+ 
+ // ---------------------------------------------------------------------------

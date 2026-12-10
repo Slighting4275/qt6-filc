@@ -1,10 +1,65 @@
 # Qt to Fil-C checkpoint
 
-The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. The Linux inventory has smoke coverage for 41 of 43 runtime repositories. Qt WebEngine loads a page and runs JavaScript in a Fil-C renderer (patch `0568`). Qt WebView still needs end-to-end verification. Installed QDoc passed its C++ documentation fixture against rebuilt libclang. The native QML JIT is open. [Qt module status](qt-module-status.md)
+The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. The Linux inventory has smoke coverage for 41 of 43 runtime repositories. Qt WebEngine loads pages and runs their scripts, DOM events, timers, `fetch` and a second navigation in a Fil-C renderer (patch `0576`). Qt WebView still needs end-to-end verification. Installed QDoc passed its C++ documentation fixture against rebuilt libclang. The native QML JIT is open. [Qt module status](qt-module-status.md)
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0568` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0568` on 2026-12-10.
+The published checkpoint runs through WebEngine patch `0576` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0576` on 2026-12-10.
+
+## Resume from patch 0569
+
+Patches `0569` to `0576` make `Function.prototype.apply` accept array-likes and extend the WebEngine smoke coverage past one inline script. The new page smoke test (`tests/webengine/page-smoke.cpp`, Fil-C C++, built into `build/port-tests/webengine-filc-page-smoke/page-smoke`) serves three resources from a `filc-smoke://` scheme handler and checks 33 results over three stages:
+
+- Stage 1 (`page1.html`): spread calls, `apply` with an array-like, `Reflect.apply` and `Reflect.construct`, string and number sort, a typed array, the `TypeError`s for calling a class and a non-function, DOM creation and `innerHTML`, bubbling `click` and `CustomEvent` dispatch, the order of synchronous code, promise and `queueMicrotask` callbacks and `setTimeout`, `setInterval`/`clearInterval`, `clearTimeout`, `await`, and `fetch` of JSON, text and a missing resource.
+- Stage 2: a second navigation to `page2.html` (`location.href`). It checks `DOMContentLoaded`, `history.length` and that page 1's globals are gone.
+- Stage 3: `history.back()` to `page1.html`.
+
+The test exits 0 on success, 3 on a failed check, 4 on a 60 second timeout and 5 if the renderer dies. Work is in `build/port-tests/webengine-filc-resume-0559` and `build/port-tests/webengine-filc-page-smoke`. Each original file is in `before/`. The base for `filc-asm-builtins.cc` after `0568` is kept separately, because `before/` holds its pre-`0559` copy.
+
+**Patch `0569`** (1 file, `src/builtins/filc/filc-asm-builtins.cc`):
+
+- `CreateListFromArrayLike` is a runtime function, not a builtin, so the weak symbol that `FunctionPrototypeApply` called was always null. `FunctionPrototypeApply` and `ReflectApply` now tail-call `CallWithArrayLike`, and `ReflectConstruct` tail-calls `ConstructWithArrayLike`, as x64 does. A null or undefined argument list keeps its fast path.
+- The spread forms of `InterpreterPushArgsThenCall` and `InterpreterPushArgsThenConstruct` drop the spread from `argc` and pass the spread value, not its register address, to `CallWithSpread`/`ConstructWithSpread`.
+- `FilcInvokeJSFunction` throws `kThrowConstructorNonCallableError` when a class constructor is called without `new`.
+- `FilcCallImpl` calls `Runtime::kThrowCalledNonCallable` for a non-callable target instead of aborting.
+- `d8`: `apply` with `arguments`, arrays, `{length: n}` objects and 1,000 elements, `Reflect.apply`/`construct`, `new.target`, spread calls and spread `new`, and the expected `TypeError`s.
+
+**Patch `0570`** (3 files): a Torque `BuiltinPtr` is a Smi builtin id, which x64 `CallBuiltinByIndex` untags. The emitter called `filc_v8_builtin_entry(r13, id)` with the tagged value. It now emits `filc_v8_builtin_pointer_entry(r13, word)`, which checks the Smi tag and untags it. `mksnapshot` re-emitted 22 builtins (29 call sites): `ArrayPrototypeJoinImpl`, `ArrayTimSort`, `ArrayTimSortIntoCopy`, `ArrayPrototypeToLocaleString` and 18 TypedArray builtins. The 21 affected shards were recompiled. Joining an array of strings had trapped at address `0x1`.
+
+**Patch `0571`** (1 file, `src/objects/js-array-buffer-inl.h`): `JSTypedArray::DataPtr()`, `JSArrayBuffer::backing_store()` and `JSDataView::data_pointer()` turn their integer field into a pointer with `base::AddressToPointer`, which recovers the sandbox capability. `extension_handle_location()` and `extension_location()` do the same. `set_extension()` registers the `ArrayBufferExtension` and `extension()` decodes it through the exact registry. `TypedArray.sort`, `fill`, `set`, `copyWithin` and `ArrayBuffer.prototype.transfer` had trapped.
+
+**Patch `0572`** (1 file, `base/threading/sequence_local_storage_map.h`): `InlineValue` was a struct of only `char bytes[8]`. Passed or returned by value, such a struct travels as an `i64` and drops a stored pointer's capability. The browser trapped in `mojo::GetBadMessageCallback` when a page bound `sessionStorage`. Under Fil-C a union adds a `void*` overlay, so the struct travels as a pointer. The probe `sls-union-probe/` shows the loss with the original layout and none with the overlay at `-O2` and `-O0`. 27 objects were rebuilt.
+
+**Patch `0573`** (2 files): `ToCData` and `FromCData` in `src/api/api-inl.h` registered function pointers but cast data pointers. A `Foreign` keeps its pointer as an integer, so the data came back without a capability. Data pointers now go through `FilcRegisterExternalPointer` and `FilcExternalPointerFromAddress`. `MicrotaskQueue::EnqueueMicrotask(callback, data)` registers both. The renderer had trapped in `Runtime_RunMicrotaskCallback` running a Blink microtask after `fetch`.
+
+**Patch `0574`** (2 files):
+
+- `src/sandbox/sandbox.cc`: only the partially reserved sandbox registered its range with `FilcRegisterAddressRange`. The full sandbox, which `d8` and the renderer use, now registers its subspace reservation (`ReservationBasePointer()`), and `TearDown()` unregisters it. Before, an address inside the sandbox but outside the pointer cage, such as an `ArrayBuffer` backing store, could not get its capability back.
+- `src/init/isolate-group.cc`: `SandboxedArrayBufferAllocator::Allocate()` builds its result with `base::AddressToPointer`. Before, the memset after growing the accessible region trapped.
+- A first attempt registered mappings in the emulated subspace. Tracing showed that this sandbox is not emulated, so that change was reverted.
+
+**Patch `0575`** (1 file, `src/builtins/filc/filc-asm-builtins.cc`): generators and `await`.
+
+- Cause: the Fil-C interpreter entry stands in for x64's return address `InterpreterEnterAtNextBytecode`. When a handler returns, it continues at the next bytecode unless the current one is `Return`. `SuspendGenerator` also leaves the frame, so the entry ran the generator body past its suspension point. `g()` returned `undefined`, `await 5` continued at once with the stale bytecode offset (67) as its value, and a later resume hit `SwitchOnGeneratorStateHandler reached unreachable code` in the renderer.
+- The dispatch loop is now `FilcInterpreterDispatchLoop()`, which leaves the frame on `Return` and `SuspendGenerator`.
+- `ResumeGeneratorTrampoline` stores the sent value into `input_or_debug_pos`, as x64 does. It then enters through `FilcInterpreterEntryImpl` with the generator as `new.target`, like x64's jump to the function's code. Before, it built the frame itself, stored the raw feedback cell value and called the first handler without the dispatch loop.
+- `d8`: `next` with sent values, spread of a generator, `return` through `finally`, `throw` into a `catch`, `await` of values, promises and timers, async generators with `for await`, and `await` of a rejected promise.
+
+**Patch `0576`** (1 file, `third_party/abseil-cpp/absl/synchronization/mutex.cc`): `absl::Mutex` and `absl::CondVar` pack the waiter's `PerThreadSynch*` with flag bits into an `intptr_t`. Only a contended unlock with waiters decodes it, so page-smoke trapped in `absl::Mutex::UnlockSlow` (ipcz `BufferPool::FreeBlock`) in about one run in five. `Synch_GetPerThread()` registers each `PerThreadSynch` in a strong `zexact_ptrtable`, and `GetPerThreadSynch()` and the new `GetCvPerThreadSynch()` decode through it. The `PerThreadSynch` lives in its `ThreadIdentity`, which is never freed.
+
+**State:**
+
+- `page-smoke`: `run2.log` trapped in `RunMicrotaskCallback` (`0573`). `run3.log` reached `loadFinished` and hit the generator trap (`0575`). `run4.log` passed every check but one. That check expected a `TypeError` for the missing resource, but Qt answers a custom-scheme `UrlNotFound` with an HTTP 404 (`custom_url_loader_factory.cpp`), so the test now expects `status 404`. `run5.log` hit the mutex trap (`0576`). `run6.log` and `run7.log` passed all 33 checks. After `0576`, `run10.log` to `run19.log` passed 10 of 10.
+- The original smoke test passes (`smoke/run30.log` to `run32.log`).
+- Rebuilds: `abx` (185 objects, `fail=0`) covered `0571`'s extension and `DataPtr` changes and `0573`. `bsg` rebuilt the same 185 objects for the `backing_store()`/`data_pointer()` getters (`ok=183 skip=2 fail=0`; the two skipped objects were already newer than the header). On the relinked `d8` and library, the `d8` checks pass, `page-smoke` `run40.log` to `run49.log` pass 10 of 10, and `smoke/run40.log` to `run42.log` pass. `mutex.o`, `v8_libbase_jumbo_2.o`, `v8_base_without_compiler_jumbo_29.o`/`_55.o`/`_3.o` and `v8_snapshot_jumbo_1.o` were compiled individually.
+- Known gap: `--print-bytecode` traps in `BytecodeArrayIterator` (a bytecode array read without a capability). It does not affect execution.
+
+**Series check:** applying `0559` to `0576` to `before/` reproduces all 70 changed files byte for byte. `0569` applied to its separate base reproduces the pre-`0575` builtins file. `prepare-webengine --check` passed through `0576` (log `prepare-check-0576.log`).
+
+**Next steps:**
+
+- Build Qt WebEngine Widgets and Quick, install them in the shared stage, and run `build/qt-filc test-addon qtwebengine` and `qtwebview` under Xvfb.
+- Fix `--print-bytecode` in `BytecodeArrayIterator`.
 
 ## Resume from patch 0559
 
