@@ -954,17 +954,30 @@ void Build::testAddon(const std::string &module, const Args &options) const
                                      "QtQuick", "QtQml"};
         modules.insert(modules.end(), {"QtWidgets", "QtGui", "QtCore"});
         const fs::path qt = env("QTBASE_BUILD_DIR", stage.string());
-        Args flags{"-fPIC"};
+        // The browser needs the Fil-C runtime with the signal-context patch, plus the
+        // NSPR and NSS libraries built for WebEngine. The renderer runs V8 without its JIT.
+        const fs::path signalRuntime = build / "port-tests/filc-signal-context-snapshot/runtime";
+        const fs::path webEngineDeps = build / "qt-addons/webengine-deps";
+        const fs::path nss = build / "qt-addons/webengine-tool-sources/nss-3.134/dist/Release";
+        std::vector<fs::path> runtimeRoots{stage, webEngineDeps, nss, desktop, prefix, deps, fil};
+        Args flags{"-fPIC", "-Wl,-rpath-link," + runtimePath(runtimeRoots)};
+        if (fs::is_regular_file(signalRuntime / "lib/libpizlo.so"))
+            runtimeRoots.insert(runtimeRoots.begin(), signalRuntime);
         if (webView)
             flags.push_back("-DQT_FILC_TEST_WEBVIEW");
         const auto executable = compileExample(
             build / "port-tests/webengine-runtime-smoke" / module,
             {root / "tests/webengine/browser-smoke.cpp"}, {stage, qt}, modules, flags);
         for (const auto &mode : webView ? Args{"webview"} : Args{"widgets", "quick"}) {
-            execute({"timeout", "45s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb",
+            execute({"timeout", "180s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb",
+                     "LD_LIBRARY_PATH=" + runtimePath(runtimeRoots),
                      "QT_PLUGIN_PATH=" + (stage / "plugins").string() + ":" + (qt / "plugins").string(),
                      "QML_IMPORT_PATH=" + (stage / "qml").string(), "QT_WEBVIEW_PLUGIN=webengine",
                      "QTWEBENGINEPROCESS_PATH=" + (stage / "libexec/QtWebEngineProcess").string(),
+                     "QTWEBENGINE_RESOURCES_PATH=" + (stage / "resources").string(),
+                     "QTWEBENGINE_LOCALES_PATH=" + (stage / "translations/qtwebengine_locales").string(),
+                     "QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox --disable-gpu --js-flags=--jitless "
+                     "--enable-logging=stderr",
                      executable, mode});
             std::cout << module << ' ' << mode << " browser rendering passed\n";
         }

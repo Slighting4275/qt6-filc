@@ -6,6 +6,22 @@ Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles ver
 
 The published checkpoint runs through WebEngine patch `0576` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0576` on 2026-12-10.
 
+## Resume from patch 0577
+
+WebEngine Core, Widgets and Quick are now installed in the shared stage `build/qt-addons-stage`, and the Fil-C browser views pass `test-addon` under Xvfb. Work and logs are in `build/port-tests/webengine-filc-quick`.
+
+**Building Quick and the plugins without Ninja.** The `.ninja_log` in `build/qt-addons/webengine-config-resumed` is corrupt, so Ninja treats every output as dirty. Running it would rerun GN, the Chromium build, the Core relink and the `src/host` sub-build. Instead, the commands for each product come from `ninja -t commands <target>`, filtered to the product, excluding `src/host`, and dropping commands whose `-o` output already exists. They run in order: code generation, the PCH, then the remaining compiles and the links. Every compile and link is `fil++` (through `link-qt-filc`). This built `libQt6WebEngineQuick`, `libQt6WebEngineQuickDelegatesQml`, the `QtWebEngine` and `ControlsDelegates` QML plugins and the designer plugin. The `.prl`, `.pc` and `.pri` files come from the same commands (`QtFinishPrlFile`, `QtFinishPkgConfigFile`, `QtGenerateLibPri`).
+
+**Install.** `cmake --install .` needs the resource packs and locales in `src/core/Release/x86_64`. They were linked there from `webengine-filc-dawn-version/core` for the install, and the links were removed afterward. CMake copies a symlink as a symlink, so the stage copies were then replaced with the real files.
+
+**Test driver.** `test-addon qtwebengine` and `qtwebview` now link with `-rpath-link` to NSS and NSPR. At run time they set `LD_LIBRARY_PATH` with the patched `libpizlo.so` first, `QTWEBENGINE_RESOURCES_PATH`, `QTWEBENGINE_LOCALES_PATH` and `QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox --disable-gpu --js-flags=--jitless --enable-logging=stderr`. The time limit per view is 180 seconds. Run them with `QT_FILC_DESKTOP_INSTALL_PREFIX=$PWD/build/qt-addons-stage`. Qt WebView was rebuilt into that stage with `build-addon qtwebview`, which now also builds its WebEngine backend.
+
+**Patch `0577`** (1 file, `base/debug/stack_trace.cc`): `TraceStackFramePointers()` returns an empty trace under Fil-C. It rebuilt frame pointers from saved stack integers, which have no capability. The Quick renderer trapped there when `WebViewImpl::MojoDisconnected()` recorded a `StackTrace`. Only `base_jumbo_40.o` was recompiled.
+
+**Patch `0578`** (1 file, `third_party/protobuf/src/google/protobuf/port_def.inc`): `PROTOBUF_PREFETCH_WITH_OFFSET` is empty under Fil-C. The `prefetcht0` inline asm takes a pointer operand, which Fil-C rejects at run time. Generated `ByteSizeLong()` functions inline it through `Prefetch5LinesFrom7Lines`, and the WebView browser trapped in `NetworkIDProto::ByteSizeLong()` while reading its saved network quality prefs. The 779 target objects whose deps include `port_def.inc` were recompiled (`run-rebuild.sh pbpf`, `fail=0`). Host-toolchain objects were skipped.
+
+Verified after relinking Core: `test-addon qtwebengine` (Widgets and Quick) and `test-addon qtwebview` exit 0, and the offscreen page smoke test passes 5 of 5 runs with no Fil-C traps.
+
 ## Resume from patch 0569
 
 Patches `0569` to `0576` make `Function.prototype.apply` accept array-likes and extend the WebEngine smoke coverage past one inline script. The new page smoke test (`tests/webengine/page-smoke.cpp`, Fil-C C++, built into `build/port-tests/webengine-filc-page-smoke/page-smoke`) serves three resources from a `filc-smoke://` scheme handler and checks 33 results over three stages:

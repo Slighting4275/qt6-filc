@@ -4,6 +4,17 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-10
 
+### Checkpoint through WebEngine patch `0578`
+
+- **Fil-C browser views:**
+  - WebEngine Core, Widgets and Quick, their QML plugins, the designer plugin, resources and 53 locales are installed in the shared stage `build/qt-addons-stage`. Everything is built with Fil-C.
+  - `test-addon qtwebengine` passes the Widgets and Quick views under Xvfb.
+  - Qt WebView was rebuilt with its WebEngine backend, and `test-addon qtwebview` passes.
+- `test-addon` for `qtwebengine` and `qtwebview` links against NSS and NSPR and runs with the patched Fil-C runtime, the WebEngine resource and locale paths, and jitless V8 without the sandbox or GPU.
+- `0577`: Chromium's frame-pointer stack trace returns no frames under Fil-C. The Quick renderer had trapped when recording a trace on disconnect.
+- `0578`: protobuf's `prefetcht0` inline asm is disabled under Fil-C. The WebView browser had trapped serializing a network quality proto. 779 objects were recompiled.
+- Verified: the three browser tests exit 0, and the page smoke test passes 5 of 5 runs. The two patches match the tree, checked with a reverse `patch --dry-run`. [Development checkpoint](docs/qt-port-resume.md#resume-from-patch-0577)
+
 ### Checkpoint through WebEngine patch `0576`
 
 - **Page smoke test past one inline script:** the new Fil-C C++ test `tests/webengine/page-smoke.cpp` serves pages and data from a `filc-smoke://` scheme handler and checks 33 results in three stages. It covers DOM events, timers and microtask order, `await`, `fetch` of JSON, text and a missing resource, typed arrays, a second navigation and `history.back()`. It passed 10 of 10 runs, and the original smoke test still passes.
