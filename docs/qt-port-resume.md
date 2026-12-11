@@ -1,10 +1,27 @@
 # Qt to Fil-C checkpoint
 
-The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. The Linux inventory has smoke coverage for 41 of 43 runtime repositories. Qt WebEngine loads pages and runs their scripts, DOM events, timers, `fetch` and a second navigation in a Fil-C renderer (patch `0576`). Qt WebView still needs end-to-end verification. Installed QDoc passed its C++ documentation fixture against rebuilt libclang. The native QML JIT is open. [Qt module status](qt-module-status.md)
+The port resumed on 2026-12-02 from the WebEngine checkpoint at patch `0214`. The Linux inventory has smoke coverage for all 43 runtime repositories. Qt WebEngine loads pages and runs their scripts, DOM events, timers, `fetch` and a second navigation in a Fil-C renderer (patch `0576`). The Widgets, Quick and WebView browser views render under Xvfb (patch `0578`). Installed QDoc passed its C++ documentation fixture against rebuilt libclang. The native QML JIT stays disabled by design, because Fil-C rejects executable mappings. [Qt module status](qt-module-status.md)
 
 Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles verify the native CSS property class generator, pass the linked CSS keyword mappings, and compile the stylesheet and speech observable-array bindings. The computed-style initial-value header compiles in both profiles.
 
-The published checkpoint runs through WebEngine patch `0576` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0576` on 2026-12-10.
+The published checkpoint runs through WebEngine patch `0580` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0580` on 2026-12-10.
+
+## Resume from patch 0579
+
+`d8 --print-bytecode` and `d8` with a script file now run. Test `d8` is `build/port-tests/webengine-filc-dawn-version/core/d8-filc-bc`, linked from the saved `d8-filc-ctx.rsp` with Ninja's `d8` link line. Run it with the patched runtime first in `LD_LIBRARY_PATH`.
+
+**Patch `0579`** (3 files): bytecode arrays were read through pointers rebuilt from integer addresses.
+
+- `interpreter/bytecode-array-iterator.cc`: both constructors and `UpdatePointers()` build `start_` with `base::AddressToPointer<uint8_t>`. Before, `BytecodeArrayIterator` trapped on its first byte.
+- `objects/bytecode-array.cc`: both `Disassemble()` overloads pass the decoder a checked pointer.
+- `interpreter/bytecode-decoder.cc`: one-byte signed and unsigned operands use `base::ReadUnalignedValue`, as two- and four-byte operands already did.
+- Jitless execution never ran this code, which is why only `--print-bytecode` trapped. Rebuilt: `v8_base_without_compiler_jumbo_30.o`, `_31.o` and `_34.o`.
+
+**Patch `0580`** (1 file, `base/platform/platform-posix.cc`): `MemoryMappedFile::open()` and `create()` passed `OS::GetRandomMmapAddr()` as the `mmap` hint. Fil-C accepts a non-null address only for an existing mapping, so `d8 file.js` trapped in `zsys_mmap`. Under Fil-C the hint is null, as in `OS::Allocate()`. Rebuilt: `v8_libbase_jumbo_6.o`.
+
+Verified: `d8-filc-bc --jitless --print-bytecode` on a script file prints the bytecode for 9 functions, including `SwitchOnSmiNoFeedback`, `JumpLoop`, `SwitchOnGeneratorState`, `SuspendGenerator` and two handler tables. It prints `c 20 e 1,2 6 9 123456789012` and `async 42`. After relinking Core, the three browser tests pass, and the page smoke test passes 5 of 5 runs.
+
+**QV4 JIT.** This stays disabled. Stock Fil-C rejects `mmap` and `mprotect` with `PROT_EXEC` (see the QML allocator probe below), and machine code generated at run time would not carry Fil-C checks. QML uses the QV4 interpreter or `qmlcachegen` C++ compiled with Fil-C.
 
 ## Resume from patch 0577
 
@@ -68,14 +85,14 @@ The test exits 0 on success, 3 on a failed check, 4 on a 60 second timeout and 5
 - `page-smoke`: `run2.log` trapped in `RunMicrotaskCallback` (`0573`). `run3.log` reached `loadFinished` and hit the generator trap (`0575`). `run4.log` passed every check but one. That check expected a `TypeError` for the missing resource, but Qt answers a custom-scheme `UrlNotFound` with an HTTP 404 (`custom_url_loader_factory.cpp`), so the test now expects `status 404`. `run5.log` hit the mutex trap (`0576`). `run6.log` and `run7.log` passed all 33 checks. After `0576`, `run10.log` to `run19.log` passed 10 of 10.
 - The original smoke test passes (`smoke/run30.log` to `run32.log`).
 - Rebuilds: `abx` (185 objects, `fail=0`) covered `0571`'s extension and `DataPtr` changes and `0573`. `bsg` rebuilt the same 185 objects for the `backing_store()`/`data_pointer()` getters (`ok=183 skip=2 fail=0`; the two skipped objects were already newer than the header). On the relinked `d8` and library, the `d8` checks pass, `page-smoke` `run40.log` to `run49.log` pass 10 of 10, and `smoke/run40.log` to `run42.log` pass. `mutex.o`, `v8_libbase_jumbo_2.o`, `v8_base_without_compiler_jumbo_29.o`/`_55.o`/`_3.o` and `v8_snapshot_jumbo_1.o` were compiled individually.
-- Known gap: `--print-bytecode` traps in `BytecodeArrayIterator` (a bytecode array read without a capability). It does not affect execution.
+- Known gap at this checkpoint: `--print-bytecode` trapped in `BytecodeArrayIterator`. Fixed in `0579`.
 
 **Series check:** applying `0559` to `0576` to `before/` reproduces all 70 changed files byte for byte. `0569` applied to its separate base reproduces the pre-`0575` builtins file. `prepare-webengine --check` passed through `0576` (log `prepare-check-0576.log`).
 
 **Next steps:**
 
-- Build Qt WebEngine Widgets and Quick, install them in the shared stage, and run `build/qt-filc test-addon qtwebengine` and `qtwebview` under Xvfb.
-- Fix `--print-bytecode` in `BytecodeArrayIterator`.
+- Build Qt WebEngine Widgets and Quick, install them in the shared stage, and run `build/qt-filc test-addon qtwebengine` and `qtwebview` under Xvfb (done through `0578`).
+- Fix `--print-bytecode` in `BytecodeArrayIterator` (done in `0579`).
 
 ## Resume from patch 0559
 

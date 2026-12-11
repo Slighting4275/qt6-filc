@@ -4,6 +4,14 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 
 ## 2026-12-10
 
+### Checkpoint through WebEngine patch `0580`
+
+- **Smoke coverage for all 43 runtime repositories:** `qtwebengine` and `qtwebview` now have rows in the module status table, based on the browser tests from `0578`. Qt PDF is built from the `qtwebengine` repository and keeps its own row.
+- `0579`: `d8 --print-bytecode` works. The bytecode iterator, disassembler and one-byte operand decoder read bytecode arrays through checked pointers.
+- `0580`: `d8` runs script files. File mappings pass no address hint under Fil-C.
+- The native QV4 JIT is documented as disabled by design: Fil-C rejects executable mappings, and generated machine code would bypass its checks.
+- Verified: bytecode for 9 functions of a test script prints correctly, and the script returns the expected results. The three browser tests still pass, and the page smoke test passes 5 of 5 runs. Both patches match the tree, checked with a reverse `patch --dry-run`. [Development checkpoint](docs/qt-port-resume.md#resume-from-patch-0579)
+
 ### Checkpoint through WebEngine patch `0578`
 
 - **Fil-C browser views:**

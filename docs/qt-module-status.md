@@ -47,7 +47,9 @@ This inventory tracks the open-source Qt 6.12.1 modules on x86-64 Linux. The dri
 | `qtvirtualkeyboard` | Preedit and commit in Qt Widgets, Qt Quick input panel focus, key presses and repeats, password preview behavior, Shift, symbol mode, and text entry in 36 locale cases. The opt-in example handwriting plugin handled canceled and completed pen traces. |
 | `qtwayland` | An isolated Wayland compositor displayed pixels rendered by a separate Qt Wayland OpenGL client. Xvfb and Mesa softpipe used shared memory. Intel Iris used hardware buffers through both legacy EGL and the Linux DMA-BUF protocol. |
 | `qtwebchannel` | Object registration and initialization over a local test transport |
+| `qtwebengine` | Under Xvfb, the Widgets and Quick browser views loaded a document and returned its title and text. Offscreen, a page ran 33 checks on scripts, DOM events, timers, generators and `await`, `fetch`, typed arrays, a second navigation and `history.back()` in a Fil-C renderer. Qt PDF, built from this repository, is listed separately |
 | `qtwebsockets` | Client and server handshake and text echo on loopback |
+| `qtwebview` | The WebEngine backend loaded a document under Xvfb and returned its title |
 
 Fil-C Protobuf 36.1 round-tripped an arena-backed message, preserved inline and heap-backed repeated fields when moving messages, and generated code from schemas with options. The Qt Protobuf generator processed all ten well-known schemas. The Qt Core, Gui, and well-known type modules built and installed. [Abseil patch](../patches/abseil/0001-disable-refactoring-annotation-on-filc.patch) · [Protobuf patches](../patches/protobuf)
 
@@ -80,7 +82,7 @@ A linked probe reserved V8's configured 1 TiB sandbox span and both 64 GiB guard
 ## Remaining module work
 
 - Virtual Keyboard handwriting recognition with the licensed Cerence and MyScript backends remains outside the open-source test profile.
-- The Qt Declarative Fil-C profile runs the QV4 interpreter and supports ahead-of-time generation. The native QV4 JIT remains disabled.
+- The Qt Declarative Fil-C profile runs the QV4 interpreter and supports ahead-of-time generation. The native QV4 JIT stays disabled by design: Fil-C rejects `mmap` and `mprotect` with `PROT_EXEC`, and machine code generated at run time would not carry Fil-C checks. V8 runs `--jitless` for the same reason.
 - The standalone `qtdoc` repository configured, built, and installed in the shared stage. The installed QDoc 6.12.1 linked against rebuilt Fil-C Clang and generated the upstream C++ friend-declaration fixture in WebXML and HTML.
 - The `qtwebview` C++ and Qt Quick libraries, QML plugin and WebEngine backend plugin (`libqtwebview_webengine.so`) built with Fil-C in the shared stage. `test-addon qtwebview` renders a document through the staged Fil-C WebEngine under Xvfb. The earlier probe logs are in `build/port-tests/qtwebview-filc`.
 - Qt PDF uses the pinned Qt WebEngine source and Chromium tree. The Qt source identifies itself as 6.12.0 alpha. The build used the experimental `QT_FILC_PDF_USE_PLATFORM_ALLOCATOR` option. A fresh source preparation, Qt PDF configure, and Fil-C GN run also passed. [Qt PDF patches](../patches/qtwebengine) · [Qt WebEngine revision](https://github.com/qt/qtwebengine/tree/d4735ce2f841ffbe7cbac9ee7fd954f00514825f) · [Chromium revision](https://github.com/qt/qtwebengine-chromium/tree/71a2fa55e2e2f5a5d6567aac93bda8775fc7b084)
