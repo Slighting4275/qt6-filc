@@ -1,0 +1,122 @@
+diff --git a/filc/include/stdfil.h b/filc/include/stdfil.h
+--- a/filc/include/stdfil.h
++++ b/filc/include/stdfil.h
+@@ -812,6 +812,13 @@
+    This is useful if you're about to install a seccomp filter that prevents thread creation. */
+ void zlock_runtime_threads(void);
+ 
++struct sock_fprog;
++
++/* Set no-new-privileges and install a Linux seccomp filter on the thread group,
++   including Fil-C runtime threads. A null program probes kernel support for
++   the supplied flags without changing the current thread. */
++int zseccomp_filter(unsigned int flags, const struct sock_fprog* program);
++
+ void zdump_stack(void);
+ 
+ void zdump_heap(int fd);
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -12274,6 +12274,101 @@
+         data->the_errno = errno;
+ }
+ 
++#if defined(SYS_seccomp)
++static int install_seccomp_thread_group(unsigned flags, const struct sock_fprog* program)
++{
++    if (prctl(PR_SET_NO_NEW_PRIVS, 1UL, 0UL, 0UL, 0UL))
++        return -1;
++    return syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags | SECCOMP_FILTER_FLAG_TSYNC, program);
++}
++#endif
++
++static int filc_seccomp_filter(filc_thread* my_thread, unsigned flags, filc_ptr program_ptr)
++{
++#if defined(SYS_seccomp)
++    if (flags & ~(SECCOMP_FILTER_FLAG_TSYNC | SECCOMP_FILTER_FLAG_SPEC_ALLOW)) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++    if (!filc_ptr_ptr(program_ptr))
++        return FILC_SYSCALL(my_thread, syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, NULL));
++
++    filc_check_read(program_ptr, sizeof(struct sock_fprog));
++    const struct sock_fprog* program = filc_ptr_ptr(program_ptr);
++    struct sock_fprog native_program = { .len = program->len, .filter = NULL };
++    if (native_program.len > BPF_MAXINSNS) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++    if (native_program.len) {
++        filc_ptr filter_ptr = filc_load_ptr_at(my_thread, program_ptr, &program->filter);
++        const void* filter = filc_ptr_ptr(filter_ptr);
++        if (!filter) {
++            filc_set_errno(EFAULT);
++            return -1;
++        }
++        size_t bytes = filc_mul_size(native_program.len, sizeof(struct sock_filter));
++        filc_check_read(filter_ptr, bytes);
++        native_program.filter = filc_bmalloc_allocate_tmp(my_thread, bytes);
++        memcpy(native_program.filter, filter, bytes);
++    }
++    return FILC_SYSCALL(my_thread, install_seccomp_thread_group(flags, &native_program));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(flags);
++    PAS_UNUSED_PARAM(program_ptr);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
++static pizlonated_return_value native_thunk_zseccomp_filter(
++    filc_thread* my_thread, void* callee_lower, size_t argument_size)
++{
++    PAS_UNUSED_PARAM(callee_lower);
++    FILC_DEFINE_FRAME("zseccomp_filter");
++    filc_native_frame native_frame;
++    filc_push_frame(my_thread, frame);
++    filc_push_native_frame(my_thread, &native_frame);
++    filc_cc_cursor args_cursor = filc_cc_cursor_create_begin(argument_size);
++    unsigned flags = filc_cc_cursor_get_next_unsigned(my_thread, &args_cursor);
++    filc_ptr program = filc_cc_cursor_get_next_ptr(my_thread, &args_cursor);
++    int result = filc_seccomp_filter(my_thread, flags, program);
++    filc_cc_sizer rets_sizer = filc_cc_sizer_create();
++    filc_cc_sizer_add_int(&rets_sizer);
++    filc_cc_cursor rets_cursor = filc_cc_sizer_get_cursor(my_thread, &rets_sizer);
++    filc_cc_cursor_set_next_int(my_thread, &rets_cursor, result);
++    filc_pop_native_frame(my_thread, &native_frame);
++    filc_pop_frame(my_thread, frame);
++    return pizlonated_return_value_create(false, filc_cc_sizer_total_size(&rets_sizer));
++}
++
++static const filc_function_object function_object_zseccomp_filter = {
++    .object = {
++        .upper = (void*)&function_object_zseccomp_filter.function,
++        .aux = FILC_AUX_CREATE(
++            FILC_OBJECT_FLAGS_CREATE(
++                FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_READONLY,
++                FILC_SPECIAL_TYPE_FUNCTION,
++                0),
++            (void*)&function_object_zseccomp_filter.function)
++    },
++    .function = {
++        .fast_entrypoint = (void*)native_thunk_zseccomp_filter,
++        .generic_entrypoint = native_thunk_zseccomp_filter,
++        .signature = FILC_GENERIC_SIGNATURE
++    }
++};
++
++PAS_API filc_ptr pizlonated_zseccomp_filter(filc_thread* my_thread, const filc_origin* origin)
++{
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(origin);
++    return filc_ptr_create_with_object_and_ptr_and_manual_tracking(
++        (filc_object*)&function_object_zseccomp_filter.object,
++        (void*)&function_object_zseccomp_filter.function);
++}
++
+ int filc_native_zsys_prctl(filc_thread* my_thread, int option, filc_cc_cursor* args)
+ {
+     switch (option) {

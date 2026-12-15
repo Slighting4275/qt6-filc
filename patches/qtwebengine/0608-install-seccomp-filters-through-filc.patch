@@ -1,0 +1,90 @@
+diff --git a/src/3rdparty/chromium/sandbox/linux/services/syscall_wrappers.cc b/src/3rdparty/chromium/sandbox/linux/services/syscall_wrappers.cc
+--- a/src/3rdparty/chromium/sandbox/linux/services/syscall_wrappers.cc
++++ b/src/3rdparty/chromium/sandbox/linux/services/syscall_wrappers.cc
+@@ -27,11 +27,14 @@
+ #include "base/logging.h"
+ #include "build/build_config.h"
+ #include "sandbox/linux/system_headers/capability.h"
++#include "sandbox/linux/system_headers/linux_seccomp.h"
+ #include "sandbox/linux/system_headers/linux_signal.h"
+ #include "sandbox/linux/system_headers/linux_stat.h"
+ #include "sandbox/linux/system_headers/linux_syscalls.h"
+ 
+ #if defined(__FILC__)
++#include <stdfil.h>
++
+ // Fil-C's syscall() accepts only a short list of system calls and stops the
+ // process on any other. Under Fil-C these wrappers call the libc function that
+ // makes the same system call. glibc exports capget() and capset() but declares
+@@ -99,7 +102,15 @@
+ int sys_seccomp(unsigned int operation,
+                 unsigned int flags,
+                 const struct sock_fprog* args) {
++#if defined(__FILC__)
++  if (operation != SECCOMP_SET_MODE_FILTER) {
++    errno = EINVAL;
++    return -1;
++  }
++  return zseccomp_filter(flags, args);
++#else
+   return syscall(__NR_seccomp, operation, flags, args);
++#endif
+ }
+ 
+ int sys_prlimit64(pid_t pid,
+diff --git a/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/sandbox_bpf.cc b/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/sandbox_bpf.cc
+--- a/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/sandbox_bpf.cc
++++ b/src/3rdparty/chromium/sandbox/linux/seccomp-bpf/sandbox_bpf.cc
+@@ -16,6 +16,10 @@
+ #include <sys/types.h>
+ #include <unistd.h>
+ 
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
++
+ #include "base/check_op.h"
+ #include "base/compiler_specific.h"
+ #include "base/files/scoped_file.h"
+@@ -48,7 +52,12 @@
+ // prctl().
+ bool KernelSupportsSeccompBPF() {
+   errno = 0;
++#if defined(__FILC__)
++  const int rv =
++      sys_seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, nullptr);
++#else
+   const int rv = prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, nullptr);
++#endif
+ 
+   if (rv == -1 && EFAULT == errno) {
+     return true;
+@@ -247,9 +256,13 @@
+   // what will be possible to do in the new (sandboxed) execution environment.
+   policy_.reset();
+ 
++#if defined(__FILC__)
++  zlock_runtime_threads();
++#else
+   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) {
+     SANDBOX_DIE("Kernel refuses to enable no-new-privs");
+   }
++#endif
+ 
+   // Install BPF filter program. If the thread state indicates that tsync is
+   // necessary or SECCOMP_FILTER_FLAG_SPEC_ALLOW is supported, then the kernel
+@@ -269,12 +282,14 @@
+     if (enable_ibpb) {
+       DisableIBSpec();
+     }
++#if !defined(__FILC__)
+   } else {
+     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) {
+       SANDBOX_DIE("Kernel refuses to turn on BPF filters");
+     }
+     sandbox_has_started_ = true;
+     return;
++#endif
+   }
+ 
+   int rv = sys_seccomp(SECCOMP_SET_MODE_FILTER, seccomp_filter_flags, &prog);

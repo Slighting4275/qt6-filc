@@ -1,0 +1,49 @@
+--- a/src/3rdparty/chromium/sandbox/linux/seccomp-bpf-helpers/syscall_parameters_restrictions.cc
++++ b/src/3rdparty/chromium/sandbox/linux/seccomp-bpf-helpers/syscall_parameters_restrictions.cc
+@@ -400,10 +400,30 @@
+     case __NR_sched_setattr:
+     case __NR_sched_setparam:
+     case __NR_sched_setscheduler: {
++#if defined(__FILC__)
++      // Fil-C defers signals with copied register state and masks signals
++      // during pthread_create/start_thread, so SIGSYS rewriters cannot run.
++      // Read-only scheduling queries (such as glibc's pthread_getattr_np
++      // calling sched_getaffinity(pd->tid, ...)) are allowed directly;
++      // mutating calls on other tids return EPERM instead of trapping.
++      if (sysno == __NR_sched_getaffinity || sysno == __NR_sched_getattr ||
++          sysno == __NR_sched_getparam || sysno == __NR_sched_getscheduler ||
++          sysno == __NR_sched_rr_get_interval
++#if defined(__i386__) || defined(__arm__) || \
++    (defined(ARCH_CPU_MIPS_FAMILY) && defined(ARCH_CPU_32_BITS))
++          || sysno == __NR_sched_rr_get_interval_time64
++#endif
++      ) {
++        return Allow();
++      }
++      const Arg<pid_t> pid(0);
++      return Switch(pid).Cases({0, target_pid}, Allow()).Default(Error(EPERM));
++#else
+       const Arg<pid_t> pid(0);
+       return Switch(pid)
+           .Cases({0, target_pid}, Allow())
+           .Default(RewriteSchedSIGSYS());
++#endif
+     }
+     default:
+       NOTREACHED();
+--- a/src/3rdparty/chromium/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
++++ b/src/3rdparty/chromium/sandbox/linux/seccomp-bpf-helpers/baseline_policy.cc
+@@ -308,7 +308,13 @@
+   // with fs_denied_errno. However some allowed fstat syscalls are rewritten by
+   // libc implementations to fstatat syscalls, and we need to rewrite them back.
+   if (sysno == __NR_fstatat_default) {
++#if defined(__FILC__)
++    // Fil-C's fstat() uses __NR_fstat directly and cannot synchronously
++    // rewrite syscall return values in a SIGSYS handler.
++    return Error(fs_denied_errno);
++#else
+     return RewriteFstatatSIGSYS(fs_denied_errno);
++#endif
+   }
+ 
+   // The statx syscall is a filesystem syscall, which will be denied below with

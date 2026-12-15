@@ -1,0 +1,151 @@
+--- a/src/3rdparty/chromium/v8/src/regexp/regexp-interpreter.cc
++++ b/src/3rdparty/chromium/v8/src/regexp/regexp-interpreter.cc
+@@ -40,17 +40,13 @@
+ bool BackRefMatchesNoCase(Isolate* isolate, int from, int current, int len,
+                           base::Vector<const base::uc16> subject,
+                           bool unicode) {
+-  Address offset_a =
+-      reinterpret_cast<Address>(const_cast<base::uc16*>(&subject.at(from)));
+-  Address offset_b =
+-      reinterpret_cast<Address>(const_cast<base::uc16*>(&subject.at(current)));
+-  size_t length = len * base::kUC16Size;
+-
+-  bool result = unicode
+-                    ? RegExpMacroAssembler::CaseInsensitiveCompareUnicode(
+-                          offset_a, offset_b, length, isolate)
+-                    : RegExpMacroAssembler::CaseInsensitiveCompareNonUnicode(
+-                          offset_a, offset_b, length, isolate);
++  const base::uc16* first = &subject.at(from);
++  const base::uc16* second = &subject.at(current);
++  int result = unicode
++                   ? RegExpMacroAssembler::CaseInsensitiveCompareUnicodeChars(
++                         first, second, len, isolate)
++                   : RegExpMacroAssembler::CaseInsensitiveCompareNonUnicodeChars(
++                         first, second, len, isolate);
+   return result == 1;
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/regexp/regexp-macro-assembler.cc
++++ b/src/3rdparty/chromium/v8/src/regexp/regexp-macro-assembler.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "src/regexp/regexp-macro-assembler.h"
+ 
++#include "src/base/filc-address-space.h"
+ #include "src/codegen/assembler.h"
+ #include "src/codegen/label.h"
+ #include "src/execution/isolate-inl.h"
+@@ -37,57 +38,68 @@
+                                                            Address byte_offset2,
+                                                            size_t byte_length,
+                                                            Isolate* isolate) {
++  DCHECK_EQ(0, byte_length % sizeof(base::uc16));
++  return CaseInsensitiveCompareNonUnicodeChars(
++      base::AddressToPointer<const base::uc16>(byte_offset1),
++      base::AddressToPointer<const base::uc16>(byte_offset2),
++      byte_length / sizeof(base::uc16), isolate);
++}
++
++// static
++int RegExpMacroAssembler::CaseInsensitiveCompareUnicode(Address byte_offset1,
++                                                        Address byte_offset2,
++                                                        size_t byte_length,
++                                                        Isolate* isolate) {
++  DCHECK_EQ(0, byte_length % sizeof(base::uc16));
++  return CaseInsensitiveCompareUnicodeChars(
++      base::AddressToPointer<const base::uc16>(byte_offset1),
++      base::AddressToPointer<const base::uc16>(byte_offset2),
++      byte_length / sizeof(base::uc16), isolate);
++}
++
++// static
++int RegExpMacroAssembler::CaseInsensitiveCompareNonUnicodeChars(
++    const base::uc16* first, const base::uc16* second, size_t length,
++    Isolate* isolate) {
+ #ifdef V8_INTL_SUPPORT
+   // This function is not allowed to cause a garbage collection.
+   // A GC might move the calling generated code and invalidate the
+   // return address on the stack.
+   DisallowGarbageCollection no_gc;
+-  DCHECK_EQ(0, byte_length % 2);
+-  size_t length = byte_length / 2;
+-  base::uc16* substring1 = reinterpret_cast<base::uc16*>(byte_offset1);
+-  base::uc16* substring2 = reinterpret_cast<base::uc16*>(byte_offset2);
+-
+   for (size_t i = 0; i < length; i++) {
+-    UChar32 c1 = RegExpCaseFolding::Canonicalize(substring1[i]);
+-    UChar32 c2 = RegExpCaseFolding::Canonicalize(substring2[i]);
++    UChar32 c1 = RegExpCaseFolding::Canonicalize(first[i]);
++    UChar32 c2 = RegExpCaseFolding::Canonicalize(second[i]);
+     if (c1 != c2) {
+       return 0;
+     }
+   }
+   return 1;
+ #else
+-  return CaseInsensitiveCompareUnicode(byte_offset1, byte_offset2, byte_length,
+-                                       isolate);
++  return CaseInsensitiveCompareUnicodeChars(first, second, length, isolate);
+ #endif
+ }
+ 
+ // static
+-int RegExpMacroAssembler::CaseInsensitiveCompareUnicode(Address byte_offset1,
+-                                                        Address byte_offset2,
+-                                                        size_t byte_length,
+-                                                        Isolate* isolate) {
++int RegExpMacroAssembler::CaseInsensitiveCompareUnicodeChars(
++    const base::uc16* first, const base::uc16* second, size_t length,
++    Isolate* isolate) {
+   // This function is not allowed to cause a garbage collection.
+   // A GC might move the calling generated code and invalidate the
+   // return address on the stack.
+   DisallowGarbageCollection no_gc;
+-  DCHECK_EQ(0, byte_length % 2);
+-
+ #ifdef V8_INTL_SUPPORT
+-  int32_t length = static_cast<int32_t>(byte_length >> 1);
+-  icu::UnicodeString uni_str_1(reinterpret_cast<const char16_t*>(byte_offset1),
+-                               length);
+-  return uni_str_1.caseCompare(reinterpret_cast<const char16_t*>(byte_offset2),
+-                               length, U_FOLD_CASE_DEFAULT) == 0;
++  int32_t icu_length = static_cast<int32_t>(length);
++  icu::UnicodeString uni_str_1(reinterpret_cast<const char16_t*>(first),
++                              icu_length);
++  return uni_str_1.caseCompare(reinterpret_cast<const char16_t*>(second),
++                              icu_length, U_FOLD_CASE_DEFAULT) == 0;
+ #else
+-  base::uc16* substring1 = reinterpret_cast<base::uc16*>(byte_offset1);
+-  base::uc16* substring2 = reinterpret_cast<base::uc16*>(byte_offset2);
+-  size_t length = byte_length >> 1;
+   DCHECK_NOT_NULL(isolate);
+   unibrow::Mapping<unibrow::Ecma262Canonicalize>* canonicalize =
+       isolate->regexp_macro_assembler_canonicalize();
+   for (size_t i = 0; i < length; i++) {
+-    unibrow::uchar c1 = substring1[i];
+-    unibrow::uchar c2 = substring2[i];
++    unibrow::uchar c1 = first[i];
++    unibrow::uchar c2 = second[i];
+     if (c1 != c2) {
+       unibrow::uchar s1[1] = {c1};
+       canonicalize->get(c1, '\0', s1);
+--- a/src/3rdparty/chromium/v8/src/regexp/regexp-macro-assembler.h
++++ b/src/3rdparty/chromium/v8/src/regexp/regexp-macro-assembler.h
+@@ -212,6 +212,17 @@
+                                            size_t byte_length,
+                                            Isolate* isolate);
+ 
++  // The interpreter already has pointers to the subject. Keep their
++  // capabilities, including when the subject uses external storage.
++  static int CaseInsensitiveCompareNonUnicodeChars(const base::uc16* first,
++                                                   const base::uc16* second,
++                                                   size_t length,
++                                                   Isolate* isolate);
++  static int CaseInsensitiveCompareUnicodeChars(const base::uc16* first,
++                                                const base::uc16* second,
++                                                size_t length,
++                                                Isolate* isolate);
++
+   // `raw_byte_array` is a ByteArray containing a set of character ranges,
+   // where ranges are encoded as uint16_t elements:
+   //

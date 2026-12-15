@@ -93,6 +93,17 @@ A linked probe reserved V8's configured 1 TiB sandbox span and both 64 GiB guard
 - Qt WebEngine needs NSS in addition to NSPR. NSPR 4.41 passes its upstream atomic operations test and a Fil-C regression for arena allocation, growth, and release. NSS 3.134 matches SHA-256 and AES-GCM known answers, reports TLS 1.3 support, and creates and reopens a SQLite certificate database. The AES-GCM test passed with hardware acceleration enabled and disabled. The upstream standard-cycle cipher, lowhash, gtests, and MPI suites reported 6,689 successful checks. Logs are in `build/port-tests/nss/continue-crypto-validation.log`. [NSS patches](../patches/nss) · [Qt WebEngine platform notes](https://doc.qt.io/qt-6/qtwebengine-platform-notes.html)
 - `qtactiveqt` targets Windows. `qtqa` and `qtrepotools` provide upstream QA and repository tools. [Qt module catalog](https://doc.qt.io/qt-6/qtmodules.html)
 
+### What is not finished
+
+Every Qt 6.12.1 repository builds with Fil-C and passes a smoke test, but the port is not complete. These gaps remain:
+
+- **Chromium sandbox off.** WebEngine runs with `--no-sandbox`. The seccomp-BPF and namespace sandbox has not been ported, so renderer processes are not isolated from each other at the OS level. Fil-C memory safety still applies inside each process.
+- **GPU off.** WebEngine runs with `--disable-gpu` and renders in software. The GPU process, ANGLE and Dawn are built but have not been exercised.
+- **Oilpan and V8 conservative stack scanning.** Blink's garbage collector scans the native stack for pointers. Fil-C refuses that scan (`IteratePointersInStack`), and about 25 upstream `mjsunit` tests that force a GC with stack roots trap there. The fix needs the `V8_FILC_STACK_ROOT_PROBE` compiler and a full Chromium rebuild. Skipping the scan would hide a use-after-free risk, so it is left as a visible trap. [Stack-root experiment](#webengine-stack-root-experiment)
+- **No JIT.** V8 runs `--jitless` and QV4 runs its interpreter. This is by design, because Fil-C rejects executable mappings. JavaScript-heavy pages are slower than on a stock build.
+- **Build tools.** Some upstream Chromium and V8 generators are Python scripts that GN and Ninja run on the host. They generate sources and run no code in the shipped libraries, but the toolchain is not Fil-C end to end.
+- **Upstream test suites run only in part.** Qt's own autotests were not run for every module. V8's `mjsunit` suite runs through a Fil-C runner, but not every subdirectory has been run and some tests still fail or trap. Results are below.
+
 ## Local build paths
 
 The add-on install used for the smoke tests is `build/qt-addons-stage`. Build and test logs are in `build/qt-addons/logs`.

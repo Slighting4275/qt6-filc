@@ -1,0 +1,65 @@
+--- a/src/3rdparty/chromium/third_party/blink/renderer/core/typed_arrays/array_buffer/array_buffer_contents.cc
++++ b/src/3rdparty/chromium/third_party/blink/renderer/core/typed_arrays/array_buffer/array_buffer_contents.cc
+@@ -44,6 +44,18 @@
+ 
+ namespace {
+ 
++#if defined(__FILC__) && defined(V8_ENABLE_SANDBOX)
++// V8's default allocator places backing stores inside the sandbox of the
++// default isolate group, which the renderer's isolates use. Created on first
++// use, after V8 has initialized its sandbox. Never destroyed, like the
++// partition it replaces.
++v8::ArrayBuffer::Allocator* FilcSandboxedArrayBufferAllocator() {
++  static v8::ArrayBuffer::Allocator* const allocator =
++      v8::ArrayBuffer::Allocator::NewDefaultAllocator();
++  return allocator;
++}
++#endif
++
+ // On ArrayBufferContents allocation failure, this feature enables simulating V8
+ // memory pressure to trigger garbage collection and retrying the allocation up
+ // to two times. This is expected to reduce OOM crashes. The feature exists to
+@@ -233,6 +245,23 @@
+     }
+   }
+ 
++#if defined(__FILC__) && defined(V8_ENABLE_SANDBOX)
++  // PartitionAlloc forwards to the Fil-C libc heap, which lies outside the V8
++  // sandbox. Allocate from V8's sandboxed allocator, which zero-fills.
++  void* data = FilcSandboxedArrayBufferAllocator()->Allocate(size);
++  if (!data) {
++    if constexpr (!partition_alloc::internal::ContainsFlags(
++                      flags, partition_alloc::AllocFlags::kReturnNull)) {
++      OOM_CRASH(size);
++    }
++    return nullptr;
++  }
++  InstanceCounters::IncrementCounter(
++      InstanceCounters::kArrayBufferContentsCounter);
++  (void)policy;
++  return data;
++#else  // defined(__FILC__) && defined(V8_ENABLE_SANDBOX)
++
+ #ifdef V8_ENABLE_SANDBOX
+   // The V8 sandbox requires all ArrayBuffer backing stores to be allocated
+   // inside the sandbox address space. This isn't guaranteed if allocation
+@@ -265,6 +294,7 @@
+   InstanceCounters::IncrementCounter(
+       InstanceCounters::kArrayBufferContentsCounter);
+   return data;
++#endif  // defined(__FILC__) && defined(V8_ENABLE_SANDBOX)
+ }
+ 
+ void* ArrayBufferContents::AllocateMemoryOrNull(size_t size,
+@@ -275,7 +305,10 @@
+ void ArrayBufferContents::FreeMemory(void* data) {
+   InstanceCounters::DecrementCounter(
+       InstanceCounters::kArrayBufferContentsCounter);
+-#ifdef V8_ENABLE_SANDBOX
++#if defined(__FILC__) && defined(V8_ENABLE_SANDBOX)
++  // See |AllocateMemory|. The sandboxed allocator ignores the length.
++  FilcSandboxedArrayBufferAllocator()->Free(data, 0);
++#elif defined(V8_ENABLE_SANDBOX)
+   // See |AllocateMemory|.
+   Partitions::ArrayBufferPartition()
+       ->Free<partition_alloc::FreeFlags::kNoMemoryToolOverride>(data);

@@ -1,0 +1,103 @@
+diff --git a/filc/include/stdfil.h b/filc/include/stdfil.h
+--- a/filc/include/stdfil.h
++++ b/filc/include/stdfil.h
+@@ -806,6 +806,12 @@
+ void zscavenger_suspend(void);
+ void zscavenger_resume(void);
+ 
++/* Pause the collector and scavenger around a single-threaded setup phase.
++   Pair each successful call with true with a call with false. Keep the
++   process to one application thread and do not wait for a GC while paused.
++   A running sampling profiler or locked runtime workers prevent a pause. */
++int zpause_runtime_workers(filc_bool pause);
++
+ /* Forces the runtime to immediately create whatever threads it needs, and to disable shutting
+    them down on demand.
+ 
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7400,6 +7400,83 @@
+     filc_enter(my_thread);
+ }
+ 
++static unsigned runtime_worker_pause_count;
++
++static int filc_pause_runtime_workers(filc_thread* my_thread, bool pause)
++{
++    filc_thread_list_lock_lock();
++    bool single_application_thread = filc_first_thread == my_thread && !my_thread->next_thread;
++    filc_thread_list_lock_unlock();
++    if (!single_application_thread || filc_sampling_profiler_enabled ||
++        !pas_scavenger_shutdown_enabled) {
++        filc_set_errno(EBUSY);
++        return -1;
++    }
++    if (!pause && !runtime_worker_pause_count) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++
++    filc_exit(my_thread);
++    if (pause) {
++        pas_scavenger_suspend();
++        fugc_suspend();
++        runtime_worker_pause_count++;
++    } else {
++        runtime_worker_pause_count--;
++        fugc_resume();
++        pas_scavenger_resume();
++    }
++    filc_enter(my_thread);
++    return 0;
++}
++
++static pizlonated_return_value native_thunk_zpause_runtime_workers(
++    filc_thread* my_thread, void* callee_lower, size_t argument_size)
++{
++    PAS_UNUSED_PARAM(callee_lower);
++    FILC_DEFINE_FRAME("zpause_runtime_workers");
++    filc_native_frame native_frame;
++    filc_push_frame(my_thread, frame);
++    filc_push_native_frame(my_thread, &native_frame);
++    filc_cc_cursor args_cursor = filc_cc_cursor_create_begin(argument_size);
++    bool pause = filc_cc_cursor_get_next_bool(my_thread, &args_cursor);
++    int result = filc_pause_runtime_workers(my_thread, pause);
++    filc_cc_sizer rets_sizer = filc_cc_sizer_create();
++    filc_cc_sizer_add_int(&rets_sizer);
++    filc_cc_cursor rets_cursor = filc_cc_sizer_get_cursor(my_thread, &rets_sizer);
++    filc_cc_cursor_set_next_int(my_thread, &rets_cursor, result);
++    filc_pop_native_frame(my_thread, &native_frame);
++    filc_pop_frame(my_thread, frame);
++    return pizlonated_return_value_create(false, filc_cc_sizer_total_size(&rets_sizer));
++}
++
++static const filc_function_object function_object_zpause_runtime_workers = {
++    .object = {
++        .upper = (void*)&function_object_zpause_runtime_workers.function,
++        .aux = FILC_AUX_CREATE(
++            FILC_OBJECT_FLAGS_CREATE(
++                FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_READONLY,
++                FILC_SPECIAL_TYPE_FUNCTION,
++                0),
++            (void*)&function_object_zpause_runtime_workers.function)
++    },
++    .function = {
++        .fast_entrypoint = (void*)native_thunk_zpause_runtime_workers,
++        .generic_entrypoint = native_thunk_zpause_runtime_workers,
++        .signature = FILC_GENERIC_SIGNATURE
++    }
++};
++
++PAS_API filc_ptr pizlonated_zpause_runtime_workers(filc_thread* my_thread, const filc_origin* origin)
++{
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(origin);
++    return filc_ptr_create_with_object_and_ptr_and_manual_tracking(
++        (filc_object*)&function_object_zpause_runtime_workers.object,
++        (void*)&function_object_zpause_runtime_workers.function);
++}
++
+ void filc_native_zdump_pas_status(filc_thread* my_thread)
+ {
+     filc_exit(my_thread);

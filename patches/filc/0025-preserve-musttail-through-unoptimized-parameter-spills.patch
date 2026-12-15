@@ -1,0 +1,44 @@
+--- a/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
++++ b/llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp
+@@ -2809,6 +2809,29 @@
+     return flightPtrForObject(allocateObject(Size, Alignment, EAM, InsertBefore), InsertBefore);
+   }
+ 
++  Argument* incomingArgumentFromSpill(Value* V) {
++    auto* LI = dyn_cast<LoadInst>(V);
++    if (!LI || !LI->isSimple())
++      return nullptr;
++    auto* AI = dyn_cast<AllocaInst>(LI->getPointerOperand());
++    if (!AI || !AI->isStaticAlloca() || AI->isArrayAllocation() || !isAllocaPromotable(AI))
++      return nullptr;
++
++    // At -O0 Clang spills parameters to the entry block. Require a single, dominating store
++    // and an unescaped slot so a reload still carries exactly the incoming argument.
++    StoreInst* Spill = nullptr;
++    for (User* U : AI->users()) {
++      if (auto* SI = dyn_cast<StoreInst>(U)) {
++        if (Spill || !SI->isSimple() || SI->getParent() != AI->getParent())
++          return nullptr;
++        Spill = SI;
++      }
++    }
++    if (!Spill || (LI->getParent() == Spill->getParent() && !Spill->comesBefore(LI)))
++      return nullptr;
++    return dyn_cast<Argument>(Spill->getValueOperand());
++  }
++
+   // A musttail call pops this function's Fil-C frame before the callee runs. Fil-C callers root
+   // the objects they pass as arguments; callees do not root their incoming arguments (except
+   // byval ones). So the frame can only be popped if no argument depends on it for rooting: every
+@@ -2831,7 +2854,10 @@
+         else
+           break;
+       }
+-      if (Argument* A = dyn_cast<Argument>(V)) {
++      auto* A = dyn_cast<Argument>(V);
++      if (!A)
++        A = incomingArgumentFromSpill(V);
++      if (A) {
+         if (A->getParent() == OldF && !A->hasByValAttr())
+           continue;
+         return false;

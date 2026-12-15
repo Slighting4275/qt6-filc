@@ -1,0 +1,129 @@
+diff --git a/filc/include/stdfil.h b/filc/include/stdfil.h
+--- a/filc/include/stdfil.h
++++ b/filc/include/stdfil.h
+@@ -812,6 +812,12 @@
+    A running sampling profiler or locked runtime workers prevent a pause. */
+ int zpause_runtime_workers(bool pause);
+ 
++#if defined(__linux__)
++/* Confine the calling process to the fdinfo directory of an exited helper.
++   Runtime workers must remain paused while changing the process root. */
++int zchroot_to_empty_dir(void);
++#endif
++
+ /* Forces the runtime to immediately create whatever threads it needs, and to disable shutting
+    them down on demand.
+ 
+diff --git a/libpas/src/libpas/filc_runtime.c b/libpas/src/libpas/filc_runtime.c
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -7477,6 +7477,109 @@
+         (void*)&function_object_zpause_runtime_workers.function);
+ }
+ 
++#if PAS_GLIBC && (defined(__x86_64__) || defined(__aarch64__))
++static int chroot_helper(void* argument)
++{
++    PAS_UNUSED_PARAM(argument);
++    if (chroot("/proc/self/fdinfo/") || chdir("/"))
++        return errno;
++    return 0;
++}
++
++static int chroot_to_exited_helper(void)
++{
++    _Alignas(16) unsigned char stack[16384];
++    sigset_t blocked, old;
++    pas_reasonably_fill_sigset(&blocked);
++    int result = pthread_sigmask(SIG_BLOCK, &blocked, &old);
++    if (result) {
++        errno = result;
++        return -1;
++    }
++
++    /* The native child shares the root and cwd and exits without entering Fil-C. */
++    pid_t child = clone(chroot_helper, stack + sizeof(stack), CLONE_FS | SIGCHLD, NULL);
++    int saved_errno = errno;
++    PAS_ASSERT(!pthread_sigmask(SIG_SETMASK, &old, NULL));
++    if (child < 0) {
++        errno = saved_errno;
++        return -1;
++    }
++
++    int status;
++    pid_t waited;
++    do {
++        waited = waitpid(child, &status, 0);
++    } while (waited < 0 && errno == EINTR);
++    if (waited < 0)
++        return -1;
++    if (WIFEXITED(status) && !WEXITSTATUS(status))
++        return 0;
++    errno = WIFEXITED(status) ? WEXITSTATUS(status) : EIO;
++    return -1;
++}
++#endif
++
++static int filc_chroot_to_empty_dir(filc_thread* my_thread)
++{
++#if PAS_GLIBC && (defined(__x86_64__) || defined(__aarch64__))
++    if (!runtime_worker_pause_count) {
++        filc_set_errno(EBUSY);
++        return -1;
++    }
++    return FILC_SYSCALL(my_thread, chroot_to_exited_helper());
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
++static pizlonated_return_value native_thunk_zchroot_to_empty_dir(
++    filc_thread* my_thread, void* callee_lower, size_t argument_size)
++{
++    PAS_UNUSED_PARAM(callee_lower);
++    PAS_UNUSED_PARAM(argument_size);
++    FILC_DEFINE_FRAME("zchroot_to_empty_dir");
++    filc_native_frame native_frame;
++    filc_push_frame(my_thread, frame);
++    filc_push_native_frame(my_thread, &native_frame);
++    int result = filc_chroot_to_empty_dir(my_thread);
++    filc_cc_sizer rets_sizer = filc_cc_sizer_create();
++    filc_cc_sizer_add_int(&rets_sizer);
++    filc_cc_cursor rets_cursor = filc_cc_sizer_get_cursor(my_thread, &rets_sizer);
++    filc_cc_cursor_set_next_int(my_thread, &rets_cursor, result);
++    filc_pop_native_frame(my_thread, &native_frame);
++    filc_pop_frame(my_thread, frame);
++    return pizlonated_return_value_create(false, filc_cc_sizer_total_size(&rets_sizer));
++}
++
++static const filc_function_object function_object_zchroot_to_empty_dir = {
++    .object = {
++        .upper = (void*)&function_object_zchroot_to_empty_dir.function,
++        .aux = FILC_AUX_CREATE(
++            FILC_OBJECT_FLAGS_CREATE(
++                FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_READONLY,
++                FILC_SPECIAL_TYPE_FUNCTION,
++                0),
++            (void*)&function_object_zchroot_to_empty_dir.function)
++    },
++    .function = {
++        .fast_entrypoint = (void*)native_thunk_zchroot_to_empty_dir,
++        .generic_entrypoint = native_thunk_zchroot_to_empty_dir,
++        .signature = FILC_GENERIC_SIGNATURE
++    }
++};
++
++PAS_API filc_ptr pizlonated_zchroot_to_empty_dir(filc_thread* my_thread, const filc_origin* origin)
++{
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(origin);
++    return filc_ptr_create_with_object_and_ptr_and_manual_tracking(
++        (filc_object*)&function_object_zchroot_to_empty_dir.object,
++        (void*)&function_object_zchroot_to_empty_dir.function);
++}
++
+ void filc_native_zdump_pas_status(filc_thread* my_thread)
+ {
+     filc_exit(my_thread);

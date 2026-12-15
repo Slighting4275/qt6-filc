@@ -6,6 +6,305 @@ Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles ver
 
 The published checkpoint runs through WebEngine patch `0580` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0580` on 2026-12-10.
 
+## Milestone 2B-2B Part 1 — production build and link
+
+Fresh source preparation exited 0 with patch `0606` in the series. The isolated production source copy applied `0606` with zero fuzz and matched the reviewed change byte for byte. The full preparation still reports the single fuzz match on patch `0072` seen at 0605. Fresh GN output enables `v8_enable_filc_cppgc_stack_roots`, indirect handles, and shared-cage pointer compression. All 3,646 manifest commands retain their GN optimization settings and emit Fil-C stack-root addresses.
+
+The isolated toolchain and production output are under `build/port-tests/filc-stack-root-milestone-2b-2b`. The original `/opt/fil` is the rollback path, with its compiler, header, and runtime checksums recorded in `rollback.sha256`. The bounded build graph is `production-gn/.part1/part1.ninja`. It covers the exact manifest, target-side generators, affected archives, Qt CMake objects and PCH, and the relinks of d8, mksnapshot, WebEngine Core, and QtWebEngineProcess. Build and link logs are under `/tmp/qt-filc-612-resume/milestone-2b-2b-part1`.
+
+The original 2A compiler, `stdfil.h`, and `libpizlo.so` match the recorded checksums. The existing 2B-2A summary has three passes, and a compile-only check with that Fil++ confirmed the 16-byte root record and the 40-byte pthread mutex layout. Direct promotion remains blocked. The fixture runtime exports `zstack_root_records` and predates patch `0023` deferred signal-context support. The 0605 signal-context runtime has the deferred context layout and lacks the root-record export. The 2A compiler also predates patch `0024`. The separate 0024 compiler lacks root-address emission, and the generated V8 builtins use `musttail`.
+
+The build graph runs the Fil-C ABI probe before the first object compile. The probe depends on the staged compiler, header and runtime. Use `ninja -f .part1/part1.ninja d8` from `production-gn` to build V8 and regenerate its snapshot. The 0605 Core comparison target declares 28 shared-library dependencies. Part 2 covers the V8 suite, the Oilpan and V8 fixtures, and sequential offscreen render checks.
+
+### Clean replay of the 0607 production build
+
+Use `scripts/replay-webengine.cpp` to prepare a new sibling of a verified 0607 production directory. Compile it with Fil++ and pass the verified directory, an unused output path, a separate log directory, and the Chromium `gen` path from the original Qt CMake configuration in that order. The four paths can be relative to the checkout.
+
+```sh
+"${FILC_ROOT:-/opt/fil}/bin/fil++" -std=c++20 -O2 scripts/replay-webengine.cpp -o build/replay-webengine-filc
+milestone=build/port-tests/filc-stack-root-milestone-2b-2b
+output=$milestone/production-gn-0607-review
+logs=/tmp/qt-filc-612-resume/milestone-2b-2b-part1-hrKCFa/review-replay
+cmake_gen=build/qt-addons/webengine-config-resumed/src/core/Release/x86_64/gen
+build/replay-webengine-filc "$milestone/production-gn-hrKCFa" "$output" "$logs" "$cmake_gen"
+ninja -C "$output" -f .part1/part1.ninja -j 5 d8 mksnapshot qt-links > "$logs/build.log" 2>&1
+```
+
+The replay keeps the staged Fil-C compiler, generated Chromium prerequisites, and external dependency archives from the bounded recipe. Ninja rebuilds the recipe's V8 and Qt objects, archives, tools, snapshot, and linked binaries in the new directory. The replay removes the explicit `/opt/fil/include` from compile commands and makes the Qt commands use the new output's generated Chromium headers. Its generated include directory exposes the Qt API and permission feature headers from that output. Verify the source patch series separately with `build/qt-filc prepare-webengine --check`.
+
+The milestone's `finish-production-hrKCFa.bash` verifier has a fixed output path. Pass the new output and the directory with `0605-top/results.txt` and `safe_summary.sh` when feeding the existing verifier to Bash.
+
+```sh
+baseline_logs=/tmp/qt-filc-612-resume
+verifier=$baseline_logs/milestone-2b-2b-part1-hrKCFa/finish-production-hrKCFa.bash
+sed -e "s|^out=.*|out=$PWD/$output|" -e "s|^previous=.*|previous=$baseline_logs|" "$verifier" |
+    bash -s -- "$PWD" "$logs" > "$logs/finish-production.log" 2>&1
+```
+
+Build the attached Oilpan, stack-marker, standalone Oilpan, and callable fixtures with the replay V8 compile flags. Link the attached and callable fixtures with the replay's `.part1/response/d8.rsp` inputs after excluding the d8 shell objects. Link the standalone Oilpan and stack-marker fixtures with the replay's `cppgc_base`, `v8_heap_base`, `libv8_libbase.a`, and `libv8_libplatform.a` inputs and their dependencies. Run the fixtures with the replay toolchain's `lib` directory first on the loader search path.
+
+`production-gn-0607-replay` completed all 3,892 build actions. The V8 comparison matched all 1,032 outcomes from 0605. The Core dependency diff, helper loader, four browser smokes, and four Oilpan, stack-root, and callable fixtures passed. The two-argument recursion probe reached 2,561 frames. Logs are under `/tmp/qt-filc-612-resume/milestone-2b-2b-part1-hrKCFa/replay/`.
+
+### Staged compiler crash
+
+The ABI probe reduced to `void f() {}`. The old bootstrap compiled `FilPizlonator.cpp` with Fil++, then linked the lowered object and Fil-C shims into the native LLVM build. The compiler crashed in `calleeEntrypointThunk` while inserting an instruction. Recompiling the same pass source with the original native Clang command and relinking against the existing LLVM archives fixed both the empty function and the full ABI probe. The candidate is under `build/port-tests/filc-stack-root-milestone-2b-2b/compiler-candidate`. Its `checks/compile-abi.bash` accepts `FILC_DIAG_COMPILER` to select the compiler. Pass `checks/compiler-thunk.cpp` by absolute path for the small case, or omit the argument for the original probe. Commands, logs and compiler, header and runtime checksums are under `/tmp/qt-filc-612-resume/milestone-2b-2b-part1/native-compiler`.
+
+With the staged runtime, newly compiled stack-root and deferred signal-context fixtures each passed five runs at both `-O0` and `-O2`. The three 2B-2A Oilpan and V8 fixtures also passed after relinking the existing fixture objects against that runtime. The `musttail` regression passed with root recording at `-O1`, `-O2`, and `-O3`.
+
+The isolated build graph now uses the candidate. The previous compiler is saved beside it as `stage/bin/filcc-clang-20.before-native-rebuild`.
+
+### Unoptimized tail calls
+
+The staged compiler's `-O0` build of the two-translation-unit tail-call fixture overflowed the stack with root-address recording on and off. Clang spilled the incoming pointer to the stack, and the Fil-C pass lowered the guaranteed tail call to an ordinary call because it could not prove the pointer remained rooted by the caller. Fil-C patch `0025` recognizes a reload from an unescaped entry-block slot with a single dominating store of the incoming argument. Reassigned, escaped, and volatile slots retain the frame. [Compiler patch](../patches/filc/0025-preserve-musttail-through-unoptimized-parameter-spills.patch) · [Regression](../tests/filc/musttail-after-call.cc)
+
+The isolated patched compiler passed the ten-million-hop regression at `-O0` through `-O3` with root-address recording on and off. The ABI probe passed, and the stack-root and deferred signal-context fixtures each passed five runs at `-O0` and `-O2`. Forward and reverse patch replay passed with zero fuzz and byte-for-byte comparisons. The binary and logs are in `compiler-candidate/tail-spill`. The 0606 production graph continues with its original staged compiler and uses `-O1` through `-O3`.
+
+### Production build resumed on December 12
+
+`qt-filc-0606-d8.service` resumed the bounded Ninja graph after the previous Ninja process stopped at action 214 of 331. It resumed with 117 pending actions. The interrupted run had left a duplicate compiler process, which was stopped after confirming both instances targeted the same object. The resumed log is `d8-resumed-build.log` in the Part 1 log directory.
+
+`qt-filc-0606-verify.service` runs `checks/finish-production.bash` from the milestone directory. After the d8 build, it checks snapshot artifacts, startup and staged runtime resolution, then compares the top-level V8 results to 0605. A clean comparison starts the Core and helper build, checks Core's SONAME and shared-library dependencies against 0605, verifies the helper's loader paths, and runs the four browser checks sequentially. Its progress is in `finish-production.log`. The Core and helper link, the 1,032-case V8 comparison, and the browser results are pending.
+
+All 117 resumed build actions completed, including the `mksnapshot` link, snapshot generation and the d8 link. The first verification attempt's startup probe omitted the V8 runner's `--no-wasm-trap-handler` flag and reached unsupported inline assembly. With the same flags as the runner, d8 passed the startup probe and the verifier began the top-level V8 comparison.
+
+The precise-handle fixture was relinked to the staged runtime and passed. The previously relinked attached Oilpan, standalone Oilpan and V8 stack-marker fixtures also passed on rerun. The loader resolved all four to the staged `libpizlo.so`. Logs are in `root-fixtures-resume.KLB2yS` in the Part 1 log directory.
+
+## Milestone 2B-2A — attached Oilpan cage registration
+
+WebEngine patch `0606` adds the process-wide Oilpan reservation to V8's shared stack scanner during heap setup, before worker threads can capture stack-root records. It uses the same reservation capability and bounds as standalone Oilpan. Forward and reverse patch replay passed with zero fuzz and exact source comparisons. [Patch](../patches/qtwebengine/0606-register-oilpan-cage-with-filc-stack-scanner.patch)
+
+The attached fixture requests `kMayContainHeapPointers` for both collections. A separate frame holds the raw interior roots and main-thread handles so the second collection runs after that frame exits and the parked worker joins. [Attached fixture](../tests/webengine/v8-filc-attached-oilpan-roots.cpp)
+
+| Isolated verification | Result |
+| --- | --- |
+| Attached V8 and populated Oilpan | Pass. The first collection retained both raw interior roots, the Oilpan-traced JavaScript reference, and the main-thread and parked-worker scoped handles. It reclaimed the unreachable Oilpan object. The second collection finalized both survivors and cleared all three JavaScript weak observers. |
+| Standalone Oilpan interior roots | Pass. The first collection retained both interior roots and reclaimed the unreachable object. The second collection reclaimed both survivors after scope exit. |
+| V8 stack-marker smoke | Pass. Current-thread and parked-worker snapshots reported the expected raw and explicitly registered tagged roots. |
+
+All 3 fixtures passed with 0 failures and 0 timeouts. Fil++ rebuilt 156 isolated link inputs at `-O1` with stack-root address emission using the Milestone 2A compiler, headers, and runtime. The fixture itself used the original `-O3` profile. All three fixtures resolved the same staged runtime and ran from `build/port-tests/filc-stack-root-milestone-2b-2a`. Read the run with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/milestone-2b-2a/final-run`.
+
+### Milestone 2B-2B local 0607 promotion
+
+`build/qt-webengine-0607` selects the verified workspace install. Set `FILC_ROOT` to its `toolchain` directory and `QT_FILC_DESKTOP_INSTALL_PREFIX` to its `qt` directory when using `build/qt-filc-0607`. The staged browser helper selects the same Fil-C runtime as the browser smokes. The install uses the workspace's existing Chromium and desktop dependency directories.
+
+- The compiler and runtime passed the stack-root ABI, signal-context, incoming-root, and `musttail` checks. The hashes for the compiler, headers, runtime, and linked WebEngine and V8 artifacts are in `staged.sha256` under `/tmp/qt-filc-612-resume/milestone-2b-2b-part1-hrKCFa/promotion/`. The recorded `/opt/fil` hashes still match the rollback baseline.
+- Fresh source preparation applied `0606` and `0607` without fuzz. GN enabled `v8_enable_filc_cppgc_stack_roots`, shared-cage compression, and indirect V8 handles. All 3,646 objects in `build/port-tests/filc-stack-root-milestone-2b-1/manifests/promotion-root-record-objects.txt` were present in the clean replay graph. The 64 regular generated builtin shards retain root-address recording.
+- The staged `mksnapshot` regenerated the builtin sources and embedded snapshot. The Core SONAME and declared dependencies matched 0605. The loader resolved the staged runtime for d8, `mksnapshot`, and `QtWebEngineProcess`.
+- All 1,032 V8 outcomes matched 0605, with 867 passes and zero timeouts. The precise-handle, attached and standalone Oilpan, V8 stack-marker, and callable fixtures passed. Page, Widgets, Quick, and WebView rendering passed. The normal `test-addon` command also passed all three browser modes with the staged runtime.
+
+The staged HTTPS smoke passed all six sites on two runs. Three sites loaded and passed their page checks, and three returned the expected certificate errors. Chromium's network log recorded TLS 1.2, TLS 1.3, and HTTP/2. An earlier run received a connection reset while loading the expired-certificate site.
+
+The `es6`, `es7`, `es8`, `es9`, `harmony`, and `ignition` runs matched 0605 case for case. Both runs had 863 passes, 7 failures, 2 Fil-C traps, 38 skips, and 2 timeouts in 912 cases. The strict comparator flags both shared timeouts, `big-weakmap.js` and `promise-all-overflow-1.js`. The top-level triage found two applicable upstream skips, `cross-realm-filtering.js` and `packed-elements.js`, and the intentional crash in `verify-check-false.js`. The regular `stack-traces-overflow.js` run still fails its inherited `Error.stack` assertion. Logs are under `promotion/next/` in the Part 1 log directory.
+
+### Chromium Linux process sandbox
+
+Removing `--no-sandbox` from the staged 0607 page smoke reaches Chromium's user-namespace probe, which aborts at Fil-C glibc's `clone` stub with exit 133. The host passed both the user-namespace and the combined user, PID, and network namespace probes. A Fil-C C fixture reproduced the `clone` abort and Chromium's unsupported `seccomp` syscall. Plain Fil-C `fork` followed by `unshare(CLONE_NEWUSER)` returned `EINVAL`. Fil-C's supported `prctl` path installed a filter and denied the fixture's `getpid` call.
+
+`page-smoke --require-sandbox` checks the renderer's PID namespace depth, `NoNewPrivs`, seccomp mode, and filter count against the browser's inherited state. The standard page smoke exits 0. The same unsandboxed run with the assertion exits 6. The sandbox-enabled run still exits 133 before creating a renderer. Logs and the reduced C fixture are in `/tmp/qt-filc-612-resume/milestone-2b-2b-part1-hrKCFa/sandbox/`.
+
+Fil-C patch `0028` adds a typed filter installer that validates and copies the BPF program, sets no-new-privileges, and installs the filter with kernel thread synchronization. WebEngine patch `0608` selects that installer and probes kernel support through the same interface. The Fil-C C regression verifies filter enforcement and no-new-privileges on the caller and an existing worker at `-O0` and `-O2`. The isolated Core relink uses the new runtime. With the browser sandbox disabled, all four browser smokes, all six HTTPS cases, and all four Oilpan, stack-root, and callable fixtures passed. With the browser sandbox enabled, startup still exits 133 at the `clone` stub.
+
+Fil-C patch `0029` adds a private entry point to the native glibc fork path. It accepts user, PID, and network namespace flags and retains glibc's existing fork callbacks, locks, child TID setup, and cleanup. FilCC emitted the two patched libc objects. The control linked them to glibc 2.44's static archive and passed ordinary fork, user-only, combined user/PID/network, and PID-only fork inside a user namespace. It checked namespace identity, fork callbacks with a live worker, and rejection of a shared-address-space flag. The glibc version map places the entry point under `GLIBC_PRIVATE`.
+
+`scripts/glibc-asm-constants.cpp` generated 16 assembly-constant headers through the glibc Make rules using FilCC to evaluate the C expressions. Build the generator with Fil++ and pass its path as the Make variable `PYTHON` for the header targets. For those targets, the legacy script name is an argument to the generator. This path invokes no interpreter.
+
+Fil-C patch `0030` connects the checked libc fork API to Fil-C's file table, GC, and thread bookkeeping, then calls the native glibc entry point from `0029`. WebEngine patch `0609` routes Chromium's namespace launches through that API and uses libc's child TID setup. The PID-namespace child checks that it is single-threaded before dropping capabilities. Both checked libc fork objects and both Chromium objects compile.
+
+The full runtime relink using FilCC-generated native objects exits 133 at `zcpuid_count`. Disassembly shows that the rebuilt callee expects one member of a pointer pair in an argument register where the staged native forwarder passes the pair on the stack. The isolated control with the original trusted object and a FilCC-built forwarding bridge passes ordinary fork, zero flags, invalid flags, and a missing namespace backend. Both seccomp controls pass with that bridge.
+
+Compiler patch `0031` adds `-mllvm -filc-x86-native-abi` for the trusted x86-64 IR build. The option restores the register limits used by the native ABI. The `zcpuid_count` pointer pairs now occupy the same stack slots expected by the staged forwarders. The default Fil-C lowering produced the same signature before and after the patch. The full runtime rebuilt with the option passes four fork controls and both seccomp profiles.
+
+`scripts/glibc-asm-constants.cpp` also handles the C-locale transliteration input. The 1,659 entries produced four arrays that match the staged libc byte for byte. The checked libc build exits 0 with the generator and the GDB helpers excluded through `gen-py-const-headers=`, `pretty-printers=`, and `tests-printers=`. The freshly linked checked libc exports `pizlonated_zfork_in_namespaces@@GLIBC_PRIVATE`. Checked fork passed ordinary fork with atfork callbacks, invalid flags, and `ENOSYS` when the native backend symbol is absent. Both seccomp profiles passed with the rebuilt libc and runtime loaded.
+
+The isolated WebEngine Core relink and loader check pass, and its SONAME and declared dependencies match the previous Core. The attached and standalone Oilpan, V8 stack-root, and callable fixtures pass with the rebuilt runtime and libc. The page smoke exits 0 with the sandbox disabled. With the sandbox enabled, Chromium reaches its namespace credential check and exits 133 after the native fork lookup returns `ENOSYS` (38). The loader uses the staged `libyolocimpl.so`, which lacks the `0029` native fork export. The sandbox log directory contains the `native-abi-*`, `locale-*`, and `fork-wiring-*` logs and the isolated build path in `fork-wiring.path`.
+
+Compiler patch `0032` adds `-mllvm -filc-trusted-native-codegen` for the x86-64 native libc and loader build. The mode uses native ELF argument passing and version scripts. It restores the native variadic lowering for calls such as `semctl`, which reads a union through `va_arg`. The native libc compile uses `-U__FILC__` and `-U__PIZLONATOR_WAS_HERE__` so the CPUID header emits native instructions. [LLVM 20.1.8 x86-64 variadic lowering](https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-20.1.8/clang/lib/CodeGen/Targets/X86.cpp)
+
+The native libc build exits 0 with the C/C++ generators and GDB helpers excluded. The isolated `libyolocimpl.so` exports `__libc_fork_in_namespaces@@GLIBC_PRIVATE`. The checked fixture passes ordinary fork, user-only fork, combined user/PID/network fork, and PID-only fork inside a mapped user namespace. Both seccomp profiles and all four Oilpan, stack-root, and callable fixtures pass with the native libc loaded.
+
+WebEngine loads the new native libc and the page smoke exits 0 with the sandbox disabled. Sandbox startup proceeds past the namespace fork and exits 133 in Chromium's credential setup. The user-namespace probe child has three OS threads before the capability drop, which requires a single-threaded process. The sandbox log directory contains the `yolo-native-*` logs and the isolated build path in `yolo-native-work.path`.
+
+Fil-C patches `0033`–`0034` and WebEngine patches `0610`–`0612` pause the Fil-C collector and scavenger around single-threaded namespace credential setup, confine the process root via an exited helper (`zchroot_to_empty_dir`), and resume workers before installing the seccomp-BPF filter. Patch `0033`'s `stdfil.h` declaration was updated to use `filc_bool` so C11 translation units (`filc/src/runtime.c` and `user-glibc-2.44`) compile cleanly without `<stdbool.h>`.
+
+With `0033`–`0034` and `0610`–`0612` active, the sandboxed renderer reached `/page1.html` inside its PID namespace (`PID 1`) and terminated with exit code `159` (`SIGSYS`). Rebuilding the patched Fil-C runtime triad (`libyolocimpl.so`, `libpizlo.so`, `libc.so.6666`) and isolating Chromium's `RendererProcessPolicy` in `build/port-tests/webengine-sandbox-sigsys` reproduced the exact `SIGSYS` on `pthread_create()` and bisected it to syscall `204` (`__NR_sched_getaffinity`). During `start_thread`, Fil-C masks all signals and calls `pthread_getattr_np`, which invokes `sched_getaffinity(pd->tid, ...)`. Chromium's `RestrictSchedTarget` returned `RewriteSchedSIGSYS()` (`SECCOMP_RET_TRAP`) for `pid != 0 && pid != target_pid`; because `SIGSYS` was blocked (and Fil-C delivers signals with copied register state rather than synchronous `ucontext_t` writeback), the kernel terminated the process with `SIGSYS`.
+
+WebEngine patch `0613` avoids `SIGSYS` rewriters on Fil-C in `RestrictSchedTarget` (allowing read-only scheduling queries directly and returning `EPERM` for mutating calls targeting other TIDs) and in `baseline_policy.cc` for `__NR_fstatat_default` (returning `fs_denied_errno`, since Fil-C's `fstat()` uses `__NR_fstat` directly). Forward and reverse patch replay passed with zero fuzz. The isolated `renderer-seccomp-smoke` fixture passed end-to-end inside a real user/PID/net namespace (`pid=1`), chroot, and `RendererProcessPolicy` seccomp-BPF filter with four concurrent pthreads and Fil-C GC cycles (`exit 0`), alongside `seccomp-thread-group` and `namespace-worker-pause`. [Patch 0613](../patches/qtwebengine/0613-avoid-sigsys-rewriters-in-filc-seccomp-policy.patch) · [Renderer seccomp fixture](../tests/webengine/renderer-seccomp-smoke.cpp)
+
+Rebuilding `QtWebEngineCore` in `build/qt-addons/webengine-config-resumed` with patches `0608`–`0613` and relinking `libQt6WebEngineCore.so.6.12.1` against the patched Fil-C runtime triad eliminated the `SIGSYS` (`159`) completely. The sandboxed renderer entered `v8::internal::Sandbox::Initialize` inside its PID namespace (`PID 1`) and hit `filc safety error: out of memory` in `zsys_mmap` because `SandboxLinux::LimitAddressSpace()` lowered `RLIMIT_DATA` below Fil-C + V8's virtual address space reservation. WebEngine patch `0614` skips the `RLIMIT_DATA` cap on Fil-C alongside ASan/MSan/TSan/LSan (while still caching `AmountOfVirtualMemory()`). Forward and reverse patch replay passed with zero fuzz. With `0614` relinked, `page-smoke --require-sandbox` passed **3 of 3 consecutive runs** (`exit 0`, `NSpid=3/1 NoNewPrivs=1 Seccomp=2 filters=1/0`), completing all 33 JS/DOM/fetch/navigation checks inside the full Chromium Linux process sandbox. [Patch 0614](../patches/qtwebengine/0614-skip-rlimit-data-address-space-cap-on-filc.patch)
+
+### WebEngine GPU acceleration (ANGLE, Skia Ganesh, Intel Lunar Lake Iris)
+
+Removing `--disable-gpu` with the Chromium Linux process sandbox enabled uncovered five Fil-C compatibility issues across ANGLE, Qt WebEngine's Ozone EGL helper, Skia, bundled zstd, and Fil-C's syscall table:
+
+- **ANGLE `EGLAttrib` pointer capabilities (`0615`):** `ui/gl/gl_display.cc` cast `const char**` feature-override arrays to integer `EGLAttrib` (`long`), stripping their Fil-C capabilities before `third_party/angle/src/libANGLE/Display.cpp` hashed and read them in `EGLStringArrayHash`. Encoding/decoding pointer-valued `EGLAttrib`s via `zptrtable` fixed both Xvfb Mesa softpipe and Intel Iris ANGLE initialization. [Patch 0615](../patches/qtwebengine/0615-preserve-angle-egl-attrib-pointer-capabilities-on-filc.patch)
+- **Ozone `EGLHelper` null device extensions (`0616`):** `EGLHelper::getDrmRenderNodeFilePath` passed a null `eglQueryDeviceString(..., EGL_EXTENSIONS)` result directly to `strstr`. Guarding null `deviceExtensions` falls back cleanly to `/dev/dri/renderD128`. [Patch 0616](../patches/qtwebengine/0616-guard-null-egl-device-extensions-in-egl-helper.patch)
+- **Fil-C `SYS_kcmp` (`KCMP_FILE`) syscall (`0035`):** Mesa Iris's `os_same_file_description` invokes `syscall(SYS_kcmp, pid, pid, KCMP_FILE, fd1, fd2)` during GBM DMA-BUF export (`gbm_bo_create_with_modifiers`). Adding `zsys_kcmp` (restricted to `KCMP_FILE == 0`, pure scalar arguments) to `libpizlo.so` unblocked Intel Iris GBM shared-image creation. [Patch 0035](../patches/filc/0035-support-kcmp-file-syscall.patch)
+- **Skia `SkArenaAlloc` capability preservation (`0617`):** `SkArenaAlloc::allocObjectWithFooter` aligned pointers through `uintptr_t` bitmasking, and `SkArenaAlloc` stored `FooterAction*` and `previousDtor` at unaligned offsets inside the 9-byte `Footer`, losing Fil-C capabilities during `GrOpFlushState::reset()`. Switching alignment to provenance-preserving offset arithmetic and encoding `FooterAction*` / `previousDtor` via `zptrtable` fixed Skia Ganesh hardware rasterization. [Patch 0617](../patches/qtwebengine/0617-preserve-skia-arena-alloc-capabilities-on-filc.patch)
+- **Bundled zstd loop-alignment inline asm (`0618`):** `zstd_decompress_block.c` emitted `.p2align` inline assembly on x86-64, which tripped Fil-C when Mesa Iris decompressed its shader disk cache via `libQt6WebEngineCore.so.6`'s `ZSTD_decompress`. Guarding the three x86-64 alignment blocks with `!defined(__FILC__)` fixed shader disk-cache loading without `MESA_SHADER_CACHE_DISABLE`. [Patch 0618](../patches/qtwebengine/0618-disable-zstd-loop-alignment-asm-on-filc.patch)
+- **Chromium `base::StrictNumeric` pointer arithmetic (`0619`):** `base::internal::operator+(L*, StrictNumeric<R>)` and `operator-(L*, StrictNumeric<R>)` in `base/numerics/checked_math.h` converted `lhs` to `uintptr_t`, ran the overflow check, and returned `reinterpret_cast<L*>(result)`, stripping the Fil-C capability on every `ptr + checked_numeric.ValueOrDie()` expression (including `WebGLRenderingContextBase::ReadPixelsHelper`'s `Uint8Array` destination pointer). Reattaching `lhs`'s capability via `zmkptr` on `__FILC__` fixed `gl.readPixels` end-to-end. [Patch 0619](../patches/qtwebengine/0619-preserve-checked-math-pointer-capabilities-on-filc.patch)
+
+All six patches (`0035`, `0615`–`0619`) passed forward and reverse replay with zero fuzz. With the full Chromium Linux process sandbox and Mesa shader disk cache both enabled, `browser-smoke widgets`, `browser-smoke quick`, `page-smoke --require-sandbox`, and `webgl-smoke` (including `gl.readPixels` into a JS `Uint8Array`, verifying `rgba=64,128,191,255` from `gl.clearColor(0.25, 0.5, 0.75, 1.0)`) all passed (`exit 0`) on Intel Lunar Lake Iris (`DISPLAY=:0`, Mesa 24.3.4), reporting `WebGL 2.0 (OpenGL ES 3.0 Chromium) | Google Inc. (Intel) | ANGLE (Intel, Mesa Intel(R) Graphics (LNL), OpenGL ES 3.2)`. [WebGL smoke](../tests/webengine/webgl-smoke.cpp)
+
+## Milestone 2B-1 — precise V8 roots verified in isolation
+
+The active 0605 GN output and the Qt CMake GN output both select `use_filc=true`, pointer compression with a shared cage, and `direct_handle=false`. The root-record feature is off in those builds. Ordinary V8 collection uses indirect handle slots from main-thread HandleScopes, local heaps at safepoints, archived threads, and the persistent handle tables. Fil-C JavaScript shadow frames also have explicit root descriptors for tagged interpreter slots and builtin spills. Precise object pinning is a separate setting from handle visitation. The default major GC scan mode is `kNone` for conservative scanning, which the fixture checked while the worker was parked. The source audit found the selective pinning scope in V8 and its analysis tools, with zero call sites in the production Chromium C++ sources. Keep indirect handles and the precise frame visitors for 2B-2.
+
+| Isolated verification | Result |
+| --- | --- |
+| V8 full GC with attached, populated Oilpan | Pass. Main-thread HandleScope and parked-worker LocalHandleScope slots kept their JavaScript objects alive. A traced reference from a rooted Oilpan object also survived. Weak observers cleared after the scopes and traced reference expired. The same collections finalized an unrooted Oilpan object first and its rooted peer after release. The fixture used the production handle ABI and `kNoHeapPointers` for the embedder. |
+| Populated Oilpan with interior stack roots | Pass. The Milestone 2A binary used the staged root-record runtime and reclaimed both retained objects on the second collection after scope exit. |
+
+Two fixtures passed with zero failures and zero timeouts. Run summaries are under `/tmp/qt-filc-612-resume/milestone-2b-1/final-run`. Read them with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/milestone-2b-1/final-run`. The Fil++ fixture and promotion-only GN output are under `build/port-tests/filc-stack-root-milestone-2b-1`.
+
+## Milestone 2A — isolated stack-root ABI verified
+
+On 2026-12-11, paired the experimental Fil++ from `build/port-tests/v8-filc-dead-direct-roots/compiler-build/compiler/bin` (root emission through Fil-C patch `0012`) with the experimental `stdfil.h` and `libpizlo.so` from `build/port-tests/v8-filc-js-heap/runtime` (root records through `0013`). The existing compiler and runtime implementations agree on the root metadata layout. The isolated profile in `build/port-tests/filc-stack-root-milestone-2a` pins the header at compile time and places the staged runtime first in the linker's library search and the executables' RPATH. The loader resolved all three binaries to that runtime with library overrides cleared.
+
+| ABI boundary | Installed or earlier layout | Milestone 2A layout |
+| --- | --- | --- |
+| Frame slots and origin | Standard parent/origin header and `N` capability lower slots. The 48-byte function origin ends in padding at byte 44. | `-mllvm -filc-probe-root-addresses` appends `N` paired address words after the lower slots. Byte 44 holds the layout tag and the lower count stays `N`. |
+| Origin extensions | Standard frame origin and optional exception-handling suffix. | V1 scans recorded addresses. V2 also saves and restores the address lane across `setjmp`/`longjmp`. V3 puts a pointer to a 64-bit-word liveness bitmap eight bytes before the usual origin. A null bitmap permits conservative scanning. |
+| Snapshot output | Installed `stdfil.h` and runtime provide `zstack_scan` for frame descriptions. | `zstack_root_records` emits 16-byte, 8-byte-aligned records with an arena offset at byte 0 and a numeric frame address at byte 8. Both fields carry no capability. |
+| C++ object layout | Before V8 patch `0546`, the release build used the 8-byte `absl::Mutex` state word. Mixing those objects with newer ones shifted `MarkingWorklists` fields and left `Marker` undersized. | All rebuilt V8 and Oilpan objects use the 40-byte pthread-backed `std::mutex` and the same stack probe configuration. |
+
+Fil++ rebuilt 20 translation units, including all seven CppGC jumbo objects, `v8_heap_base`, `v8_libbase`, `v8_libplatform`, and all fixture sources. The prebuilt third-party and system libraries use the compatible standard frame layout.
+
+| Fixture | Result |
+| --- | --- |
+| Populated Oilpan interior roots | Pass. The first atomic collection retained two interior roots, and the second reclaimed their objects after scope exit. |
+| V8 stack-marker and tagged-root smoke | Pass. The current-thread and parked-worker paths reported the expected raw and explicitly registered tagged roots. |
+| Tagged roots through collection | Pass. An isolated C++ fixture ran Fil-C and Oilpan collections with a full tagged root on the main thread and a compressed tagged root on a parked worker. Oilpan's scan hook fed the parked snapshot to its marking visitor. An unregistered numeric tag did not retain its object. Both registered objects were reclaimed after scope exit and worker join. |
+
+Three fixtures passed with zero failures and zero timeouts. Logs and the artifact manifest are under `/tmp/qt-filc-612-resume/milestone-2a`. Read the results with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/milestone-2a/final-run`. Production WebEngine integration and automatic numeric tagged-root coverage remain Milestone 2B.
+
+## Local checkpoint through patch 0605
+
+Fil-C interpreter entry resets the function’s bytecode age and dispatches to lazy compilation when GC has flushed the bytecode. `GetActiveBytecodeArray` retains its type checks. Forward and reverse patch checks passed with zero fuzz, and fresh source preparation with `build/qt-filc prepare-webengine --check` exited 0. [Patch](../patches/qtwebengine/0605-reenter-filc-lazy-compilation-after-bytecode-flushing.patch)
+
+The four-thread LLD relinks of `d8-filc-0605-lld` and WebEngine Core passed. `0605-d8-link.rsp` and `0605-core-objects.rsp` use the Fil++-compiled `v8_snapshot_jumbo_1.o` directly and retain the 0602 and 0604 object inputs. The isolated Core in `build/port-tests/webengine-filc-bytecode-flushing` matched the 0604 SONAME (`libQt6WebEngineCore.so.6`) and all 28 declared shared-library dependencies. Page, Widgets, Quick and WebView each passed with exit 0. Quick and WebView reached the render pass marker on the concurrent run and exited 0 on sequential reruns.
+
+The three focused fixtures passed in both the targeted and top-level runs. The top-level V8 run exited 4 with 867 passes, 2 test failures, 2 ABI checks, 161 skips and zero timeouts across 1,032 cases. The sanitized comparison against 0604 showed zero new non-pass outcomes and three additional passes. The four remaining results are the known configuration and toolchain deltas for the cross-realm fixture, the stack-trace fixture, the young-generation requirement and the intentional `CHECK` fixture.
+
+Logs are under `/tmp/qt-filc-612-resume`. Inspect the top-level run only with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/0605-top`.
+
+## Populated Oilpan fixture verified at 0605
+
+The 0600 marker-only relink mixed two C++ layouts. Patch `0546` changed `v8::base::Mutex` from `absl::Mutex` to a pthread-backed `std::mutex` under Fil-C. The rebuilt `BasicMarkingState` used the resulting `MarkingWorklists` offsets, while the older `Heap::StartGarbageCollection` object still allocated the smaller `Marker`. Fil-C caught the mismatch during marking initialization.
+
+Rebuilt `v8_filc_cppgc_stack_roots_smoke`, all seven `cppgc_base` jumbo objects, `v8_heap_base`, `v8_libbase` and `v8_libplatform` with the existing experimental Fil-C profile. Used the probe GN compile flags and the current `v8_libbase` source list, which includes `filc-address-space.cc`. Recreated the two support archives and linked with four-thread LLD. The compile commands, link response file and verification logs are in `/tmp/qt-filc-612-resume/oilpan-0605`.
+
+`build/port-tests/v8-filc-heap-integration/gn-out/v8_filc_cppgc_stack_roots_smoke_0605` exited 0 with the matching experimental runtime from `build/port-tests/v8-filc-js-heap/runtime/stage/lib`. The first atomic collection kept two objects reachable through live interior pointers and reclaimed an unreachable object. The second reclaimed the two survivors after their roots left scope. This verifies the opt-in Oilpan path on a populated heap.
+
+## Local checkpoint through patch 0604
+
+The Fil-C root visitor now scans the tagged interpreter header slots during marking and evacuation so the cached feedback vector follows compaction. The keyed-store handler reloads its feedback vector from this header before passing it through CEntry. The interpreter entry, profiling entry and generator resume share this layout. Forward and reverse patch checks passed with zero fuzz. Fresh source preparation with `build/qt-filc prepare-webengine --check` exited 0. [Patch](../patches/qtwebengine/0604-visit-filc-interpreter-header-roots.patch)
+
+Fil++ rebuilt `v8_base_without_compiler_jumbo_16.o` in `/tmp/qt-filc-612-resume/0604-clean-objects`. Both four-thread LLD relinks passed. `0604-clean-d8-link.rsp` and `0604-core-objects.rsp` use the 0604 frame object directly and retain the 0602 and 0603 object substitutions. The isolated Core in `build/port-tests/webengine-filc-interpreter-header-roots` matched the 0603 SONAME (`libQt6WebEngineCore.so.6`) and all 28 declared shared-library dependencies. The page, Widgets, Quick and WebView offscreen checks each passed with exit 0.
+
+`test/mjsunit/migrations.js` passed three consecutive focused runs with compaction enabled. The top-level V8 run exited 4 with 864 passes, 2 test failures, 5 ABI checks, 161 skips and zero timeouts across 1,032 cases. The pass count rose from 863 at 0603 as `migrations.js` moved from an ABI check to a pass. The sanitized comparison showed no new non-pass test paths. Three existing test failures now report the same ABI check, for a total of three distinct ABI checks across the suite.
+
+Logs are under `/tmp/qt-filc-612-resume`. Inspect the top-level run only with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/0604-top` and use the same helper for `0604-migrations-1` through `0604-migrations-3`.
+
+## Local checkpoint through patch 0603
+
+Updated the V8 snapshot deserializer lookup for Fil-C metadata compatibility. Fresh source preparation with `build/qt-filc prepare-webengine --check` passed with patch 0603 installed. [Patch](../patches/qtwebengine/0603-restore-managed-external-reference-capabilities.patch)
+
+The Fil++ compile and four-thread LLD relinks of `d8-filc-0603-lld` and WebEngine Core passed. Both response files, `0603-d8-link.rsp` and `0603-core-objects.rsp`, use the compiled 0603 snapshot object and carry over both 0602 object substitutions. The isolated Core in `build/port-tests/webengine-filc-snapshot-metadata` matched the 0602 SONAME and declared shared-library dependencies. The offscreen page, Widgets, Quick and WebView rendering checks all passed with exit 0.
+
+The focused snapshot test passed, and the six-case run finished with 5 passes, 1 skip, and zero failures, ABI checks or timeouts. The top-level V8 run exited 4 with 863 passes, 5 test failures, 3 ABI checks, 161 skips and zero timeouts across 1,032 cases. `test/mjsunit/serialize-deserialize-now.js` passed, improving on 862 passes and 4 ABI checks at 0602. The sanitized comparison showed no new failures or ABI checks.
+
+Build and test logs are under `/tmp/qt-filc-612-resume`. Inspect the top-level run only with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/0603-top`.
+
+## Local checkpoint through patch 0602
+
+The main and concurrent major marking visitors both call `SharedFunctionInfo::CompareExchangeAge` when aging bytecode. Its direct cast from the numeric heap address dropped the Fil-C capability before the 16-bit atomic write. The accessor now resolves the field through `base::AddressToPointer` and keeps the existing relaxed compare-and-swap. [Patch](../patches/qtwebengine/0602-preserve-the-v8-function-age-field-capability.patch)
+
+Fresh source preparation with `build/qt-filc prepare-webengine --check` exited 0. Both affected Fil-C jumbo compiles and the four-thread LLD relinks of `d8-filc-0602-lld` and WebEngine Core exited 0. Both link response files (`0602-d8-link.rsp` and `0602-core-objects.rsp`) use `v8_base_without_compiler_jumbo_21.o` and `v8_base_without_compiler_jumbo_25.o` directly from `/tmp/qt-filc-612-resume/0602-objects`. Reuse these substitutions for subsequent incremental relinks. The isolated Core in `build/port-tests/webengine-filc-function-age` passed the offscreen page, Widgets, Quick and WebView rendering checks, each with exit 0.
+
+The six-test runner exited 4 with 3 passes, 2 test failures, 1 ABI check, zero skips and zero timeouts. All six cleared the major marking ABI check. `test/mjsunit/empirical_max_arraybuffer.js`, `test/mjsunit/regexp-match-global-atom-cache.js` and `test/mjsunit/unbox-double-arrays.js` passed. `test/mjsunit/array-buffer-limit.js` and `test/mjsunit/huge-typedarrays.js` reached test check mismatches. `test/mjsunit/serialize-deserialize-now.js` reached an ABI check in `Deserializer::ReadRawExternalReference`. Inspect the subset through `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/0602-marking-subset`.
+
+The top-level V8 run exited 4 with 862 passes, 5 test failures, 4 ABI checks, 161 skips and zero timeouts across 1,032 cases. The three subset passes also passed in the top-level run, up from 859 passes at 0601. The safe summaries showed no new non-pass test paths and zero major marking ABI checks. Inspect this run only with `bash /tmp/qt-filc-612-resume/safe_summary.sh /tmp/qt-filc-612-resume/0602-top`.
+
+## Local checkpoint through patch 0601
+
+V8 uses each Fil-C shadow frame's own descriptor to enumerate its tagged roots. Typed frames with JavaScript linkage also use the descriptor when present. Rebuilt `v8_base_without_compiler_jumbo_16.o` and incrementally relinked `d8-filc-0601-lld` and WebEngine Core with four-thread LLD. The isolated Core in `build/port-tests/webengine-filc-frame-descriptors` passed all four offscreen render checks (page, Widgets, Quick and WebView). [Patch](../patches/qtwebengine/0601-use-own-filc-frame-descriptors-for-root-iteration.patch)
+
+The top-level V8 run covered 1,032 cases with 859 passes, 3 test failures, 9 ABI checks, 161 skips and zero timeouts. `test/mjsunit/object-literal-gc.js` moved from failure to pass, and every previous pass remained a pass.
+
+Six ABI checks reach major marking through `MarkCompactCollector::ProcessMarkingWorklist` or `ConcurrentMarking::RunMajor`. Inspect V8 run directories only with `bash /tmp/qt-filc-612-resume/safe_summary.sh <run-dir>`. The verified top-level run is `/tmp/qt-filc-612-resume/0601-top`.
+
+## Local checkpoint through patch 0600
+
+Oilpan skips stack enumeration when its allocated page memory is zero. The page accounting covers normal and large pages, and the marker still visits its persistent roots before checking page memory. Rebuilt `cppgc_base_jumbo_4.o` and relinked `d8-filc-0600` and WebEngine Core. Fresh source preparation and all four WebEngine render tests passed. The isolated Core library is in `build/port-tests/webengine-filc-empty-oilpan`. [Patch](../patches/qtwebengine/0600-skip-stack-root-scan-for-empty-oilpan-heaps.patch)
+
+The 28-case subset finished with 18 passes, one test failure, eight other runtime validation results, and one skip. `regress-1400809.js` passed. All 28 cases advanced past the original Oilpan stack-root validation. The top-level run finished with 858 passes, four test failures, nine runtime validation results, and 161 skips across 1,032 cases. Every previous pass remained a pass.
+
+The opt-in stack-root smoke fixture passed 10/10 on the experimental Fil-C toolchain. The populated-Oilpan baseline executable passed. Recompiling its marker target from the current tree reached the same initialization validation failure with both the earlier and patched marker source, so the rebuilt populated fixture remains pending.
+
+- V8 registers handle-table roots and enumerates tagged values in Fil-C JavaScript shadow frames, including builtin spill slots.
+- Oilpan visits its persistent roots separately and needs C++ stack roots for objects reachable through local pointers on a populated heap.
+- With V8 conservative scanning off and precise handle pinning on, the same 28 baseline cases reached Oilpan stack enumeration.
+- Oilpan can store multiple objects in one Fil-C allocation, so root discovery needs the live interior offsets and the corresponding frames.
+- Explicit tagged-root scopes cover the values registered at each site. Complete coverage also needs registration across C++ call sites, collection boundaries, and parked worker threads.
+- The installed Fil-C runtime exposes frame descriptions. The experimental root-record ABI supplies the interior offsets and frame positions needed by the opt-in visitor.
+
+Chromium's `Error.stack` implementation uses own-property lookup. The version-tagged fixture still checks inherited behavior. The branch-matched upstream fixture removed those checks and passed with `--stack-size=300`. At its original 100 KiB setting, it reaches a separate stack-depth assertion. The three related fixtures `error-stack.js`, `stack-traces.js`, and `stack-traces-2.js` passed at their declared settings. The branch-matched fixture is in `/tmp/qt-filc-612-resume/0600-branch-test`. [V8 fixture update](https://github.com/v8/v8/commit/9cfa2ca3fee87bd2919978d73d0ea28b93493be8)
+
+Build and test logs are in `/tmp/qt-filc-612-resume`.
+
+## Local checkpoint through patch 0599
+
+Linux builds configured with `QT_FILC_WEBENGINE=ON` link WebEngine Core with LLD and a four-thread limit. Keep `ld.lld` on `PATH`. Fresh source preparation, CMake generation, and a Core relink using the generated rule passed. The offscreen page, Widgets, Quick, and WebView rendering tests passed against the library in `build/port-tests/webengine-filc-lld`. [Patch](../patches/qtwebengine/0599-use-lld-for-filc-webengine-core.patch)
+
+The 29 runtime validation results from `0598` group into 27 stack-root ABI failures, one intentional runtime assertion, and one fixture that requires a young generation. Of the three fixture failures, the upstream status file skips `cross-realm-filtering.js`, `stack-traces-overflow.js` has an `Error.stack` comparison failure, and `regress-1400809.js` needs its quoted temporary-log option passed as one argument. The Fil-C runner now decodes the upstream flag quoting. The 32-case rerun recorded 28 stack-root ABI failures, the two other runtime outcomes, and two fixture failures. [Runner](../tests/v8/mjsunit-runner.cpp)
+
+The opt-in stack-root probe rebuilt the heap-base, stack-smoke and tagged-root targets and passed 10 runs. It uses the experimental compiler in `build/port-tests/v8-filc-dead-direct-roots` and the runtime in `build/port-tests/v8-filc-js-heap`. The active `d8` runtime lacks `zstack_root_records`, and the active builtin compiler rejects `-filc-probe-root-addresses`. The production stack-root work remains open. It needs a compiler and runtime with the same root-record ABI, plus coverage for live numeric tagged roots across collection points before enabling it in the production profile. [Stack-root experiment](qt-module-status.md#webengine-stack-root-experiment)
+
+Build and test logs are in `/tmp/qt-filc-612-resume`.
+
+## Local checkpoint through patch 0598
+
+The Fil-C V8 emitter sets the IEEE 754 quiet bit for NaN inputs explicitly. Fil-C can fold the previous subtraction by zero at optimization time, which let an array value retain the reserved bit pattern used for empty elements. The emitted expression preserves the sign and payload and passes through other values, including signed zero. A Fil-C C++ probe verified the bit patterns for both float widths. [Patch](../patches/qtwebengine/0598-quiet-nan-payloads-explicitly-in-filc-builtins.patch)
+
+Fresh source preparation passed through `0598`. The Fil-C `mksnapshot` regenerated 35 affected builtin sources across 27 compile targets, and all 27 compiled. The relinked `d8-filc-0598` passed `array-push-hole-double.js` and the related numeric and profiler fixtures.
+
+With `TZDIR=/usr/share/zoneinfo`, the top-level V8 run finished with 840 passes, 3 test failures, 29 runtime validation failures and 160 skips across 1,032 cases. The NaN regression and the two timezone fixtures were the only outcome changes from the `0597` baseline. The remaining test failures were `cross-realm-filtering.js`, `regress-1400809.js`, and `stack-traces-overflow.js`. A direct invocation of `regress-1400809.js` with `--logfile=+` reached the known stack-root ABI validation failure.
+
+WebEngine Core relinked with LLD into `build/port-tests/webengine-filc-nan-quiet`. Against the existing Qt 6.12.1 stage, the offscreen page and the Xvfb Widgets, Quick and WebView rendering tests all passed. Build and test logs are in `/tmp/qt-filc-612-resume`.
+
+## Local checkpoint through patch 0597
+
+- `0596` stores V8 queue links as typed atomic pointers and uses release stores and acquire loads to publish each queued record. [Patch](../patches/qtwebengine/0596-keep-v8-locked-queue-links-as-atomic-pointers.patch)
+- `0597` samples the Fil-C interpreter frames for CPU profiles. The top-level V8 run passed the profiler regression `regress-332570754.js`. [Patch](../patches/qtwebengine/0597-sample-v8-interpreter-shadow-frames-under-filc.patch)
+
+The baseline `d8-filc-0597` run covered 1,032 top-level V8 cases with 837 passes, 6 test failures, 29 runtime validation failures and 160 skips. The offscreen page and the Xvfb Widgets, Quick and WebView render tests passed against the isolated Core library in `build/port-tests/webengine-filc-profiler`. Logs are under `/tmp/qt-filc-612-resume`.
+
+Both non-ICU timezone fixtures pass when the Fil-C C library receives the host timezone database through `TZDIR=/usr/share/zoneinfo`. Use that setting when comparing top-level suite runs.
+
+## Local checkpoint through patch 0595
+
+- `0594` dispatches callable objects created by V8 embedders through the caller's native-context API delegates. It checks the callable and constructor bits before dispatching to the corresponding proxy builtins. The Fil-C embedding fixture covers argument, receiver and constructor semantics and checks that ordinary objects and proxies reject calls and construction with `TypeError`. Both upstream callable-object tests and the focused proxy and `Reflect.construct` tests pass. [Patch](../patches/qtwebengine/0594-dispatch-v8-api-callable-objects-under-filc.patch) · [Embedding fixture](../tests/webengine/v8-filc-callable-object.cpp)
+- `0595` increments an existing feedback vector's invocation count on interpreter entry. The Fil-C entry had omitted that counter, which V8 uses when collecting coverage. Five upstream tests for precise, block, asynchronous and class-field coverage now pass. [Patch](../patches/qtwebengine/0595-count-v8-interpreter-invocations-for-coverage-under-filc.patch)
+
+The existing GN build is in `build/port-tests/webengine-filc-dawn-version/core`. Rebuild `obj/v8/v8_snapshot/v8_snapshot_jumbo_1.o` with the GN compile command and relink `d8` with `d8-filc-ctx.rsp`. To link the embedding fixture, compile it with the same Fil-C flags as `obj/v8/d8/d8.o`, then replace the `obj/v8/d8/` entries in the response file with the fixture object. The fixture binary runs beside `icudtl.dat` with the signal-context runtime first in `LD_LIBRARY_PATH`. The relinked WebEngine Core and build logs are in `build/port-tests/webengine-filc-callable`.
+
+Fresh source preparation applied the full series through `0595`. The isolated WebEngine Core passed the offscreen page, Widgets and WebView smoke tests and three Quick runs under Xvfb.
+
+The top-level V8 run in `build/v8-upstream-tests/0595-top` finished with 836 passes, 6 failures, 30 traps and 160 skips across 1,032 tests. The seven previous failures that passed were the two callable-object tests and the five coverage tests. Conservative GC stack scanning accounted for 27 traps. The raw runner also includes `packed-elements`, which upstream marks skipped for single-generation builds.
+
+## Local checkpoint through patch 0593
+
+The working tree carries patches `0581`–`0593`. The active Chromium source is in `build/qt-webengine-6.12/src/3rdparty/chromium`. The existing GN build is in `build/port-tests/webengine-filc-dawn-version/core`.
+
+- `0590` preserves the subject pointers when the regexp interpreter compares UTF-16 backreferences. The interpreter calls the typed comparison methods directly. The address-based entry points still serve generated code. [Patch](../patches/qtwebengine/0590-retain-utf16-subject-pointers-in-regexp-backreferences.patch)
+- `0591` escapes UTF-16 code units outside the byte range before passing the remaining values to `std::isprint`. The upstream `debugPrint.js` fixture prints its three `\x2028` strings and reaches its explicit GC. The GC still traps in the known conservative stack scan. [Patch](../patches/qtwebengine/0591-check-the-byte-range-before-printing-utf16.patch)
+- `0592` records the previously local Fil-C stack-limit work and fixes its overflow exception path. The main isolate, background isolates and compiler tasks use the Fil-C stack floor with 1 MiB reserved for runtime calls. A probe showed that `Isolate::Throw` reached a valid native stack frame about 1 MiB above the runtime floor and outside V8's fixed-size central stack window. The current-frame check now uses the thread bounds from Fil-C. [Patch](../patches/qtwebengine/0592-align-v8-stack-checks-with-filc-thread-bounds.patch)
+- `0593` keeps Skia's trace-category cache in a typed atomic pointer. The integer cache lost the capability on the second read at a trace site, which intermittently trapped in `SkCanvas::drawRect` during Quick browser testing. A focused Fil-C fixture that calls the same trace site twice trapped with the original header and passed with the patched header. [Patch](../patches/qtwebengine/0593-cache-skia-trace-category-pointers-with-capabilities.patch)
+
+Fresh preparation applied the full series through `0593`. The rebuilt `d8-filc-0592` uses the saved `d8-filc-ctx.rsp` and the signal-context runtime in `build/port-tests/filc-signal-context-snapshot/runtime/lib`. The top-level `mjsunit` run finished with 829 passes, 13 failures, 30 traps and 160 skips across 1,032 tests. Four focused regexp tests and five stack-overflow cases passed. The smaller and oversized stack limits and background compilation also passed their focused tests. `stack-traces-overflow.js` still fails an assertion about the captured error stack. Logs are in `build/v8-upstream-tests/0592-*`.
+
+The relinked WebEngine Core and browser logs are in `build/port-tests/webengine-filc-utf16/0593`. The offscreen page smoke test, Widgets and WebView passed. Quick passed ten consecutive runs under Xvfb. The browser tests loaded the relinked library through `LD_LIBRARY_PATH` and used the staged plugins, resources and subprocess.
+
 ## Resume from patch 0579
 
 `d8 --print-bytecode` and `d8` with a script file now run. Test `d8` is `build/port-tests/webengine-filc-dawn-version/core/d8-filc-bc`, linked from the saved `d8-filc-ctx.rsp` with Ninja's `d8` link line. Run it with the patched runtime first in `LD_LIBRARY_PATH`.

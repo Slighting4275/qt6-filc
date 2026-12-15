@@ -1,0 +1,87 @@
+diff --git a/src/3rdparty/chromium/base/process/launch_posix.cc b/src/3rdparty/chromium/base/process/launch_posix.cc
+--- a/src/3rdparty/chromium/base/process/launch_posix.cc
++++ b/src/3rdparty/chromium/base/process/launch_posix.cc
+@@ -20,6 +20,10 @@
+ #include <sys/wait.h>
+ #include <unistd.h>
+ 
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
++
+ #include <iterator>
+ #include <limits>
+ #include <memory>
+@@ -727,6 +731,16 @@
+ }
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_AIX)
++#if defined(__FILC__)
++pid_t ForkWithFlags(int flags, pid_t* ptid, pid_t* ctid) {
++  constexpr int kNamespaceFlags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
++  if ((flags & ~kNamespaceFlags) != SIGCHLD || ptid || ctid) {
++    errno = EINVAL;
++    return -1;
++  }
++  return zfork_in_namespaces(flags & kNamespaceFlags);
++}
++#else
+ namespace {
+ 
+ // This function runs on the stack specified on the clone call. It uses longjmp
+@@ -804,6 +818,7 @@
+ 
+   return 0;
+ }
++#endif  // defined(__FILC__)
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_AIX)
+ 
+ }  // namespace base
+diff --git a/src/3rdparty/chromium/sandbox/linux/services/namespace_sandbox.cc b/src/3rdparty/chromium/sandbox/linux/services/namespace_sandbox.cc
+--- a/src/3rdparty/chromium/sandbox/linux/services/namespace_sandbox.cc
++++ b/src/3rdparty/chromium/sandbox/linux/services/namespace_sandbox.cc
+@@ -29,7 +29,7 @@
+ #include "sandbox/linux/services/syscall_wrappers.h"
+ #include "sandbox/linux/system_headers/linux_signal.h"
+ 
+-#if defined(LIBC_GLIBC)
++#if defined(LIBC_GLIBC) && !defined(__FILC__)
+ #include <pthread.h>
+ #endif
+ 
+@@ -89,7 +89,7 @@
+   _exit(NamespaceSandbox::SignalExitCode(sig));
+ }
+ 
+-#if defined(LIBC_GLIBC)
++#if defined(LIBC_GLIBC) && !defined(__FILC__)
+ // The first few fields of glibc's struct pthread.  The full
+ // definition is in:
+ // https://sourceware.org/git/?p=glibc.git;a=blob;f=nptl/descr.h;hb=95a73392580761abc62fc9b1386d232cd55878e9#l121
+@@ -134,7 +134,7 @@
+     CHECK_EQ(real_tid, GetGlibcCachedTid());
+   }
+ }
+-#endif  // defined(LIBC_GLIBC)
++#endif  // defined(LIBC_GLIBC) && !defined(__FILC__)
+ 
+ }  // namespace
+ 
+@@ -224,10 +224,16 @@
+   if (pid == 0) {
+     DCHECK_EQ(1, getpid());
+     if (drop_capabilities_in_child) {
++#if defined(__FILC__)
++      // Fil-C can restart runtime workers during fork. Check the thread count
++      // before relying on a capability drop on the current thread.
++      CHECK(Credentials::DropAllCapabilities());
++#else
+       // Since we just forked, we are single-threaded, so this should be safe.
+       CHECK(Credentials::DropAllCapabilitiesOnCurrentThread());
++#endif
+     }
+-#if defined(LIBC_GLIBC)
++#if defined(LIBC_GLIBC) && !defined(__FILC__)
+     MaybeUpdateGlibcTidCache();
+ #endif
+     return 0;

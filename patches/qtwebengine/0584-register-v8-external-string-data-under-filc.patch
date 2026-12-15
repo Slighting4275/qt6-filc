@@ -1,0 +1,73 @@
+--- a/src/3rdparty/chromium/v8/src/objects/string-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/string-inl.h
+@@ -38,6 +38,9 @@
+ #include "src/torque/runtime-macro-shims.h"
+ #include "src/torque/runtime-support.h"
+ #include "src/utils/utils.h"
++#if defined(__FILC__)
++#include <stdfil.h>
++#endif
+ #include "third_party/simdutf/simdutf.h"
+ 
+ // Has to be the last include (doesn't have include guards):
+@@ -67,6 +70,33 @@
+ #endif
+ }
+ 
++// Builtins such as StringIndexOf read a cached external string's characters
++// at an offset from its data pointer, which the exact table above cannot
++// resolve. Under Fil-C the whole character buffer is also registered as a
++// range while the string caches it, and unregistered when the resource is
++// disposed. A stale entry still traps on access to freed memory.
++inline void FilcRegisterExternalStringData(const void* data, size_t bytes) {
++#if defined(__FILC__)
++  void* start = const_cast<void*>(data);
++  if (start != nullptr && bytes != 0 && zvalinbounds(start, bytes)) {
++    base::FilcRegisterBuffer(start, bytes);
++  }
++#else
++  (void)data;
++  (void)bytes;
++#endif
++}
++
++inline void FilcUnregisterExternalStringData(Address data) {
++#if defined(__FILC__)
++  if (data != kNullAddress) {
++    base::FilcUnregisterBuffer(reinterpret_cast<void*>(data));
++  }
++#else
++  (void)data;
++#endif
++}
++
+ class V8_NODISCARD SharedStringAccessGuardIfNeeded {
+  public:
+   // Creates no MutexGuard for the string access since it was
+@@ -1503,6 +1533,9 @@
+     if (!IsShared() && !HeapLayout::InWritableSharedSpace(this)) {
+       resource->Unaccount(reinterpret_cast<v8::Isolate*>(isolate));
+     }
++    if (!is_uncached()) {
++      FilcUnregisterExternalStringData(resource_data_.load(isolate));
++    }
+     resource->Dispose();
+     resource_.store(isolate, kNullAddress);
+   }
+@@ -1525,6 +1558,7 @@
+   } else {
+     resource_data_.store(isolate,
+                          ExternalStringPointerToAddress(resource()->data()));
++    FilcRegisterExternalStringData(resource()->data(), resource()->length());
+   }
+ }
+ 
+@@ -1590,6 +1624,8 @@
+   } else {
+     resource_data_.store(isolate,
+                          ExternalStringPointerToAddress(resource()->data()));
++    FilcRegisterExternalStringData(resource()->data(),
++                                   resource()->length() * sizeof(base::uc16));
+   }
+ }
+ 

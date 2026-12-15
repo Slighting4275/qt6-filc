@@ -1,0 +1,349 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -1109,6 +1109,11 @@
+   const Address saved_c_function = top->c_function_;
+   top->c_entry_fp_ = v8::internal::AddressOf(fp);
+   top->c_function_ = v8::internal::AddressOf(api_fn_word);
++  // x64 EnterExitFrame also publishes the context register as the isolate's
++  // current context, which the callback reads through GetCurrentContext().
++  // A runtime call made without a context (Smi zero) may have left it there.
++  top->context_ = v8::internal::UncheckedCast<v8::internal::Context>(
++      Tagged<Object>(v8::internal::AddressOf(context_word)));
+ 
+   // Construct v8::FunctionCallbackInfo<v8::Value> layout:
+   //   { Address* implicit_args_, Address* values_, int length_ }
+@@ -1227,6 +1232,9 @@
+   const Address saved_c_function = top->c_function_;
+   top->c_entry_fp_ = v8::internal::AddressOf(fp);
+   top->c_function_ = v8::internal::AddressOf(getter_addr);
++  // As in FilcCallApiCallbackImpl: publish the context register (r6, rsi).
++  top->context_ = v8::internal::UncheckedCast<v8::internal::Context>(
++      Tagged<Object>(v8::internal::AddressOf(r6)));
+ 
+   static_assert(PCA::kArgsLength * sizeof(Address) ==
+                 sizeof(v8::PropertyCallbackInfo<v8::Value>));
+@@ -1303,6 +1311,39 @@
+                            filc_v8::kFilcFrameFlagJS |
+                                filc_v8::kFilcFrameFlagTaggedOutgoingParams);
+ 
++// Stack checks. On x64 a callee's prologue compares rsp with the isolate's JS
++// limit, which V8 derives from the native stack. Here JS frames live on the
++// shadow stack while each call also nests C++ frames on the native stack, so
++// the emitted check (shadow sp against a native limit) never fires, and deep
++// recursion ended in a Fil-C stack overflow instead of a RangeError.
++//
++// True if pushing `slots` more words below `sp` would leave less than the
++// reserve on the shadow stack, or if the native stack is past V8's limit.
++static bool FilcStackWouldOverflow(Isolate* isolate, fw sp, uint64_t slots) {
++  constexpr uint64_t kShadowStackReserve = 64 * 1024;
++  const uintptr_t native_position =
++      reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
++  if (native_position < isolate->stack_guard()->real_climit()) return true;
++  const fw base = v8::internal::g_shadow_stack.base;
++  if (base == nullptr) return false;
++  const uint64_t floor = filc_v8::u64(base) + kShadowStackReserve;
++  const uint64_t top = filc_v8::u64(sp);
++  return top < floor || (top - floor) / 8 < slots;
++}
++
++// Throws a RangeError through Runtime::kThrowStackOverflow from an exit frame,
++// as x64 does from the prologue and from Generate_CallOrConstructVarargs.
++static fret FilcThrowStackOverflow(FILC_BUILTIN_PARAMS) {
++  const v8::internal::Runtime::Function* overflow_fn =
++      v8::internal::Runtime::FunctionForId(
++          v8::internal::Runtime::kThrowStackOverflow);
++  return filc_builtin_CEntry_Return1_ArgvOnStack_NoBuiltinExit(
++      filc_v8::w(0), nullptr, nullptr,
++      v8::internal::PointerToWord(overflow_fn->entry), r4, r5, r6, nullptr,
++      nullptr, nullptr, nullptr, nullptr, nullptr, r13, r14, nullptr, 0.0, 0.0,
++      0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
++}
++
+ static fret FilcInvokeJSFunction(v8::internal::ConvertReceiverMode mode,
+                                  bool is_construct, FILC_BUILTIN_PARAMS) {
+   Isolate* isolate = v8::internal::IsolateOf(r13);
+@@ -1312,6 +1353,12 @@
+   fw target_ctx = v8::internal::TaggedToWord(fn->context().ptr());
+   uint64_t argc = filc_v8::u64(r0);
+ 
++  if (FilcStackWouldOverflow(isolate, r4, 0)) {
++    return FilcThrowStackOverflow(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10,
++                                  r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                  x5, x6, x7);
++  }
++
+   // As x64 Generate_CallFunction: calling a class constructor without `new`
+   // throws a TypeError through Runtime::kThrowConstructorNonCallableError.
+   if (!is_construct && v8::internal::IsClassConstructor(sfi->kind())) {
+@@ -1389,6 +1436,40 @@
+                x7);
+ }
+ 
++// Entry for CPP builtins (Builtin_<Name> in c_function). On x64,
++// Generate_Adaptor tail-calls AdaptorWithBuiltinExitFrameN, which passes CEntry
++// max(actual, formal) arguments, and InvokePrologue has already filled the
++// missing ones with undefined. BuiltinArguments::at() checks the index against
++// that count, so a call with fewer arguments than the builtin declares
++// (Object.defineProperty({})) must still see the padded count. Callers
++// reach this without the prologue too, so pad here as well.
++extern "C" fret filc_v8_call_cpp_builtin(int formal_count, fw c_function,
++                                        FILC_BUILTIN_PARAMS) {
++  (void)r3;
++  uint64_t argc = filc_v8::u64(r0);  // includes receiver
++  fw call_sp = r4;
++  if (formal_count != v8::internal::kDontAdaptArgumentsSentinel &&
++      argc < static_cast<uint64_t>(formal_count)) {
++    Isolate* isolate = v8::internal::IsolateOf(r13);
++    const uint64_t missing = static_cast<uint64_t>(formal_count) - argc;
++    fw undefined_word = v8::internal::TaggedToWord(
++        ReadOnlyRoots(isolate).undefined_value().ptr());
++    fw new_sp = r4 - static_cast<intptr_t>(missing) * 8;
++    for (uint64_t i = 0; i < argc; ++i) {
++      filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
++                    filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
++    }
++    for (uint64_t i = argc; i < static_cast<uint64_t>(formal_count); ++i) {
++      filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8, undefined_word);
++    }
++    argc = static_cast<uint64_t>(formal_count);
++    call_sp = new_sp;
++  }
++  return filc_builtin_CEntry_Return1_ArgvOnStack_BuiltinExit(
++      filc_v8::w(argc), r1, r2, c_function, call_sp, r5, r6, r7, r8, r9, r10,
++      r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++}
++
+ fret filc_builtin_CallFunction_ReceiverIsNullOrUndefined(FILC_BUILTIN_PARAMS) {
+   return FilcInvokeJSFunction(
+       v8::internal::ConvertReceiverMode::kNullOrUndefined,
+@@ -1501,41 +1582,66 @@
+       r11, r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
++// One element of a CallVarargs/ConstructVarargs list as a stack word. Like
++// Generate_CallOrConstructVarargs, it turns the hole into undefined, so a
++// holey array passed to apply() or spread gives the callee undefined.
++static fw FilcVarargsListWord(Isolate* isolate,
++                              Tagged<v8::internal::FixedArray> list,
++                              uint64_t i) {
++  Tagged<Object> value = list->get(static_cast<int>(i));
++  const ReadOnlyRoots roots(isolate);
++  if (value.ptr() == roots.the_hole_value().ptr()) {
++    value = roots.undefined_value();
++  }
++  return v8::internal::TaggedToWord(value.ptr());
++}
++
+ fret filc_builtin_CallVarargs(FILC_BUILTIN_PARAMS) {
+   // r0 (rax): argc already on stack (includes receiver)
+   // r7 (rdi): target
+   // r1 (rcx): arguments list length (untagged)
+   // r3 (rbx): arguments list (FixedArray)
++  Isolate* isolate = v8::internal::IsolateOf(r13);
+   const uint64_t stack_argc = filc_v8::u64(r0);
+   const uint64_t list_len = filc_v8::u64(r1);
+   Tagged<v8::internal::FixedArray> list =
+       Cast<v8::internal::FixedArray>(
+           Tagged<Object>(v8::internal::AddressOf(r3)));
+   const uint64_t total_argc = stack_argc + list_len;
++  // As Generate_CallOrConstructVarargs: a list too long for the stack throws
++  // a RangeError before anything is pushed.
++  if (FilcStackWouldOverflow(isolate, r4, total_argc)) {
++    return FilcThrowStackOverflow(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10,
++                                  r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                  x5, x6, x7);
++  }
+   fw new_sp = r4 - static_cast<intptr_t>(total_argc) * 8;
+   for (uint64_t i = 0; i < stack_argc; ++i) {
+     filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
+                   filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
+   }
+   for (uint64_t i = 0; i < list_len; ++i) {
+-    filc_v8::st_w(
+-        new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
+-        v8::internal::TaggedToWord(list->get(static_cast<int>(i)).ptr()));
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
++                  FilcVarargsListWord(isolate, list, i));
+   }
+   return filc_builtin_Call_ReceiverIsAny(
+       filc_v8::w(total_argc), r1, r2, r3, new_sp, r5, r6, r7, r8, r9, r10, r11,
+       r12, r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
++// args_fp is the frame whose incoming arguments are forwarded. It is r5 (rbp)
++// except for InterpreterForwardAllArgsThenConstruct, whose caller (the
++// bytecode handler) has pushed a frame of its own; x64 then reads the parent
++// frame (ForwardWhichFrame::kParentFrame).
+ static fret FilcForwardVarargsImpl(bool is_construct, bool is_function,
+-                                   FILC_BUILTIN_PARAMS) {
++                                   fw args_fp, FILC_BUILTIN_PARAMS) {
+   // r0 (rax): argc already on stack
+   // r1 (rcx): start_index into caller's incoming arguments
+   // r7 (rdi): target
+   // r2 (rdx): new_target (if construct)
+   const uint64_t stack_argc = filc_v8::u64(r0);
+   const uint64_t start_index = filc_v8::u64(r1);
+-  const uint64_t caller_argc = filc_v8::u64(filc_v8::ld_w(r5 - 24));
++  const uint64_t caller_argc = filc_v8::u64(filc_v8::ld_w(args_fp - 24));
+   const uint64_t caller_args_no_recv = caller_argc > 0 ? caller_argc - 1 : 0;
+   const uint64_t forward_count =
+       caller_args_no_recv > start_index ? caller_args_no_recv - start_index : 0;
+@@ -1548,7 +1654,8 @@
+   for (uint64_t i = 0; i < forward_count; ++i) {
+     filc_v8::st_w(
+         new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
+-        filc_v8::ld_w(r5 + 16 + static_cast<intptr_t>(1 + start_index + i) * 8));
++        filc_v8::ld_w(args_fp + 16 +
++                      static_cast<intptr_t>(1 + start_index + i) * 8));
+   }
+   if (is_construct) {
+     return is_function
+@@ -1573,13 +1680,13 @@
+ }
+ 
+ fret filc_builtin_CallForwardVarargs(FILC_BUILTIN_PARAMS) {
+-  return FilcForwardVarargsImpl(false, false, r0, r1, r2, r3, r4, r5, r6, r7,
++  return FilcForwardVarargsImpl(false, false, r5, r0, r1, r2, r3, r4, r5, r6, r7,
+                                 r8, r9, r10, r11, r12, r13, r14, r15, x0, x1,
+                                 x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_CallFunctionForwardVarargs(FILC_BUILTIN_PARAMS) {
+-  return FilcForwardVarargsImpl(false, true, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++  return FilcForwardVarargsImpl(false, true, r5, r0, r1, r2, r3, r4, r5, r6, r7, r8,
+                                 r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
+                                 x3, x4, x5, x6, x7);
+ }
+@@ -1726,21 +1833,28 @@
+ }
+ 
+ fret filc_builtin_ConstructVarargs(FILC_BUILTIN_PARAMS) {
++  Isolate* isolate = v8::internal::IsolateOf(r13);
+   const uint64_t stack_argc = filc_v8::u64(r0);
+   const uint64_t list_len = filc_v8::u64(r1);
+   Tagged<v8::internal::FixedArray> list =
+       Cast<v8::internal::FixedArray>(
+           Tagged<Object>(v8::internal::AddressOf(r3)));
+   const uint64_t total_argc = stack_argc + list_len;
++  // As Generate_CallOrConstructVarargs: a list too long for the stack throws
++  // a RangeError before anything is pushed.
++  if (FilcStackWouldOverflow(isolate, r4, total_argc)) {
++    return FilcThrowStackOverflow(r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10,
++                                  r11, r12, r13, r14, r15, x0, x1, x2, x3, x4,
++                                  x5, x6, x7);
++  }
+   fw new_sp = r4 - static_cast<intptr_t>(total_argc) * 8;
+   for (uint64_t i = 0; i < stack_argc; ++i) {
+     filc_v8::st_w(new_sp + static_cast<intptr_t>(i) * 8,
+                   filc_v8::ld_w(r4 + static_cast<intptr_t>(i) * 8));
+   }
+   for (uint64_t i = 0; i < list_len; ++i) {
+-    filc_v8::st_w(
+-        new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
+-        v8::internal::TaggedToWord(list->get(static_cast<int>(i)).ptr()));
++    filc_v8::st_w(new_sp + static_cast<intptr_t>(stack_argc + i) * 8,
++                  FilcVarargsListWord(isolate, list, i));
+   }
+   return filc_builtin_Construct(filc_v8::w(total_argc), r1, r2, r3, new_sp, r5,
+                                 r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+@@ -1748,27 +1862,36 @@
+ }
+ 
+ fret filc_builtin_ConstructForwardVarargs(FILC_BUILTIN_PARAMS) {
+-  return FilcForwardVarargsImpl(true, false, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++  return FilcForwardVarargsImpl(true, false, r5, r0, r1, r2, r3, r4, r5, r6, r7, r8,
+                                 r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
+                                 x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_ConstructFunctionForwardVarargs(FILC_BUILTIN_PARAMS) {
+-  return FilcForwardVarargsImpl(true, true, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++  return FilcForwardVarargsImpl(true, true, r5, r0, r1, r2, r3, r4, r5, r6, r7, r8,
+                                 r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
+                                 x3, x4, x5, x6, x7);
+ }
+ 
+-fret filc_builtin_ConstructForwardAllArgs(FILC_BUILTIN_PARAMS) {
+-  // Forward all caller arguments starting at index 0 with undefined receiver.
++// Forward all arguments of the frame at args_fp, starting at index 0, with an
++// undefined receiver.
++static fret FilcConstructForwardAllArgs(fw args_fp, FILC_BUILTIN_PARAMS) {
+   Isolate* isolate = v8::internal::IsolateOf(r13);
+   fw new_sp = r4 - 8;
+   filc_v8::st_w(new_sp,
+                 v8::internal::TaggedToWord(
+                     ReadOnlyRoots(isolate).undefined_value().ptr()));
+-  return FilcForwardVarargsImpl(true, false, filc_v8::w(1), filc_v8::w(0), r2,
+-                                r3, new_sp, r5, r6, r7, r8, r9, r10, r11, r12,
+-                                r13, r14, r15, x0, x1, x2, x3, x4, x5, x6, x7);
++  return FilcForwardVarargsImpl(true, false, args_fp, filc_v8::w(1),
++                                filc_v8::w(0), r2, r3, new_sp, r5, r6, r7, r8,
++                                r9, r10, r11, r12, r13, r14, r15, x0, x1, x2,
++                                x3, x4, x5, x6, x7);
++}
++
++// x64 ForwardWhichFrame::kCurrentFrame.
++fret filc_builtin_ConstructForwardAllArgs(FILC_BUILTIN_PARAMS) {
++  return FilcConstructForwardAllArgs(r5, r0, r1, r2, r3, r4, r5, r6, r7, r8,
++                                     r9, r10, r11, r12, r13, r14, r15, x0, x1,
++                                     x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_FunctionPrototypeCall(FILC_BUILTIN_PARAMS) {
+@@ -2025,10 +2148,15 @@
+ }
+ 
+ fret filc_builtin_InterpreterForwardAllArgsThenConstruct(FILC_BUILTIN_PARAMS) {
+-  return filc_builtin_ConstructForwardAllArgs(r0, r1, r2, r3, r4, r5, r6, r7,
+-                                              r8, r9, r10, r11, r12, r13, r14,
+-                                              r15, x0, x1, x2, x3, x4, x5, x6,
+-                                              x7);
++  // x64 ForwardWhichFrame::kParentFrame: the bytecode handler calling this
++  // has pushed its own frame, so the arguments are those of the interpreted
++  // frame above it, [rbp + kCallerFPOffset]. Before, the handler's frame was
++  // read, and a class's default derived constructor called super() with no
++  // arguments.
++  const fw parent_fp = filc_v8::ld_w(r5);
++  return FilcConstructForwardAllArgs(parent_fp, r0, r1, r2, r3, r4, r5, r6, r7,
++                                     r8, r9, r10, r11, r12, r13, r14, r15, x0,
++                                     x1, x2, x3, x4, x5, x6, x7);
+ }
+ 
+ fret filc_builtin_InterpreterEnterAtBytecode(FILC_BUILTIN_PARAMS) {
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-table.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-builtin-table.cc
+@@ -35,16 +35,26 @@
+ 
+ extern "C" {
+ 
+-FILC_BUILTIN_DECL(CEntry_Return1_ArgvOnStack_BuiltinExit);
++// Defined in filc-asm-builtins.cc. Pads the arguments up to the builtin's
++// formal parameter count, as AdaptorWithBuiltinExitFrameN does, then enters
++// CEntry_Return1_ArgvOnStack_BuiltinExit with c_function in r3 (rbx).
++::filc_v8::fret filc_v8_call_cpp_builtin(int formal_count,
++                                         ::filc_v8::fw c_function,
++                                         FILC_BUILTIN_PARAMS);
+ 
+-// Trampolines for CPP builtins: pass Builtin_<Name> in r3 (rbx) to CEntry.
+-#define DEFINE_FILC_CPP_TRAMPOLINE(Name, ...)                                \
++// Trampolines for CPP builtins. The CPP() entry's argument is the formal
++// parameter count, including the receiver.
++#define DEFINE_FILC_CPP_TRAMPOLINE(Name, FormalParameterCount)               \
+   ::filc_v8::fret filc_builtin_##Name(FILC_BUILTIN_PARAMS) {                 \
+-    return filc_builtin_CEntry_Return1_ArgvOnStack_BuiltinExit(              \
+-        r0, r1, r2,                                                          \
+-        reinterpret_cast<::filc_v8::fw>(&v8::internal::Builtin_##Name), r4,  \
+-        r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, x1, x2, x3,    \
+-        x4, x5, x6, x7);                                                     \
++    constexpr int kFormalParameterCount = [] {                               \
++      using namespace v8::internal;                                          \
++      return static_cast<int>(FormalParameterCount);                         \
++    }();                                                                     \
++    return filc_v8_call_cpp_builtin(                                         \
++        kFormalParameterCount,                                               \
++        reinterpret_cast<::filc_v8::fw>(&v8::internal::Builtin_##Name), r0,  \
++        r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0, \
++        x1, x2, x3, x4, x5, x6, x7);                                         \
+   }
+ BUILTIN_LIST_C(DEFINE_FILC_CPP_TRAMPOLINE)
+ #undef DEFINE_FILC_CPP_TRAMPOLINE

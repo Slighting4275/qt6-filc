@@ -1,0 +1,443 @@
+diff --git a/clang/include/clang/CodeGen/BackendUtil.h b/clang/include/clang/CodeGen/BackendUtil.h
+--- a/clang/include/clang/CodeGen/BackendUtil.h
++++ b/clang/include/clang/CodeGen/BackendUtil.h
+@@ -25,6 +25,8 @@
+ } // namespace llvm
+ 
+ namespace clang {
++
++bool isFilcTrustedNativeCodegen();
+ class CompilerInstance;
+ class DiagnosticsEngine;
+ class CodeGenOptions;
+diff --git a/clang/lib/CodeGen/BackendUtil.cpp b/clang/lib/CodeGen/BackendUtil.cpp
+--- a/clang/lib/CodeGen/BackendUtil.cpp
++++ b/clang/lib/CodeGen/BackendUtil.cpp
+@@ -42,6 +42,7 @@
+ #include "llvm/Passes/PassBuilder.h"
+ #include "llvm/Passes/PassPlugin.h"
+ #include "llvm/Passes/RegisterFilPasses.h"
++#include "llvm/IR/IRBuilder.h"
+ #include "llvm/Passes/StandardInstrumentations.h"
+ #include "llvm/ProfileData/InstrProfCorrelator.h"
+ #include "llvm/Support/BuryPointer.h"
+@@ -93,6 +94,14 @@
+ using namespace clang;
+ using namespace llvm;
+ 
++static cl::opt<bool> FilcTrustedNativeCodegen(
++    "filc-trusted-native-codegen", cl::Hidden,
++    cl::desc("Emit uninstrumented SysV x86-64 code for trusted runtime objects"));
++
++bool clang::isFilcTrustedNativeCodegen() {
++  return FilcTrustedNativeCodegen;
++}
++
+ #define HANDLE_EXTENSION(Ext)                                                  \
+   llvm::PassPluginLibraryInfo get##Ext##PluginInfo();
+ #include "llvm/Support/Extension.def"
+@@ -990,7 +999,8 @@
+     const bool PrepareForThinLTO = CodeGenOpts.PrepareForThinLTO;
+     const bool PrepareForLTO = CodeGenOpts.PrepareForLTO;
+ 
+-    RegisterFilPasses(PB);
++    if (!isFilcTrustedNativeCodegen())
++      RegisterFilPasses(PB);
+ 
+     if (LangOpts.ObjCAutoRefCount) {
+       PB.registerPipelineStartEPCallback(
+@@ -1240,6 +1250,26 @@
+                                       BackendConsumer *BC) {
+   setCommandLineOpts(CodeGenOpts);
+ 
++  if (isFilcTrustedNativeCodegen()) {
++    TheModule->setDataLayout(TheModule->getDataLayoutAfterFilC());
++    if (Function *UnionMarker = TheModule->getFunction("zhas_union")) {
++      while (!UnionMarker->use_empty())
++        cast<CallInst>(*UnionMarker->user_begin())->eraseFromParent();
++      UnionMarker->eraseFromParent();
++    }
++    if (Function *MoveMarker = TheModule->getFunction("zmemmove_builtin")) {
++      while (!MoveMarker->use_empty()) {
++        auto *Call = cast<CallInst>(*MoveMarker->user_begin());
++        IRBuilder<> Builder(Call);
++        Builder.CreateMemMove(Call->getArgOperand(0), MaybeAlign(),
++                              Call->getArgOperand(1), MaybeAlign(),
++                              Call->getArgOperand(2));
++        Call->eraseFromParent();
++      }
++      MoveMarker->eraseFromParent();
++    }
++  }
++
+   bool RequiresCodeGen = actionRequiresCodeGen(Action);
+   CreateTargetMachine(RequiresCodeGen);
+ 
+diff --git a/clang/lib/CodeGen/Targets/X86.cpp b/clang/lib/CodeGen/Targets/X86.cpp
+--- a/clang/lib/CodeGen/Targets/X86.cpp
++++ b/clang/lib/CodeGen/Targets/X86.cpp
+@@ -9,6 +9,7 @@
+ #include "ABIInfoImpl.h"
+ #include "TargetInfo.h"
+ #include "clang/Basic/DiagnosticFrontend.h"
++#include "clang/CodeGen/BackendUtil.h"
+ #include "llvm/ADT/SmallBitVector.h"
+ #include "llvm/Support/CommandLine.h"
+ 
+@@ -2912,8 +2913,9 @@
+   bool IsRegCall = CallingConv == llvm::CallingConv::X86_RegCall;
+ 
+   // Keep track of the number of assigned registers.
+-  unsigned FreeIntRegs = FilcX86NativeABI ? (IsRegCall ? 11 : 6) : UINT_MAX;
+-  unsigned FreeSSERegs = FilcX86NativeABI ? (IsRegCall ? 16 : 8) : UINT_MAX;
++  const bool NativeABI = FilcX86NativeABI || isFilcTrustedNativeCodegen();
++  unsigned FreeIntRegs = NativeABI ? (IsRegCall ? 11 : 6) : UINT_MAX;
++  unsigned FreeSSERegs = NativeABI ? (IsRegCall ? 16 : 8) : UINT_MAX;
+   unsigned NeededInt = 0, NeededSSE = 0, MaxVectorWidth = 0;
+ 
+   if (!::classifyReturnType(getCXXABI(), FI, *this)) {
+@@ -3019,10 +3021,235 @@
+ 
+ RValue X86_64ABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
+                                 QualType Ty, AggValueSlot Slot) const {
+-  return CGF.EmitLoadOfAnyValue(
+-    CGF.MakeAddrLValue(
+-      EmitVAArgInstr(CGF, VAListAddr, Ty, ABIArgInfo::getDirect()), Ty),
+-    Slot);
++  if (!isFilcTrustedNativeCodegen())
++    return CGF.EmitLoadOfAnyValue(
++        CGF.MakeAddrLValue(
++            EmitVAArgInstr(CGF, VAListAddr, Ty, ABIArgInfo::getDirect()), Ty),
++        Slot);
++
++  // Assume that va_list type is correct; should be pointer to LLVM type:
++  // struct {
++  //   i32 gp_offset;
++  //   i32 fp_offset;
++  //   i8* overflow_arg_area;
++  //   i8* reg_save_area;
++  // };
++  unsigned neededInt, neededSSE;
++
++  Ty = getContext().getCanonicalType(Ty);
++  ABIArgInfo AI = classifyArgumentType(Ty, 0, neededInt, neededSSE,
++                                       /*isNamedArg*/false);
++
++  // Empty records are ignored for parameter passing purposes.
++  if (AI.isIgnore())
++    return Slot.asRValue();
++
++  // AMD64-ABI 3.5.7p5: Step 1. Determine whether type may be passed
++  // in the registers. If not go to step 7.
++  if (!neededInt && !neededSSE)
++    return CGF.EmitLoadOfAnyValue(
++        CGF.MakeAddrLValue(EmitX86_64VAArgFromMemory(CGF, VAListAddr, Ty), Ty),
++        Slot);
++
++  // AMD64-ABI 3.5.7p5: Step 2. Compute num_gp to hold the number of
++  // general purpose registers needed to pass type and num_fp to hold
++  // the number of floating point registers needed.
++
++  // AMD64-ABI 3.5.7p5: Step 3. Verify whether arguments fit into
++  // registers. In the case: l->gp_offset > 48 - num_gp * 8 or
++  // l->fp_offset > 304 - num_fp * 16 go to step 7.
++  //
++  // NOTE: 304 is a typo, there are (6 * 8 + 8 * 16) = 176 bytes of
++  // register save space).
++
++  llvm::Value *InRegs = nullptr;
++  Address gp_offset_p = Address::invalid(), fp_offset_p = Address::invalid();
++  llvm::Value *gp_offset = nullptr, *fp_offset = nullptr;
++  if (neededInt) {
++    gp_offset_p = CGF.Builder.CreateStructGEP(VAListAddr, 0, "gp_offset_p");
++    gp_offset = CGF.Builder.CreateLoad(gp_offset_p, "gp_offset");
++    InRegs = llvm::ConstantInt::get(CGF.Int32Ty, 48 - neededInt * 8);
++    InRegs = CGF.Builder.CreateICmpULE(gp_offset, InRegs, "fits_in_gp");
++  }
++
++  if (neededSSE) {
++    fp_offset_p = CGF.Builder.CreateStructGEP(VAListAddr, 1, "fp_offset_p");
++    fp_offset = CGF.Builder.CreateLoad(fp_offset_p, "fp_offset");
++    llvm::Value *FitsInFP =
++      llvm::ConstantInt::get(CGF.Int32Ty, 176 - neededSSE * 16);
++    FitsInFP = CGF.Builder.CreateICmpULE(fp_offset, FitsInFP, "fits_in_fp");
++    InRegs = InRegs ? CGF.Builder.CreateAnd(InRegs, FitsInFP) : FitsInFP;
++  }
++
++  llvm::BasicBlock *InRegBlock = CGF.createBasicBlock("vaarg.in_reg");
++  llvm::BasicBlock *InMemBlock = CGF.createBasicBlock("vaarg.in_mem");
++  llvm::BasicBlock *ContBlock = CGF.createBasicBlock("vaarg.end");
++  CGF.Builder.CreateCondBr(InRegs, InRegBlock, InMemBlock);
++
++  // Emit code to load the value if it was passed in registers.
++
++  CGF.EmitBlock(InRegBlock);
++
++  // AMD64-ABI 3.5.7p5: Step 4. Fetch type from l->reg_save_area with
++  // an offset of l->gp_offset and/or l->fp_offset. This may require
++  // copying to a temporary location in case the parameter is passed
++  // in different register classes or requires an alignment greater
++  // than 8 for general purpose registers and 16 for XMM registers.
++  //
++  // FIXME: This really results in shameful code when we end up needing to
++  // collect arguments from different places; often what should result in a
++  // simple assembling of a structure from scattered addresses has many more
++  // loads than necessary. Can we clean this up?
++  llvm::Type *LTy = CGF.ConvertTypeForMem(Ty);
++  llvm::Value *RegSaveArea = CGF.Builder.CreateLoad(
++      CGF.Builder.CreateStructGEP(VAListAddr, 3), "reg_save_area");
++
++  Address RegAddr = Address::invalid();
++  if (neededInt && neededSSE) {
++    // FIXME: Cleanup.
++    assert(AI.isDirect() && "Unexpected ABI info for mixed regs");
++    llvm::StructType *ST = cast<llvm::StructType>(AI.getCoerceToType());
++    Address Tmp = CGF.CreateMemTemp(Ty);
++    Tmp = Tmp.withElementType(ST);
++    assert(ST->getNumElements() == 2 && "Unexpected ABI info for mixed regs");
++    llvm::Type *TyLo = ST->getElementType(0);
++    llvm::Type *TyHi = ST->getElementType(1);
++    assert((TyLo->isFPOrFPVectorTy() ^ TyHi->isFPOrFPVectorTy()) &&
++           "Unexpected ABI info for mixed regs");
++    llvm::Value *GPAddr =
++        CGF.Builder.CreateGEP(CGF.Int8Ty, RegSaveArea, gp_offset);
++    llvm::Value *FPAddr =
++        CGF.Builder.CreateGEP(CGF.Int8Ty, RegSaveArea, fp_offset);
++    llvm::Value *RegLoAddr = TyLo->isFPOrFPVectorTy() ? FPAddr : GPAddr;
++    llvm::Value *RegHiAddr = TyLo->isFPOrFPVectorTy() ? GPAddr : FPAddr;
++
++    // Copy the first element.
++    // FIXME: Our choice of alignment here and below is probably pessimistic.
++    llvm::Value *V = CGF.Builder.CreateAlignedLoad(
++        TyLo, RegLoAddr,
++        CharUnits::fromQuantity(getDataLayout().getABITypeAlign(TyLo)));
++    CGF.Builder.CreateStore(V, CGF.Builder.CreateStructGEP(Tmp, 0));
++
++    // Copy the second element.
++    V = CGF.Builder.CreateAlignedLoad(
++        TyHi, RegHiAddr,
++        CharUnits::fromQuantity(getDataLayout().getABITypeAlign(TyHi)));
++    CGF.Builder.CreateStore(V, CGF.Builder.CreateStructGEP(Tmp, 1));
++
++    RegAddr = Tmp.withElementType(LTy);
++  } else if (neededInt || neededSSE == 1) {
++    // Copy to a temporary if necessary to ensure the appropriate alignment.
++    auto TInfo = getContext().getTypeInfoInChars(Ty);
++    uint64_t TySize = TInfo.Width.getQuantity();
++    CharUnits TyAlign = TInfo.Align;
++    llvm::Type *CoTy = nullptr;
++    if (AI.isDirect())
++      CoTy = AI.getCoerceToType();
++
++    llvm::Value *GpOrFpOffset = neededInt ? gp_offset : fp_offset;
++    uint64_t Alignment = neededInt ? 8 : 16;
++    uint64_t RegSize = neededInt ? neededInt * 8 : 16;
++    // There are two cases require special handling:
++    // 1)
++    //    ```
++    //    struct {
++    //      struct {} a[8];
++    //      int b;
++    //    };
++    //    ```
++    //    The lower 8 bytes of the structure are not stored,
++    //    so an 8-byte offset is needed when accessing the structure.
++    // 2)
++    //   ```
++    //   struct {
++    //     long long a;
++    //     struct {} b;
++    //   };
++    //   ```
++    //   The stored size of this structure is smaller than its actual size,
++    //   which may lead to reading past the end of the register save area.
++    if (CoTy && (AI.getDirectOffset() == 8 || RegSize < TySize)) {
++      Address Tmp = CGF.CreateMemTemp(Ty);
++      llvm::Value *Addr =
++          CGF.Builder.CreateGEP(CGF.Int8Ty, RegSaveArea, GpOrFpOffset);
++      llvm::Value *Src = CGF.Builder.CreateAlignedLoad(CoTy, Addr, TyAlign);
++      llvm::Value *PtrOffset =
++          llvm::ConstantInt::get(CGF.Int32Ty, AI.getDirectOffset());
++      Address Dst = Address(
++          CGF.Builder.CreateGEP(CGF.Int8Ty, Tmp.getBasePointer(), PtrOffset),
++          LTy, TyAlign);
++      CGF.Builder.CreateStore(Src, Dst);
++      RegAddr = Tmp.withElementType(LTy);
++    } else {
++      RegAddr =
++          Address(CGF.Builder.CreateGEP(CGF.Int8Ty, RegSaveArea, GpOrFpOffset),
++                  LTy, CharUnits::fromQuantity(Alignment));
++
++      // Copy into a temporary if the type is more aligned than the
++      // register save area.
++      if (neededInt && TyAlign.getQuantity() > 8) {
++        Address Tmp = CGF.CreateMemTemp(Ty);
++        CGF.Builder.CreateMemCpy(Tmp, RegAddr, TySize, false);
++        RegAddr = Tmp;
++      }
++    }
++
++  } else {
++    assert(neededSSE == 2 && "Invalid number of needed registers!");
++    // SSE registers are spaced 16 bytes apart in the register save
++    // area, we need to collect the two eightbytes together.
++    // The ABI isn't explicit about this, but it seems reasonable
++    // to assume that the slots are 16-byte aligned, since the stack is
++    // naturally 16-byte aligned and the prologue is expected to store
++    // all the SSE registers to the RSA.
++    Address RegAddrLo = Address(CGF.Builder.CreateGEP(CGF.Int8Ty, RegSaveArea,
++                                                      fp_offset),
++                                CGF.Int8Ty, CharUnits::fromQuantity(16));
++    Address RegAddrHi =
++      CGF.Builder.CreateConstInBoundsByteGEP(RegAddrLo,
++                                             CharUnits::fromQuantity(16));
++    llvm::Type *ST = AI.canHaveCoerceToType()
++                         ? AI.getCoerceToType()
++                         : llvm::StructType::get(CGF.DoubleTy, CGF.DoubleTy);
++    llvm::Value *V;
++    Address Tmp = CGF.CreateMemTemp(Ty);
++    Tmp = Tmp.withElementType(ST);
++    V = CGF.Builder.CreateLoad(
++        RegAddrLo.withElementType(ST->getStructElementType(0)));
++    CGF.Builder.CreateStore(V, CGF.Builder.CreateStructGEP(Tmp, 0));
++    V = CGF.Builder.CreateLoad(
++        RegAddrHi.withElementType(ST->getStructElementType(1)));
++    CGF.Builder.CreateStore(V, CGF.Builder.CreateStructGEP(Tmp, 1));
++
++    RegAddr = Tmp.withElementType(LTy);
++  }
++
++  // AMD64-ABI 3.5.7p5: Step 5. Set:
++  // l->gp_offset = l->gp_offset + num_gp * 8
++  // l->fp_offset = l->fp_offset + num_fp * 16.
++  if (neededInt) {
++    llvm::Value *Offset = llvm::ConstantInt::get(CGF.Int32Ty, neededInt * 8);
++    CGF.Builder.CreateStore(CGF.Builder.CreateAdd(gp_offset, Offset),
++                            gp_offset_p);
++  }
++  if (neededSSE) {
++    llvm::Value *Offset = llvm::ConstantInt::get(CGF.Int32Ty, neededSSE * 16);
++    CGF.Builder.CreateStore(CGF.Builder.CreateAdd(fp_offset, Offset),
++                            fp_offset_p);
++  }
++  CGF.EmitBranch(ContBlock);
++
++  // Emit code to load the value if it was passed in memory.
++
++  CGF.EmitBlock(InMemBlock);
++  Address MemAddr = EmitX86_64VAArgFromMemory(CGF, VAListAddr, Ty);
++
++  // Return the appropriate result.
++
++  CGF.EmitBlock(ContBlock);
++  Address ResAddr = emitMergePHI(CGF, RegAddr, InRegBlock, MemAddr, InMemBlock,
++                                 "vaarg.addr");
++  return CGF.EmitLoadOfAnyValue(CGF.MakeAddrLValue(ResAddr, Ty), Slot);
+ }
+ 
+ RValue X86_64ABIInfo::EmitMSVAArg(CodeGenFunction &CGF, Address VAListAddr,
+diff --git a/clang/lib/Driver/ToolChains/Gnu.cpp b/clang/lib/Driver/ToolChains/Gnu.cpp
+--- a/clang/lib/Driver/ToolChains/Gnu.cpp
++++ b/clang/lib/Driver/ToolChains/Gnu.cpp
+@@ -547,6 +547,13 @@
+   // Generic_ELF instead.
+   const auto &ToolChain = static_cast<const Generic_ELF &>(getToolChain());
+   const Driver &D = ToolChain.getDriver();
++  bool TrustedNative = false;
++  for (const Arg *A : Args.filtered(options::OPT_mllvm)) {
++    if (StringRef(A->getValue()) == "-filc-trusted-native-codegen") {
++      A->claim();
++      TrustedNative = true;
++    }
++  }
+ 
+   const llvm::Triple &Triple = getToolChain().getEffectiveTriple();
+ 
+@@ -579,8 +586,9 @@
+     IsStaticPIE = false;
+     IsStatic = true;
+   } else {
+-    IsStaticPIE = getStaticPIE(Args, ToolChain);
+-    IsStatic = getStatic(Args);
++    IsStaticPIE = TrustedNative ? Args.hasArg(options::OPT_static_pie)
++                                : getStaticPIE(Args, ToolChain);
++    IsStatic = TrustedNative ? Args.hasArg(options::OPT_static) : getStatic(Args);
+   }
+   const bool HasCRTBeginEndFiles =
+       ToolChain.getTriple().hasEnvironment() ||
+@@ -1016,6 +1024,8 @@
+   CmdArgs.push_back(ELFOutputFilename);
+ 
+   auto GetYoloLibPath = [&] (const StringRef str) -> std::string {
++    if (TrustedNative)
++      return ToolChain.GetFilePath(Args.MakeArgString(str));
+     if (ToolChain.getDriver().HasPizfix) {
+       std::string BasePath;
+       if (Arg *A = Args.getLastArg(options::OPT_filc_crt_path)) {
+@@ -1041,7 +1051,8 @@
+   };
+ 
+   auto GetGCCLibPath = [&] (const char* str) -> std::string {
+-    if (ToolChain.getDriver().HasPizfix || ToolChain.getDriver().HasOptfil)
++    if (TrustedNative || ToolChain.getDriver().HasPizfix ||
++        ToolChain.getDriver().HasOptfil)
+       return ToolChain.GetFilePath(str);
+     // FIXME LMAO
+     SmallString<128> P("/yolo/lib/gcc/x86_64-lfs-linux-gnu/14.2.0");
+@@ -1089,7 +1100,7 @@
+       CmdArgs.push_back(Args.MakeArgString(GetGCCLibPath("crt0.o")));
+     else if (HasCRTBeginEndFiles) {
+       std::string P;
+-      if ((true))
++      if (!TrustedNative)
+         P = GetYoloLibPath("crtbegin.o");
+       else if (ToolChain.GetRuntimeLibType(Args) == ToolChain::RLT_CompilerRT &&
+                !isAndroid) {
+@@ -1183,7 +1194,7 @@
+   Args.AddAllArgs(CmdArgs, options::OPT_u);
+ 
+   // This is such a hack!!! But so is everything else I'm doing in this file, so like whatever.
+-  if ((false))
++  if (TrustedNative)
+     ToolChain.AddFilePathLibArgs(Args, CmdArgs);
+ 
+   if (D.isUsingLTO()) {
+@@ -1220,7 +1231,7 @@
+           << JitArg->getSpelling()
+           << D.getOpts().getOptionName(options::OPT_shared);
+   }
+-  if (!Args.hasArg(options::OPT_shared)) {
++  if (!IsShared && !TrustedNative) {
+     // -enable-filc-jit (alias --filc-enable-jit) selects the JIT-enabled
+     // CRT objects, whose entry point calls filc_start_program_with_jit
+     // (setting the filc_allow_jit gate consumed by the filc_llvm_jit.c
+@@ -1266,6 +1277,11 @@
+   AddLinkerInputs(ToolChain, Inputs, Args, CmdArgs, JA);
+ 
+   for (auto InputVersionScriptFilename : Args.getAllArgValues(options::OPT_version_script_EQ)) {
++    if (TrustedNative) {
++      CmdArgs.push_back(Args.MakeArgString(Twine("--version-script=") +
++                                          InputVersionScriptFilename));
++      continue;
++    }
+     const char* OutputVersionScriptFilename =
+       ToolChain.getDriver().CreateTempFile(C, "version-script", "ld");
+     std::string InputVersionScript;
+@@ -1325,7 +1341,7 @@
+   }
+ 
+   if (!Args.hasArg(options::OPT_nostdlib, options::OPT_r)) {
+-    if ((true)) {
++    if (!TrustedNative) {
+       // Cosmo links the C++ runtime as static archives.  Those archives
+       // reference each other (e.g. libc++experimental.a needs vtables from
+       // libc++.a), so scan them as a group, exactly like the yolo libs below.
+@@ -1431,7 +1447,7 @@
+     if (!Args.hasArg(options::OPT_nostartfiles) && !IsIAMCU) {
+       if (HasCRTBeginEndFiles) {
+         std::string P;
+-        if ((true))
++        if (!TrustedNative)
+           P = GetYoloLibPath("crtend.o");
+         else if (ToolChain.GetRuntimeLibType(Args) == ToolChain::RLT_CompilerRT &&
+                  !isAndroid) {

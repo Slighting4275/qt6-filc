@@ -1,0 +1,87 @@
+--- a/src/3rdparty/chromium/third_party/skia/src/base/SkArenaAlloc.cpp
++++ b/src/3rdparty/chromium/third_party/skia/src/base/SkArenaAlloc.cpp
+@@ -13,6 +13,20 @@
+ #include <cassert>
+ #include <cstddef>
+ 
++#if defined(__FILC__)
++#include <mutex>
++#include <stdfil.h>
++
++namespace {
++zptrtable* GetSkArenaPtrTable() {
++    static zptrtable* table = nullptr;
++    static std::once_flag once;
++    std::call_once(once, [] { table = zptrtable_new(); });
++    return table;
++}
++}  // namespace
++#endif
++
+ static char* end_chain(char*) { return nullptr; }
+ 
+ SkArenaAlloc::SkArenaAlloc(char* block, size_t size, size_t firstHeapAllocation)
+@@ -37,7 +51,12 @@
+ 
+ void SkArenaAlloc::installFooter(FooterAction* action, uint32_t padding) {
+     assert(SkTFitsIn<uint8_t>(padding));
++#if defined(__FILC__)
++    uintptr_t encoded = action ? zptrtable_encode(GetSkArenaPtrTable(), reinterpret_cast<void*>(action)) : 0;
++    this->installRaw(encoded);
++#else
+     this->installRaw(action);
++#endif
+     this->installRaw((uint8_t)padding);
+     fDtorCursor = fCursor;
+ }
+@@ -54,7 +73,13 @@
+         FooterAction* action;
+         uint8_t       padding;
+ 
++#if defined(__FILC__)
++        uintptr_t encoded;
++        memcpy(&encoded, footerEnd - sizeof(Footer), sizeof(encoded));
++        action = encoded ? reinterpret_cast<FooterAction*>(zptrtable_decode(GetSkArenaPtrTable(), encoded)) : nullptr;
++#else
+         memcpy(&action,  footerEnd - sizeof( Footer), sizeof( action));
++#endif
+         memcpy(&padding, footerEnd - sizeof(padding), sizeof(padding));
+ 
+         footerEnd = action(footerEnd) - (ptrdiff_t)padding;
+@@ -64,7 +89,13 @@
+ char* SkArenaAlloc::NextBlock(char* footerEnd) {
+     char* objEnd = footerEnd - (sizeof(char*) + sizeof(Footer));
+     char* next;
++#if defined(__FILC__)
++    uintptr_t encoded;
++    memmove(&encoded, objEnd, sizeof(encoded));
++    next = encoded ? static_cast<char*>(zptrtable_decode(GetSkArenaPtrTable(), encoded)) : nullptr;
++#else
+     memmove(&next, objEnd, sizeof(char*));
++#endif
+     RunDtorsOnBlock(next);
+     sk_free(objEnd);
+     return nullptr;
+@@ -102,7 +133,12 @@
+     // poison the unused bytes in the block.
+     sk_asan_poison_memory_region(fCursor, fEnd - fCursor);
+ 
++#if defined(__FILC__)
++    uintptr_t encodedPrev = previousDtor ? zptrtable_encode(GetSkArenaPtrTable(), previousDtor) : 0;
++    this->installRaw(encodedPrev);
++#else
+     this->installRaw(previousDtor);
++#endif
+     this->installFooter(NextBlock, 0);
+ }
+ 
+@@ -125,7 +161,8 @@
+ 
+     assert(fEnd);
+     // This test alone would be enough nullptr were defined to be 0, but it's not.
+-    char* objStart = (char*)((uintptr_t)(fCursor + skipOverhead + mask) & ~mask);
++    uintptr_t alignedOffset = (~reinterpret_cast<uintptr_t>(fCursor + skipOverhead) + 1) & mask;
++    char* objStart = fCursor + skipOverhead + alignedOffset;
+     if ((ptrdiff_t)totalSize > fEnd - objStart) {
+         this->ensureSpace(totalSize, alignment);
+         goto restart;

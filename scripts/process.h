@@ -58,7 +58,7 @@ inline void check(int error, const std::string &operation)
 }
 
 inline int run(const Args &args, const fs::path &directory = {}, const fs::path &output = {},
-               bool combineOutput = false)
+               bool combineOutput = false, const fs::path &input = {})
 {
     std::vector<char *> argv;
     for (const auto &arg : args)
@@ -70,6 +70,8 @@ inline int run(const Args &args, const fs::path &directory = {}, const fs::path 
     int error = 0;
     if (!directory.empty())
         error = posix_spawn_file_actions_addchdir_np(&actions, directory.c_str());
+    if (!error && !input.empty())
+        error = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, input.c_str(), O_RDONLY, 0);
     if (!error && !output.empty())
         error = posix_spawn_file_actions_addopen(
                 &actions, 1, output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);

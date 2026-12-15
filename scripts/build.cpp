@@ -942,8 +942,10 @@ void Build::testQDoc() const
 void Build::testAddon(const std::string &module, const Args &options) const
 {
     const bool useSpeechDispatcher = module == "qtspeech" && options == Args{"--speech-dispatcher"};
-    if (!options.empty() && !useSpeechDispatcher)
-        throw std::runtime_error("Only test-addon qtspeech accepts --speech-dispatcher");
+    const bool useNetwork = module == "qtwebengine" && options == Args{"--network"};
+    if (!options.empty() && !useSpeechDispatcher && !useNetwork)
+        throw std::runtime_error("Only test-addon qtspeech accepts --speech-dispatcher, and only "
+                                 "test-addon qtwebengine accepts --network");
     if (useSpeechDispatcher && env("SPEECHD_ADDRESS").empty())
         throw std::runtime_error("Set SPEECHD_ADDRESS to the running Speech Dispatcher instance");
 
@@ -954,31 +956,50 @@ void Build::testAddon(const std::string &module, const Args &options) const
                                      "QtQuick", "QtQml"};
         modules.insert(modules.end(), {"QtWidgets", "QtGui", "QtCore"});
         const fs::path qt = env("QTBASE_BUILD_DIR", stage.string());
-        // The browser needs the Fil-C runtime with the signal-context patch, plus the
-        // NSPR and NSS libraries built for WebEngine. The renderer runs V8 without its JIT.
+        // The original system toolchain uses the separate signal-context runtime.
+        // A staged toolchain supplies the runtime that matches its compiler and headers.
         const fs::path signalRuntime = build / "port-tests/filc-signal-context-snapshot/runtime";
         const fs::path webEngineDeps = build / "qt-addons/webengine-deps";
         const fs::path nss = build / "qt-addons/webengine-tool-sources/nss-3.134/dist/Release";
+        const bool systemToolchain = fil == "/opt/fil";
         std::vector<fs::path> runtimeRoots{stage, webEngineDeps, nss, desktop, prefix, deps, fil};
+        if (!systemToolchain)
+            std::rotate(runtimeRoots.begin(), std::prev(runtimeRoots.end()), runtimeRoots.end());
         Args flags{"-fPIC", "-Wl,-rpath-link," + runtimePath(runtimeRoots)};
-        if (fs::is_regular_file(signalRuntime / "lib/libpizlo.so"))
+        if (systemToolchain && fs::is_regular_file(signalRuntime / "lib/libpizlo.so"))
             runtimeRoots.insert(runtimeRoots.begin(), signalRuntime);
         if (webView)
             flags.push_back("-DQT_FILC_TEST_WEBVIEW");
+        const Args browserEnv{
+            "LD_LIBRARY_PATH=" + runtimePath(runtimeRoots),
+            "QT_PLUGIN_PATH=" + (stage / "plugins").string() + ":" + (qt / "plugins").string(),
+            "QML_IMPORT_PATH=" + (stage / "qml").string(), "QT_WEBVIEW_PLUGIN=webengine",
+            "QTWEBENGINEPROCESS_PATH=" + (stage / "libexec/QtWebEngineProcess").string(),
+            "QTWEBENGINE_RESOURCES_PATH=" + (stage / "resources").string(),
+            "QTWEBENGINE_LOCALES_PATH=" + (stage / "translations/qtwebengine_locales").string(),
+            "QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox --disable-gpu --js-flags=--jitless "
+            "--enable-logging=stderr"};
+        if (useNetwork) {
+            // Loads public HTTPS sites: TLS, certificate checks, HTTP/2, fetch and WebCrypto.
+            const auto executable = compileExample(
+                build / "port-tests/webengine-runtime-smoke/https-smoke",
+                {root / "tests/webengine/https-smoke.cpp"}, {stage, qt},
+                {"QtWebEngineCore", "QtWidgets", "QtGui", "QtNetwork", "QtCore"}, flags);
+            Args command{"timeout", "1200s", "env", "QT_QPA_PLATFORM=offscreen"};
+            command.insert(command.end(), browserEnv.begin(), browserEnv.end());
+            command.push_back(executable);
+            execute(command);
+            std::cout << "qtwebengine HTTPS sites passed\n";
+            return;
+        }
         const auto executable = compileExample(
             build / "port-tests/webengine-runtime-smoke" / module,
             {root / "tests/webengine/browser-smoke.cpp"}, {stage, qt}, modules, flags);
         for (const auto &mode : webView ? Args{"webview"} : Args{"widgets", "quick"}) {
-            execute({"timeout", "180s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb",
-                     "LD_LIBRARY_PATH=" + runtimePath(runtimeRoots),
-                     "QT_PLUGIN_PATH=" + (stage / "plugins").string() + ":" + (qt / "plugins").string(),
-                     "QML_IMPORT_PATH=" + (stage / "qml").string(), "QT_WEBVIEW_PLUGIN=webengine",
-                     "QTWEBENGINEPROCESS_PATH=" + (stage / "libexec/QtWebEngineProcess").string(),
-                     "QTWEBENGINE_RESOURCES_PATH=" + (stage / "resources").string(),
-                     "QTWEBENGINE_LOCALES_PATH=" + (stage / "translations/qtwebengine_locales").string(),
-                     "QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox --disable-gpu --js-flags=--jitless "
-                     "--enable-logging=stderr",
-                     executable, mode});
+            Args command{"timeout", "180s", "xvfb-run", "-a", "env", "QT_QPA_PLATFORM=xcb"};
+            command.insert(command.end(), browserEnv.begin(), browserEnv.end());
+            command.insert(command.end(), {executable, mode});
+            execute(command);
             std::cout << module << ' ' << mode << " browser rendering passed\n";
         }
         return;
@@ -1997,7 +2018,8 @@ int main(int argc, char *argv[])
                          "          cmake <configure arguments>, build-smoke, test-core,\n"
                          "          test-declarative [--quick] [--aot] [--modules], test-glx [--qt], test-vulkan,\n"
                          "          build-addon <module> [--tools] [configure options], prepare-webengine [--check],\n"
-                         "          test-addon <module> [--speech-dispatcher for qtspeech],\n"
+                         "          test-addon <module> [--speech-dispatcher for qtspeech]\n"
+                         "            [--network for qtwebengine: loads public HTTPS sites],\n"
                          "          test-qt3d-render [--iris], test-quick3d-render [--iris],\n"
                          "          test-virtualkeyboard-panel, test-virtualkeyboard-handwriting, test-wayland-gl [--iris],\n"
                          "          test-opcua-loopback, test-grpc-codegen,\n"

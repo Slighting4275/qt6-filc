@@ -1,0 +1,139 @@
+diff --git a/projects/yolo-glibc-2.44/include/unistd.h b/projects/yolo-glibc-2.44/include/unistd.h
+--- a/projects/yolo-glibc-2.44/include/unistd.h
++++ b/projects/yolo-glibc-2.44/include/unistd.h
+@@ -147,6 +147,10 @@
+ libc_hidden_proto (__ttyname_r)
+ extern __pid_t _Fork (void);
+ libc_hidden_proto (_Fork);
++#ifdef __linux__
++extern __pid_t __nptl_fork_in_namespaces (int __flags) attribute_hidden;
++extern __pid_t __libc_fork_in_namespaces (int __flags);
++#endif
+ extern int __isatty (int __fd) attribute_hidden;
+ extern int __isatty_nostatus (int __fd) attribute_hidden;
+ extern int __link (const char *__from, const char *__to);
+diff --git a/projects/yolo-glibc-2.44/sysdeps/nptl/_Fork.c b/projects/yolo-glibc-2.44/sysdeps/nptl/_Fork.c
+--- a/projects/yolo-glibc-2.44/sysdeps/nptl/_Fork.c
++++ b/projects/yolo-glibc-2.44/sysdeps/nptl/_Fork.c
+@@ -22,7 +22,7 @@
+ #include <getrandom-internal.h>
+ 
+ pid_t
+-_Fork (void)
++__nptl_fork_in_namespaces (int namespace_flags)
+ {
+   /* Block all signals to avoid revealing the inconsistent TCB state
+      to a signal handler after fork.  The abort lock should AS-safe
+@@ -30,7 +30,7 @@
+   internal_sigset_t original_sigmask;
+   __abort_lock_rdlock (&original_sigmask);
+ 
+-  pid_t pid = arch_fork (&THREAD_SELF->tid);
++  pid_t pid = arch_fork (&THREAD_SELF->tid, namespace_flags);
+   if (pid == 0)
+     {
+       struct pthread *self = THREAD_SELF;
+@@ -57,4 +57,10 @@
+   __abort_lock_unlock (&original_sigmask);
+   return pid;
+ }
++
++pid_t
++_Fork (void)
++{
++  return __nptl_fork_in_namespaces (0);
++}
+ libc_hidden_def (_Fork)
+diff --git a/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/arch-fork.h b/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/arch-fork.h
+--- a/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/arch-fork.h
++++ b/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/arch-fork.h
+@@ -32,9 +32,10 @@
+    override it with one of the supported calling convention (check generic
+    kernel-features.h for the clone abi variants).  */
+ static inline pid_t
+-arch_fork (void *ctid)
++arch_fork (void *ctid, int namespace_flags)
+ {
+-  const int flags = CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD;
++  const int flags =
++    CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD | namespace_flags;
+   long int ret;
+ #ifdef __ASSUME_CLONE_BACKWARDS
+ # ifdef INLINE_CLONE_SYSCALL
+diff --git a/projects/yolo-glibc-2.44/posix/fork.c b/projects/yolo-glibc-2.44/posix/fork.c
+--- a/projects/yolo-glibc-2.44/posix/fork.c
++++ b/projects/yolo-glibc-2.44/posix/fork.c
+@@ -26,6 +26,10 @@
+ #include <sys/single_threaded.h>
+ #include <unwind-link.h>
+ 
++#ifdef __linux__
++# include <sched.h>
++#endif
++
+ static void
+ fresetlockfiles (void)
+ {
+@@ -36,8 +40,8 @@
+       _IO_lock_init (*((_IO_lock_t *) _IO_iter_file(i)->_lock));
+ }
+ 
+-pid_t
+-__libc_fork (void)
++static pid_t
++fork_with_namespaces (int namespace_flags)
+ {
+   /* Determine if we are running multiple threads.  We skip some fork
+      handlers in the single-thread case, to make fork safer to use in
+@@ -72,7 +76,12 @@
+       call_function_static_weak (__malloc_fork_lock_parent);
+     }
+ 
++#ifdef __linux__
++  pid_t pid = __nptl_fork_in_namespaces (namespace_flags);
++#else
++  (void) namespace_flags;
+   pid_t pid = _Fork ();
++#endif
+ 
+   if (pid == 0)
+     {
+@@ -137,6 +146,27 @@
+ 
+   return pid;
+ }
++
++pid_t
++__libc_fork (void)
++{
++  return fork_with_namespaces (0);
++}
+ strong_alias (__libc_fork, __fork)
+ libc_hidden_def (__fork)
+ weak_alias (__libc_fork, fork)
++
++#ifdef __linux__
++pid_t
++__libc_fork_in_namespaces (int namespace_flags)
++{
++  /* Keep fork's process, signal, stack, and TLS semantics.  */
++  const int supported_flags = CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET;
++  if (namespace_flags & ~supported_flags)
++    {
++      __set_errno (EINVAL);
++      return -1;
++    }
++  return fork_with_namespaces (namespace_flags);
++}
++#endif
+diff --git a/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/Versions b/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/Versions
+--- a/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/Versions
++++ b/projects/yolo-glibc-2.44/sysdeps/unix/sysv/linux/Versions
+@@ -345,6 +345,7 @@
+   }
+   GLIBC_PRIVATE {
+     # functions used in other libraries
++    __libc_fork_in_namespaces;
+     __syscall_rt_sigqueueinfo;
+     __open_nocancel;
+     __read_nocancel;

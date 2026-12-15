@@ -1,0 +1,286 @@
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -13,7 +13,9 @@
+ #if defined(__FILC__)
+ 
+ #include "src/builtins/filc/filc-builtin-abi.h"
++#include "src/builtins/filc/filc-profiler.h"
+ 
++#include <atomic>
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -100,6 +102,104 @@
+ 
+ thread_local ThreadShadowStack g_shadow_stack;
+ 
++constinit thread_local std::atomic<fw> g_profile_fp{nullptr};
++constinit thread_local std::atomic<Isolate*> g_profile_isolate{nullptr};
++
++void PublishProfileFrame(Isolate* isolate, fw fp) {
++  if (g_profile_isolate.load(std::memory_order_relaxed) != isolate) {
++    // A signal may arrive during an isolate change. Retire the old frame
++    // before publishing the new owner and frame.
++    g_profile_fp.exchange(nullptr, std::memory_order_acq_rel);
++    g_profile_isolate.store(isolate, std::memory_order_relaxed);
++  }
++  g_profile_fp.store(fp, std::memory_order_release);
++}
++
++class ScopedProfileFrame {
++ public:
++  ScopedProfileFrame(Isolate* isolate, fw fp)
++      : previous_fp_(g_profile_fp.load(std::memory_order_relaxed)),
++        previous_isolate_(g_profile_isolate.load(std::memory_order_relaxed)) {
++    PublishProfileFrame(isolate, fp);
++  }
++  ~ScopedProfileFrame() {
++    PublishProfileFrame(previous_isolate_, previous_fp_);
++  }
++
++ private:
++  fw previous_fp_;
++  Isolate* previous_isolate_;
++};
++
++}  // namespace
++
++size_t SampleFilcInterpreterStack(Isolate* isolate, void** frames,
++                                  size_t frame_limit) {
++  fw fp = g_profile_fp.load(std::memory_order_acquire);
++  if (!fp || g_profile_isolate.load(std::memory_order_relaxed) != isolate) {
++    return 0;
++  }
++  const fw base = g_shadow_stack.base;
++  const Address low = AddressOf(base);
++  const Address high = isolate->js_entry_sp();
++  if (!base || high < low ||
++      high - low > g_shadow_stack.size - 2 * sizeof(fw)) {
++    return 0;
++  }
++  size_t count = 0;
++  while (count < frame_limit) {
++    const Address address = AddressOf(fp);
++    if (address < low || address > high || !IsAligned(address, sizeof(fw))) {
++      break;
++    }
++    const auto* info = filc_v8::LookupFrameInfoFromSlot(
++        fp + StandardFrameConstants::kCallerPCOffset);
++    if (!info) break;
++
++    switch (static_cast<Builtin>(info->builtin_id)) {
++      case Builtin::kInterpreterEntryTrampoline:
++      case Builtin::kInterpreterEntryTrampolineForProfiling:
++      case Builtin::kResumeGeneratorTrampoline: {
++        if (address - low < -InterpreterFrameConstants::kBytecodeOffsetFromFp) {
++          return count;
++        }
++        const Address bytecode = AddressOf(filc_v8::ld_w(
++            fp + InterpreterFrameConstants::kBytecodeArrayFromFp));
++        const Address offset = AddressOf(filc_v8::ld_w(
++            fp + InterpreterFrameConstants::kBytecodeOffsetFromFp));
++        if (HAS_STRONG_HEAP_OBJECT_TAG(bytecode) && HAS_SMI_TAG(offset)) {
++          // The symbolizer expects numeric bytecode addresses. It resolves
++          // these through the instruction stream map.
++          frames[count++] = reinterpret_cast<void*>(
++              bytecode + Internals::SmiValue(offset));
++        }
++        break;
++      }
++      default:
++        break;
++    }
++
++    // Re-entrant entry frames link through the saved exit frame. That slot
++    // holds an address, so derive its pointer from the shadow allocation.
++    Address caller = AddressOf(filc_v8::ld_w(fp));
++    if (caller == 0 && address < high &&
++        address - low >= -EntryFrameConstants::kNextExitFrameFPOffset) {
++      const Address marker = AddressOf(filc_v8::ld_w(
++          fp + CommonFrameConstants::kContextOrFrameTypeOffset));
++      if (marker == StackFrame::TypeToMarker(StackFrame::ENTRY) ||
++          marker == StackFrame::TypeToMarker(StackFrame::CONSTRUCT_ENTRY)) {
++        caller = AddressOf(filc_v8::ld_w(
++            fp + EntryFrameConstants::kNextExitFrameFPOffset));
++      }
++    }
++    if (caller <= address || caller > high) break;
++    fp = base + (caller - low);
++  }
++  return count;
++}
++
++namespace {
++
+ // ---------------------------------------------------------------------------
+ // CEntry family
+ // ---------------------------------------------------------------------------
+@@ -909,6 +1009,7 @@
+       filc_v8::w_add(dispatch_table, filc_v8::w(static_cast<uint64_t>(first_bytecode) * 8)));
+   BuiltinFn handler = reinterpret_cast<BuiltinFn>(handler_word);
+ 
++  v8::internal::ScopedProfileFrame profile_frame(isolate, fp);
+   fret res = handler(undefined_word, nullptr, nullptr, nullptr, sp, fp, r6, r7,
+                      nullptr, filc_v8::w(static_cast<uint64_t>(initial_offset)),
+                      nullptr, nullptr, bytecode_word, r13, r14, dispatch_table,
+--- a/src/3rdparty/chromium/v8/src/libsampler/sampler.cc
++++ b/src/3rdparty/chromium/v8/src/libsampler/sampler.cc
+@@ -399,7 +399,13 @@
+ #endif
+ 
+   v8::RegisterState state;
++#if defined(__FILC__)
++  // Fil-C defers signal delivery. Its native register context does not describe
++  // the V8 shadow stack that the sampler uses.
++  USE(context);
++#else
+   FillRegisterState(context, &state);
++#endif
+   SamplerManager::instance()->DoSample(state);
+ }
+ 
+--- a/src/3rdparty/chromium/v8/src/profiler/cpu-profiler.cc
++++ b/src/3rdparty/chromium/v8/src/profiler/cpu-profiler.cc
+@@ -167,6 +167,7 @@
+     bool update_stats, const std::optional<uint64_t> trace_id) {
+   TickSampleEventRecord record(last_code_event_id_);
+   RegisterState regs;
++#if !defined(__FILC__)
+   StackFrameIterator it(isolate_, isolate_->thread_local_top());
+   if (!it.done()) {
+     StackFrame* frame = it.frame();
+@@ -174,6 +175,7 @@
+     regs.fp = reinterpret_cast<void*>(frame->fp());
+     regs.pc = reinterpret_cast<void*>(frame->pc());
+   }
++#endif
+   record.sample.Init(isolate_, regs, TickSample::kSkipCEntryFrame, update_stats,
+                      false, base::TimeDelta(), trace_id);
+   ticks_from_vm_buffer_.Enqueue(record);
+--- a/src/3rdparty/chromium/v8/src/profiler/tick-sample.cc
++++ b/src/3rdparty/chromium/v8/src/profiler/tick-sample.cc
+@@ -5,13 +5,19 @@
+ #include "src/profiler/tick-sample.h"
+ 
+ #include <cinttypes>
++#include <cstring>
+ 
+ #include "include/v8-profiler.h"
+ #include "src/base/sanitizer/asan.h"
+ #include "src/base/sanitizer/msan.h"
++#if defined(__FILC__)
++#include "src/builtins/filc/filc-profiler.h"
++#endif
+ #include "src/execution/embedder-state.h"
+ #include "src/execution/frames-inl.h"
++#if !defined(__FILC__)
+ #include "src/execution/simulator.h"
++#endif
+ #include "src/execution/vm-state-inl.h"
+ #include "src/heap/heap-inl.h"  // For Heap::code_range.
+ #include "src/logging/counters.h"
+@@ -21,6 +27,7 @@
+ namespace internal {
+ namespace {
+ 
++#if !defined(__FILC__)
+ bool IsSamePage(i::Address ptr1, i::Address ptr2) {
+   const uint32_t kPageSize = 4096;
+   i::Address mask = ~static_cast<i::Address>(kPageSize - 1);
+@@ -158,6 +165,7 @@
+   return true;
+ }
+ #endif  // USE_SIMULATOR
++#endif  // !defined(__FILC__)
+ 
+ }  // namespace
+ 
+@@ -183,12 +191,26 @@
+   if (!IsExternal(state)) {
+     state = info.vm_state;
+   }
+-  pc = regs.pc;
+   frames_count = static_cast<unsigned>(info.frames_count);
+   has_external_callback = info.external_callback_entry != nullptr;
+   context = info.context;
+   embedder_context = info.embedder_context;
+   embedder_state = info.embedder_state;
++#if defined(__FILC__)
++  // The first sampled interpreter frame supplies the current bytecode PC.
++  // Keep the remaining entries as its caller stack.
++  pc = nullptr;
++  tos = nullptr;
++  if (has_external_callback) {
++    external_callback_entry = info.external_callback_entry;
++    pc = external_callback_entry;
++  } else if (frames_count) {
++    pc = stack[0];
++    --frames_count;
++    std::memmove(stack, stack + 1, frames_count * sizeof(stack[0]));
++  }
++#else
++  pc = regs.pc;
+   if (has_external_callback) {
+     external_callback_entry = info.external_callback_entry;
+   } else if (frames_count) {
+@@ -207,6 +229,7 @@
+   } else {
+     tos = nullptr;
+   }
++#endif  // defined(__FILC__)
+   sampling_interval_ = sampling_interval;
+   trace_id_ = trace_id;
+   timestamp = base::TimeTicks::Now();
+@@ -254,6 +277,20 @@
+     sample_info->context = reinterpret_cast<void*>(top_native_context.ptr());
+   }
+ 
++#if defined(__FILC__)
++  if (IsExternal(sample_info->vm_state)) {
++    if (auto* scope = isolate->external_callback_scope()) {
++      if (auto* entry = scope->callback_entrypoint_address()) {
++        sample_info->external_callback_entry = reinterpret_cast<void*>(*entry);
++      }
++    }
++  }
++  if (SampleFilcInterpreterStack) {
++    sample_info->frames_count =
++        SampleFilcInterpreterStack(isolate, frames, frames_limit);
++  }
++  return true;
++#else
+   i::Address js_entry_sp = isolate->js_entry_sp();
+   if (js_entry_sp == 0) return true;  // Not executing JS now.
+ #if V8_ENABLE_WEBASSEMBLY
+@@ -390,6 +427,7 @@
+   }
+   sample_info->frames_count = i;
+   return true;
++#endif  // defined(__FILC__)
+ }
+ 
+ void TickSample::print() const {
+--- /dev/null
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-profiler.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 the V8 project authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef V8_BUILTINS_FILC_FILC_PROFILER_H_
++#define V8_BUILTINS_FILC_FILC_PROFILER_H_
++
++#include <stddef.h>
++
++namespace v8::internal {
++
++class Isolate;
++
++// Samples the current thread's Fil-C interpreter frames as bytecode addresses.
++// The bootstrap mksnapshot does not link the Fil-C interpreter.
++__attribute__((weak)) size_t SampleFilcInterpreterStack(
++    Isolate* isolate, void** frames, size_t frame_limit);
++
++}  // namespace v8::internal
++
++#endif  // V8_BUILTINS_FILC_FILC_PROFILER_H_

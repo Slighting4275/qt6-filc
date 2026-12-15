@@ -1,0 +1,106 @@
+--- a/filc/include/pizlonated_syscalls.h
++++ b/filc/include/pizlonated_syscalls.h
+@@ -99,6 +99,7 @@
+ int zsys_fork_impl(void);
+ int zsys_fork(void);
+ int zsys_fork_in_namespaces_impl(int namespace_flags);
++long zsys_kcmp(int pid1, int pid2, int type, unsigned long idx1, unsigned long idx2);
+ int zsys_fork_in_namespaces(int namespace_flags);
+ int zsys_waitpid(int pid, int* status, int options);
+ int zsys_listen(int sockfd, int backlog);
+--- a/filc/src/runtime.c
++++ b/filc/src/runtime.c
+@@ -731,6 +731,12 @@
+         callee = zsys_delete_module;
+         break;
+ 
++#ifdef SYS_kcmp
++    case SYS_kcmp:
++        callee = zsys_kcmp;
++        break;
++#endif
++
+ 	/* FIXME: Implement more syscalls! */
+ 
+     default:
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -12660,6 +12660,78 @@
+         (void*)&function_object_zseccomp_filter.function);
+ }
+ 
++static long filc_kcmp(filc_thread* my_thread, int pid1, int pid2, int type,
++                      unsigned long idx1, unsigned long idx2)
++{
++#if defined(SYS_kcmp)
++    /* Only permit KCMP_FILE (0), which takes scalar fd indices and no pointers. */
++    if (type != 0) {
++        filc_set_errno(EINVAL);
++        return -1;
++    }
++    return FILC_SYSCALL(my_thread, syscall(SYS_kcmp, pid1, pid2, type, idx1, idx2));
++#else
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(pid1);
++    PAS_UNUSED_PARAM(pid2);
++    PAS_UNUSED_PARAM(type);
++    PAS_UNUSED_PARAM(idx1);
++    PAS_UNUSED_PARAM(idx2);
++    filc_set_errno(ENOSYS);
++    return -1;
++#endif
++}
++
++static pizlonated_return_value native_thunk_zsys_kcmp(
++    filc_thread* my_thread, void* callee_lower, size_t argument_size)
++{
++    PAS_UNUSED_PARAM(callee_lower);
++    FILC_DEFINE_FRAME("zsys_kcmp");
++    filc_native_frame native_frame;
++    filc_push_frame(my_thread, frame);
++    filc_push_native_frame(my_thread, &native_frame);
++    filc_cc_cursor args_cursor = filc_cc_cursor_create_begin(argument_size);
++    int pid1 = filc_cc_cursor_get_next_int(my_thread, &args_cursor);
++    int pid2 = filc_cc_cursor_get_next_int(my_thread, &args_cursor);
++    int type = filc_cc_cursor_get_next_int(my_thread, &args_cursor);
++    unsigned long idx1 = (unsigned long)filc_cc_cursor_get_next_long(my_thread, &args_cursor);
++    unsigned long idx2 = (unsigned long)filc_cc_cursor_get_next_long(my_thread, &args_cursor);
++    long result = filc_kcmp(my_thread, pid1, pid2, type, idx1, idx2);
++    filc_cc_sizer rets_sizer = filc_cc_sizer_create();
++    filc_cc_sizer_add_long(&rets_sizer);
++    filc_cc_cursor rets_cursor = filc_cc_sizer_get_cursor(my_thread, &rets_sizer);
++    filc_cc_cursor_set_next_long(my_thread, &rets_cursor, result);
++    filc_pop_native_frame(my_thread, &native_frame);
++    filc_pop_frame(my_thread, frame);
++    return pizlonated_return_value_create(false, filc_cc_sizer_total_size(&rets_sizer));
++}
++
++static const filc_function_object function_object_zsys_kcmp = {
++    .object = {
++        .upper = (void*)&function_object_zsys_kcmp.function,
++        .aux = FILC_AUX_CREATE(
++            FILC_OBJECT_FLAGS_CREATE(
++                FILC_OBJECT_FLAG_GLOBAL | FILC_OBJECT_FLAG_READONLY,
++                FILC_SPECIAL_TYPE_FUNCTION,
++                0),
++            (void*)&function_object_zsys_kcmp.function)
++    },
++    .function = {
++        .fast_entrypoint = (void*)native_thunk_zsys_kcmp,
++        .generic_entrypoint = native_thunk_zsys_kcmp,
++        .signature = FILC_GENERIC_SIGNATURE
++    }
++};
++
++PAS_API filc_ptr pizlonated_zsys_kcmp(filc_thread* my_thread, const filc_origin* origin)
++{
++    PAS_UNUSED_PARAM(my_thread);
++    PAS_UNUSED_PARAM(origin);
++    return filc_ptr_create_with_object_and_ptr_and_manual_tracking(
++        (filc_object*)&function_object_zsys_kcmp.object,
++        (void*)&function_object_zsys_kcmp.function);
++}
++
+ int filc_native_zsys_prctl(filc_thread* my_thread, int option, filc_cc_cursor* args)
+ {
+     switch (option) {
