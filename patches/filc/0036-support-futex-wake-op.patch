@@ -1,0 +1,85 @@
+--- a/filc/src/runtime.c	2026-12-15 00:16:44.035953345 -0800
++++ b/filc/src/runtime.c	2026-12-15 01:27:41.824962493 -0800
+@@ -542,6 +542,69 @@
+         case FUTEX_WAKE | FUTEX_PRIVATE_FLAG:
+             zsys_futex_wake(args->uaddr, args->val, args->futex_op & FUTEX_PRIVATE_FLAG);
+             return 0;
++        case FUTEX_WAKE_OP:
++        case FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG: {
++            int priv = args->futex_op & FUTEX_PRIVATE_FLAG;
++            unsigned int encoded = (unsigned int)args->val3;
++            unsigned int op = (encoded >> 28) & 0xfu;
++            unsigned int cmp = (encoded >> 24) & 0xfu;
++            int oparg = (int)(encoded << 8) >> 20;
++            int cmparg = (int)(encoded << 20) >> 20;
++            if (op & FUTEX_OP_OPARG_SHIFT) {
++                oparg = (int)(1u << (oparg & 31));
++                op &= ~FUTEX_OP_OPARG_SHIFT;
++            }
++            volatile int* uaddr2 = (volatile int*)args->uaddr2;
++            int oldval;
++            switch (op) {
++            case FUTEX_OP_SET:
++                oldval = __atomic_exchange_n(uaddr2, oparg, __ATOMIC_SEQ_CST);
++                break;
++            case FUTEX_OP_ADD:
++                oldval = __atomic_fetch_add(uaddr2, oparg, __ATOMIC_SEQ_CST);
++                break;
++            case FUTEX_OP_OR:
++                oldval = __atomic_fetch_or(uaddr2, oparg, __ATOMIC_SEQ_CST);
++                break;
++            case FUTEX_OP_ANDN:
++                oldval = __atomic_fetch_and(uaddr2, ~oparg, __ATOMIC_SEQ_CST);
++                break;
++            case FUTEX_OP_XOR:
++                oldval = __atomic_fetch_xor(uaddr2, oparg, __ATOMIC_SEQ_CST);
++                break;
++            default:
++                zerrorf("unsupported futex wake op: %u.", op);
++                return -1;
++            }
++            zsys_futex_wake(args->uaddr, (int)args->val, priv);
++            int wake2 = 0;
++            switch (cmp) {
++            case FUTEX_OP_CMP_EQ:
++                wake2 = (oldval == cmparg);
++                break;
++            case FUTEX_OP_CMP_NE:
++                wake2 = (oldval != cmparg);
++                break;
++            case FUTEX_OP_CMP_LT:
++                wake2 = (oldval < cmparg);
++                break;
++            case FUTEX_OP_CMP_LE:
++                wake2 = (oldval <= cmparg);
++                break;
++            case FUTEX_OP_CMP_GT:
++                wake2 = (oldval > cmparg);
++                break;
++            case FUTEX_OP_CMP_GE:
++                wake2 = (oldval >= cmparg);
++                break;
++            default:
++                zerrorf("unsupported futex wake cmp: %u.", cmp);
++                return -1;
++            }
++            if (wake2)
++                zsys_futex_wake(args->uaddr2, (int)(__UINTPTR_TYPE__)args->timeout, priv);
++            return 0;
++        }
+         default:
+             zerrorf("unsupported futex op: %d.", args->futex_op);
+             return -1;
+@@ -731,6 +794,12 @@
+         callee = zsys_delete_module;
+         break;
+ 
++#ifdef SYS_kcmp
++    case SYS_kcmp:
++        callee = zsys_kcmp;
++        break;
++#endif
++
+ 	/* FIXME: Implement more syscalls! */
+ 
+     default:
