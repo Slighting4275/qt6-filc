@@ -171,6 +171,15 @@ Expanding the V8 sweep across `test/intl`, `temporal`, `protector-cell`, `igniti
 
 - **`LazyCompileDispatcher` `Job*` capability (`qtwebengine/0621`):** `LazyCompileDispatcher::Enqueue` stored `Job*` as a raw `Address` in `UncompiledData*WithJob::set_job()`, and `GetJobFor()` decoded it via `reinterpret_cast<Job*>`, dropping its capability before `WaitForJobIfRunningOnBackground()` (`regress-1497251.js`). Registering/decoding `Job*` via `base::FilcRegisterExternalPointer` / `base::FilcExternalPointerFromAddress` fixed `regress-1497251.js` (`1/1 pass`), passed zero-fuzz forward and reverse `patch --dry-run`, and left **zero production V8 capability traps across 4,971 upstream V8 tests**. [Patch 0621](../patches/qtwebengine/0621-preserve-lazy-compile-dispatcher-job-capability-on-filc.patch)
 
+### Wave 3 `qtbase` and Qt addon upstream autotests
+
+Ten additional upstream Qt 6.12.1 autotests across `qtbase` (SSL/TLS, crypto, event loop, timers, CBOR) and Qt addons (`qtwebsockets`, `qtwebchannel`, `qthttpserver`) all passed 100% cleanly (`3,572` assertions, `0` failures, `0` Fil-C traps):
+
+- **`qtbase` Wave 3 (`3,109` assertions, `0` failures):** `tst_qsslcipher` (3), `tst_qsslkey` (811), `tst_qcryptographichash` (151), `tst_qeventloop` (14), `tst_qtimer` (125), `tst_qcborvalue` (2,005).
+- **Qt Addons (`463` assertions, `0` failures):** `tst_qwebsocketserver` (33), `tst_qwebsocket` (104), `tst_webchannel` (70), `tst_qhttpserver` (256 — covering HTTP/1.1, HTTPS/1.1 TLS, and HTTP/2).
+
+Cumulative upstream Qt 6.12.1 autotests verified: **31 / 32 passing 100% cleanly (`22,478` assertions, `0` failures)**; the single remaining item is `tst_qthread::terminate()` (`pthread_cancel` / `libgcc_s.so.6661`).
+
 ## Milestone 2B-1 — precise V8 roots verified in isolation
 
 The active 0605 GN output and the Qt CMake GN output both select `use_filc=true`, pointer compression with a shared cage, and `direct_handle=false`. The root-record feature is off in those builds. Ordinary V8 collection uses indirect handle slots from main-thread HandleScopes, local heaps at safepoints, archived threads, and the persistent handle tables. Fil-C JavaScript shadow frames also have explicit root descriptors for tagged interpreter slots and builtin spills. Precise object pinning is a separate setting from handle visitation. The default major GC scan mode is `kNone` for conservative scanning, which the fixture checked while the worker was parked. The source audit found the selective pinning scope in V8 and its analysis tools, with zero call sites in the production Chromium C++ sources. Keep indirect handles and the precise frame visitors for 2B-2.
