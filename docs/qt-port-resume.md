@@ -176,9 +176,9 @@ Expanding the V8 sweep across `test/intl`, `temporal`, `protector-cell`, `igniti
 Ten additional upstream Qt 6.12.1 autotests across `qtbase` (SSL/TLS, crypto, event loop, timers, CBOR) and Qt addons (`qtwebsockets`, `qtwebchannel`, `qthttpserver`) all passed 100% cleanly (`3,572` assertions, `0` failures, `0` Fil-C traps):
 
 - **`qtbase` Wave 3 (`3,109` assertions, `0` failures):** `tst_qsslcipher` (3), `tst_qsslkey` (811), `tst_qcryptographichash` (151), `tst_qeventloop` (14), `tst_qtimer` (125), `tst_qcborvalue` (2,005).
-- **Qt Addons (`463` assertions, `0` failures):** `tst_qwebsocketserver` (33), `tst_qwebsocket` (104), `tst_webchannel` (70), `tst_qhttpserver` (256 — covering HTTP/1.1, HTTPS/1.1 TLS, and HTTP/2).
+- **Qt Addons (`3,794` assertions, `0` failures):** `tst_qwebsocketserver` (33), `tst_qwebsocket` (104), `tst_webchannel` (70), `tst_qhttpserver` (256 — covering HTTP/1.1, HTTPS/1.1 TLS, and HTTP/2), `tst_qgeoaddress` (93), `tst_qgeocoordinate` (245), `tst_qtextcodec` (1,943), `tst_qregexp` (1,044), `tst_scxmlcoutput_default` (3), and `tst_scxmlcoutput_namespace` (3).
 
-Cumulative upstream Qt 6.12.1 autotests verified: **31 / 32 passing 100% cleanly (`22,478` assertions, `0` failures)**; the single remaining item is `tst_qthread::terminate()` (`pthread_cancel` / `libgcc_s.so.6661`).
+Cumulative upstream Qt 6.12.1 autotests verified: **37 / 38 passing 100% cleanly (`25,809` assertions, `0` failures)**; the single remaining item is `tst_qthread::terminate()` (`pthread_cancel` / `libgcc_s.so.6661`).
 
 ## Milestone 2B-1 — precise V8 roots verified in isolation
 
