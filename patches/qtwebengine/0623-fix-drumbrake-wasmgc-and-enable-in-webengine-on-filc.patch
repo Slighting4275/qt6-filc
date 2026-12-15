@@ -1,0 +1,330 @@
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -339,6 +339,8 @@
+         append_compiler_linker_sdk_setup(gnArgArg)
+         if(QT_FILC_WEBENGINE)
+             list(APPEND gnArgArg use_filc=true)
++            list(APPEND gnArgArg v8_enable_drumbrake=true)
++            list(APPEND gnArgArg v8_drumbrake_bounds_checks=true)
+         endif()
+         append_sanitizer_setup(gnArgArg)
+         append_toolchain_setup(gnArgArg)
+diff --git a/src/3rdparty/chromium/v8/src/heap/factory.cc b/src/3rdparty/chromium/v8/src/heap/factory.cc
+--- a/src/3rdparty/chromium/v8/src/heap/factory.cc
++++ b/src/3rdparty/chromium/v8/src/heap/factory.cc
+@@ -2043,7 +2043,7 @@
+       wasm::WasmValue packed = initial_value.Packed(element_type);
+       for (uint32_t i = 0; i < length; i++) {
+         Address address = result->ElementAddress(i);
+-        packed.CopyTo(reinterpret_cast<uint8_t*>(address));
++        packed.CopyTo(base::AddressToPointer<uint8_t>(address));
+       }
+     }
+   } else {
+@@ -2065,7 +2065,7 @@
+       Address address = result->ElementAddress(i);
+       elements[i]
+           .Packed(type->element_type())
+-          .CopyTo(reinterpret_cast<uint8_t*>(address));
++          .CopyTo(base::AddressToPointer<uint8_t>(address));
+     }
+   } else {
+     for (uint32_t i = 0; i < length; i++) {
+@@ -2082,12 +2082,13 @@
+   Tagged<WasmArray> result = NewWasmArrayUninitialized(length, map);
+   DisallowGarbageCollection no_gc;
+ #if V8_TARGET_BIG_ENDIAN
+-  MemCopyAndSwitchEndianness(base::AddressToPointer<void>(result->ElementAddress(0)),
+-                             reinterpret_cast<void*>(source), length,
+-                             element_type.value_kind_size());
++  MemCopyAndSwitchEndianness(
++      base::AddressToPointer<void>(result->ElementAddress(0)),
++      base::AddressToPointer<const void>(source), length,
++      element_type.value_kind_size());
+ #else
+   MemCopy(base::AddressToPointer<void>(result->ElementAddress(0)),
+-          reinterpret_cast<void*>(source),
++          base::AddressToPointer<const void>(source),
+           length * element_type.value_kind_size());
+ #endif
+ 
+@@ -2155,7 +2156,7 @@
+       Address address = result->RawFieldAddress(offset);
+       args[i]
+           .Packed(type->field(i))
+-          .CopyTo(reinterpret_cast<uint8_t*>(address));
++          .CopyTo(base::AddressToPointer<uint8_t>(address));
+     } else {
+       offset += WasmStruct::kHeaderSize;
+       TaggedField<Object>::store(result, offset, *args[i].to_ref());
+diff --git a/src/3rdparty/chromium/v8/src/runtime/runtime-wasm.cc b/src/3rdparty/chromium/v8/src/runtime/runtime-wasm.cc
+--- a/src/3rdparty/chromium/v8/src/runtime/runtime-wasm.cc
++++ b/src/3rdparty/chromium/v8/src/runtime/runtime-wasm.cc
+@@ -1064,8 +1064,10 @@
+                                  UPDATE_WRITE_BARRIER);
+     }
+   } else {
+-    void* dst = reinterpret_cast<void*>(dst_array->ElementAddress(dst_index));
+-    void* src = reinterpret_cast<void*>(src_array->ElementAddress(src_index));
++    void* dst =
++        base::AddressToPointer<void>(dst_array->ElementAddress(dst_index));
++    void* src =
++        base::AddressToPointer<void>(src_array->ElementAddress(src_index));
+     size_t copy_size = length * element_type.value_kind_size();
+     if (overlapping_ranges) {
+       MemMove(dst, src, copy_size);
+@@ -1187,12 +1189,12 @@
+         segment_offset;
+     Address dest = array->ElementAddress(array_index);
+ #if V8_TARGET_BIG_ENDIAN
+-    MemCopyAndSwitchEndianness(reinterpret_cast<void*>(dest),
+-                               reinterpret_cast<void*>(source), length,
+-                               element_type.value_kind_size());
++    MemCopyAndSwitchEndianness(base::AddressToPointer<void>(dest),
++                               base::AddressToPointer<const void>(source),
++                               length, element_type.value_kind_size());
+ #else
+-    MemCopy(reinterpret_cast<void*>(dest), reinterpret_cast<void*>(source),
+-            length_in_bytes);
++    MemCopy(base::AddressToPointer<void>(dest),
++            base::AddressToPointer<const void>(source), length_in_bytes);
+ #endif
+     return *isolate->factory()->undefined_value();
+   } else {
+@@ -1620,7 +1622,8 @@
+   uint32_t length = data->length();
+   std::vector<uint8_t> immovable_data(size_t{length});
+   memcpy(immovable_data.data(),
+-         reinterpret_cast<const uint8_t*>(data->ElementAddress(0)), length);
++         base::AddressToPointer<const uint8_t>(data->ElementAddress(0)),
++         length);
+ 
+   PrototypesSetup_Arrays decoder(isolate, immovable_data.data(),
+                                  immovable_data.data() + length, prototypes,
+@@ -2099,7 +2102,8 @@
+   auto utf8_variant = static_cast<unibrow::Utf8Variant>(utf8_variant_value);
+   auto get_writable_bytes =
+       [&](const DisallowGarbageCollection&) -> base::Vector<char> {
+-    return {reinterpret_cast<char*>(array->ElementAddress(0)), array->length()};
++    return {base::AddressToPointer<char>(array->ElementAddress(0)),
++            array->length()};
+   };
+   return EncodeWtf8(isolate, utf8_variant, string, get_writable_bytes, start,
+                     MessageTemplate::kWasmTrapArrayOutOfBounds);
+@@ -2123,7 +2127,7 @@
+       wasm::kWasmI8, length, initial_value, map);
+   auto get_writable_bytes =
+       [&](const DisallowGarbageCollection&) -> base::Vector<char> {
+-    return {reinterpret_cast<char*>(array->ElementAddress(0)), length};
++    return {base::AddressToPointer<char>(array->ElementAddress(0)), length};
+   };
+   Tagged<Object> write_result =
+       EncodeWtf8(isolate, unibrow::Utf8Variant::kLossyUtf8, string,
+diff --git a/src/3rdparty/chromium/v8/src/wasm/constant-expression-interface.cc b/src/3rdparty/chromium/v8/src/wasm/constant-expression-interface.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/constant-expression-interface.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/constant-expression-interface.cc
+@@ -220,7 +220,7 @@
+     int offset = struct_type->field_offset(i);
+     if (struct_type->field(i).is_numeric()) {
+       uint8_t* address =
+-          reinterpret_cast<uint8_t*>(obj->RawFieldAddress(offset));
++          base::AddressToPointer<uint8_t>(obj->RawFieldAddress(offset));
+       args[i].runtime_value.Packed(struct_type->field(i)).CopyTo(address);
+     } else {
+       obj->SetTaggedFieldValue(offset, *args[i].runtime_value.to_ref(), mode);
+@@ -318,7 +318,7 @@
+     ValueType ftype = struct_type->field(i);
+     if (ftype.is_numeric()) {
+       uint8_t* address =
+-          reinterpret_cast<uint8_t*>(obj->RawFieldAddress(offset));
++          base::AddressToPointer<uint8_t>(obj->RawFieldAddress(offset));
+       DefaultValueForType(ftype, isolate_, module_)
+           .Packed(ftype)
+           .CopyTo(address);
+diff --git a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc
+@@ -5947,7 +5947,7 @@
+         ValueKind kind = struct_type->field(i).kind();
+         switch (kind) {
+           case kI8:
+-            *reinterpret_cast<int8_t*>(field_addr) =
++            *base::AddressToPointer<int8_t>(field_addr) =
+                 pop<int32_t>(sp, code, wasm_runtime);
+             break;
+           case kI16:
+@@ -6018,7 +6018,7 @@
+         const ValueKind kind = value_type.kind();
+         switch (kind) {
+           case kI8:
+-            *reinterpret_cast<int8_t*>(field_addr) = int8_t{};
++            *base::AddressToPointer<int8_t>(field_addr) = int8_t{};
+             break;
+           case kI16:
+             base::WriteUnalignedValue<int16_t>(field_addr, int16_t{});
+@@ -6256,7 +6256,7 @@
+         for (uint32_t i = 0; i < elem_count; i++) {
+           switch (kind) {
+             case kI8:
+-              *reinterpret_cast<int8_t*>(element_addr) =
++              *base::AddressToPointer<int8_t>(element_addr) =
+                   pop<int32_t>(sp, code, wasm_runtime);
+               break;
+             case kI16:
+@@ -6333,7 +6333,7 @@
+       for (uint32_t i = 0; i < elem_count; i++) {
+         switch (kind) {
+           case kI8:
+-            *reinterpret_cast<int8_t*>(element_addr) = int8_t{};
++            *base::AddressToPointer<int8_t>(element_addr) = int8_t{};
+             break;
+           case kI16:
+             base::WriteUnalignedValue<int16_t>(element_addr, int16_t{});
+diff --git a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "src/wasm/interpreter/wasm-interpreter-runtime.h"
+ #if defined(__FILC__)
++#include <stdfil.h>
++#include "src/api/api.h"
+ #include "src/builtins/builtins-utils-inl.h"
+ #endif
+ 
+@@ -26,6 +28,35 @@
+ 
+ namespace wasm {
+ 
++#if defined(__FILC__)
++namespace {
++inline WasmRef FilcRecoverWasmRef(Isolate* isolate, WasmRef ref) {
++  Address* loc = nullptr;
++  std::memcpy(&loc, &ref, sizeof(loc));
++  if (!loc || zhasvalidcap(loc)) return ref;
++  uintptr_t target = reinterpret_cast<uintptr_t>(loc);
++  // Check Isolate roots table first (wasm_null, null_value, undefined_value, etc.).
++  Address* roots_start =
++      isolate->root_handle(RootIndex::kFirstReadOnlyRoot).location();
++  uintptr_t rstart = reinterpret_cast<uintptr_t>(roots_start);
++  uintptr_t rend = rstart + RootsTable::kEntriesCount * sizeof(Address);
++  if (target >= rstart && target < rend) {
++    return WasmRef::FromSlot(roots_start + (target - rstart) / sizeof(Address));
++  }
++  auto* blocks = isolate->handle_scope_implementer()->blocks();
++  for (size_t i = 0; i < blocks->size(); ++i) {
++    Address* block = blocks->at(i);
++    uintptr_t start = reinterpret_cast<uintptr_t>(block);
++    uintptr_t end = start + kHandleBlockSize * sizeof(Address);
++    if (target >= start && target < end) {
++      return WasmRef::FromSlot(block + (target - start) / sizeof(Address));
++    }
++  }
++  return ref;
++}
++}  // namespace
++#endif  // defined(__FILC__)
++
+ class V8_EXPORT_PRIVATE ValueTypes {
+  public:
+   static inline int ElementSizeInBytes(ValueType type) {
+@@ -1056,6 +1087,9 @@
+         case kRefNull: {
+           DirectHandle<Object> ref =
+               base::ReadUnalignedValue<DirectHandle<Object>>(p);
++#if defined(__FILC__)
++          ref = FilcRecoverWasmRef(isolate_, ref);
++#endif
+           ref_args.push_back(ref);
+           p += sizeof(WasmRef);
+           break;
+@@ -1238,11 +1272,20 @@
+ void WasmInterpreterRuntime::StoreWasmRef(uint32_t ref_stack_index,
+                                           const WasmRef& ref) {
+   uint32_t index = ref_stack_index + current_frame_.ref_array_current_sp_;
++#if defined(__FILC__)
++  WasmRef safe_ref = FilcRecoverWasmRef(isolate_, ref);
++  if (safe_ref.is_null()) {
++    reference_stack()->set_the_hole(isolate_, index);
++  } else {
++    reference_stack()->set(index, *safe_ref);
++  }
++#else
+   if (ref.is_null()) {
+     reference_stack()->set_the_hole(isolate_, index);
+   } else {
+     reference_stack()->set(index, *ref);
+   }
++#endif
+ }
+ 
+ WasmRef WasmInterpreterRuntime::ExtractWasmRef(uint32_t ref_stack_index) {
+@@ -2695,6 +2738,9 @@
+ }
+ 
+ WasmRef WasmInterpreterRuntime::WasmToJSObject(WasmRef value) const {
++#if defined(__FILC__)
++  value = FilcRecoverWasmRef(isolate_, value);
++#endif
+   if (IsWasmFuncRef(*value)) {
+     value =
+         direct_handle(Cast<WasmFuncRef>(*value)->internal(isolate_), isolate_);
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-external-refs.cc b/src/3rdparty/chromium/v8/src/wasm/wasm-external-refs.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-external-refs.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-external-refs.cc
+@@ -775,8 +775,9 @@
+ namespace {
+ inline void* ArrayElementAddress(Address array, uint32_t index,
+                                  int element_size_bytes) {
+-  return reinterpret_cast<void*>(array + WasmArray::kHeaderSize -
+-                                 kHeapObjectTag + index * element_size_bytes);
++  return base::AddressToPointer<void>(array + WasmArray::kHeaderSize -
++                                      kHeapObjectTag +
++                                      index * element_size_bytes);
+ }
+ inline void* ArrayElementAddress(Tagged<WasmArray> array, uint32_t index,
+                                  int element_size_bytes) {
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc b/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc
+@@ -1869,6 +1869,10 @@
+ #if defined(__FILC__)
+     if (source_bytes.begin()) {
+       base::FilcRegisterExternalPointer(source_bytes.begin());
++      if (source_bytes.length() > 0) {
++        base::FilcRegisterBuffer(const_cast<uint8_t*>(source_bytes.begin()),
++                                 source_bytes.length());
++      }
+     }
+ #endif
+     data_segment_starts()->set(i,
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h b/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
+@@ -500,8 +500,25 @@
+ CODE_POINTER_ACCESSORS(WasmExportedFunctionData, c_wrapper_code,
+                        kCWrapperCodeOffset)
+ 
++#if defined(__FILC__)
++const wasm::CanonicalSig* WasmExportedFunctionData::sig() const {
++  const wasm::CanonicalSig* raw =
++      ReadField<const wasm::CanonicalSig*>(kSigOffset);
++  if (!raw) return nullptr;
++  if (void* recovered = base::FilcExternalPointerFromAddress(
++          reinterpret_cast<uintptr_t>(raw))) {
++    return static_cast<const wasm::CanonicalSig*>(recovered);
++  }
++  return raw;
++}
++void WasmExportedFunctionData::set_sig(const wasm::CanonicalSig* value) {
++  if (value) base::FilcRegisterExternalPointer(value);
++  WriteField<const wasm::CanonicalSig*>(kSigOffset, value);
++}
++#else
+ PRIMITIVE_ACCESSORS(WasmExportedFunctionData, sig, const wasm::CanonicalSig*,
+                     kSigOffset)
++#endif
+ 
+ wasm::CanonicalTypeIndex WasmExportedFunctionData::sig_index() const {
+   return wasm::CanonicalTypeIndex{
