@@ -18,7 +18,7 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 - The Fil-C Vulkan loader reported Vulkan 1.4 and enumerated instance extensions. [Vulkan loader build and test](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#vulkan-loader)
 - An experimental Fil-C Mesa ANV build submitted a buffer fill and read it back on Intel Lunar Lake. Qt enumerated that GPU through the Fil-C loader.
 - The shared build passed a SQLite query, a D-Bus connection, and a local TLS handshake. Qt PrintSupport generated a PDF and submitted a PDF job to an isolated CUPS server.
-- The upstream `QProperty` suite recorded 75 passes. The `QJSValue` suite recorded 185 passes and 157 skips, matching native Qt's results.
+- The upstream `QProperty` suite recorded 75 passes and `QJSValue` recorded 185 passes and 157 skips (matching native Qt). Across standalone upstream Qt 6.12.1 autotests, **37 of 38 suites passed 100% cleanly (`25,809` assertions, `0` failures, `0` Fil-C traps)** across `qtbase` (Core, JSON/CBOR/XML, SQL, Network/SSL/TLS, Concurrent, GUI/QPainter, Widgets) and 6 addon modules (`qtwebsockets`, `qtwebchannel`, `qthttpserver` [HTTP/1.1, HTTPS/1.1 TLS, HTTP/2], `qtpositioning`, `qt5compat`, `qtscxml`).
 
 ## Qt add-ons
 
@@ -28,7 +28,11 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 
 ## WebEngine progress
 
-Chromium's `base` and PartitionAlloc libraries build with Fil-C. Standalone V8 and Oilpan probes verified stack roots on the current thread and a worker. Fil-C regressions also recovered pointers from fixed-size locals moved to GC storage, and the V8 smoke test verified that explicitly registered tagged roots stay scoped to their owning `Stack`. Full WebEngine linking and browser startup remain unverified. [WebEngine stack-root experiment](https://github.com/Slighting4275/qt6-filc/blob/main/docs/qt-module-status.md#webengine-stack-root-experiment)
+`libQt6WebEngineCore.so.6.12.1` (2.4 GB), Qt WebEngine Widgets, Qt WebEngine Quick, and Qt WebView all build and run with Fil-C using Fil-C-compiled C++ V8 builtins (`--jitless`, zero executable JIT, zero assembly builtins).
+
+- **Full Chromium Linux process sandbox:** `page-smoke --require-sandbox` passes 3/3 consecutive runs (`NSpid=3/1 NoNewPrivs=1 Seccomp=2 filters=1/0`), completing all 33 JS/DOM/fetch/navigation checks inside the sandboxed renderer (`filc/0025`–`0034`, `qtwebengine/0608`–`0614`).
+- **Hardware GPU & WebGL 2.0:** `webgl-smoke` passes on Intel Lunar Lake Iris (Mesa 24.3.4) with both the full Chromium sandbox and Mesa shader disk cache enabled, including `gl.readPixels` into a JS `Uint8Array` (`rgba=64,128,191,255`, `filc/0035`, `qtwebengine/0615`–`0619`).
+- **Upstream V8 14.0.365 verification:** Post-`0621` `d8` passed **4,971 upstream V8 tests** across `es6`–`es9`, `harmony`, `shared-memory` (`853/863` executed PASS = 98.8%, `0` timeouts), `test/intl` (`291/301` PASS), `protector-cell` (`84/84`), `ignition` (`12/12`), `async-hooks` (`8/8`), `decorators` (`1/1`), `temporal`, `bugs`, and `regress` (`2,559/2,594` non-Wasm/non-asm JS executed PASS = 98.7%) with **zero production V8 capability traps**. [Development checkpoint](https://github.com/Slighting4275/qt6-filc/blob/main/docs/qt-port-resume.md)
 
 ## Build and test
 
@@ -36,7 +40,7 @@ Use Fil-C 0.687, matching native Qt 6.12.1 build tools, and a Fil-C dependency p
 
 ## Current limits
 
-The default desktop graphics profiles use Mesa software rendering. The Intel Vulkan hardware test covers device enumeration and buffer readback. JavaScript that runs at runtime uses the QV4 interpreter. The native QV4 JIT is disabled.
+The default desktop graphics profiles use Mesa software rendering; Intel Iris hardware OpenGL/WebGL and ANV Vulkan have separate build profiles. Native JITs (QV4 JIT and V8 JIT/Wasm) are disabled by design under Fil-C (`--jitless`). `QThread::terminate()` is unsupported because Fil-C does not support `pthread_cancel` (`libgcc_s.so.6661`).
 
 ## Licensing
 

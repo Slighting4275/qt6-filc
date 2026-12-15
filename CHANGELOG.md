@@ -2,6 +2,28 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-15
+
+### Sandboxed GPU/WebGL QtWebEngine, V8 `0621`, and 37/38 upstream Qt 6.12.1 autotests
+
+- **Full Chromium Linux process sandbox (`filc/0025`–`0034`, `qtwebengine/0608`–`0614`):**
+  - Added Fil-C runtime support for namespace fork, empty-dir chroot, worker pausing, and seccomp-BPF filter installation (`zpause_runtime_workers`, `zfork_in_namespaces`, `zchroot_to_empty_dir`, `zseccomp_filter`) plus `qtwebengine/0608`–`0614` (skipping `RLIMIT_DATA` cap on Fil-C alongside sanitizers).
+  - Verified: `page-smoke --require-sandbox` passes 3/3 consecutive runs (`exit 0`, `NSpid=3/1 NoNewPrivs=1 Seccomp=2 filters=1/0`) across all 33 JS/DOM/fetch/navigation checks inside the full Chromium Linux sandbox.
+- **Hardware GPU & WebGL 2.0 with Mesa shader disk cache (`filc/0035`, `qtwebengine/0615`–`0619`):**
+  - Enabled hardware GPU rendering (`--disable-gpu` removed) and Mesa shader disk cache on Intel Lunar Lake Iris (Mesa 24.3.4).
+  - `qtwebengine/0619`: preserved Fil-C pointer capabilities across `base::internal::operator±(L*, StrictNumeric<R>)` in `base/numerics/checked_math.h` using `zmkptr`, fixing `gl.readPixels` into JS `Uint8Array`.
+  - Verified: `webgl-smoke` passes (`exit 0`, `WebGL 2.0 (OpenGL ES 3.0 Chromium) | Google Inc. (Intel) | ANGLE (Intel, Mesa Intel(R) Graphics (LNL), OpenGL ES 3.2) | rgba=64,128,191,255`) with full Chromium sandbox and Mesa shader disk cache both active, alongside `browser-smoke widgets`, `browser-smoke quick`, and `page-smoke --require-sandbox`.
+- **V8 14.0.365 upstream `mjsunit` & `intl` verification (`qtwebengine/0581`–`0607`, `0620`–`0621`):**
+  - `qtwebengine/0620`: recovered capabilities in `HasUnpairedSurrogate` / `ReplaceUnpairedSurrogates` (`external-reference.cc`) via `FilcRecoverExternalRefPointer` and in `Runtime_CopyDataPropertiesWithExcludedPropertiesOnStack` (`runtime-object.cc`) via `base::AddressToPointer<Address>`.
+  - `qtwebengine/0621`: preserved `LazyCompileDispatcher::Job*` capabilities across `UncompiledData*WithJob` via `base::FilcRegisterExternalPointer` / `base::FilcExternalPointerFromAddress` (`lazy-compile-dispatcher.cc`).
+  - Verified on post-`0621` `d8` against `filc-runtime-0035`: **4,971 upstream V8 tests** across `es6`–`es9`, `harmony`, `shared-memory` (`853/863` executed PASS = 98.8%, 0 timeouts), `test/intl` (`291/301` PASS, 0 traps), `protector-cell` (`84/84`), `ignition` (`12/12`), `async-hooks` (`8/8`), `decorators` (`1/1`), `temporal`, `bugs`, and `regress` (`2,559/2,594` non-Wasm/non-asm JS executed PASS = 98.7%) with **zero production V8 capability traps**.
+- **Upstream Qt 6.12.1 `qtbase` & addon autotests and runtime fixes (`filc/0036`, `qtbase/0008`–`0010`):**
+  - `filc/0036`: implemented `FUTEX_WAKE_OP` / `FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG` (`op=133`) in `filc/src/runtime.c` (unblocking `QSemaphore::release`, `tst_qhash`, `tst_qlist`).
+  - `qtbase/0008`: copied/swapped pointer member `d` instead of integer `ShortData` in `QDateTime::Data`, fixing `tst_qdatetime` (`772` passed).
+  - `qtbase/0009`: passed `&ts` as `const void*` in `QtLinuxFutex::_q_futex` to preserve `timespec` capability on timed `futexWait`.
+  - `qtbase/0010`: switched `QBasicMutex::d_ptr` to `QBasicAtomicInteger<quintptr>` under `__FILC__ && Q_OS_LINUX`, eliminating the Fil-C atomic pointer boxing / raw payload mirror race with kernel `futex(2)` (`qmutex_stress` 5/5 × 200k locks, `tst_qtconcurrentmap` 15/15 full runs, `tst_qregularexpression` 5/5 full runs).
+  - Verified: **37 / 38 upstream Qt 6.12.1 autotests pass 100% cleanly (`25,809` assertions, `0` failures, `0` Fil-C traps)** across `qtbase` (27/28: `tst_json`, `tst_qbytearray`, `tst_qstring`, `tst_qurl`, `tst_qfile`, `tst_qsettings`, `tst_qdom`, `tst_qsqlquery`, `tst_qnetworkrequest`, `tst_qhostaddress`, `tst_qlocalsocket`, `tst_qhash`, `tst_qlist`, `tst_qdatetime`, `tst_qimage`, `tst_qpainter`, `tst_qpushbutton`, `tst_qlineedit`, `tst_qtableview`, `tst_qtconcurrentmap`, `tst_qregularexpression`, `tst_qsslcipher`, `tst_qsslkey`, `tst_qcryptographichash`, `tst_qeventloop`, `tst_qtimer`, `tst_qcborvalue`) and 6 Qt addon modules (`tst_qwebsocketserver`, `tst_qwebsocket`, `tst_webchannel`, `tst_qhttpserver` [HTTP/1.1, HTTPS/1.1 TLS, HTTP/2], `tst_qgeoaddress`, `tst_qgeocoordinate`, `tst_qtextcodec`, `tst_qregexp`, `tst_scxmlcoutput_default`, `tst_scxmlcoutput_namespace`). The single remaining item is `tst_qthread::terminate()` (`pthread_cancel` requires `libgcc_s.so.6661`, unsupported on Fil-C). [Development checkpoint](docs/qt-port-resume.md)
+
 ## 2026-12-10
 
 ### Checkpoint through WebEngine patch `0580`

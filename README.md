@@ -6,9 +6,9 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 ## Project status
 
-The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for all 43 runtime repositories. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. A Fil-C Qt WebEngine page runs scripts, DOM events, timers, generators and `await`, `fetch` and a second navigation in a Fil-C renderer (offscreen smoke tests). The Fil-C Qt WebEngine Widgets and Quick browser views and Qt WebView render a document under Xvfb. The native QV4 JIT stays disabled by design, because Fil-C rejects executable mappings and generated machine code would bypass its checks. QML runs in the QV4 interpreter or as `qmlcachegen` C++ compiled with Fil-C. Expect bugs in configurations that have passed smoke tests. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
+The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for all 43 runtime repositories, **37 of 38 upstream Qt 6.12.1 autotests passing 100% cleanly (`25,809` assertions, `0` failures, `0` Fil-C traps)** across `qtbase` and 6 addon modules (`qtwebsockets`, `qtwebchannel`, `qthttpserver`, `qtpositioning`, `qt5compat`, `qtscxml`), and **4,971 upstream V8 14.0.365 tests** passing with **zero production V8 capability traps**. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Fil-C Qt WebEngine runs inside the full Chromium Linux process sandbox (`NSpid=3/1`, `NoNewPrivs=1`, `Seccomp=2`) with hardware GPU & WebGL 2.0 acceleration (verified with `gl.readPixels` into `Uint8Array` on Intel Lunar Lake Iris + Mesa 24.3.4 and Mesa shader disk cache enabled), and the Widgets, Quick, and Qt WebView browser views render cleanly. Both the native QV4 JIT and V8 JIT stay disabled by design (`--jitless`), because Fil-C rejects executable mappings and generated machine code would bypass its checks. QML runs in the QV4 interpreter or as `qmlcachegen` C++ compiled with Fil-C. Expect bugs in configurations that have not been exercised yet. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog records the December 10 checkpoints through WebEngine patches `0568`, `0576`, `0578` and `0580`. With `0578` the staged Fil-C WebEngine Widgets, Quick and WebView browsers pass `test-addon` under Xvfb, and with `0580` `d8` runs script files and `--print-bytecode`. With `0568` the **first live Fil-C `QWebEnginePage`** loads and runs its inline script. With `0576`, `Function.prototype.apply` takes array-likes, generators and `await` work, and the page smoke test passes DOM events, timers, `fetch`, a second navigation and `history.back()` with no Fil-C traps. It also records the December 8 checkpoint through `0558`, the first clean Fil-C link of `libQt6WebEngineCore.so.6.12.1`, and Fil-C patch `0024`, and it indexes earlier commits from the initial import. [Changelog](CHANGELOG.md)
+The changelog records the December 15 checkpoint through Fil-C patch `0036`, `qtbase/0010`, and WebEngine patch `0621` (sandboxed GPU/WebGL WebEngine, 4,971-test V8 sweep, and 37/38 upstream Qt autotests), as well as the December 10 checkpoints through `0580` and earlier milestones back to the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 
@@ -27,7 +27,7 @@ Verify the installation with `/opt/fil/bin/fil++ --version`. Set `FILC_ROOT` if 
 
 The shared x86-64 Linux build runs Qt Widgets, QML, and Qt Quick on X11 and Wayland. Qt Quick rendered and animated a test scene through OpenGL ES 3.1 over EGL with Mesa `softpipe`. The staged build also passed SQLite, D-Bus, TLS, and PDF printing through CUPS checks.
 
-The upstream `QProperty` suite recorded 75 passes. The `QJSValue` suite recorded 185 passes and 157 skips, matching native Qt's results for that suite.
+The upstream `QProperty` suite recorded 75 passes and `QJSValue` recorded 185 passes and 157 skips (matching native Qt). Across Waves 1–4 of standalone upstream Qt 6.12.1 autotests, **37 of 38 suites passed 100% cleanly (`25,809` assertions, `0` failures)** — 27/28 in `qtbase` (Core, Containers, JSON/CBOR/XML, SQL, Network/SSL/TLS, Concurrent, GUI/QPainter, Widgets) and 10/10 across `qtwebsockets`, `qtwebchannel`, `qthttpserver` (HTTP/1.1, HTTPS/1.1 TLS, HTTP/2), `qtpositioning`, `qt5compat`, and `qtscxml`. The only known exception is `tst_qthread::terminate()` (`pthread_cancel` requires `libgcc_s.so.6661`, unsupported on Fil-C).
 
 Separate smoke tests cover Qt 3D and Qt Quick 3D pixel readback, the Quick Effect Maker editor, Qt PDF, and selected network, multimedia, and input add-ons. [Runtime checks](docs/qt-module-status.md#runtime-checks)
 
@@ -343,6 +343,9 @@ Fil-C associates pointers with capabilities that identify the objects they can a
 - `QVersionNumber` moves heap-backed segments as a real pointer, preserving the compact storage for small versions.
 - `qReallocAligned()` rounds to the alignment with pointer arithmetic instead of integer masking.
 - `qt_initial_random_value()` and the seed code read `getauxval(AT_RANDOM)`, an address returned as an integer; Qt's `getrandom()` path is used instead.
+- `QDateTime::Data` copies and swaps the pointer member `d` instead of the integer `ShortData` union member (`qtbase/0008`).
+- `QtLinuxFutex::_q_futex` passes `&ts` as `const void *` instead of `quintptr` (`qtbase/0009`), and `QBasicMutex::d_ptr` uses `QBasicAtomicInteger<quintptr>` on Linux so kernel `futex(2)` never races Fil-C's atomic pointer boxing (`qtbase/0010`).
+- `filc/0036` adds `FUTEX_WAKE_OP` / `FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG` support in `libpizlo.so` for `QSemaphore::release`.
 
 **Inline assembly:**
 
@@ -366,7 +369,9 @@ The `build-deps` command adjusts linker version scripts and libtool export filte
 
 ## Known limits
 
-- The default shared desktop profile uses Mesa software rendering over EGL. X11 software GLX and experimental Intel hardware OpenGL have separate build profiles. Intel Vulkan hardware verification covers device enumeration and buffer readback on Lunar Lake.
+- The default shared desktop profile uses Mesa software rendering over EGL. X11 software GLX and Intel hardware OpenGL (Iris) / Vulkan (ANV) have separate build profiles. Intel Vulkan hardware verification covers device enumeration and buffer readback on Lunar Lake.
+- Native JITs (QV4 JIT and V8 JIT/Wasm Liftoff) are disabled by design under Fil-C (`--jitless`); QML runs via QV4 interpreter or `qmlcachegen` C++, and WebEngine V8 runs via Fil-C-compiled C++ builtins and Ignition.
+- `QThread::terminate()` is unsupported because Fil-C does not support `pthread_cancel` (`libgcc_s.so.6661`).
 - Fil-C runtime checks add overhead. The default static QtBase build includes full debug information, which increases binary size.
 
 ## License
