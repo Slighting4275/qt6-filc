@@ -1,0 +1,2024 @@
+diff --git a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+--- a/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
++++ b/src/3rdparty/chromium/v8/src/builtins/filc/filc-asm-builtins.cc
+@@ -2459,9 +2459,35 @@
+ DEFINE_FILC_JITLESS_STUB(WasmDebugBreak)
+ DEFINE_FILC_JITLESS_STUB(WasmOnStackReplace)
+ DEFINE_FILC_JITLESS_STUB(WasmHandleStackOverflow)
++#if V8_ENABLE_DRUMBRAKE
++DEFINE_FILC_JITLESS_STUB(WasmInterpreterEntry)
++DEFINE_FILC_JITLESS_STUB(WasmInterpreterCWasmEntry)
++DEFINE_FILC_JITLESS_STUB(GenericWasmToJSInterpreterWrapper)
++#endif  // V8_ENABLE_DRUMBRAKE
+ 
+ #undef DEFINE_FILC_JITLESS_STUB
+ 
++#if V8_ENABLE_DRUMBRAKE
++}  // extern "C"
++
++namespace v8::internal {
++Address FilcBuiltin_GenericJSToWasmInterpreterWrapper(int args_length,
++                                                      Address* args_object,
++                                                      Isolate* isolate);
++}  // namespace v8::internal
++
++extern "C" {
++
++fret filc_builtin_GenericJSToWasmInterpreterWrapper(FILC_BUILTIN_PARAMS) {
++  return filc_v8_call_cpp_builtin(
++      v8::internal::kDontAdaptArgumentsSentinel,
++      reinterpret_cast<fw>(
++          &v8::internal::FilcBuiltin_GenericJSToWasmInterpreterWrapper),
++      r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, x0,
++      x1, x2, x3, x4, x5, x6, x7);
++}
++#endif  // V8_ENABLE_DRUMBRAKE
++
+ }  // extern "C"
+ 
+ #endif  // defined(__FILC__)
+diff --git a/src/3rdparty/chromium/v8/src/common/simd128.h b/src/3rdparty/chromium/v8/src/common/simd128.h
+--- a/src/3rdparty/chromium/v8/src/common/simd128.h
++++ b/src/3rdparty/chromium/v8/src/common/simd128.h
+@@ -33,10 +33,10 @@
+ 
+ #define DEFINE_SIMD_TYPE_SPECIFIC_METHODS(cType, sType, name, size)          \
+   explicit Simd128(sType val) {                                              \
+-    base::WriteUnalignedValue<sType>(reinterpret_cast<Address>(val_), val);  \
++    base::WriteUnalignedValue<sType>(val_, val);  \
+   }                                                                          \
+   sType to_##name() const {                                                  \
+-    return base::ReadUnalignedValue<sType>(reinterpret_cast<Address>(val_)); \
++    return base::ReadUnalignedValue<sType>(val_); \
+   }
+   FOREACH_SIMD_TYPE(DEFINE_SIMD_TYPE_SPECIFIC_METHODS)
+ #undef DEFINE_SIMD_TYPE_SPECIFIC_METHODS
+diff --git a/src/3rdparty/chromium/v8/src/objects/managed-inl.h b/src/3rdparty/chromium/v8/src/objects/managed-inl.h
+--- a/src/3rdparty/chromium/v8/src/objects/managed-inl.h
++++ b/src/3rdparty/chromium/v8/src/objects/managed-inl.h
+@@ -62,9 +62,16 @@
+       detail::Destructor<CppType>);
+   destructor->external_memory_accounter_.Increase(
+       reinterpret_cast<v8::Isolate*>(isolate), estimated_size);
++#if defined(__FILC__)
++  DirectHandle<TrustedManaged<CppType>> handle =
++      Cast<TrustedManaged<CppType>>(isolate->factory()->NewTrustedForeign(
++          static_cast<Address>(base::FilcRegisterExternalPointer(destructor)),
++          shared));
++#else
+   DirectHandle<TrustedManaged<CppType>> handle =
+       Cast<TrustedManaged<CppType>>(isolate->factory()->NewTrustedForeign(
+           reinterpret_cast<Address>(destructor), shared));
++#endif
+   IndirectHandle<Object> global_handle =
+       isolate->global_handles()->Create(*handle);
+   destructor->global_handle_location_ = global_handle.location();
+diff --git a/src/3rdparty/chromium/v8/src/wasm/decoder.h b/src/3rdparty/chromium/v8/src/wasm/decoder.h
+--- a/src/3rdparty/chromium/v8/src/wasm/decoder.h
++++ b/src/3rdparty/chromium/v8/src/wasm/decoder.h
+@@ -467,7 +467,11 @@
+       error(pc, msg);
+       return 0;
+     }
++#if defined(__FILC__) && defined(V8_TARGET_LITTLE_ENDIAN)
++    return base::ReadUnalignedValue<IntType>(pc);
++#else
+     return base::ReadLittleEndianValue<IntType>(reinterpret_cast<Address>(pc));
++#endif
+   }
+ 
+   template <typename IntType, TraceFlag trace>
+diff --git a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.cc
+@@ -790,14 +790,14 @@
+  public:
+   template <typename T>
+   static inline T Read(const uint8_t*& code) {
+-    T res = base::ReadUnalignedValue<T>(reinterpret_cast<Address>(code));
++    T res = base::ReadUnalignedValue<T>(reinterpret_cast<const uint8_t*>(code));
+     code += sizeof(T);
+     return res;
+   }
+   template <>
+   slot_offset_t Read<slot_offset_t>(const uint8_t*& code) {
+     slot_offset_t res = base::ReadUnalignedValue<slot_offset_t>(
+-        reinterpret_cast<Address>(code));
++        reinterpret_cast<const uint8_t*>(code));
+ #if V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_compact_bytecode) {
+       printf("Read slot_offset_t %d\n", res);
+@@ -831,14 +831,14 @@
+ 
+   static inline uint8_t* ReadMemoryAddress(uint8_t*& code) {
+     Address res =
+-        base::ReadUnalignedValue<Address>(reinterpret_cast<Address>(code));
++        base::ReadUnalignedValue<Address>(reinterpret_cast<const uint8_t*>(code));
+     code += sizeof(Address);
+     return reinterpret_cast<uint8_t*>(res);
+   }
+ 
+   static inline uint32_t ReadGlobalIndex(const uint8_t*& code) {
+     uint32_t res =
+-        base::ReadUnalignedValue<uint32_t>(reinterpret_cast<Address>(code));
++        base::ReadUnalignedValue<uint32_t>(reinterpret_cast<const uint8_t*>(code));
+     code += sizeof(uint32_t);
+     return res;
+   }
+@@ -847,7 +847,7 @@
+   static inline void push(uint32_t*& sp, const uint8_t*& code,
+                           WasmInterpreterRuntime* wasm_runtime, T val) {
+     slot_offset_t offset = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<T>(reinterpret_cast<Address>(sp + offset), val);
++    base::WriteUnalignedValue<T>(reinterpret_cast<uint8_t*>(sp + offset), val);
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution)
+       wasm_runtime->TracePush<T>(offset * kSlotSize);
+@@ -859,7 +859,7 @@
+                    WasmInterpreterRuntime* wasm_runtime, WasmRef ref) {
+     slot_offset_t offset = Read<slot_offset_t>(code);
+     uint32_t ref_stack_index = Read<int32_t>(code);
+-    base::WriteUnalignedValue<uint64_t>(reinterpret_cast<Address>(sp + offset),
++    base::WriteUnalignedValue<uint64_t>(reinterpret_cast<uint8_t*>(sp + offset),
+                                         kSlotsZapValue);
+     wasm_runtime->StoreWasmRef(ref_stack_index, ref);
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+@@ -875,7 +875,7 @@
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution) wasm_runtime->TracePop();
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+-    return base::ReadUnalignedValue<T>(reinterpret_cast<Address>(sp + offset));
++    return base::ReadUnalignedValue<T>(reinterpret_cast<const uint8_t*>(sp + offset));
+   }
+ 
+   template <>
+@@ -908,7 +908,7 @@
+                                           int64_t r0, double fp0) {
+     uint32_t index = ReadGlobalIndex(code);
+     uint8_t* src_addr = wasm_runtime->GetGlobalAddress(index);
+-    r0 = base::ReadUnalignedValue<IntT>(reinterpret_cast<Address>(src_addr));
++    r0 = base::ReadUnalignedValue<IntT>(reinterpret_cast<const uint8_t*>(src_addr));
+ 
+     NextOp();
+   }
+@@ -921,7 +921,7 @@
+                                           int64_t r0, double fp0) {
+     uint32_t index = ReadGlobalIndex(code);
+     uint8_t* src_addr = wasm_runtime->GetGlobalAddress(index);
+-    fp0 = base::ReadUnalignedValue<FloatT>(reinterpret_cast<Address>(src_addr));
++    fp0 = base::ReadUnalignedValue<FloatT>(reinterpret_cast<const uint8_t*>(src_addr));
+ 
+     NextOp();
+   }
+@@ -935,7 +935,7 @@
+     uint32_t index = ReadGlobalIndex(code);
+     uint8_t* src_addr = wasm_runtime->GetGlobalAddress(index);
+     push<T>(sp, code, wasm_runtime,
+-            base::ReadUnalignedValue<T>(reinterpret_cast<Address>(src_addr)));
++            base::ReadUnalignedValue<T>(reinterpret_cast<const uint8_t*>(src_addr)));
+ 
+     NextOp();
+   }
+@@ -963,7 +963,7 @@
+                                           int64_t r0, double fp0) {
+     uint32_t index = ReadGlobalIndex(code);
+     uint8_t* dst_addr = wasm_runtime->GetGlobalAddress(index);
+-    base::WriteUnalignedValue<IntT>(reinterpret_cast<Address>(dst_addr),
++    base::WriteUnalignedValue<IntT>(reinterpret_cast<uint8_t*>(dst_addr),
+                                     static_cast<IntT>(r0));  // r0: value
+     NextOp();
+   }
+@@ -976,7 +976,7 @@
+                                           int64_t r0, double fp0) {
+     uint32_t index = ReadGlobalIndex(code);
+     uint8_t* dst_addr = wasm_runtime->GetGlobalAddress(index);
+-    base::WriteUnalignedValue<FloatT>(reinterpret_cast<Address>(dst_addr),
++    base::WriteUnalignedValue<FloatT>(reinterpret_cast<uint8_t*>(dst_addr),
+                                       static_cast<FloatT>(fp0));  // fp0: value
+     NextOp();
+   }
+@@ -989,7 +989,7 @@
+                                          int64_t r0, double fp0) {
+     uint32_t index = ReadGlobalIndex(code);
+     uint8_t* dst_addr = wasm_runtime->GetGlobalAddress(index);
+-    base::WriteUnalignedValue<T>(reinterpret_cast<Address>(dst_addr),
++    base::WriteUnalignedValue<T>(reinterpret_cast<uint8_t*>(dst_addr),
+                                  pop<T>(sp, code, wasm_runtime));
+     NextOp();
+   }
+@@ -1073,7 +1073,7 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     IntU value =
+-        base::ReadUnalignedValue<IntU>(reinterpret_cast<Address>(address));
++        base::ReadUnalignedValue<IntU>(reinterpret_cast<const uint8_t*>(address));
+     r0 = static_cast<IntT>(value);
+ 
+     NextOp();
+@@ -1122,7 +1122,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+ 
+-    fp0 = base::ReadUnalignedValue<FloatT>(reinterpret_cast<Address>(address));
++    fp0 = base::ReadUnalignedValue<FloatT>(reinterpret_cast<const uint8_t*>(address));
+ 
+     NextOp();
+   }
+@@ -1150,7 +1150,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+ 
+-    U value = base::ReadUnalignedValue<U>(reinterpret_cast<Address>(address));
++    U value = base::ReadUnalignedValue<U>(reinterpret_cast<const uint8_t*>(address));
+ 
+     push<T>(sp, code, wasm_runtime, value);
+ 
+@@ -1205,7 +1205,7 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     r0 = static_cast<IntT>(
+-        base::ReadUnalignedValue<IntU>(reinterpret_cast<Address>(address)));
++        base::ReadUnalignedValue<IntU>(reinterpret_cast<const uint8_t*>(address)));
+ 
+     NextOp();
+   }
+@@ -1254,7 +1254,7 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     fp0 = static_cast<FloatT>(
+-        base::ReadUnalignedValue<FloatT>(reinterpret_cast<Address>(address)));
++        base::ReadUnalignedValue<FloatT>(reinterpret_cast<const uint8_t*>(address)));
+ 
+     NextOp();
+   }
+@@ -1282,7 +1282,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+ 
+-    U value = base::ReadUnalignedValue<U>(reinterpret_cast<Address>(address));
++    U value = base::ReadUnalignedValue<U>(reinterpret_cast<const uint8_t*>(address));
+ 
+     push<T>(sp, code, wasm_runtime, value);
+ 
+@@ -1337,10 +1337,10 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+ 
+-    U value = base::ReadUnalignedValue<U>(reinterpret_cast<Address>(address));
++    U value = base::ReadUnalignedValue<U>(reinterpret_cast<const uint8_t*>(address));
+ 
+     slot_offset_t to = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<T>(reinterpret_cast<Address>(sp + to),
++    base::WriteUnalignedValue<T>(reinterpret_cast<uint8_t*>(sp + to),
+                                  static_cast<T>(value));
+ 
+     NextOp();
+@@ -1397,8 +1397,8 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     base::WriteUnalignedValue<IntU>(
+-        reinterpret_cast<Address>(address),
+-        base::ReadUnalignedValue<IntU>(reinterpret_cast<Address>(&value)));
++        reinterpret_cast<uint8_t*>(address),
++        base::ReadUnalignedValue<IntU>(reinterpret_cast<const uint8_t*>(&value)));
+ 
+     NextOp();
+   }
+@@ -1439,8 +1439,8 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     base::WriteUnalignedValue<FloatT>(
+-        reinterpret_cast<Address>(address),
+-        base::ReadUnalignedValue<FloatT>(reinterpret_cast<Address>(&value)));
++        reinterpret_cast<uint8_t*>(address),
++        base::ReadUnalignedValue<FloatT>(reinterpret_cast<const uint8_t*>(&value)));
+ 
+     NextOp();
+   }
+@@ -1471,8 +1471,8 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     base::WriteUnalignedValue<U>(
+-        reinterpret_cast<Address>(address),
+-        base::ReadUnalignedValue<U>(reinterpret_cast<Address>(&value)));
++        reinterpret_cast<uint8_t*>(address),
++        base::ReadUnalignedValue<U>(reinterpret_cast<const uint8_t*>(&value)));
+ 
+     NextOp();
+   }
+@@ -1525,8 +1525,8 @@
+     uint8_t* store_address = memory_start + effective_store_index;
+ 
+     base::WriteUnalignedValue<T>(
+-        reinterpret_cast<Address>(store_address),
+-        base::ReadUnalignedValue<T>(reinterpret_cast<Address>(load_address)));
++        reinterpret_cast<uint8_t*>(store_address),
++        base::ReadUnalignedValue<T>(reinterpret_cast<const uint8_t*>(load_address)));
+ 
+     NextOp();
+   }
+@@ -1568,8 +1568,8 @@
+     uint8_t* store_address = memory_start + effective_store_index;
+ 
+     base::WriteUnalignedValue<T>(
+-        reinterpret_cast<Address>(store_address),
+-        base::ReadUnalignedValue<T>(reinterpret_cast<Address>(load_address)));
++        reinterpret_cast<uint8_t*>(store_address),
++        base::ReadUnalignedValue<T>(reinterpret_cast<const uint8_t*>(load_address)));
+ 
+     NextOp();
+   }
+@@ -1666,10 +1666,10 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+ 
+-    U value = base::ReadUnalignedValue<U>(reinterpret_cast<Address>(address));
++    U value = base::ReadUnalignedValue<U>(reinterpret_cast<const uint8_t*>(address));
+ 
+     slot_offset_t to = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<T>(reinterpret_cast<Address>(sp + to),
++    base::WriteUnalignedValue<T>(reinterpret_cast<uint8_t*>(sp + to),
+                                  static_cast<T>(value));
+ 
+     NextOp();
+@@ -1755,7 +1755,7 @@
+       const uint8_t* code, uint32_t* sp, WasmInterpreterRuntime* wasm_runtime,
+       int64_t r0, double fp0) {
+     slot_offset_t from = Read<slot_offset_t>(code);
+-    T value = base::ReadUnalignedValue<T>(reinterpret_cast<Address>(sp + from));
++    T value = base::ReadUnalignedValue<T>(reinterpret_cast<const uint8_t*>(sp + from));
+ 
+     uint8_t* memory_start = wasm_runtime->GetMemoryStart();
+     memory_offset32_t offset = Read<memory_offset32_t>(code);
+@@ -1772,8 +1772,8 @@
+     uint8_t* address = memory_start + effective_index;
+ 
+     base::WriteUnalignedValue<U>(
+-        reinterpret_cast<Address>(address),
+-        base::ReadUnalignedValue<U>(reinterpret_cast<Address>(&value)));
++        reinterpret_cast<uint8_t*>(address),
++        base::ReadUnalignedValue<U>(reinterpret_cast<const uint8_t*>(&value)));
+ 
+     NextOp();
+   }
+@@ -2283,19 +2283,19 @@
+   V(F64Max, double, fp0, (JSMax<double>(lval, rval)), F64)                   \
+   V(F32CopySign, float, fp0,                                                 \
+     Float32::FromBits((base::ReadUnalignedValue<uint32_t>(                   \
+-                           reinterpret_cast<Address>(&lval)) &               \
++                           reinterpret_cast<const uint8_t*>(&lval)) &        \
+                        ~kFloat32SignBitMask) |                               \
+                       (base::ReadUnalignedValue<uint32_t>(                   \
+-                           reinterpret_cast<Address>(&rval)) &               \
++                           reinterpret_cast<const uint8_t*>(&rval)) &        \
+                        kFloat32SignBitMask))                                 \
+         .get_scalar(),                                                       \
+     F32)                                                                     \
+   V(F64CopySign, double, fp0,                                                \
+     Float64::FromBits((base::ReadUnalignedValue<uint64_t>(                   \
+-                           reinterpret_cast<Address>(&lval)) &               \
++                           reinterpret_cast<const uint8_t*>(&lval)) &        \
+                        ~kFloat64SignBitMask) |                               \
+                       (base::ReadUnalignedValue<uint64_t>(                   \
+-                           reinterpret_cast<Address>(&rval)) &               \
++                           reinterpret_cast<const uint8_t*>(&rval)) &        \
+                        kFloat64SignBitMask))                                 \
+         .get_scalar(),                                                       \
+     F64)
+@@ -2610,7 +2610,7 @@
+                                       int64_t r0, double fp0) {                \
+     from_ctype value = static_cast<from_ctype>(from_reg);                      \
+     to_reg =                                                                   \
+-        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<Address>(&value)); \
++        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<const uint8_t*>(&value)); \
+     NextOp();                                                                  \
+   }                                                                            \
+                                                                                \
+@@ -2620,7 +2620,7 @@
+     from_ctype val = static_cast<from_ctype>(from_reg);                        \
+     push<to_ctype>(                                                            \
+         sp, code, wasm_runtime,                                                \
+-        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<Address>(&val)));  \
++        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<const uint8_t*>(&val)));  \
+     NextOp();                                                                  \
+   }                                                                            \
+                                                                                \
+@@ -2629,7 +2629,7 @@
+                                       int64_t r0, double fp0) {                \
+     from_ctype val = pop<from_ctype>(sp, code, wasm_runtime);                  \
+     to_reg =                                                                   \
+-        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<Address>(&val));   \
++        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<const uint8_t*>(&val));   \
+     NextOp();                                                                  \
+   }                                                                            \
+                                                                                \
+@@ -2639,7 +2639,7 @@
+     from_ctype val = pop<from_ctype>(sp, code, wasm_runtime);                  \
+     push<to_ctype>(                                                            \
+         sp, code, wasm_runtime,                                                \
+-        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<Address>(&val)));  \
++        base::ReadUnalignedValue<to_ctype>(reinterpret_cast<const uint8_t*>(&val)));  \
+     NextOp();                                                                  \
+   }
+   FOREACH_REINTERPRET_UNOP(DEFINE_UNOP)
+@@ -3181,7 +3181,7 @@
+     uint32_t index = cond < table_length ? cond : table_length;
+ 
+     int32_t target_offset = base::ReadUnalignedValue<int32_t>(
+-        reinterpret_cast<Address>(code + index * kCodeOffsetSize));
++        reinterpret_cast<const uint8_t*>(code + index * kCodeOffsetSize));
+     code += (target_offset + index * kCodeOffsetSize);
+ 
+     NextOp();
+@@ -3196,7 +3196,7 @@
+     uint32_t index = cond < table_length ? cond : table_length;
+ 
+     int32_t target_offset = base::ReadUnalignedValue<int32_t>(
+-        reinterpret_cast<Address>(code + index * kCodeOffsetSize));
++        reinterpret_cast<const uint8_t*>(code + index * kCodeOffsetSize));
+     code += (target_offset + index * kCodeOffsetSize);
+ 
+     NextOp();
+@@ -3216,25 +3216,25 @@
+       bool is_64 = arg_size_mask & (1 << i);
+       if (is_64) {
+         base::WriteUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + to),
++            reinterpret_cast<uint8_t*>(sp + to),
+             base::ReadUnalignedValue<uint64_t>(
+-                reinterpret_cast<Address>(sp + from)));
++                reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+         if (v8_flags.trace_drumbrake_execution &&
+             v8_flags.trace_drumbrake_execution_verbose) {
+           wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from, to,
+                               base::ReadUnalignedValue<uint64_t>(
+-                                  reinterpret_cast<Address>(sp + to)));
++                                  reinterpret_cast<const uint8_t*>(sp + to)));
+         }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+         to += sizeof(uint64_t) / sizeof(uint32_t);
+       } else {
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + to),
++            reinterpret_cast<uint8_t*>(sp + to),
+             base::ReadUnalignedValue<uint32_t>(
+-                reinterpret_cast<Address>(sp + from)));
++                reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+         if (v8_flags.trace_drumbrake_execution &&
+@@ -3259,9 +3259,9 @@
+     slot_offset_t from1 = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from0)));
++            reinterpret_cast<const uint8_t*>(sp + from0)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3274,9 +3274,9 @@
+     to += sizeof(uint32_t) / sizeof(uint32_t);
+ 
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from1)));
++            reinterpret_cast<const uint8_t*>(sp + from1)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3297,25 +3297,25 @@
+     slot_offset_t from1 = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from0)));
++            reinterpret_cast<const uint8_t*>(sp + from0)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from0, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+     to += sizeof(uint64_t) / sizeof(uint32_t);
+ 
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from1)));
++            reinterpret_cast<const uint8_t*>(sp + from1)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3336,9 +3336,9 @@
+     slot_offset_t from1 = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from0)));
++            reinterpret_cast<const uint8_t*>(sp + from0)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3351,16 +3351,16 @@
+     to += sizeof(uint32_t) / sizeof(uint32_t);
+ 
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from1)));
++            reinterpret_cast<const uint8_t*>(sp + from1)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from1, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3375,32 +3375,32 @@
+     slot_offset_t from1 = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from0)));
++            reinterpret_cast<const uint8_t*>(sp + from0)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from0, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+     to += sizeof(uint64_t) / sizeof(uint32_t);
+ 
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from1)));
++            reinterpret_cast<const uint8_t*>(sp + from1)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from1, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3413,9 +3413,9 @@
+     slot_offset_t from = Read<slot_offset_t>(code);
+     slot_offset_t to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3434,30 +3434,30 @@
+     slot_offset_t from = Read<slot_offset_t>(code);
+     slot_offset_t to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT32 %d %d %08x\n", from, to,
+                           base::ReadUnalignedValue<int32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+     from = Read<slot_offset_t>(code);
+     to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT32 %d %d %08x\n", from, to,
+                           base::ReadUnalignedValue<int32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3470,16 +3470,16 @@
+     slot_offset_t from = Read<slot_offset_t>(code);
+     slot_offset_t to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3492,9 +3492,9 @@
+     slot_offset_t from = Read<slot_offset_t>(code);
+     slot_offset_t to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<Simd128>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<Simd128>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3502,9 +3502,9 @@
+       wasm_runtime->Trace(
+           "COPYSLOT128 %d %d %" PRIx64 "`%" PRIx64 "\n", from, to,
+           base::ReadUnalignedValue<uint64_t>(
+-              reinterpret_cast<Address>(sp + to)),
++              reinterpret_cast<const uint8_t*>(sp + to)),
+           base::ReadUnalignedValue<uint64_t>(
+-              reinterpret_cast<Address>(sp + to + sizeof(uint64_t))));
++              reinterpret_cast<const uint8_t*>(sp + to + sizeof(uint64_t))));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3517,30 +3517,30 @@
+     slot_offset_t from = Read<slot_offset_t>(code);
+     slot_offset_t to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+     from = Read<slot_offset_t>(code);
+     to = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYSLOT64 %d %d %" PRIx64 "\n", from, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3572,19 +3572,19 @@
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<uint32_t>(reinterpret_cast<Address>(sp + to)));
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<uint32_t>(reinterpret_cast<const uint8_t*>(sp + to)));
+     base::WriteUnalignedValue<uint32_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("PRESERVECOPYSLOT32 %d %d %08x\n", from, to,
+                           base::ReadUnalignedValue<int32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3599,19 +3599,19 @@
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<uint64_t>(reinterpret_cast<Address>(sp + to)));
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<uint64_t>(reinterpret_cast<const uint8_t*>(sp + to)));
+     base::WriteUnalignedValue<uint64_t>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<uint64_t>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("PRESERVECOPYSLOT64 %d %d %" PRIx64 "\n", from, to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3626,12 +3626,12 @@
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+ 
+     base::WriteUnalignedValue<Simd128>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<Simd128>(reinterpret_cast<Address>(sp + to)));
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<Simd128>(reinterpret_cast<const uint8_t*>(sp + to)));
+     base::WriteUnalignedValue<Simd128>(
+-        reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + to),
+         base::ReadUnalignedValue<Simd128>(
+-            reinterpret_cast<Address>(sp + from)));
++            reinterpret_cast<const uint8_t*>(sp + from)));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3639,9 +3639,9 @@
+       wasm_runtime->Trace(
+           "PRESERVECOPYSLOT64 %d %d %" PRIx64 "`%" PRIx64 "\n", from, to,
+           base::ReadUnalignedValue<uint64_t>(
+-              reinterpret_cast<Address>(sp + to)),
++              reinterpret_cast<const uint8_t*>(sp + to)),
+           base::ReadUnalignedValue<uint64_t>(
+-              reinterpret_cast<Address>(sp + to + sizeof(uint64_t))));
++              reinterpret_cast<const uint8_t*>(sp + to + sizeof(uint64_t))));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3652,7 +3652,7 @@
+       const uint8_t* code, uint32_t* sp, WasmInterpreterRuntime* wasm_runtime,
+       int64_t r0, double fp0) {
+     slot_offset_t to = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<int32_t>(reinterpret_cast<Address>(sp + to),
++    base::WriteUnalignedValue<int32_t>(reinterpret_cast<uint8_t*>(sp + to),
+                                        static_cast<int32_t>(r0));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+@@ -3660,7 +3660,7 @@
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYR0TOSLOT32 %d %08x\n", to,
+                           base::ReadUnalignedValue<int32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3671,14 +3671,14 @@
+       const uint8_t* code, uint32_t* sp, WasmInterpreterRuntime* wasm_runtime,
+       int64_t r0, double fp0) {
+     slot_offset_t to = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<int64_t>(reinterpret_cast<Address>(sp + to), r0);
++    base::WriteUnalignedValue<int64_t>(reinterpret_cast<uint8_t*>(sp + to), r0);
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYR0TOSLOT64 %d %" PRIx64 "\n", to,
+                           base::ReadUnalignedValue<int64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3689,7 +3689,7 @@
+       const uint8_t* code, uint32_t* sp, WasmInterpreterRuntime* wasm_runtime,
+       int64_t r0, double fp0) {
+     slot_offset_t to = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<float>(reinterpret_cast<Address>(sp + to),
++    base::WriteUnalignedValue<float>(reinterpret_cast<uint8_t*>(sp + to),
+                                      static_cast<float>(fp0));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+@@ -3697,7 +3697,7 @@
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYFP0TOSLOT32 %d %08x\n", to,
+                           base::ReadUnalignedValue<uint32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3708,14 +3708,14 @@
+       const uint8_t* code, uint32_t* sp, WasmInterpreterRuntime* wasm_runtime,
+       int64_t r0, double fp0) {
+     slot_offset_t to = Read<slot_offset_t>(code);
+-    base::WriteUnalignedValue<double>(reinterpret_cast<Address>(sp + to), fp0);
++    base::WriteUnalignedValue<double>(reinterpret_cast<uint8_t*>(sp + to), fp0);
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("COPYFP0TOSLOT64 %d %" PRIx64 "\n", to,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3728,9 +3728,9 @@
+     slot_offset_t to = Read<slot_offset_t>(code);
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<int32_t>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<int32_t>(reinterpret_cast<Address>(sp + to)));
+-    base::WriteUnalignedValue<int32_t>(reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<int32_t>(reinterpret_cast<const uint8_t*>(sp + to)));
++    base::WriteUnalignedValue<int32_t>(reinterpret_cast<uint8_t*>(sp + to),
+                                        static_cast<int32_t>(r0));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+@@ -3738,7 +3738,7 @@
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("PRESERVECOPYR0TOSLOT32 %d %d %08x\n", to, preserve,
+                           base::ReadUnalignedValue<uint32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3751,9 +3751,9 @@
+     slot_offset_t to = Read<slot_offset_t>(code);
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<int64_t>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<int64_t>(reinterpret_cast<Address>(sp + to)));
+-    base::WriteUnalignedValue<int64_t>(reinterpret_cast<Address>(sp + to), r0);
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<int64_t>(reinterpret_cast<const uint8_t*>(sp + to)));
++    base::WriteUnalignedValue<int64_t>(reinterpret_cast<uint8_t*>(sp + to), r0);
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3761,7 +3761,7 @@
+       wasm_runtime->Trace("PRESERVECOPYR0TOSLOT64 %d %d %" PRIx64 "\n", to,
+                           preserve,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3774,9 +3774,9 @@
+     slot_offset_t to = Read<slot_offset_t>(code);
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<float>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<float>(reinterpret_cast<Address>(sp + to)));
+-    base::WriteUnalignedValue<float>(reinterpret_cast<Address>(sp + to),
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<float>(reinterpret_cast<const uint8_t*>(sp + to)));
++    base::WriteUnalignedValue<float>(reinterpret_cast<uint8_t*>(sp + to),
+                                      static_cast<float>(fp0));
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+@@ -3784,7 +3784,7 @@
+         v8_flags.trace_drumbrake_execution_verbose) {
+       wasm_runtime->Trace("PRESERVECOPYFP0TOSLOT32 %d %d %08x\n", to, preserve,
+                           base::ReadUnalignedValue<uint32_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -3797,9 +3797,9 @@
+     slot_offset_t to = Read<slot_offset_t>(code);
+     slot_offset_t preserve = Read<slot_offset_t>(code);
+     base::WriteUnalignedValue<double>(
+-        reinterpret_cast<Address>(sp + preserve),
+-        base::ReadUnalignedValue<double>(reinterpret_cast<Address>(sp + to)));
+-    base::WriteUnalignedValue<double>(reinterpret_cast<Address>(sp + to), fp0);
++        reinterpret_cast<uint8_t*>(sp + preserve),
++        base::ReadUnalignedValue<double>(reinterpret_cast<const uint8_t*>(sp + to)));
++    base::WriteUnalignedValue<double>(reinterpret_cast<uint8_t*>(sp + to), fp0);
+ 
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+     if (v8_flags.trace_drumbrake_execution &&
+@@ -3807,7 +3807,7 @@
+       wasm_runtime->Trace("PRESERVECOPYFP0TOSLOT64 %d %d %" PRIx64 "\n", to,
+                           preserve,
+                           base::ReadUnalignedValue<uint64_t>(
+-                              reinterpret_cast<Address>(sp + to)));
++                              reinterpret_cast<const uint8_t*>(sp + to)));
+     }
+ #endif  // V8_ENABLE_DRUMBRAKE_TRACING
+ 
+@@ -4915,7 +4915,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+     Simd128 s =
+-        base::ReadUnalignedValue<Simd128>(reinterpret_cast<Address>(address));
++        base::ReadUnalignedValue<Simd128>(reinterpret_cast<const uint8_t*>(address));
+     push<Simd128>(sp, code, wasm_runtime, Simd128(s));
+ 
+     NextOp();
+@@ -4945,7 +4945,7 @@
+     }
+ 
+     uint8_t* address = memory_start + effective_index;
+-    base::WriteUnalignedValue<Simd128>(reinterpret_cast<Address>(address), val);
++    base::WriteUnalignedValue<Simd128>(reinterpret_cast<uint8_t*>(address), val);
+ 
+     NextOp();
+   }
+@@ -5294,7 +5294,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+     load_type v =
+-        base::ReadUnalignedValue<load_type>(reinterpret_cast<Address>(address));
++        base::ReadUnalignedValue<load_type>(reinterpret_cast<const uint8_t*>(address));
+     s_type s;
+     for (size_t i = 0; i < arraysize(s.val); i++) {
+       s.val[LANE(i, s)] = v;
+@@ -5343,7 +5343,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+     uint64_t v =
+-        base::ReadUnalignedValue<uint64_t>(reinterpret_cast<Address>(address));
++        base::ReadUnalignedValue<uint64_t>(reinterpret_cast<const uint8_t*>(address));
+     constexpr int lanes = kSimd128Size / sizeof(wide_type);
+     s_type s;
+     for (int i = 0; i < lanes; i++) {
+@@ -5414,7 +5414,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+     load_type v =
+-        base::ReadUnalignedValue<load_type>(reinterpret_cast<Address>(address));
++        base::ReadUnalignedValue<load_type>(reinterpret_cast<const uint8_t*>(address));
+     s_type s;
+     // All lanes are 0.
+     for (size_t i = 0; i < arraysize(s.val); i++) {
+@@ -5457,7 +5457,7 @@
+ 
+     uint8_t* address = memory_start + effective_index;
+     memory_type loaded = base::ReadUnalignedValue<memory_type>(
+-        reinterpret_cast<Address>(address));
++        reinterpret_cast<const uint8_t*>(address));
+     uint16_t lane = Read<uint16_t>(code);
+     value.val[LANE(lane, value)] = loaded;
+     push<Simd128>(sp, code, wasm_runtime, Simd128(value));
+@@ -5505,7 +5505,7 @@
+ 
+     uint16_t lane = Read<uint16_t>(code);
+     memory_type res = value.val[LANE(lane, value)];
+-    base::WriteUnalignedValue<memory_type>(reinterpret_cast<Address>(address),
++    base::WriteUnalignedValue<memory_type>(reinterpret_cast<uint8_t*>(address),
+                                            res);
+ 
+     NextOp();
+@@ -7081,22 +7081,22 @@
+     case kI32:
+       wasm_runtime->Trace(
+           "%c%zu:i32:%d ", kind, index,
+-          base::ReadUnalignedValue<int32_t>(reinterpret_cast<Address>(addr)));
++          base::ReadUnalignedValue<int32_t>(reinterpret_cast<const uint8_t*>(addr)));
+       break;
+     case kI64:
+       wasm_runtime->Trace(
+           "%c%zu:i64:%" PRId64, kind, index,
+-          base::ReadUnalignedValue<int64_t>(reinterpret_cast<Address>(addr)));
++          base::ReadUnalignedValue<int64_t>(reinterpret_cast<const uint8_t*>(addr)));
+       break;
+     case kF32: {
+       float f =
+-          base::ReadUnalignedValue<float>(reinterpret_cast<Address>(addr));
++          base::ReadUnalignedValue<float>(reinterpret_cast<const uint8_t*>(addr));
+       wasm_runtime->Trace("%c%zu:f32:%f ", kind, index, static_cast<double>(f));
+     } break;
+     case kF64:
+       wasm_runtime->Trace(
+           "%c%zu:f64:%f ", kind, index,
+-          base::ReadUnalignedValue<double>(reinterpret_cast<Address>(addr)));
++          base::ReadUnalignedValue<double>(reinterpret_cast<const uint8_t*>(addr)));
+       break;
+     case kS128: {
+       // This defaults to tracing all S128 values as i32x4 values for now,
+@@ -7104,13 +7104,13 @@
+       // stack, the right format should be printed here.
+       int32x4 s;
+       s.val[0] =
+-          base::ReadUnalignedValue<uint32_t>(reinterpret_cast<Address>(addr));
++          base::ReadUnalignedValue<uint32_t>(reinterpret_cast<const uint8_t*>(addr));
+       s.val[1] = base::ReadUnalignedValue<uint32_t>(
+-          reinterpret_cast<Address>(addr + 4));
++          reinterpret_cast<const uint8_t*>(addr + 4));
+       s.val[2] = base::ReadUnalignedValue<uint32_t>(
+-          reinterpret_cast<Address>(addr + 8));
++          reinterpret_cast<const uint8_t*>(addr + 8));
+       s.val[3] = base::ReadUnalignedValue<uint32_t>(
+-          reinterpret_cast<Address>(addr + 12));
++          reinterpret_cast<const uint8_t*>(addr + 12));
+       wasm_runtime->Trace("%c%zu:s128:%08x,%08x,%08x,%08x ", kind, index,
+                           s.val[0], s.val[1], s.val[2], s.val[3]);
+       break;
+@@ -7122,7 +7122,7 @@
+       // thread's reference_stack_.
+       wasm_runtime->Trace(
+           "%c%zu:ref:%" PRIx64, kind, index,
+-          base::ReadUnalignedValue<uint64_t>(reinterpret_cast<Address>(addr)));
++          base::ReadUnalignedValue<uint64_t>(reinterpret_cast<const uint8_t*>(addr)));
+       break;
+     default:
+       UNREACHABLE();
+@@ -9661,7 +9661,7 @@
+         // Patch the 'if-false' offset with the correct jump offset.
+         int32_t delta = CurrentCodePos() - if_false_code_offset;
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(code_.data() + if_false_code_offset),
++            reinterpret_cast<uint8_t*>(code_.data() + if_false_code_offset),
+             delta);
+       }
+       break;
+@@ -9709,7 +9709,7 @@
+         // Patch the 'if-false' offset with the correct jump offset.
+         int32_t delta = CurrentCodePos() - if_false_code_offset;
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(code_.data() + if_false_code_offset),
++            reinterpret_cast<uint8_t*>(code_.data() + if_false_code_offset),
+             delta);
+       }
+       break;
+@@ -9746,7 +9746,7 @@
+         // Patch the 'if-false' offset with the correct jump offset.
+         int32_t delta = CurrentCodePos() - if_false_code_offset;
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(code_.data() + if_false_code_offset),
++            reinterpret_cast<uint8_t*>(code_.data() + if_false_code_offset),
+             delta);
+ 
+         RefPop(false);  // Drop the null reference.
+@@ -9802,7 +9802,7 @@
+         // Patch the 'if-false' offset with the correct jump offset.
+         int32_t delta = CurrentCodePos() - no_branch_code_offset;
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(code_.data() + no_branch_code_offset),
++            reinterpret_cast<uint8_t*>(code_.data() + no_branch_code_offset),
+             delta);
+       }
+       break;
+@@ -9860,7 +9860,7 @@
+         // Patch the 'if-false' offset with the correct jump offset.
+         int32_t delta = CurrentCodePos() - no_branch_code_offset;
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(code_.data() + no_branch_code_offset),
++            reinterpret_cast<uint8_t*>(code_.data() + no_branch_code_offset),
+             delta);
+       }
+       break;
+@@ -9917,7 +9917,7 @@
+         uint32_t label_offset = labels_offset_start + i * sizeof(uint32_t);
+         int32_t delta = branch_code_start - label_offset;
+         base::WriteUnalignedValue<uint32_t>(
+-            reinterpret_cast<Address>(code_.data() + label_offset), delta);
++            reinterpret_cast<uint8_t*>(code_.data() + label_offset), delta);
+       }
+       SetUnreachableMode();
+       break;
+@@ -13112,7 +13112,7 @@
+   if (ref_slots_count_ == 0) {
+     for (size_t i = 0; i < loop_begin_code_offsets_.size(); i++) {
+       base::WriteUnalignedValue<InstructionHandler>(
+-          reinterpret_cast<Address>(code_.data() + loop_begin_code_offsets_[i]),
++          reinterpret_cast<uint8_t*>(code_.data() + loop_begin_code_offsets_[i]),
+           k_s2s_OnLoopBeginNoRefSlots);
+     }
+   }
+@@ -13146,7 +13146,7 @@
+ 
+       int32_t delta = target_offset - current_code_offset;
+       base::WriteUnalignedValue<uint32_t>(
+-          reinterpret_cast<Address>(code_.data() + current_code_offset), delta);
++          reinterpret_cast<uint8_t*>(code_.data() + current_code_offset), delta);
+     }
+   }
+ }
+@@ -13166,14 +13166,14 @@
+     DCHECK(handler_size_ == InstrHandlerSize::Large ||
+            v8_flags.drumbrake_compact_bytecode);
+     base::WriteUnalignedValue<InstructionHandler>(
+-        reinterpret_cast<Address>(prev_instr_addr), k_s2s_CopySlot32x2);
++        reinterpret_cast<uint8_t*>(prev_instr_addr), k_s2s_CopySlot32x2);
+     return true;
+   } else if (func_id == k_s2s_CopySlot64 &&
+              prev_instr_handler == k_s2s_CopySlot64) {
+     DCHECK(handler_size_ == InstrHandlerSize::Large ||
+            v8_flags.drumbrake_compact_bytecode);
+     base::WriteUnalignedValue<InstructionHandler>(
+-        reinterpret_cast<Address>(prev_instr_addr), k_s2s_CopySlot64x2);
++        reinterpret_cast<uint8_t*>(prev_instr_addr), k_s2s_CopySlot64x2);
+     return true;
+   }
+   return false;
+diff --git a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.h b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.h
+--- a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.h
++++ b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter.h
+@@ -1237,7 +1237,7 @@
+ 
+ inline InstructionHandler ReadFnId(const uint8_t*& code) {
+   InstructionHandler result = base::ReadUnalignedValue<InstructionHandler>(
+-      reinterpret_cast<Address>(code));
++      reinterpret_cast<const uint8_t*>(code));
+ #ifdef V8_ENABLE_DRUMBRAKE_TRACING
+   if (v8_flags.trace_drumbrake_compact_bytecode) {
+     printf("* ReadFnId %04x %s%s\n", result,
+@@ -1873,7 +1873,7 @@
+       slots_.push_back(
+           {value_type<T>(), const_slots_start() + const_slot_offset_, 0});
+       base::WriteUnalignedValue<T>(
+-          reinterpret_cast<Address>(const_slots_values_.data() + offset),
++          reinterpret_cast<uint8_t*>(const_slots_values_.data() + offset),
+           value);
+       const_slot_offset_ += sizeof(T) / kSlotSize;
+     }
+diff --git a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.cc
+@@ -3,6 +3,9 @@
+ // found in the LICENSE file.
+ 
+ #include "src/wasm/interpreter/wasm-interpreter-runtime.h"
++#if defined(__FILC__)
++#include "src/builtins/builtins-utils-inl.h"
++#endif
+ 
+ #include <optional>
+ 
+@@ -340,11 +343,17 @@
+   InitIndirectFunctionTables();
+ 
+   // Initialize address of GenericWasmToJSInterpreterWrapper builtin.
++#if defined(__FILC__)
++  Address wasm_to_js_code_addr =
++      isolate->builtin_entry_table()[static_cast<int>(
++          Builtin::kWasmInterpreterCWasmEntry)];
++#else
+   Address wasm_to_js_code_addr_addr =
+       isolate->isolate_root() +
+       IsolateData::BuiltinEntrySlotOffset(Builtin::kWasmInterpreterCWasmEntry);
+   Address wasm_to_js_code_addr =
+       *reinterpret_cast<Address*>(wasm_to_js_code_addr_addr);
++#endif
+   generic_wasm_to_js_interpreter_wrapper_fn_ =
+       GeneratedCode<WasmToJSCallSig>::FromAddress(isolate,
+                                                   wasm_to_js_code_addr);
+@@ -541,10 +550,22 @@
+     return false;
+   }
+ 
++#if defined(__FILC__)
++  if (size > 0) {
++    uint8_t* dst_ptr = memory_start_ + dst;
++    Address seg_base =
++        trusted_data->data_segment_starts()->get(data_segment_index);
++    uint8_t* src_ptr =
++        static_cast<uint8_t*>(base::FilcExternalPointerFromAddress(seg_base)) +
++        src;
++    std::memmove(dst_ptr, src_ptr, size);
++  }
++#else
+   Address src_addr =
+       trusted_data->data_segment_starts()->get(data_segment_index) + src;
+   std::memmove(reinterpret_cast<void*>(dst_addr),
+                reinterpret_cast<void*>(src_addr), size);
++#endif
+   return true;
+ }
+ 
+@@ -559,8 +580,14 @@
+     return false;
+   }
+ 
++#if defined(__FILC__)
++  if (size > 0) {
++    std::memmove(memory_start_ + dst, memory_start_ + src, size);
++  }
++#else
+   std::memmove(reinterpret_cast<void*>(dst_addr),
+                reinterpret_cast<void*>(src_addr), size);
++#endif
+   return true;
+ }
+ 
+@@ -573,7 +600,13 @@
+     return false;
+   }
+ 
++#if defined(__FILC__)
++  if (size > 0) {
++    std::memset(memory_start_ + dst, value, size);
++  }
++#else
+   std::memset(reinterpret_cast<void*>(dst_addr), value, size);
++#endif
+   return true;
+ }
+ 
+@@ -603,7 +636,7 @@
+       case kI32: {
+         uint32_t u32 = 0;
+         DecodeI32ExceptionValue(encoded_values, &encoded_index, &u32);
+-        base::WriteUnalignedValue<uint32_t>(reinterpret_cast<Address>(p), u32);
++        base::WriteUnalignedValue<uint32_t>(reinterpret_cast<uint8_t*>(p), u32);
+         p += sizeof(uint32_t) / kSlotSize;
+         break;
+       }
+@@ -611,14 +644,14 @@
+         uint32_t f32_bits = 0;
+         DecodeI32ExceptionValue(encoded_values, &encoded_index, &f32_bits);
+         float f32 = Float32::FromBits(f32_bits).get_scalar();
+-        base::WriteUnalignedValue<float>(reinterpret_cast<Address>(p), f32);
++        base::WriteUnalignedValue<float>(reinterpret_cast<uint8_t*>(p), f32);
+         p += sizeof(float) / kSlotSize;
+         break;
+       }
+       case kI64: {
+         uint64_t u64 = 0;
+         DecodeI64ExceptionValue(encoded_values, &encoded_index, &u64);
+-        base::WriteUnalignedValue<uint64_t>(reinterpret_cast<Address>(p), u64);
++        base::WriteUnalignedValue<uint64_t>(reinterpret_cast<uint8_t*>(p), u64);
+         p += sizeof(uint64_t) / kSlotSize;
+         break;
+       }
+@@ -626,7 +659,7 @@
+         uint64_t f64_bits = 0;
+         DecodeI64ExceptionValue(encoded_values, &encoded_index, &f64_bits);
+         float f64 = Float64::FromBits(f64_bits).get_scalar();
+-        base::WriteUnalignedValue<double>(reinterpret_cast<Address>(p), f64);
++        base::WriteUnalignedValue<double>(reinterpret_cast<uint8_t*>(p), f64);
+         p += sizeof(double) / kSlotSize;
+         break;
+       }
+@@ -637,7 +670,7 @@
+         DecodeI32ExceptionValue(encoded_values, &encoded_index, &vals[1]);
+         DecodeI32ExceptionValue(encoded_values, &encoded_index, &vals[2]);
+         DecodeI32ExceptionValue(encoded_values, &encoded_index, &vals[3]);
+-        base::WriteUnalignedValue<Simd128>(reinterpret_cast<Address>(p),
++        base::WriteUnalignedValue<Simd128>(reinterpret_cast<uint8_t*>(p),
+                                            Simd128(s128));
+         p += sizeof(Simd128) / kSlotSize;
+         break;
+@@ -651,7 +684,7 @@
+           ref = isolate_->factory()->wasm_null();
+         }
+         StoreWasmRef(first_param_ref_stack_index++, ref);
+-        base::WriteUnalignedValue<WasmRef>(reinterpret_cast<Address>(p), ref);
++        base::WriteUnalignedValue<WasmRef>(reinterpret_cast<uint8_t*>(p), ref);
+         p += sizeof(WasmRef) / kSlotSize;
+         break;
+       }
+@@ -817,7 +850,7 @@
+               exception_payload_slot_offsets.first_param_ref_stack_index,
+               exception);
+           base::WriteUnalignedValue<WasmRef>(
+-              reinterpret_cast<Address>(
++              reinterpret_cast<uint8_t*>(
+                   sp + exception_payload_slot_offsets.first_param_slot_offset),
+               exception);
+ 
+@@ -969,29 +1002,29 @@
+       const WasmValue& value = (*argument_values)[i];
+       switch (value.type().kind()) {
+         case kI32:
+-          base::WriteUnalignedValue<int32_t>(reinterpret_cast<Address>(p),
++          base::WriteUnalignedValue<int32_t>(reinterpret_cast<uint8_t*>(p),
+                                              value.to<int32_t>());
+           p += sizeof(int32_t);
+           break;
+         case kI64:
+-          base::WriteUnalignedValue<int64_t>(reinterpret_cast<Address>(p),
++          base::WriteUnalignedValue<int64_t>(reinterpret_cast<uint8_t*>(p),
+                                              value.to<int64_t>());
+           p += sizeof(int64_t);
+           break;
+         case kF32:
+-          base::WriteUnalignedValue<float>(reinterpret_cast<Address>(p),
++          base::WriteUnalignedValue<float>(reinterpret_cast<uint8_t*>(p),
+                                            value.to<float>());
+           p += sizeof(float);
+           break;
+         case kF64:
+-          base::WriteUnalignedValue<double>(reinterpret_cast<Address>(p),
++          base::WriteUnalignedValue<double>(reinterpret_cast<uint8_t*>(p),
+                                             value.to<double>());
+           p += sizeof(double);
+           break;
+         case kRef:
+         case kRefNull:
+           ref_args.push_back(value.to_ref());
+-          base::WriteUnalignedValue<uint64_t>(reinterpret_cast<Address>(p),
++          base::WriteUnalignedValue<uint64_t>(reinterpret_cast<uint8_t*>(p),
+                                               kSlotsZapValue);
+           p += sizeof(WasmRef);
+           break;
+@@ -1022,8 +1055,7 @@
+         case kRef:
+         case kRefNull: {
+           DirectHandle<Object> ref =
+-              base::ReadUnalignedValue<DirectHandle<Object>>(
+-                  reinterpret_cast<Address>(p));
++              base::ReadUnalignedValue<DirectHandle<Object>>(p);
+           ref_args.push_back(ref);
+           p += sizeof(WasmRef);
+           break;
+@@ -1106,25 +1138,25 @@
+             case kI32:
+               function_result_[index] =
+                   WasmValue(base::ReadUnalignedValue<int32_t>(
+-                      reinterpret_cast<Address>(dst)));
++                      reinterpret_cast<const uint8_t*>(dst)));
+               dst += sizeof(uint32_t) / kSlotSize;
+               break;
+             case kI64:
+               function_result_[index] =
+                   WasmValue(base::ReadUnalignedValue<int64_t>(
+-                      reinterpret_cast<Address>(dst)));
++                      reinterpret_cast<const uint8_t*>(dst)));
+               dst += sizeof(uint64_t) / kSlotSize;
+               break;
+             case kF32:
+               function_result_[index] =
+                   WasmValue(base::ReadUnalignedValue<float>(
+-                      reinterpret_cast<Address>(dst)));
++                      reinterpret_cast<const uint8_t*>(dst)));
+               dst += sizeof(float) / kSlotSize;
+               break;
+             case kF64:
+               function_result_[index] =
+                   WasmValue(base::ReadUnalignedValue<double>(
+-                      reinterpret_cast<Address>(dst)));
++                      reinterpret_cast<const uint8_t*>(dst)));
+               dst += sizeof(double) / kSlotSize;
+               break;
+             case kRef:
+@@ -1166,7 +1198,7 @@
+               // slot, to be retrieved by the caller.
+               DirectHandle<Object> ref =
+                   ExtractWasmRef(ref_result_slot_index++);
+-              base::WriteUnalignedValue<WasmRef>(reinterpret_cast<Address>(dst),
++              base::WriteUnalignedValue<WasmRef>(reinterpret_cast<uint8_t*>(dst),
+                                                  ref);
+               dst += sizeof(WasmRef) / kSlotSize;
+               break;
+@@ -1319,7 +1351,7 @@
+       case kRef:
+       case kRefNull: {
+         WasmRef ref = ExtractWasmRef(ref_stack_fp_offset++);
+-        base::WriteUnalignedValue<WasmRef>(reinterpret_cast<Address>(sp), ref);
++        base::WriteUnalignedValue<WasmRef>(reinterpret_cast<uint8_t*>(sp), ref);
+         sp += sizeof(WasmRef);
+         break;
+       }
+@@ -1348,8 +1380,8 @@
+       case kRef:
+       case kRefNull:
+         StoreWasmRef(ref_stack_fp_offset++, base::ReadUnalignedValue<WasmRef>(
+-                                                reinterpret_cast<Address>(sp)));
+-        base::WriteUnalignedValue<uint64_t>(reinterpret_cast<Address>(sp),
++                                                reinterpret_cast<const uint8_t*>(sp)));
++        base::WriteUnalignedValue<uint64_t>(reinterpret_cast<uint8_t*>(sp),
+                                             kSlotsZapValue);
+         sp += sizeof(WasmRef);
+         break;
+@@ -2139,9 +2171,15 @@
+   Address padding;
+ };
+ 
++#if defined(__FILC__)
++void WasmInterpreterRuntime::CallWasmToJSBuiltin(
++    Isolate* isolate, DirectHandle<Object> object_ref, uint8_t* packed_args,
++    const FunctionSig* sig) {
++#else
+ void WasmInterpreterRuntime::CallWasmToJSBuiltin(
+     Isolate* isolate, DirectHandle<Object> object_ref, Address packed_args,
+     const FunctionSig* sig) {
++#endif
+   DCHECK(!WasmBytecode::ContainsSimd(sig));
+   DirectHandle<Object> callable;
+   if (IsWasmImportData(*object_ref)) {
+@@ -2176,6 +2214,119 @@
+     return;
+   }
+ 
++#if defined(__FILC__)
++  {
++    HandleScope handle_scope(isolate);
++    DirectHandleVector<Object> js_args(isolate, sig->parameter_count());
++    const uint8_t* arg_ptr = packed_args;
++    for (size_t i = 0; i < sig->parameter_count(); ++i) {
++      switch (sig->GetParam(i).kind()) {
++        case kI32: {
++          int32_t v = base::ReadUnalignedValue<int32_t>(arg_ptr);
++          arg_ptr += sizeof(int32_t);
++          js_args[i] = isolate->factory()->NewNumberFromInt(v);
++          break;
++        }
++        case kI64: {
++          int64_t v = base::ReadUnalignedValue<int64_t>(arg_ptr);
++          arg_ptr += sizeof(int64_t);
++          js_args[i] = BigInt::FromInt64(isolate, v);
++          break;
++        }
++        case kF32: {
++          float v = base::ReadUnalignedValue<float>(arg_ptr);
++          arg_ptr += sizeof(float);
++          js_args[i] = isolate->factory()->NewNumber(v);
++          break;
++        }
++        case kF64: {
++          double v = base::ReadUnalignedValue<double>(arg_ptr);
++          arg_ptr += sizeof(double);
++          js_args[i] = isolate->factory()->NewNumber(v);
++          break;
++        }
++        case kRef:
++        case kRefNull: {
++          Tagged<Object> obj = base::ReadUnalignedValue<Tagged<Object>>(arg_ptr);
++          arg_ptr += kSystemPointerSize;
++          js_args[i] = direct_handle(obj, isolate);
++          break;
++        }
++        default:
++          UNREACHABLE();
++      }
++    }
++    MaybeDirectHandle<Object> maybe_ret = Execution::Call(
++        isolate, callable, isolate->factory()->undefined_value(),
++        base::VectorOf(js_args));
++    DirectHandle<Object> ret;
++    if (!maybe_ret.ToHandle(&ret)) {
++      return;
++    }
++    if (sig->return_count() > 0) {
++      uint8_t* ret_ptr = packed_args;
++      auto convert_ret = [&](size_t idx, DirectHandle<Object> val) -> bool {
++        switch (sig->GetReturn(idx).kind()) {
++          case kI32: {
++            DirectHandle<Object> num;
++            if (!Object::ToInt32(isolate, val).ToHandle(&num)) return false;
++            int32_t v = Object::NumberValue(*num);
++            base::WriteUnalignedValue<int32_t>(ret_ptr, v);
++            ret_ptr += sizeof(int32_t);
++            return true;
++          }
++          case kI64: {
++            DirectHandle<BigInt> bi;
++            if (!BigInt::FromObject(isolate, val).ToHandle(&bi)) return false;
++            base::WriteUnalignedValue<int64_t>(ret_ptr, bi->AsInt64());
++            ret_ptr += sizeof(int64_t);
++            return true;
++          }
++          case kF32: {
++            DirectHandle<Object> num;
++            if (!Object::ToNumber(isolate, val).ToHandle(&num)) return false;
++            float v = static_cast<float>(Object::NumberValue(*num));
++            base::WriteUnalignedValue<float>(ret_ptr, v);
++            ret_ptr += sizeof(float);
++            return true;
++          }
++          case kF64: {
++            DirectHandle<Object> num;
++            if (!Object::ToNumber(isolate, val).ToHandle(&num)) return false;
++            double v = Object::NumberValue(*num);
++            base::WriteUnalignedValue<double>(ret_ptr, v);
++            ret_ptr += sizeof(double);
++            return true;
++          }
++          case kRef:
++          case kRefNull: {
++            base::WriteUnalignedValue<Tagged<Object>>(ret_ptr, *val);
++            ret_ptr += kSystemPointerSize;
++            return true;
++          }
++          default:
++            UNREACHABLE();
++        }
++      };
++      if (sig->return_count() == 1) {
++        if (!convert_ret(0, ret)) return;
++      } else {
++        for (size_t i = 0; i < sig->return_count(); ++i) {
++          DirectHandle<Object> elem;
++          if (!Object::GetElement(isolate, Cast<JSAny>(ret),
++                                  static_cast<uint32_t>(i))
++                   .ToHandle(&elem)) {
++            return;
++          }
++          if (!convert_ret(i, elem)) return;
++        }
++      }
++    }
++    current_thread_->Run();
++    return;
++  }
++#else  // !defined(__FILC__)
++
+   // Save and restore context around invocation and block the
+   // allocation of handles without explicit handle scopes.
+   SaveContext save(isolate);
+@@ -2215,6 +2366,7 @@
+     *isolate->js_entry_sp_address() = saved_js_entry_sp;
+   }
+   *isolate->c_entry_fp_address() = saved_c_entry_fp;
++#endif  // defined(__FILC__)
+ }
+ 
+ ExternalCallResult WasmInterpreterRuntime::CallExternalJSFunction(
+@@ -2244,28 +2396,28 @@
+     switch (sig->GetParam(i).kind()) {
+       case kI32:
+         packer.Push(
+-            base::ReadUnalignedValue<int32_t>(reinterpret_cast<Address>(p)));
++            base::ReadUnalignedValue<int32_t>(reinterpret_cast<const uint8_t*>(p)));
+         p += sizeof(int32_t) / kSlotSize;
+         break;
+       case kI64:
+         packer.Push(
+-            base::ReadUnalignedValue<int64_t>(reinterpret_cast<Address>(p)));
++            base::ReadUnalignedValue<int64_t>(reinterpret_cast<const uint8_t*>(p)));
+         p += sizeof(int64_t) / kSlotSize;
+         break;
+       case kF32:
+         packer.Push(
+-            base::ReadUnalignedValue<float>(reinterpret_cast<Address>(p)));
++            base::ReadUnalignedValue<float>(reinterpret_cast<const uint8_t*>(p)));
+         p += sizeof(float) / kSlotSize;
+         break;
+       case kF64:
+         packer.Push(
+-            base::ReadUnalignedValue<double>(reinterpret_cast<Address>(p)));
++            base::ReadUnalignedValue<double>(reinterpret_cast<const uint8_t*>(p)));
+         p += sizeof(double) / kSlotSize;
+         break;
+       case kRef:
+       case kRefNull: {
+         DirectHandle<Object> ref =
+-            base::ReadUnalignedValue<WasmRef>(reinterpret_cast<Address>(p));
++            base::ReadUnalignedValue<WasmRef>(reinterpret_cast<const uint8_t*>(p));
+         ref = WasmToJSObject(ref);
+         packer.Push(*ref);
+         p += sizeof(WasmRef) / kSlotSize;
+@@ -2284,7 +2436,11 @@
+     // in BeginExecution(), so we can re-enable GC.
+     AllowHeapAllocation allow_gc;
+ 
++#if defined(__FILC__)
++    CallWasmToJSBuiltin(isolate_, object_ref, packer.buffer(), sig);
++#else
+     CallWasmToJSBuiltin(isolate_, object_ref, packer.argv(), sig);
++#endif
+   }
+   current_thread_->StartExecutionTimer();
+ 
+@@ -2305,22 +2461,22 @@
+     for (size_t i = 0; i < sig->return_count(); i++) {
+       switch (sig->GetReturn(i).kind()) {
+         case kI32:
+-          base::WriteUnalignedValue<int32_t>(reinterpret_cast<Address>(sp),
++          base::WriteUnalignedValue<int32_t>(reinterpret_cast<uint8_t*>(sp),
+                                              packer.Pop<uint32_t>());
+           sp += sizeof(uint32_t) / kSlotSize;
+           break;
+         case kI64:
+-          base::WriteUnalignedValue<uint64_t>(reinterpret_cast<Address>(sp),
++          base::WriteUnalignedValue<uint64_t>(reinterpret_cast<uint8_t*>(sp),
+                                               packer.Pop<uint64_t>());
+           sp += sizeof(uint64_t) / kSlotSize;
+           break;
+         case kF32:
+-          base::WriteUnalignedValue<float>(reinterpret_cast<Address>(sp),
++          base::WriteUnalignedValue<float>(reinterpret_cast<uint8_t*>(sp),
+                                            packer.Pop<float>());
+           sp += sizeof(float) / kSlotSize;
+           break;
+         case kF64:
+-          base::WriteUnalignedValue<double>(reinterpret_cast<Address>(sp),
++          base::WriteUnalignedValue<double>(reinterpret_cast<uint8_t*>(sp),
+                                             packer.Pop<double>());
+           sp += sizeof(double) / kSlotSize;
+           break;
+@@ -2340,7 +2496,7 @@
+             return ExternalCallResult::EXTERNAL_EXCEPTION;
+           }
+           base::WriteUnalignedValue<DirectHandle<Object>>(
+-              reinterpret_cast<Address>(sp), ref);
++              reinterpret_cast<uint8_t*>(sp), ref);
+           sp += sizeof(WasmRef) / kSlotSize;
+         }
+ #else
+@@ -2958,5 +3114,137 @@
+ }
+ 
+ }  // namespace wasm
++
++#if defined(__FILC__)
++Address FilcBuiltin_GenericJSToWasmInterpreterWrapper(int args_length,
++                                                      Address* args_object,
++                                                      Isolate* isolate) {
++  HandleScope scope(isolate);
++  BuiltinArguments args(args_length, args_object);
++  DirectHandle<JSFunction> target = args.target();
++  DirectHandle<WasmExportedFunctionData> func_data(
++      target->shared()->wasm_exported_function_data(), isolate);
++  DirectHandle<WasmTrustedInstanceData> trusted_data(
++      func_data->instance_data(), isolate);
++  DirectHandle<WasmInstanceObject> instance(
++      trusted_data->instance_object(), isolate);
++  int32_t func_index = func_data->function_index();
++  const wasm::FunctionSig* sig =
++      trusted_data->module()->functions[func_index].sig;
++
++  if (wasm::WasmBytecode::ContainsSimd(sig)) {
++    isolate->Throw(*isolate->factory()->NewTypeError(
++        MessageTemplate::kWasmTrapJSTypeError));
++    return ReadOnlyRoots(isolate).exception().ptr();
++  }
++
++  isolate->set_context(trusted_data->native_context());
++
++  int num_params = static_cast<int>(sig->parameter_count());
++  int num_returns = static_cast<int>(sig->return_count());
++  std::vector<wasm::WasmValue> wasm_args(num_params);
++  std::vector<wasm::WasmValue> wasm_rets(num_returns);
++
++  for (int i = 0; i < num_params; ++i) {
++    DirectHandle<Object> js_arg = args.atOrUndefined(isolate, i + 1);
++    switch (sig->GetParam(i).kind()) {
++      case wasm::kI32: {
++        DirectHandle<Object> num;
++        if (!Object::ToInt32(isolate, js_arg).ToHandle(&num)) {
++          return ReadOnlyRoots(isolate).exception().ptr();
++        }
++        wasm_args[i] = wasm::WasmValue(static_cast<int32_t>(
++            Object::NumberValue(*num)));
++        break;
++      }
++      case wasm::kI64: {
++        DirectHandle<BigInt> bi;
++        if (!BigInt::FromObject(isolate, js_arg).ToHandle(&bi)) {
++          return ReadOnlyRoots(isolate).exception().ptr();
++        }
++        wasm_args[i] = wasm::WasmValue(bi->AsInt64());
++        break;
++      }
++      case wasm::kF32: {
++        DirectHandle<Object> num;
++        if (!Object::ToNumber(isolate, js_arg).ToHandle(&num)) {
++          return ReadOnlyRoots(isolate).exception().ptr();
++        }
++        wasm_args[i] =
++            wasm::WasmValue(static_cast<float>(Object::NumberValue(*num)));
++        break;
++      }
++      case wasm::kF64: {
++        DirectHandle<Object> num;
++        if (!Object::ToNumber(isolate, js_arg).ToHandle(&num)) {
++          return ReadOnlyRoots(isolate).exception().ptr();
++        }
++        wasm_args[i] = wasm::WasmValue(Object::NumberValue(*num));
++        break;
++      }
++      case wasm::kRef:
++      case wasm::kRefNull: {
++        wasm::CanonicalValueType expected_canonical =
++            trusted_data->module()->canonical_type(sig->GetParam(i));
++        const char* error_message = nullptr;
++        DirectHandle<Object> wasm_val;
++        if (!wasm::JSToWasmObject(isolate, js_arg, expected_canonical,
++                                  &error_message)
++                 .ToHandle(&wasm_val)) {
++          isolate->Throw(*isolate->factory()->NewTypeError(
++              MessageTemplate::kWasmTrapJSTypeError));
++          return ReadOnlyRoots(isolate).exception().ptr();
++        }
++        wasm_args[i] = wasm::WasmValue(wasm_val, wasm::kWasmAnyRef);
++        break;
++      }
++      default:
++        UNREACHABLE();
++    }
++  }
++
++  DirectHandle<Tuple2> interpreter_object =
++      WasmTrustedInstanceData::GetOrCreateInterpreterObject(instance);
++  wasm::GetOrCreateInterpreterHandle(isolate, interpreter_object);
++
++  Address frame_pointer = *isolate->c_entry_fp_address();
++  bool success = WasmInterpreterObject::RunInterpreter(
++      isolate, frame_pointer, instance, func_index, wasm_args, wasm_rets);
++  if (!success) {
++    return ReadOnlyRoots(isolate).exception().ptr();
++  }
++
++  auto ret_to_js = [&](int i) -> DirectHandle<Object> {
++    switch (sig->GetReturn(i).kind()) {
++      case wasm::kI32:
++        return isolate->factory()->NewNumberFromInt(wasm_rets[i].to_i32());
++      case wasm::kI64:
++        return BigInt::FromInt64(isolate, wasm_rets[i].to_i64());
++      case wasm::kF32:
++        return isolate->factory()->NewNumber(wasm_rets[i].to_f32());
++      case wasm::kF64:
++        return isolate->factory()->NewNumber(wasm_rets[i].to_f64());
++      case wasm::kRef:
++      case wasm::kRefNull:
++        return wasm_rets[i].to_ref();
++      default:
++        UNREACHABLE();
++    }
++  };
++
++  if (num_returns == 0) {
++    return ReadOnlyRoots(isolate).undefined_value().ptr();
++  }
++  if (num_returns == 1) {
++    return (*ret_to_js(0)).ptr();
++  }
++  DirectHandle<FixedArray> fixed = isolate->factory()->NewFixedArray(num_returns);
++  for (int i = 0; i < num_returns; ++i) {
++    fixed->set(i, *ret_to_js(i));
++  }
++  return isolate->factory()->NewJSArrayWithElements(fixed)->ptr();
++}
++#endif  // defined(__FILC__)
++
+ }  // namespace internal
+ }  // namespace v8
+diff --git a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.h b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.h
+--- a/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.h
++++ b/src/3rdparty/chromium/v8/src/wasm/interpreter/wasm-interpreter-runtime.h
+@@ -281,8 +281,13 @@
+     return thread()->reference_stack();
+   }
+ 
++#if defined(__FILC__)
++  void CallWasmToJSBuiltin(Isolate* isolate, DirectHandle<Object> object_ref,
++                           uint8_t* packed_args, const FunctionSig* sig);
++#else
+   void CallWasmToJSBuiltin(Isolate* isolate, DirectHandle<Object> object_ref,
+                            Address packed_args, const FunctionSig* sig);
++#endif
+ 
+   inline DirectHandle<WasmTrustedInstanceData> wasm_trusted_instance_data()
+       const;
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-arguments.h b/src/3rdparty/chromium/v8/src/wasm/wasm-arguments.h
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-arguments.h
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-arguments.h
+@@ -33,20 +33,21 @@
+         buffer_((buffer_size <= kMaxOnStackBuffer) ? on_stack_buffer_
+                                                    : heap_buffer_.data()) {}
+   i::Address argv() const { return reinterpret_cast<i::Address>(buffer_); }
++  uint8_t* buffer() const { return buffer_; }
+   void Reset() { offset_ = 0; }
+ 
+   template <typename T>
+   void Push(T val) {
+-    Address address = reinterpret_cast<Address>(buffer_ + offset_);
++    uint8_t* ptr = buffer_ + offset_;
+     offset_ += sizeof(val);
+-    base::WriteUnalignedValue(address, val);
++    base::WriteUnalignedValue(ptr, val);
+   }
+ 
+   template <typename T>
+   T Pop() {
+-    Address address = reinterpret_cast<Address>(buffer_ + offset_);
++    const uint8_t* ptr = buffer_ + offset_;
+     offset_ += sizeof(T);
+-    return base::ReadUnalignedValue<T>(address);
++    return base::ReadUnalignedValue<T>(ptr);
+   }
+ 
+   static int TotalSize(const CanonicalSig* sig) {
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc b/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-objects.cc
+@@ -1644,6 +1644,9 @@
+                          ? wasm::max_mem64_bytes()
+                          : wasm::max_mem32_bytes());
+   // All memory bases and sizes are stored in a TrustedFixedAddressArray.
++#if defined(__FILC__)
++  if (mem_start) base::FilcRegisterExternalPointer(mem_start);
++#endif
+   Tagged<TrustedFixedAddressArray> bases_and_sizes = memory_bases_and_sizes();
+   bases_and_sizes->set(memory_index * 2, reinterpret_cast<Address>(mem_start));
+   bases_and_sizes->set(memory_index * 2 + 1, mem_size);
+@@ -1863,6 +1866,11 @@
+     // Initialize the pointer and size of passive segments.
+     auto source_bytes = wire_bytes.SubVector(segment.source.offset(),
+                                              segment.source.end_offset());
++#if defined(__FILC__)
++    if (source_bytes.begin()) {
++      base::FilcRegisterExternalPointer(source_bytes.begin());
++    }
++#endif
+     data_segment_starts()->set(i,
+                                reinterpret_cast<Address>(source_bytes.begin()));
+     // Set the active segments to being already dropped, since memory.init on
+@@ -2174,8 +2182,16 @@
+     const wasm::WasmGlobal& global) {
+   DCHECK(!global.type.is_reference());
+   if (global.mutability && global.imported) {
+-    return reinterpret_cast<uint8_t*>(
+-        imported_mutable_globals()->get_sandboxed_pointer(global.index));
++    Address addr =
++        imported_mutable_globals()->get_sandboxed_pointer(global.index);
++#if defined(__FILC__)
++    if (void* recovered = base::FilcExternalPointerFromAddress(addr)) {
++      return static_cast<uint8_t*>(recovered);
++    }
++    return base::AddressToPointer<uint8_t>(addr);
++#else
++    return reinterpret_cast<uint8_t*>(addr);
++#endif
+   }
+   return globals_start() + global.offset;
+ }
+@@ -2206,7 +2222,7 @@
+         direct_handle(global_buffer->get(global_index), isolate),
+         module()->canonical_type(global.type));
+   }
+-  Address ptr = reinterpret_cast<Address>(GetGlobalStorage(global));
++  const uint8_t* ptr = GetGlobalStorage(global);
+   switch (global.type.kind()) {
+ #define CASE_TYPE(valuetype, ctype) \
+   case wasm::valuetype:             \
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h b/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-objects-inl.h
+@@ -180,8 +180,24 @@
+ // WasmTrustedInstanceData
+ OBJECT_CONSTRUCTORS_IMPL(WasmTrustedInstanceData, ExposedTrustedObject)
+ 
++#if defined(__FILC__)
++uint8_t* WasmTrustedInstanceData::memory0_start() const {
++  uint8_t* raw = ReadField<uint8_t*>(kMemory0StartOffset);
++  if (!raw) return nullptr;
++  if (void* recovered = base::FilcExternalPointerFromAddress(
++          reinterpret_cast<uintptr_t>(raw))) {
++    return static_cast<uint8_t*>(recovered);
++  }
++  return base::AddressToPointer<uint8_t>(reinterpret_cast<Address>(raw));
++}
++void WasmTrustedInstanceData::set_memory0_start(uint8_t* value) {
++  if (value) base::FilcRegisterExternalPointer(value);
++  WriteField<uint8_t*>(kMemory0StartOffset, value);
++}
++#else
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, memory0_start, uint8_t*,
+                     kMemory0StartOffset)
++#endif
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, memory0_size, size_t,
+                     kMemory0SizeOffset)
+ PROTECTED_POINTER_ACCESSORS(WasmTrustedInstanceData, managed_native_module,
+@@ -195,8 +211,24 @@
+                     Address*, kOldAllocationLimitAddressOffset)
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, old_allocation_top_address,
+                     Address*, kOldAllocationTopAddressOffset)
++#if defined(__FILC__)
++uint8_t* WasmTrustedInstanceData::globals_start() const {
++  uint8_t* raw = ReadField<uint8_t*>(kGlobalsStartOffset);
++  if (!raw) return nullptr;
++  if (void* recovered = base::FilcExternalPointerFromAddress(
++          reinterpret_cast<uintptr_t>(raw))) {
++    return static_cast<uint8_t*>(recovered);
++  }
++  return base::AddressToPointer<uint8_t>(reinterpret_cast<Address>(raw));
++}
++void WasmTrustedInstanceData::set_globals_start(uint8_t* value) {
++  if (value) base::FilcRegisterExternalPointer(value);
++  WriteField<uint8_t*>(kGlobalsStartOffset, value);
++}
++#else
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, globals_start, uint8_t*,
+                     kGlobalsStartOffset)
++#endif
+ ACCESSORS(WasmTrustedInstanceData, imported_mutable_globals,
+           Tagged<FixedAddressArray>, kImportedMutableGlobalsOffset)
+ #if V8_ENABLE_DRUMBRAKE
+@@ -277,8 +309,16 @@
+ uint8_t* WasmTrustedInstanceData::memory_base(int memory_index) const {
+   DCHECK_EQ(memory0_start(),
+             reinterpret_cast<uint8_t*>(memory_bases_and_sizes()->get(0)));
+-  return reinterpret_cast<uint8_t*>(
+-      memory_bases_and_sizes()->get(2 * memory_index));
++  Address raw = memory_bases_and_sizes()->get(2 * memory_index);
++#if defined(__FILC__)
++  if (!raw) return nullptr;
++  if (void* recovered = base::FilcExternalPointerFromAddress(raw)) {
++    return static_cast<uint8_t*>(recovered);
++  }
++  return base::AddressToPointer<uint8_t>(raw);
++#else
++  return reinterpret_cast<uint8_t*>(raw);
++#endif
+ }
+ 
+ size_t WasmTrustedInstanceData::memory_size(int memory_index) const {
+diff --git a/src/3rdparty/chromium/v8/src/wasm/wasm-value.h b/src/3rdparty/chromium/v8/src/wasm/wasm-value.h
+--- a/src/3rdparty/chromium/v8/src/wasm/wasm-value.h
++++ b/src/3rdparty/chromium/v8/src/wasm/wasm-value.h
+@@ -52,16 +52,14 @@
+   explicit WasmValue(ctype v) : type_(localtype), bit_pattern_{} {            \
+     static_assert(sizeof(ctype) <= sizeof(bit_pattern_),                      \
+                   "size too big for WasmValue");                              \
+-    base::WriteUnalignedValue<ctype>(reinterpret_cast<Address>(bit_pattern_), \
+-                                     v);                                      \
++    base::WriteUnalignedValue<ctype>(bit_pattern_, v);                        \
+   }                                                                           \
+   ctype to_##name() const {                                                   \
+     DCHECK_EQ(localtype, type_);                                              \
+     return to_##name##_unchecked();                                           \
+   }                                                                           \
+   ctype to_##name##_unchecked() const {                                       \
+-    return base::ReadUnalignedValue<ctype>(                                   \
+-        reinterpret_cast<Address>(bit_pattern_));                             \
++    return base::ReadUnalignedValue<ctype>(bit_pattern_);                     \
+   }
+ 
+   FOREACH_PRIMITIVE_WASMVAL_TYPE(DEFINE_TYPE_SPECIFIC_METHODS)
+@@ -78,14 +76,12 @@
+     static_assert(sizeof(DirectHandle<Object>) <= sizeof(bit_pattern_),
+                   "bit_pattern_ must be large enough to fit a Handle");
+     DCHECK(type.is_reference());
+-    base::WriteUnalignedValue<DirectHandle<Object>>(
+-        reinterpret_cast<Address>(bit_pattern_), ref);
++    base::WriteUnalignedValue<DirectHandle<Object>>(bit_pattern_, ref);
+   }
+ 
+   DirectHandle<Object> to_ref() const {
+     DCHECK(type_.is_reference());
+-    return base::ReadUnalignedValue<DirectHandle<Object>>(
+-        reinterpret_cast<Address>(bit_pattern_));
++    return base::ReadUnalignedValue<DirectHandle<Object>>(bit_pattern_);
+   }
+ 
+   CanonicalValueType type() const { return type_; }
+@@ -177,7 +173,7 @@
+ 
+  private:
+   CanonicalValueType type_;
+-  uint8_t bit_pattern_[16];
++  alignas(void*) uint8_t bit_pattern_[16];
+   const WasmModule* module_ = nullptr;
+ };
+ 

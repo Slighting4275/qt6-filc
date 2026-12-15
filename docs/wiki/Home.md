@@ -33,6 +33,7 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 - **Full Chromium Linux process sandbox:** `page-smoke --require-sandbox` passes 3/3 consecutive runs (`NSpid=3/1 NoNewPrivs=1 Seccomp=2 filters=1/0`), completing all 33 JS/DOM/fetch/navigation checks inside the sandboxed renderer (`filc/0025`–`0034`, `qtwebengine/0608`–`0614`).
 - **Hardware GPU & WebGL 2.0:** `webgl-smoke` passes on Intel Lunar Lake Iris (Mesa 24.3.4) with both the full Chromium sandbox and Mesa shader disk cache enabled, including `gl.readPixels` into a JS `Uint8Array` (`rgba=64,128,191,255`, `filc/0035`, `qtwebengine/0615`–`0619`).
 - **Upstream V8 14.0.365 verification:** Post-`0621` `d8` passed **4,971 upstream V8 tests** across `es6`–`es9`, `harmony`, `shared-memory` (`853/863` executed PASS = 98.8%, `0` timeouts), `test/intl` (`291/301` PASS), `protector-cell` (`84/84`), `ignition` (`12/12`), `async-hooks` (`8/8`), `decorators` (`1/1`), `temporal`, `bugs`, and `regress` (`2,559/2,594` non-Wasm/non-asm JS executed PASS = 98.7%) with **zero production V8 capability traps**. [Development checkpoint](https://github.com/Slighting4275/qt6-filc/blob/main/docs/qt-port-resume.md)
+- **Opt-in DrumBrake WebAssembly interpreter (`qtwebengine/0622`):** When built with `v8_enable_drumbrake=true` and `v8_drumbrake_bounds_checks=true` (`--jitless --wasm-jitless --no-wasm-trap-handler`), JIT-less WebAssembly executes on Fil-C via V8's pure-C++ DrumBrake interpreter (11/11 core feature smoke checks pass — `i32`/`i64`/`f64`, linear memory + `memory.grow`/`fill`/`copy`, mutable globals, recursion, Wasm→JS callbacks, and Wasm traps — plus **168/272** upstream V8 `test/mjsunit/wasm` tests passing).
 
 ## Build and test
 
@@ -40,7 +41,7 @@ Use Fil-C 0.687, matching native Qt 6.12.1 build tools, and a Fil-C dependency p
 
 ## Current limits
 
-The default desktop graphics profiles use Mesa software rendering; Intel Iris hardware OpenGL/WebGL and ANV Vulkan have separate build profiles. Native JITs (QV4 JIT and V8 JIT/Wasm) are disabled by design under Fil-C (`--jitless`).
+The default desktop graphics profiles use Mesa software rendering; Intel Iris hardware OpenGL/WebGL and ANV Vulkan have separate build profiles. Native JITs (QV4 JIT and V8 JIT / Wasm Liftoff) are disabled by design under Fil-C (`--jitless`); opt-in JIT-less WebAssembly is supported via V8's pure-C++ DrumBrake interpreter (`qtwebengine/0622`).
 
 ## Licensing
 
