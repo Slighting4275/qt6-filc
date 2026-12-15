@@ -1,0 +1,200 @@
+--- a/src/corelib/thread/qmutex.h	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/thread/qmutex.h	2026-12-15 06:24:03.290401239 -0800
+@@ -33,9 +33,15 @@
+             ;
+ 
+ public:
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++    constexpr QBasicMutex() noexcept
++        : d_ptr(0)
++    {}
++#else
+     constexpr QBasicMutex() noexcept
+         : d_ptr(nullptr)
+     {}
++#endif
+ 
+     // BasicLockable concept
+     inline void lock() noexcept(FutexAlwaysAvailable) {
+@@ -53,6 +59,11 @@
+ 
+         QtTsan::mutexPreUnlock(this, 0u);
+ 
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        // we always unlock if we have futexes
++        if (quintptr d = d_ptr.fetchAndStoreRelease(0); Q_UNLIKELY(d != dummyLockedValue()))
++            unlockInternalFutex(reinterpret_cast<void *>(d));     // was contended
++#else
+         if constexpr (FutexAlwaysAvailable) {
+             // we always unlock if we have futexes
+             if (QMutexPrivate *d = d_ptr.fetchAndStoreRelease(nullptr); Q_UNLIKELY(d != dummyLocked()))
+@@ -62,6 +73,7 @@
+             if (QMutexPrivate *d; !d_ptr.testAndSetRelease(dummyLocked(), nullptr, d))
+                 unlockInternal(d);          // was contended
+         }
++#endif
+ 
+         QtTsan::mutexPostUnlock(this, 0u);
+     }
+@@ -85,13 +97,23 @@
+ private:
+     inline bool fastTryLock() noexcept
+     {
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        if (Q_UNLIKELY(d_ptr.loadRelaxed() != 0))
++            return false;
++        return d_ptr.testAndSetAcquire(0, dummyLockedValue());
++#else
+         if (Q_UNLIKELY(d_ptr.loadRelaxed() != nullptr))
+             return false;
+         return d_ptr.testAndSetAcquire(nullptr, dummyLocked());
++#endif
+     }
+ #if QT_CORE_REMOVED_SINCE(6, 10)
+     inline bool fastTryUnlock() noexcept {
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        return d_ptr.testAndSetRelease(dummyLockedValue(), 0);
++#else
+         return d_ptr.testAndSetRelease(dummyLocked(), nullptr);
++#endif
+     }
+ #endif
+ 
+@@ -113,7 +135,15 @@
+     QT7_ONLY(Q_CORE_EXPORT)
+     void destroyInternal(void *d);
+ 
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++    // On Linux with futexes, d_ptr only ever stores integer sentinel values
++    // (0, 1, 3). Using an integer atomic avoids Fil-C's atomic pointer box
++    // whose non-atomic payload mirror can race with kernel futex(2) reads.
++    QBasicAtomicInteger<quintptr> d_ptr;
++    static constexpr quintptr dummyLockedValue() { return 1; }
++#else
+     QBasicAtomicPointer<QMutexPrivate> d_ptr;
++#endif
+     static inline QMutexPrivate *dummyLocked() {
+         return reinterpret_cast<QMutexPrivate *>(quintptr(1));
+     }
+@@ -128,9 +158,15 @@
+     constexpr QMutex() = default;
+     ~QMutex()
+     {
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        quintptr d = d_ptr.loadRelaxed();
++        if (d)
++            destroyInternal(reinterpret_cast<void *>(d));
++#else
+         QMutexPrivate *d = d_ptr.loadRelaxed();
+         if (d)
+             destroyInternal(d);
++#endif
+     }
+ 
+ #ifdef Q_QDOC
+--- a/src/corelib/thread/qmutex.cpp	2026-10-28 07:12:28.000000000 -0700
++++ b/src/corelib/thread/qmutex.cpp	2026-12-15 06:23:33.000360515 -0800
+@@ -24,6 +24,12 @@
+ {
+     return reinterpret_cast<QMutexPrivate *>(quintptr(3));
+ }
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++static constexpr quintptr dummyFutexIntValue()
++{
++    return 3;
++}
++#endif
+ 
+ /*
+     \class QBasicMutex
+@@ -636,12 +642,21 @@
+     if (futexAvailable()) {
+         // note we must set to dummyFutexValue because there could be other threads
+         // also waiting
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        while (d_ptr.fetchAndStoreAcquire(dummyFutexIntValue()) != 0) {
++            // successfully set the waiting bit, now sleep
++            futexWait(d_ptr, dummyFutexIntValue());
++
++            // we got woken up, so try to acquire the mutex
++        }
++#else
+         while (d_ptr.fetchAndStoreAcquire(dummyFutexValue()) != nullptr) {
+             // successfully set the waiting bit, now sleep
+             futexWait(d_ptr, dummyFutexValue());
+ 
+             // we got woken up, so try to acquire the mutex
+         }
++#endif
+         Q_ASSERT(d_ptr.loadRelaxed());
+     } else {
+         lockInternal(QDeadlineTimer::Forever);
+@@ -679,6 +694,24 @@
+         // The mutex is already locked, set a bit indicating we're waiting.
+         // Note we must set to dummyFutexValue because there could be other threads
+         // also waiting.
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        if (d_ptr.fetchAndStoreAcquire(dummyFutexIntValue()) == 0)
++            return true;
++
++        for (;;) {
++            if (!futexWait(d_ptr, dummyFutexIntValue(), deadlineTimer))
++                return false;
++
++            // We got woken up, so must try to acquire the mutex. We must set
++            // to dummyFutexValue() again because there could be other threads
++            // waiting.
++            if (d_ptr.fetchAndStoreAcquire(dummyFutexIntValue()) == 0)
++                return true;
++
++            if (deadlineTimer.hasExpired())
++                return false;
++        }
++#else
+         if (d_ptr.fetchAndStoreAcquire(dummyFutexValue()) == nullptr)
+             return true;
+ 
+@@ -695,6 +728,7 @@
+             if (deadlineTimer.hasExpired())
+                 return false;
+         }
++#endif
+     }
+ 
+ #if !defined(QT_ALWAYS_USE_FUTEX)
+@@ -808,6 +842,15 @@
+  */
+ void QBasicMutex::unlockInternal() noexcept
+ {
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++    void *copy = reinterpret_cast<void *>(d_ptr.loadAcquire());
++    if (futexAvailable()) {
++        d_ptr.storeRelease(0);
++        unlockInternalFutex(copy);
++    } else {
++        unlockInternal(copy);
++    }
++#else
+     QMutexPrivate *copy = d_ptr.loadAcquire();
+     if (futexAvailable()) {
+         d_ptr.storeRelease(nullptr);
+@@ -815,6 +858,7 @@
+     } else {
+         unlockInternal(copy);
+     }
++#endif
+ }
+ #endif
+ 
+@@ -854,7 +898,11 @@
+ #  endif
+ 
+     if (futexAvailable()) {
++#if defined(__FILC__) && defined(Q_OS_LINUX)
++        d_ptr.storeRelease(0);
++#else
+         d_ptr.storeRelease(nullptr);
++#endif
+         return unlockInternalFutex(copy);
+     }
+ 
