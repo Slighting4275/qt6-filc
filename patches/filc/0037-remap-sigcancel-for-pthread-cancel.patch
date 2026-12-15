@@ -1,0 +1,97 @@
+--- a/libpas/src/libpas/filc_runtime.c
++++ b/libpas/src/libpas/filc_runtime.c
+@@ -514,6 +514,9 @@
+ static void add_cpu_indicator_globals(void);
+ #endif
+ 
++#define FILC_USER_SIGCANCEL 32
++#define FILC_HOST_SIGCANCEL 64
++
+ static bool is_unsafe_signal_for_kill(int signum)
+ {
+     unsigned index;
+@@ -2007,6 +2010,11 @@
+     PAS_ASSERT(thread);
+ 
+     filc_queued_signal snapshot = { .info = *info };
++    int table_signum = signum;
++    if (signum == FILC_HOST_SIGCANCEL && filc_signal_table[FILC_USER_SIGCANCEL]) {
++        table_signum = FILC_USER_SIGCANCEL;
++        snapshot.info.si_signo = FILC_USER_SIGCANCEL;
++    }
+ #if FILC_HAS_SIGNAL_GREGS
+     if (context) {
+         const ucontext_t* frame = context;
+@@ -2053,7 +2061,7 @@
+     if (verbose)
+         pas_log("calling signal handler from pizlonator\n");
+     
+-    call_signal_handler(thread, filc_signal_table[signum], &snapshot);
++    call_signal_handler(thread, filc_signal_table[table_signum], &snapshot);
+ 
+     filc_exit(thread);
+ }
+@@ -9268,6 +9276,7 @@
+     struct sigaction act;
+     struct sigaction oact;
+     filc_signal_handler* new_handler = NULL;
++    int host_signum = (signum == FILC_USER_SIGCANCEL) ? FILC_HOST_SIGCANCEL : signum;
+     if (user_act) {
+         filc_from_user_sigset(&user_act->sa_mask, &act.sa_mask);
+         if (!from_user_sa_flags(user_act->sa_flags, &act.sa_flags)) {
+@@ -9279,7 +9288,8 @@
+         if (verbose)
+             pas_log("restart = %s\n", (act.sa_flags & SA_RESTART) ? "yes" : "no");
+         filc_ptr user_handler = filc_load_ptr_at(my_thread, act_ptr, &user_act->sa_handler);
+-        if (is_unsafe_signal_for_handlers(signum) && filc_ptr_ptr(act_ptr) != SIG_DFL) {
++        if (signum != FILC_USER_SIGCANCEL &&
++            is_unsafe_signal_for_handlers(signum) && filc_ptr_ptr(act_ptr) != SIG_DFL) {
+             if (verbose)
+                 pas_log("invalid signum and act's handler is not SIG_DFL.\n");
+             filc_set_errno(ENOSYS);
+@@ -9290,7 +9300,7 @@
+                 pas_log("setting special handler %p\n", filc_ptr_ptr(user_handler));
+             act.sa_handler = (void(*)(int))filc_ptr_ptr(user_handler);
+         } else {
+-            PAS_ASSERT(!is_unsafe_signal_for_handlers(signum));
++            PAS_ASSERT(signum == FILC_USER_SIGCANCEL || !is_unsafe_signal_for_handlers(signum));
+             if (verbose)
+                 pas_log("setting user handler %p\n", filc_ptr_ptr(user_handler));
+             filc_check_function_call(user_handler);
+@@ -9318,7 +9328,7 @@
+         pas_zero_memory(&oact, sizeof(struct sigaction));
+     filc_increase_special_signal_deferral_depth(my_thread);
+     filc_exit(my_thread);
+-    int result = sigaction(signum, user_act ? &act : NULL, user_oact ? &oact : NULL);
++    int result = sigaction(host_signum, user_act ? &act : NULL, user_oact ? &oact : NULL);
+     int my_errno = errno;
+     filc_enter(my_thread);
+     if (result < 0) {
+@@ -9330,7 +9340,7 @@
+     }
+     if (user_oact) {
+         check_user_sigaction(oact_ptr, filc_write_access);
+-        if (is_unsafe_signal_for_handlers(signum)) {
++        if (signum != FILC_USER_SIGCANCEL && is_unsafe_signal_for_handlers(signum)) {
+             if (oact.sa_handler != SIG_DFL &&
+                 oact.sa_handler != SIG_IGN) {
+                 pas_log("Unexpected value of oact.sa_handler for signal %d: %p\n",
+@@ -10643,6 +10653,7 @@
+     unsigned index;
+     for (index = num_libc_internal_signals; index--;)
+         PAS_ASSERT(!sigdelsetyolo(sigset, libc_internal_signals[index]));
++    PAS_ASSERT(!sigdelsetyolo(sigset, FILC_HOST_SIGCANCEL));
+ }
+ 
+ void filc_to_user_sigset(sigset_t* sigset, sigset_t* user_sigset)
+@@ -15848,7 +15859,9 @@
+ 
+ bool filc_native_zthread_kill(filc_thread* my_thread, filc_ptr thread_ptr, int sig)
+ {
+-    if (is_unsafe_signal_for_kill(sig)) {
++    if (sig == FILC_USER_SIGCANCEL) {
++        sig = FILC_HOST_SIGCANCEL;
++    } else if (is_unsafe_signal_for_kill(sig)) {
+         filc_set_errno(ENOSYS);
+         return false;
+     }

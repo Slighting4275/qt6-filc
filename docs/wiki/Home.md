@@ -18,7 +18,7 @@ This project provides the patches and scripts to build Qt 6.12.1 for x86-64 Linu
 - The Fil-C Vulkan loader reported Vulkan 1.4 and enumerated instance extensions. [Vulkan loader build and test](https://github.com/Slighting4275/qt6-filc/blob/main/README.md#vulkan-loader)
 - An experimental Fil-C Mesa ANV build submitted a buffer fill and read it back on Intel Lunar Lake. Qt enumerated that GPU through the Fil-C loader.
 - The shared build passed a SQLite query, a D-Bus connection, and a local TLS handshake. Qt PrintSupport generated a PDF and submitted a PDF job to an isolated CUPS server.
-- The upstream `QProperty` suite recorded 75 passes and `QJSValue` recorded 185 passes and 157 skips (matching native Qt). Across standalone upstream Qt 6.12.1 autotests, **37 of 38 suites passed 100% cleanly (`25,809` assertions, `0` failures, `0` Fil-C traps)** across `qtbase` (Core, JSON/CBOR/XML, SQL, Network/SSL/TLS, Concurrent, GUI/QPainter, Widgets) and 6 addon modules (`qtwebsockets`, `qtwebchannel`, `qthttpserver` [HTTP/1.1, HTTPS/1.1 TLS, HTTP/2], `qtpositioning`, `qt5compat`, `qtscxml`).
+- The upstream `QProperty` suite recorded 75 passes and `QJSValue` recorded 185 passes and 157 skips (matching native Qt). Across standalone upstream Qt 6.12.1 autotests, **38 of 38 (100%) suites passed cleanly (`25,875` assertions, `0` failures, `0` Fil-C traps)** across `qtbase` (Core, Threads including `QThread::terminate()`, JSON/CBOR/XML, SQL, Network/SSL/TLS, Concurrent, GUI/QPainter, Widgets) and 6 addon modules (`qtwebsockets`, `qtwebchannel`, `qthttpserver` [HTTP/1.1, HTTPS/1.1 TLS, HTTP/2], `qtpositioning`, `qt5compat`, `qtscxml`).
 
 ## Qt add-ons
 
@@ -40,7 +40,7 @@ Use Fil-C 0.687, matching native Qt 6.12.1 build tools, and a Fil-C dependency p
 
 ## Current limits
 
-The default desktop graphics profiles use Mesa software rendering; Intel Iris hardware OpenGL/WebGL and ANV Vulkan have separate build profiles. Native JITs (QV4 JIT and V8 JIT/Wasm) are disabled by design under Fil-C (`--jitless`). `QThread::terminate()` is unsupported because Fil-C does not support `pthread_cancel` (`libgcc_s.so.6661`).
+The default desktop graphics profiles use Mesa software rendering; Intel Iris hardware OpenGL/WebGL and ANV Vulkan have separate build profiles. Native JITs (QV4 JIT and V8 JIT/Wasm) are disabled by design under Fil-C (`--jitless`).
 
 ## Licensing
 

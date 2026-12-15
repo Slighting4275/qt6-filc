@@ -178,7 +178,16 @@ Ten additional upstream Qt 6.12.1 autotests across `qtbase` (SSL/TLS, crypto, ev
 - **`qtbase` Wave 3 (`3,109` assertions, `0` failures):** `tst_qsslcipher` (3), `tst_qsslkey` (811), `tst_qcryptographichash` (151), `tst_qeventloop` (14), `tst_qtimer` (125), `tst_qcborvalue` (2,005).
 - **Qt Addons (`3,794` assertions, `0` failures):** `tst_qwebsocketserver` (33), `tst_qwebsocket` (104), `tst_webchannel` (70), `tst_qhttpserver` (256 — covering HTTP/1.1, HTTPS/1.1 TLS, and HTTP/2), `tst_qgeoaddress` (93), `tst_qgeocoordinate` (245), `tst_qtextcodec` (1,943), `tst_qregexp` (1,044), `tst_scxmlcoutput_default` (3), and `tst_scxmlcoutput_namespace` (3).
 
-Cumulative upstream Qt 6.12.1 autotests verified: **37 / 38 passing 100% cleanly (`25,809` assertions, `0` failures)**; the single remaining item is `tst_qthread::terminate()` (`pthread_cancel` / `libgcc_s.so.6661`).
+Cumulative upstream Qt 6.12.1 autotests verified: **38 / 38 passing 100% cleanly (`25,875` assertions, `0` failures, `0` Fil-C traps)**.
+
+### `QThread::terminate()` / `pthread_cancel` support (`filc/0037`, `qtbase/0011`)
+
+Fil-C's `libpizlo.so` already exports every `_Unwind_*` symbol (`_Unwind_ForcedUnwind`, `_Unwind_Backtrace`, `_Unwind_GetCFA`, `_Unwind_GetIP`, `_Unwind_Resume`) and `__gcc_personality_v0` needed by glibc's `misc/unwind-link.c`. Adding a `libgcc_s.so.6661 -> libpizlo.so` symlink in the runtime stage alongside two small patches makes `pthread_cancel` and `QThread::terminate()` work end-to-end:
+
+- **Remap `SIGCANCEL` (`filc/0037`):** `filc_runtime.c` remaps `user-glibc`'s `SIGCANCEL` (32) to unused host `SIGRTMAX` (64) in `filc_native_zsys_sigaction`, `signal_pizlonator`, `filc_native_zthread_kill`, and `filc_from_user_sigset`, avoiding collision with host `yolo-glibc`'s internal signal 32. [Patch 0037](../patches/filc/0037-remap-sigcancel-for-pthread-cancel.patch)
+- **Event dispatcher cancellation points (`qtbase/0011`):** Added `pthread_testcancel()` in `qt_safe_poll` (`qcore_unix.cpp`) and `QEventDispatcherGlib::processEvents` (`qeventdispatcher_glib.cpp`) so `SIGCANCEL`-interrupted `ppoll`/`poll` loops cancel cleanly under Fil-C's `user-glibc`. [Patch qtbase/0011](../patches/qtbase/0011-test-pthread-cancel-in-event-dispatchers-on-filc.patch)
+
+Both patches passed zero-fuzz forward and reverse `patch --dry-run`. With `0037` + `qtbase/0011` promoted, the full `tst_qthread` suite passes **66 / 66 (0 failed, 1 skipped)** — including `terminate()`, `terminated()`, `terminateAndPrematureDestruction()`, `terminateAndDoubleDestruction()`, and `terminateSelfStressTest()` — and both `page-smoke --require-sandbox` and `webgl-smoke` continue to pass (`rc=0`).
 
 ## Milestone 2B-1 — precise V8 roots verified in isolation
 
