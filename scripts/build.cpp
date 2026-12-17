@@ -967,10 +967,13 @@ void Build::testAddon(const std::string &module, const Args &options) const
         // The original system toolchain uses the separate signal-context runtime.
         // A staged toolchain supplies the runtime that matches its compiler and headers.
         const fs::path signalRuntime = build / "port-tests/filc-signal-context-snapshot/runtime";
-        const fs::path webEngineDeps = build / "qt-addons/webengine-deps";
-        const fs::path nss = build / "qt-addons/webengine-tool-sources/nss-3.134/dist/Release";
+        const fs::path webEngineDeps = env("QT_FILC_WEBENGINE_NSPR_PREFIX", build / "qt-addons/webengine-deps");
+        const fs::path nss = env("QT_FILC_WEBENGINE_NSS_PREFIX",
+                                 build / "qt-addons/webengine-tool-sources/nss-3.134/dist/Release");
         const bool systemToolchain = fil == "/opt/fil";
         std::vector<fs::path> runtimeRoots{stage, webEngineDeps, nss, desktop, prefix, deps, fil};
+        if (qt != stage)
+            runtimeRoots.insert(std::next(runtimeRoots.begin()), qt);
         if (useWebGpu) {
             const fs::path vulkan = env("QT_FILC_VULKAN_PREFIX", build / "vulkan-deps");
             runtimeRoots.insert(std::next(runtimeRoots.begin()), vulkan);

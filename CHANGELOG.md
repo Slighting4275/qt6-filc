@@ -7,6 +7,8 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
 - `0633` fixes extension registration by preserving absent inline Mojo unions. `0634` adds the Vulkan header dependency for Dawn's Ozone image representation. `0635` preserves pointer capabilities in Dawn's `Result` type.
 - `0636`–`0638` preserve the capability for Gin's shared WebGPU mapping, allow Dawn to try hardware Vulkan after OpenGL ES on Fil-C, and fix Dawn's toggle metadata order.
 - The combined WebRTC and WebGPU build passed sandboxed WebGPU compute readback on Intel Lunar Lake using the Fil-C Vulkan loader and Mesa ANV with Iris EGL. Sandboxed WebRTC with numeric and mDNS ICE candidates, extension content scripts, and DrumBrake WebAssembly also passed. [Development checkpoint](docs/qt-port-resume.md#sandboxed-webgpu-compute-readback-through-patch-0638)
+- `0639`–`0642` add Blink's direct includes, preserve the Fil-C worker stack limit, and pass matching runtime headers into GN. `0643`–`0644` link WebEngine Core and its consumers with the patched Fil-C runtime and make NSS and NSPR available to the helper link.
+- Added `scripts/build-webengine.sh` to verify dependency checksums, build and install the combined profile, and run its five smoke tests. The clean checkout built through `0644` and passed all five checks with the renderer sandbox active. The CMake and Chromium command audits found zero Python interpreter actions. [Clean rebuild results](docs/qt-port-resume.md#clean-rebuild-verification)
 
 ## 2026-12-15
 
