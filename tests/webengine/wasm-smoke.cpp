@@ -1,3 +1,5 @@
+#include "renderer-sandbox-check.h"
+
 #include <QApplication>
 #include <QTimer>
 #include <QWebEnginePage>
@@ -76,7 +78,13 @@ int main(int argc, char** argv) {
     page->runJavaScript("window.__wasm", [&](const QVariant& v) {
       std::string s = v.toString().toStdString();
       std::fprintf(stderr, "[wasm-smoke] result: %s\n", s.c_str());
-      app.exit(s.rfind("OK|", 0) == 0 ? 0 : 4);
+      if (s.rfind("OK|", 0) != 0) {
+        app.exit(4);
+        return;
+      }
+      const bool sandboxed =
+          webengine_smoke::CheckRendererSandbox("wasm-smoke", page->renderProcessPid());
+      app.exit(sandboxed ? 0 : 5);
     });
   });
   page->setHtml(QString::fromUtf8(kHtml));

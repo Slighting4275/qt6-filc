@@ -2,7 +2,21 @@
 
 Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify development checkpoints from the repository history. The [module status](docs/qt-module-status.md) records the scope and evidence of each runtime check.
 
+## 2026-12-17
+
+- `0633` fixes extension registration by preserving absent inline Mojo unions. `0634` adds the Vulkan header dependency for Dawn's Ozone image representation. `0635` preserves pointer capabilities in Dawn's `Result` type.
+- `0636`–`0638` preserve the capability for Gin's shared WebGPU mapping, allow Dawn to try hardware Vulkan after OpenGL ES on Fil-C, and fix Dawn's toggle metadata order.
+- The combined WebRTC and WebGPU build passed sandboxed WebGPU compute readback on Intel Lunar Lake using the Fil-C Vulkan loader and Mesa ANV with Iris EGL. Sandboxed WebRTC with numeric and mDNS ICE candidates, extension content scripts, and DrumBrake WebAssembly also passed. [Development checkpoint](docs/qt-port-resume.md#sandboxed-webgpu-compute-readback-through-patch-0638)
+
 ## 2026-12-15
+
+### WebRTC, WebGPU, and Wasm development through patch `0632`
+
+- `0625`–`0626` preserve Wasm serialization buffers and caught JavaScript exceptions in DrumBrake. Three focused upstream V8 tests and the sandboxed Qt WebEngine Wasm smoke passed.
+- `0627` configures the Linux Fil-C WebEngine profile without a script interpreter and adds an experimental WebGPU option. `0628` generates the Dawn OpenGL loader with Fil-C.
+- `0629`–`0630` preserve WebRTC thread-name and callback capabilities. The native data-channel loopback passed over ICE, DTLS, and SCTP. Browser fixtures cover a WebRTC echo and WebGPU compute readback for feature-enabled stages. [Development checkpoint](docs/qt-port-resume.md#webrtc-webgpu-and-drumbrake-development-through-patch-0630)
+- `0631` builds the Media Engagement, WebRTC Logs, and WebRTC Internals resources with Fil-C. Both resource packs and their C++ maps built through Ninja. The WebRTC-only browser build graph has no script-interpreter actions. [WebRTC build checkpoint](docs/qt-port-resume.md#webrtc-browser-build-through-patch-0631)
+- `0632` generates Dawn's 15 native metadata files with Fil-C. The combined WebRTC and WebGPU browser graph has no Python interpreter actions for WebEngine Core or its resources. [Dawn build checkpoint](docs/qt-port-resume.md#dawn-native-generation-through-patch-0632)
 
 ### Sandboxed GPU/WebGL QtWebEngine, V8 `0621`, `QThread::terminate()`, and 38/38 upstream Qt 6.12.1 autotests
 
@@ -17,10 +31,11 @@ Changes to the Qt 6.12.1 port for Fil-C on x86-64 Linux. Dates identify developm
   - `qtwebengine/0620`: recovered capabilities in `HasUnpairedSurrogate` / `ReplaceUnpairedSurrogates` (`external-reference.cc`) via `FilcRecoverExternalRefPointer` and in `Runtime_CopyDataPropertiesWithExcludedPropertiesOnStack` (`runtime-object.cc`) via `base::AddressToPointer<Address>`.
   - `qtwebengine/0621`: preserved `LazyCompileDispatcher::Job*` capabilities across `UncompiledData*WithJob` via `base::FilcRegisterExternalPointer` / `base::FilcExternalPointerFromAddress` (`lazy-compile-dispatcher.cc`).
   - Verified on post-`0621` `d8` against `filc-runtime-0035`: **4,971 upstream V8 tests** across `es6`–`es9`, `harmony`, `shared-memory` (`853/863` executed PASS = 98.8%, 0 timeouts), `test/intl` (`291/301` PASS, 0 traps), `protector-cell` (`84/84`), `ignition` (`12/12`), `async-hooks` (`8/8`), `decorators` (`1/1`), `temporal`, `bugs`, and `regress` (`2,559/2,594` non-Wasm/non-asm JS executed PASS = 98.7%) with **zero production V8 capability traps**.
-- **WebAssembly via V8's pure-C++ DrumBrake interpreter promoted into `QtWebEngineCore` (`qtwebengine/0622`–`0623`):**
-  - Enabled JIT-less WebAssembly execution by default in Fil-C `QtWebEngineCore` (`v8_enable_drumbrake=true`, `v8_drumbrake_bounds_checks=true` in `src/core/CMakeLists.txt`; run with `--js-flags=--jitless,--wasm-jitless`): wired `filc_builtin_GenericJSToWasmInterpreterWrapper` → C++ `FilcBuiltin_GenericJSToWasmInterpreterWrapper`, added a direct `Execution::Call` Wasm→JS bridge in `WasmInterpreterRuntime::CallWasmToJSBuiltin`, and preserved Fil-C capabilities across `WasmValue` (`alignas(void*)`), `Simd128`, `CWasmArgumentsPacker`, `Decoder::read_little_endian`, `TrustedManaged::From`, `WasmTrustedInstanceData` (`memory0_start`, `globals_start`, `memory_base`, `data_segment_starts`, `GetGlobalStorage`), `WasmExportedFunctionData::sig()`, WasmGC `WasmStruct`/`WasmArray` element/field copies (`factory.cc`, `runtime-wasm.cc`, `constant-expression-interface.cc`, `wasm-external-refs.cc`, `wasm-interpreter.cc`), and DrumBrake ref-stack `WasmRef` handle recovery (`FilcRecoverWasmRef` across `roots_table` and `handle_scope_implementer()->blocks()`).
+- **WebAssembly via V8's pure-C++ DrumBrake interpreter promoted into `QtWebEngineCore` (`qtwebengine/0622`–`0624`):**
+  - Built DrumBrake into Fil-C `QtWebEngineCore` with `v8_enable_drumbrake=true` and `v8_drumbrake_bounds_checks=true`: wired `filc_builtin_GenericJSToWasmInterpreterWrapper` → C++ `FilcBuiltin_GenericJSToWasmInterpreterWrapper`, added a direct `Execution::Call` Wasm→JS bridge in `WasmInterpreterRuntime::CallWasmToJSBuiltin`, and preserved Fil-C capabilities across `WasmValue` (`alignas(void*)`), `Simd128`, `CWasmArgumentsPacker`, `Decoder::read_little_endian`, `TrustedManaged::From`, `WasmTrustedInstanceData` (`memory0_start`, `globals_start`, `memory_base`, `data_segment_starts`, `GetGlobalStorage`), `WasmExportedFunctionData::sig()`, WasmGC `WasmStruct`/`WasmArray` element/field copies (`factory.cc`, `runtime-wasm.cc`, `constant-expression-interface.cc`, `wasm-external-refs.cc`, `wasm-interpreter.cc`), and DrumBrake ref-stack `WasmRef` handle recovery (`FilcRecoverWasmRef` across `roots_table` and `handle_scope_implementer()->blocks()`).
   - Verified on DrumBrake `d8`: 11/11 core feature smoke checks pass and **181/272** upstream V8 `test/mjsunit/wasm` tests pass with **zero DrumBrake/WasmGC capability traps**.
   - Verified on promoted `build/qt-addons-stage/lib/libQt6WebEngineCore.so.6.12.1`: live sandboxed `tests/webengine/wasm-smoke.cpp` passes (`OK|add=42|wasm2js_mem=43|view=43`), alongside `page-smoke --require-sandbox` (`NSpid=3/1 NoNewPrivs=1 Seccomp=2 filters=1/0`) and hardware Intel Iris `webgl-smoke` (`rgba=64,128,191,255`). `prepare-webengine --check` passes through `0623`.
+  - Patch `0624` selects JavaScript interpreter mode before V8 initializes. When WebAssembly and DrumBrake are enabled, it selects the Wasm interpreter and disables compiler-based Wasm coverage. The `test-addon qtwebengine --wasm` smoke checks the Linux renderer sandbox with the default V8 flags.
 - **Upstream Qt 6.12.1 `qtbase` & addon autotests and runtime fixes (`filc/0036`, `qtbase/0008`–`0010`):**
   - `filc/0036`: implemented `FUTEX_WAKE_OP` / `FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG` (`op=133`) in `filc/src/runtime.c` (unblocking `QSemaphore::release`, `tst_qhash`, `tst_qlist`).
   - `qtbase/0008`: copied/swapped pointer member `d` instead of integer `ShortData` in `QDateTime::Data`, fixing `tst_qdatetime` (`772` passed).

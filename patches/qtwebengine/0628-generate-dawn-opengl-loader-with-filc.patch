@@ -1,0 +1,366 @@
+diff --git a/src/3rdparty/chromium/build/qt_filc_header_generators.cc b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+--- a/src/3rdparty/chromium/build/qt_filc_header_generators.cc
++++ b/src/3rdparty/chromium/build/qt_filc_header_generators.cc
+@@ -45,6 +45,7 @@
+ #include "toolchain/qt_filc_breadcrumb_actions.h"
+ #include "toolchain/qt_filc_c_string.h"
+ #include "toolchain/qt_filc_ct_logs.h"
++#include "toolchain/qt_filc_dawn_opengl.h"
+ #include "toolchain/qt_filc_devtools_collect_strings.h"
+ #include "toolchain/qt_filc_devtools_entrypoints.h"
+ #include "toolchain/qt_filc_devtools_grd.h"
+@@ -1778,6 +1779,8 @@
+       qt_filc::GenerateBlinkSettingsBase(argv[2], argv[3]);
+     } else if (command == "webrtc-field-trials" && argc == 4) {
+       qt_filc::GenerateWebRtcFieldTrials(argv[2], argv[3]);
++    } else if (command == "dawn-opengl" && argc == 6) {
++      qt_filc::dawn_opengl::Generate(argv[2], argv[3], argv[4], argv[5]);
+     } else if (command == "grit-preprocess") {
+       GenerateGritPreprocessed(std::span(argv + 2, argc - 2));
+     } else if (command == "devtools-easter-egg" &&
+@@ -1859,7 +1862,7 @@
+           "blink-event-factory, json-struct-table, "
+           "blink-sanitizer-names, blink-sanitizer-config, "
+           "v8-build-config, "
+-          "webrtc-field-trials, "
++          "webrtc-field-trials, dawn-opengl, "
+           "blink-media-feature-names, blink-media-features, "
+           "blink-atrule-descriptors, blink-computed-style-constants, blink-computed-style-initial-values, "
+           "blink-computed-style-base, blink-instrumentation-probes, "
+diff --git a/src/3rdparty/chromium/third_party/dawn/src/dawn/native/BUILD.gn b/src/3rdparty/chromium/third_party/dawn/src/dawn/native/BUILD.gn
+--- a/src/3rdparty/chromium/third_party/dawn/src/dawn/native/BUILD.gn
++++ b/src/3rdparty/chromium/third_party/dawn/src/dawn/native/BUILD.gn
+@@ -125,7 +125,36 @@
+   ]
+ }
+ 
+-if (dawn_enable_opengl) {
++if (dawn_enable_opengl && defined(qt_filc_header_generators) &&
++    qt_filc_header_generators != "") {
++  action("opengl_loader_gen") {
++    script = qt_filc_header_generators
++    run_script_directly = true
++    _registry = "${dawn_opengl_registry_dir}/xml/gl.xml"
++    _extensions = "opengl/supported_extensions.json"
++    _templates = "${dawn_root}/generator/templates/opengl"
++    _output_dir = "${dawn_gen_root}/src/dawn/native/opengl"
++    inputs = [
++      _registry,
++      _extensions,
++      "${_templates}/OpenGLFunctionsBase.cpp",
++      "${_templates}/OpenGLFunctionsBase.h",
++      "${_templates}/opengl_platform.h",
++    ]
++    outputs = [
++      "${_output_dir}/OpenGLFunctionsBase_autogen.cpp",
++      "${_output_dir}/OpenGLFunctionsBase_autogen.h",
++      "${_output_dir}/opengl_platform_autogen.h",
++    ]
++    args = [
++      "dawn-opengl",
++      rebase_path(_registry, root_build_dir),
++      rebase_path(_extensions, root_build_dir),
++      rebase_path(_templates, root_build_dir),
++      rebase_path(_output_dir, root_build_dir),
++    ]
++  }
++} else if (dawn_enable_opengl) {
+   dawn_generator("opengl_loader_gen") {
+     script = "${dawn_root}/generator/opengl_loader_generator.py"
+     args = [
+diff --git a/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_opengl.h b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_opengl.h
+new file mode 100644
+--- /dev/null
++++ b/src/3rdparty/chromium/build/toolchain/qt_filc_dawn_opengl.h
+@@ -0,0 +1,291 @@
++// Copyright 2019 The Dawn & Tint Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the Dawn LICENSE file.
++
++#ifndef BUILD_TOOLCHAIN_QT_FILC_DAWN_OPENGL_H_
++#define BUILD_TOOLCHAIN_QT_FILC_DAWN_OPENGL_H_
++
++#include <rapidjson/document.h>
++
++#include <algorithm>
++#include <cctype>
++#include <filesystem>
++#include <map>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "qt_filc_inspector_template.h"
++#include "qt_filc_read_text.h"
++#include "qt_filc_write_generated_file.h"
++#include "qt_filc_xml.h"
++
++namespace qt_filc::dawn_opengl {
++
++using inspector_codegen::Trim;
++using inspector_codegen::Value;
++
++struct Block {
++  std::string name;
++  std::string api;
++  std::string version;
++  std::vector<std::string> procs;
++  std::vector<std::string> enums;
++};
++
++inline std::string Required(XmlAttributes attributes, std::string_view key) {
++  auto value = XmlAttribute(attributes, key);
++  if (!value || value->empty()) {
++    throw std::runtime_error("Missing Khronos registry attribute " + std::string(key));
++  }
++  return std::string(*value);
++}
++
++class Registry {
++ public:
++  void StartElement(std::string_view tag, XmlAttributes attributes) {
++    const std::string_view parent =
++        elements_.empty() ? std::string_view{} : std::string_view(elements_.back());
++    if (tag == "commands" || tag == "enums") {
++      gl_namespace_ = XmlAttribute(attributes, "namespace") == "GL";
++    } else if (tag == "command" && parent == "commands" && gl_namespace_) {
++      command_ = true;
++      alias_ = false;
++      name_.clear();
++      parameters_.clear();
++    } else if (command_ && (tag == "proto" || tag == "param")) {
++      declaration_ = true;
++      named_ = false;
++      type_.clear();
++      identifier_.clear();
++    } else if (command_ && tag == "alias") {
++      alias_ = true;
++    } else if (declaration_ && tag == "name") {
++      named_ = true;
++    } else if (tag == "enum" && parent == "enums" && gl_namespace_) {
++      auto name = Required(attributes, "name");
++      // GL and GLES assign different values to this unused name.
++      if (name != "GL_ACTIVE_PROGRAM_EXT" &&
++          !enum_values.emplace(name, Required(attributes, "value")).second) {
++        throw std::runtime_error("Duplicate OpenGL enum " + name);
++      }
++    } else if (tag == "feature") {
++      features.push_back({Required(attributes, "name"), Required(attributes, "api"),
++                          Required(attributes, "number"), {}, {}});
++      block_ = &features.back();
++    } else if (tag == "extension" && parent == "extensions") {
++      auto name = Required(attributes, "name");
++      block_ = &extensions.emplace(name, Block{name, Required(attributes, "supported"),
++                                               {}, {}, {}}).first->second;
++    } else if (tag == "remove") {
++      removing_core_ = XmlAttribute(attributes, "profile") == "core";
++    } else if (tag == "command" && parent == "remove" && removing_core_) {
++      removed_core.insert(Required(attributes, "name"));
++    } else if (block_ && parent == "require") {
++      if (tag == "command") {
++        block_->procs.push_back(Required(attributes, "name"));
++      } else if (tag == "enum") {
++        block_->enums.push_back(Required(attributes, "name"));
++      }
++    }
++    elements_.emplace_back(tag);
++  }
++
++  void Characters(std::string_view text) {
++    if (!declaration_) {
++      return;
++    }
++    const auto& tag = elements_.back();
++    if (tag == "name") {
++      identifier_ += text;
++    } else if (!named_ && (tag == "proto" || tag == "param" || tag == "ptype")) {
++      type_ += text;
++    }
++  }
++
++  void EndElement(std::string_view tag) {
++    if (declaration_ && (tag == "proto" || tag == "param")) {
++      if (identifier_.empty() || Trim(type_).empty()) {
++        throw std::runtime_error("Incomplete OpenGL declaration");
++      }
++      if (tag == "proto") {
++        name_ = identifier_;
++        return_type_ = Trim(type_);
++      } else {
++        parameters_.emplace_back(Value::Object{{"name", identifier_}, {"type", Trim(type_)}});
++      }
++      declaration_ = false;
++    } else if (command_ && tag == "command") {
++      if (!name_.starts_with("gl") || name_.size() <= 2) {
++        throw std::runtime_error("Invalid OpenGL procedure name " + name_);
++      }
++      std::string pointer_type = "PFN" + name_ + "PROC";
++      std::ranges::transform(pointer_type, pointer_type.begin(), [](unsigned char ch) {
++        return static_cast<char>(std::toupper(ch));
++      });
++      Value proc = Value::Object{{"glProcName", name_}, {"ProcName", name_.substr(2)},
++                                {"PFNGLPROCNAME", std::move(pointer_type)},
++                                {"return_type", return_type_}, {"params", std::move(parameters_)}};
++      if (!procs.emplace(name_, std::move(proc)).second) {
++        throw std::runtime_error("Duplicate OpenGL procedure " + name_);
++      }
++      if (alias_) {
++        aliases.insert(name_);
++      }
++      command_ = false;
++    } else if (tag == "feature" || tag == "extension") {
++      block_ = nullptr;
++    } else if (tag == "remove") {
++      removing_core_ = false;
++    }
++    elements_.pop_back();
++  }
++
++  std::vector<Block> features;
++  std::map<std::string, Block> extensions;
++  std::map<std::string, Value> procs;
++  std::map<std::string, std::string> enum_values;
++  std::set<std::string> removed_core;
++  std::set<std::string> aliases;
++
++ private:
++  std::vector<std::string> elements_;
++  Block* block_ = nullptr;
++  bool gl_namespace_ = false;
++  bool removing_core_ = false;
++  bool command_ = false;
++  bool declaration_ = false;
++  bool named_ = false;
++  bool alias_ = false;
++  std::string name_;
++  std::string identifier_;
++  std::string type_;
++  std::string return_type_;
++  Value::Array parameters_;
++};
++
++inline bool Supports(std::string_view apis, std::string_view requested) {
++  while (!apis.empty()) {
++    const auto bar = apis.find('|');
++    if (apis.substr(0, bar) == requested) {
++      return true;
++    }
++    if (bar == apis.npos) {
++      break;
++    }
++    apis.remove_prefix(bar + 1);
++  }
++  return false;
++}
++
++inline Value::Object BuildParameters(const Registry& registry,
++                                     const rapidjson::Value& supported) {
++  Value::Array gles, desktop, gles_extensions, desktop_extensions, headers;
++  std::set<std::string> header_procs, header_enums;
++  auto append_block = [&](Value::Array& loader, const Block& block,
++                          std::string description, bool filter_core,
++                          Value::Object fields) {
++    Value::Array load, declarations, enums;
++    for (const auto& name : block.procs) {
++      if (filter_core && registry.removed_core.contains(name)) {
++        continue;
++      }
++      if (registry.aliases.contains(name)) {
++        throw std::runtime_error("Unsupported OpenGL procedure alias " + name);
++      }
++      const auto& proc = registry.procs.at(name);
++      load.push_back(proc);
++      if (header_procs.insert(name).second) {
++        declarations.push_back(proc);
++      }
++    }
++    for (const auto& name : block.enums) {
++      if (header_enums.insert(name).second) {
++        enums.emplace_back(Value::Object{{"name", name}, {"value", registry.enum_values.at(name)}});
++      }
++    }
++    if (!declarations.empty() || !enums.empty()) {
++      headers.emplace_back(Value::Object{{"description", std::move(description)},
++                                        {"procs", std::move(declarations)},
++                                        {"enums", std::move(enums)}});
++    }
++    fields.emplace("procs", std::move(load));
++    loader.emplace_back(std::move(fields));
++  };
++
++  for (const auto api : {std::string_view("gles2"), std::string_view("gl")}) {
++    const bool core = api == "gl";
++    for (const auto& block : registry.features) {
++      if (block.api != api) {
++        continue;
++      }
++      const auto dot = block.version.find('.');
++      if (dot == std::string::npos) {
++        throw std::runtime_error("Invalid OpenGL version " + block.version);
++      }
++      Value::Object version{{"major", block.version.substr(0, dot)},
++                            {"minor", block.version.substr(dot + 1)}};
++      append_block(core ? desktop : gles, block,
++                   (core ? "Desktop OpenGL " : "OpenGL ES ") + block.version,
++                   core, {{"version", std::move(version)}});
++    }
++  }
++  for (const auto api : {std::string_view("gl"), std::string_view("gles2")}) {
++    for (const auto& extension : supported.GetArray()) {
++      if (!extension.IsString()) {
++        throw std::runtime_error("Expected an OpenGL extension name");
++      }
++      const auto& block = registry.extensions.at(extension.GetString());
++      if (Supports(block.api, api)) {
++        append_block(api == "gl" ? desktop_extensions : gles_extensions, block,
++                     block.name, false, {{"extension", block.name}});
++      }
++    }
++  }
++  return {{"gles_blocks", std::move(gles)}, {"desktop_gl_blocks", std::move(desktop)},
++          {"extension_gles_blocks", std::move(gles_extensions)},
++          {"extension_desktop_gl_blocks", std::move(desktop_extensions)},
++          {"header_blocks", std::move(headers)}};
++}
++
++inline void Generate(const std::filesystem::path& xml,
++                     const std::filesystem::path& extensions,
++                     const std::filesystem::path& templates,
++                     const std::filesystem::path& output) {
++  Registry registry;
++  VisitXmlElements(xml, registry);
++  const std::string json = ReadBinaryFile(extensions);
++  rapidjson::Document config;
++  config.Parse(json.data(), json.size());
++  if (config.HasParseError() || !config.IsObject() ||
++      !config.HasMember("supported_extensions") || !config["supported_extensions"].IsArray()) {
++    throw std::runtime_error("Invalid Dawn OpenGL extension list");
++  }
++  const auto fields = BuildParameters(registry, config["supported_extensions"]);
++  const inspector_codegen::Call call = [](std::string_view method, const Value& proc,
++                                          std::span<const inspector_codegen::Argument> args) {
++    if (const auto dot = method.rfind('.'); dot != method.npos) {
++      method.remove_prefix(dot + 1);
++    }
++    if (!args.empty() || !proc.Contains(method)) {
++      throw std::runtime_error("Unknown Dawn OpenGL template method " + std::string(method));
++    }
++    return proc.Attribute(method);
++  };
++  std::map<std::string, std::string> generated;
++  for (const auto name : {"OpenGLFunctionsBase.cpp", "OpenGLFunctionsBase.h", "opengl_platform.h"}) {
++    const auto filename = std::filesystem::path(name);
++    generated.emplace(filename.stem().string() + "_autogen" + filename.extension().string(),
++                      inspector_codegen::RenderTemplate(ReadBinaryFile(templates / name), fields, call));
++  }
++  for (const auto& [name, contents] : generated) {
++    WriteGeneratedFile(output / name, contents);
++  }
++}
++
++}  // namespace qt_filc::dawn_opengl
++
++#endif  // BUILD_TOOLCHAIN_QT_FILC_DAWN_OPENGL_H_

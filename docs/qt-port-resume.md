@@ -6,6 +6,173 @@ Work resumed on 2026-12-03 from the checkpoint through `0389`. Both profiles ver
 
 The published checkpoint runs through WebEngine patch `0580` and Fil-C patch `0024`. Patches `0526`–`0529` were published as `b5c4538` on 2026-12-04, and `0530`–`0540` followed the same evening. Patches `0542` to `0545` followed on 2026-12-05, `0546`–`0548` on 2026-12-06, `0549`–`0557` on 2026-12-07, `0558` on 2026-12-08, and `0559`–`0580` on 2026-12-10.
 
+## Chromium extension startup through patch 0633
+
+A title-only sandboxed page logged a rejected `extensions.mojom.Renderer.LoadExtensions` message on each baseline run. The generated Mojo reader passed a pointer to an absent inline union, so deserialization engaged the optional API permission value and Chromium rejected it. Patch `0633` passes a null pointer for the absent union and preserves the struct version check, matching Chromium's C++ generator. The `mojom-union-variants` regression failed with the previous generator and passed with the patched generator. Both the ordinary and Blink wrappers compiled, and fresh source preparation passed through `0633`. [Patch](../patches/qtwebengine/0633-preserve-absent-inline-mojo-unions-with-filc.patch)
+
+The patched generator regenerated the permission bindings from Chromium's GN inputs. Relinking the renderer and permission objects with that generated header eliminated the message rejection in two runs of the original browser probe. The isolated candidate also passed the sandboxed WebRTC numeric and mDNS data-channel tests and the WebAssembly smoke. The candidate, its stage, and the before-and-after logs are in `build/port-tests/webengine-filc-rtc-browser/peer-connection-diagnosis/extension-ipc-diagnosis`.
+
+Use `test-addon qtwebengine --extensions` to verify that a local Manifest V3 extension changes a loopback page only while enabled. The original browser rejected `LoadExtensions` and left the page unchanged after enablement. The targeted `0633` candidate passed the disabled, enabled, and disabled checks with the renderer sandbox active.
+
+The smoke uses `QWebEngineProfileBuilder` to set the profile paths at creation. An earlier run that changed the persistent storage path after profile creation hit a separate lifetime error when enabling the extension. Qt replaced the profile's `ExtensionPrefs` while Chromium's `ExtensionRegistrar` retained its pointer. The initial failure and both content-script runs are logged in `build/port-tests/webengine-filc-0633-full`. [Extension fixture](../tests/webengine/extension-smoke.cpp)
+
+The full WebRTC bindings rebuild and the standalone Dawn native library build finished on December 16. The full WebRTC build passed the sandboxed numeric ICE, mDNS, Wasm, and extension smokes. The build logs are `build/port-tests/webengine-filc-0633-full/rtc/build.log` and `build/port-tests/webengine-filc-0633-full/gpu/dawn-preflight-build.log`. The smoke logs are next to the WebRTC build log.
+
+## Sandboxed WebGPU compute readback through patch 0638
+
+The combined WebRTC and WebGPU build dispatched a WGSL compute shader on Intel Lunar Lake with the Fil-C Vulkan loader and Mesa 24.3.4 ANV driver. Four browser runs, including X11 and the `test-addon qtwebengine --webgpu` entry point, read back `42` and verified the renderer PID namespace, no-new-privileges, and seccomp filter. Fresh source preparation passed through `0638`. The tested Core stage is `build/port-tests/webengine-filc-0633-full/gpu/dawn-toggle-order.6abOUb/stage`. The refreshed ANV driver, its ICD manifest, and the passing logs are in `gpu/mesa-anv-refresh.6KQdY2` under that run directory.
+
+The same Core stage passed `test-addon qtwebengine --webrtc`, `--webrtc-mdns`, `--extensions`, and `--wasm`, each with the renderer sandbox verified. The generated `QtWebEngineCore` and `qtwebengine_resources` command lists had zero Python interpreter actions.
+
+Patch `0637` lets the Linux Fil-C profile try Dawn's hardware Vulkan backend when the preferred OpenGL ES backend yields no adapter. The same adapter checks apply to both backends. This allowed the browser to create an adapter with the Chromium compositor's Vulkan option off. Patch `0638` puts Dawn's toggle metadata in enum order. All 132 positions match, and the browser passed device creation on the next run. The old staged ANV binary then stopped during shader compilation because its `ralloc.c.o` predated the existing Mesa freelist alignment patch `0001`. Rebuilding that object and relinking ANV against the existing Mesa build outputs cleared the failure. [Backend patch](../patches/qtwebengine/0637-try-dawn-vulkan-after-opengles-on-filc.patch) · [Toggle patch](../patches/qtwebengine/0638-match-dawn-toggle-metadata-to-enum-order.patch) · [Mesa patch](../patches/mesa/0001-align-freelist-pointers.patch)
+
+The default desktop stage could not initialize an EGL context for WebGPU on this host. The Iris EGL libraries and the refreshed ANV driver provide the verified hardware configuration. To repeat the check from the repository root, use the rebuilt `0638` driver and point the test at both stages. `QT_FILC_VULKAN_PREFIX` selects the Fil-C Vulkan loader and defaults to `build/vulkan-deps`.
+
+```sh
+gpu="$PWD/build/port-tests/webengine-filc-0633-full/gpu"
+iris="$PWD/build/mesa-intel-24.3.4/iris-support/stage"
+FILC_ROOT="$PWD/build/port-tests/webengine-filc-wasm-default/toolchain" \
+  QT_FILC_DESKTOP_INSTALL_PREFIX="$gpu/dawn-toggle-order.6abOUb/stage" \
+  QT_FILC_DESKTOP_DEPS_PREFIX="$iris" LIBGL_DRIVERS_PATH="$iris/lib/dri" \
+  VK_DRIVER_FILES="$gpu/mesa-anv-refresh.6KQdY2/intel_icd.json" \
+  env -u QTWEBENGINE_DISABLE_SANDBOX build/qt-filc-0638 test-addon qtwebengine --webgpu
+```
+
+The combined WebRTC and WebGPU build selected an older Fil-C header generator that lacks the `dawn-opengl` command. The updated generator reproduced all three Dawn OpenGL preflight outputs byte for byte and the generator action passed on retry. See `build/port-tests/webengine-filc-0633-full/pipeline.log` for the initial build and `gpu/opengl-retry.log` under that directory for the retry.
+
+The retry stopped when Chromium's Dawn/Ozone image representation could not find `vulkan/vulkan.h`. Dawn's Vulkan backend is enabled in this profile while Chromium's Vulkan compositor is disabled. Patch `0634` declares the bundled Vulkan headers as a dependency where the Dawn/Ozone sources are added. The previously failing object compiled under Fil-C, fresh source preparation passed through `0634`, and the combined build compiled and linked. See `gpu/vulkan-header-build.log` for the build output. [Patch](../patches/qtwebengine/0634-add-vulkan-header-dependency-for-dawn-ozone.patch)
+
+On December 17, the combined build trapped in `dawn::RefCount::Increment` when creating a WebGPU instance. The browser smoke reproduced the trap twice. A standalone test passed a direct Dawn reference move and increment, then trapped when incrementing a reference recovered from a Dawn `Result`. Patch `0635` stores the result tag separately from the pointer for Fil-C. The standalone test passed the reference, mutable pointer, const pointer, error, and null success cases with both Fil-C and native GCC. The combined browser then rebuilt and cleared the Dawn startup trap. See `gpu/webgpu-0634-runtime.log`, `gpu/dawn-result-before.log`, `gpu/dawn-result-after.log`, and `gpu/dawn-result-build.log` under the combined build logs. [Patch](../patches/qtwebengine/0635-preserve-dawn-result-pointer-capabilities.patch)
+
+The `0635` browser stopped at the first WebGPU command in the renderer because Gin converted V8's numeric shared mapping address directly to a pointer. Patch `0636` derives the pointer from the fully reserved V8 sandbox's mapping after checking the complete range. A partially reserved V8 sandbox returns a mapping failure in this Fil-C path. Fresh source preparation passed. The relinked browser runs through adapter discovery and reports `No available adapters` in both the offscreen and X11 Iris configurations. The same build passes the sandboxed numeric and mDNS WebRTC, extension, and WebAssembly smokes. Logs are under `build/port-tests/webengine-filc-0633-full/gpu/gin-shared-mapping.2RCxnB`. [Patch](../patches/qtwebengine/0636-preserve-gin-shared-mapping-capabilities.patch)
+
+## Dawn native generation through patch 0632
+
+Patch `0632` routes Dawn's `native_utils` action through the existing Fil-C executable. It reads the pinned `dawn.json` and generates all 15 native outputs, including the procedure table, C-compatible frontend structures, extension chains, feature metadata, validation, formatting, and cache-key streaming. The combined WebRTC and Dawn GN graph generates with `/usr/bin/false` as its script interpreter. The `QtWebEngineCore` and `qtwebengine_resources` command lists contain zero Python interpreter actions. The standalone Fil-C generator produced byte-identical output twice and matched GN's 15-file manifest. Fresh source preparation passed through `0632`, and the new patch replayed with zero fuzz. [Patch](../patches/qtwebengine/0632-generate-dawn-native-utils-with-filc.patch)
+
+The preflight build directory is `build/port-tests/webengine-filc-next/qt/src/core/Release/x86_64`. Ninja built all seven generated C++ units and `Features.cpp`, which consumes the generated feature metadata. A Fil-C smoke exercised an input extension chain, descriptor defaulting, object names, and feature conversion. The procedure table has the same 256 fields as Dawn's generated API table, and its 251 member lookup keys are sorted. Compiler, smoke, and graph audit logs are in `build/port-tests/webengine-filc-dawn-native`.
+
+The WebRTC-only build failed in V8 snapshot generation on December 16. `mksnapshot` selected `/opt/fil/lib/libpizlo.so` and exited 133 in `filc_unmap` while releasing a large virtual reservation. The original snapshot command and the existing `tests/filc/large-mapping-lifetime.c` fixture reproduced the assertion on stock Fil-C. Changing only `libpizlo.so` to the staged copy fixed both. Both also passed with the full `build/filc-runtime-0035/lib` runtime, including the snapshot, embedded data, and all 64 generated builtin shards. The staged library includes Fil-C patch `0001`, which retries the fixed-address mapping with `MAP_NORESERVE` when restoring allocator backing exceeds the kernel's commit limit.
+
+Ninja completed snapshot generation with the staged runtime, then the stock Fil++ rejected `musttail` in the generated builtins. The failure reduced to `AdaptorWithBuiltinExitFrame0.cc`. The isolated compiler was rebuilt by replacing only LLVM's `FilPizlonator` object with the native build of Fil-C patch `0024`. The single builtin and shard 05 both compiled with that compiler, and the ten-million-call `musttail` regression passed. The alternate Ninja manifest selects it for exactly the 64 builtin shards and keeps the existing rules for other targets.
+
+The WebRTC finish script uses the staged runtime and the alternate manifest. Service `qt-filc-webrtc-patched-toolchain.service` completed all 234 remaining Ninja actions and linked Core into the isolated stage. The first browser smoke failed when constructing `RTCPeerConnection`. The snapshot replays, compiler commands, and manifest preparation script are in `build/port-tests/webengine-filc-rtc-browser/snapshot-diagnosis`.
+
+The Core staging step initially updated the versioned filename while the loader's SONAME, `libQt6WebEngineCore.so.6`, still resolved to the older Core without WebRTC. A constructor-only `RTCPeerConnection` smoke reproduced the error. Overriding only that SONAME resolved the failure, and the Linux renderer sandbox check passed. The finish script now points the unversioned filename and SONAME to the same versioned candidate. The constructor test passed again with the corrected stage. Logs and the reduced fixture are in `build/port-tests/webengine-filc-rtc-browser/peer-connection-diagnosis`.
+
+The full echo initially timed out when Chromium failed to resolve its `.local` ICE candidates on the host network. Native Linux and Fil-C UDP probes both timed out on the host's default multicast path and passed on an isolated virtual link. The default multicast route selected the VPN interface during diagnosis. The same browser binary completed the echo over the isolated link with mDNS enabled. A packet capture in that namespace recorded `.local` queries and IPv4 answers.
+
+`test-addon qtwebengine --webrtc-mdns` runs that check in a private Linux network namespace. Both peers must advertise mDNS host candidates before the data channel can pass, and the test checks the renderer sandbox. `--webrtc` continues to exercise the numeric-candidate path. Logs are under `build/port-tests/webengine-filc-rtc-browser/peer-connection-diagnosis/mdns-diagnosis`.
+
+A follow-up host probe selected `wlan0` explicitly. Five 759-byte IPv4 multicast packets reached the kernel's multicast input counters with socket loopback enabled, but the receiving UDP socket timed out on all five. Turning socket loopback off gave the same output count and zero input packets. The native loopback-interface control passed. The host's default multicast route selected the VPN tunnel, and explicit WLAN selection produced the same failure. The counter deltas are in `mdns-diagnosis/host-multicast-diagnosis`.
+
+The subsequent probe varied both the destination group and UDP port. Native and Fil-C builds timed out on `224.0.0.251` at port 5353 and at an ephemeral port, and on `239.255.242.96` at an ephemeral port. Unicast to the host's own WLAN address passed. All eight variants passed on the isolated virtual link. See `matrix-host.log` and `matrix-isolated.log` in the same diagnostic directory.
+
+Read-only administrator inspection found a default `drop` policy in the live `inet filter input` chain. The host kernel recorded `NETFILTER_DROP` for the WLAN probe. A copy of the input chain in a private network namespace reproduced the timeout, and `nft monitor trace` showed the packet falling through to `policy drop`. Allowing UDP destination `224.0.0.251:5353` on the isolated WLAN interface restored both the packet probe and the sandboxed WebRTC mDNS echo. The ephemeral-port multicast control still timed out. See `clone-firewall-results.log`, `clone-input-trace.log`, and `clone-browser-results.log` in the same diagnostic directory.
+
+## WebRTC browser build through patch 0631
+
+Patch `0631` uses the Fil-C Mojo, WebUI, and GRIT tools for Media Engagement, WebRTC Logs, and WebRTC Internals. Normal Ninja targets built both resource packs and compiled their C++ resource maps. The generated JavaScript passed syntax checks, and the packs expose the expected HTML and JavaScript resource IDs. Fresh source preparation passed through `0631`.
+
+The WebRTC-only Qt WebEngine graph enables WebRTC and screen capture with Dawn disabled. An audit of `QtWebEngineCore` and `qtwebengine_resources` found zero script-interpreter actions. The full compile uses the private WebEngine feature header from the WebRTC-enabled Qt configure. Build and verification logs are under `build/port-tests/webengine-filc-rtc-browser`.
+
+## WebRTC, WebGPU, and DrumBrake development through patch 0630
+
+Patches `0625` and `0626` preserve buffer capabilities during Wasm module serialization and let callers catch exceptions thrown by imported JavaScript. The rebuilt Fil-C `d8` passed the upstream `compiled-module-serialization.js`, `print-code.js`, and `exceptions.js` tests. A focused import test caught the original exception without an uncaught-exception diagnostic. The relinked WebEngine Core passed the sandboxed Wasm smoke test with the default flags. The broader `test/mjsunit/wasm` sweep selected 412 tests and recorded 214 passes, 120 failures, 5 timeouts, 10 traps, and 63 skips. Several tests require JIT compilation or profiling, and the experimental memory-control test also trapped.
+
+Patch `0627` configures the Linux Fil-C WebEngine profile with GN's script interpreter set to `/usr/bin/false`. Qt's CMake configure and GN generation ran with `-DFEATURE_webengine_webrtc=ON -DQT_FILC_WEBENGINE_WEBGPU=ON`. GN enabled WebRTC, screen capture, and Dawn. The QtWebEngineCore command graph still has script actions for Mojo, GRIT, TypeScript, and linting in the WebRTC-only configuration. The combined graph also has the Dawn native-metadata action.
+
+Patch `0628` generates Dawn's three OpenGL loader files with the existing Fil-C generator and the pinned Khronos GL registry. The normal GN/Ninja action produced the same output as the standalone generator, and the generated platform header compiled with Fil-C. The Dawn native build still needs a Fil-C generator for the 15 outputs of Dawn's `native_utils` target, including its validation, features, object structures, and stream metadata.
+
+Patches `0629` and `0630` preserve Fil-C capabilities when setting a WebRTC thread's name and storing callbacks. The rebuilt Fil-C peer connection factory passed three native loopback runs exercising ICE, DTLS, and an SCTP data-channel payload between two peers. A focused regression verified that small WebRTC callbacks can capture a live pointer and use it after a move.
+
+Use `test-addon qtwebengine --webrtc` to check a two-peer data-channel echo and `test-addon qtwebengine --webgpu` to check WebGPU adapter creation, compute dispatch, and readback. Both fixtures require the Linux renderer sandbox. The latest installed browser stage still reports both features unavailable. Build logs, the isolated Wasm relink, and the native feature probes are under `build/port-tests/webengine-filc-next`.
+
+## WebEngine interpreter startup through patch 0624
+
+Patch `0623` built DrumBrake into Qt WebEngine. An ordinary launch still tried to reserve executable memory and the renderer exited 133. A launch with only `--jitless` loaded the page and returned `ReferenceError: WebAssembly is not defined`.
+
+Patch `0624` selects `--jitless` in Chromium's Gin initialization after the feature and command-line flags. When the GN build includes WebAssembly and DrumBrake, it selects `--wasm-jitless` and clears `--wasm-code-coverage`. V8's Wasm coverage instrumentation requires compilation and would otherwise disable DrumBrake during flag implication processing. The `test-addon qtwebengine --wasm` fixture checks WebAssembly exports, JavaScript imports, and linear memory. It also requires the renderer to be in a deeper PID namespace, have no-new-privileges set, and have a seccomp filter beyond any inherited by the browser. [Patch](../patches/qtwebengine/0624-start-filc-webengine-in-interpreter-mode.patch) · [Browser fixture](../tests/webengine/wasm-smoke.cpp)
+
+The isolated x86-64 Linux Release relink reused the `0623` DrumBrake objects and the staged Fil-C runtime. The rebuilt Gin object used the compiler settings from the generated DrumBrake graph. Its WebEngine Core SONAME and declared dependencies matched `0623`.
+
+The revised Wasm fixture passed with the default flags, the previous explicit flags, explicit negations of the interpreter flags, and requests for Wasm coverage through either flag path. With the sandbox disabled, the fixture produced the expected sandbox assertion failure and exited 5. The page smoke confirmed `NSpid=3/1`, `NoNewPrivs=1`, and `Seccomp=2`. Hardware WebGL on Intel Iris read back RGBA `64,128,191,255`.
+
+The shared driver passed the default Wasm invocation and all six HTTPS cases. The first HTTPS run had connection resets on two certificate-test sites. The `0623` baseline and the candidate retry both passed all six cases.
+
+GN generated all three profiles. The Gin define appeared only in the profile with WebAssembly and DrumBrake enabled. The other two profiles were checked at generation time. Fresh source preparation passed through `0624` with the existing fuzz match in `0072`. Patch `0624` replayed in both directions with zero fuzz.
+
+The candidate and logs are under `build/port-tests/webengine-filc-wasm-default/review-fixes`. Run the commands from the repository root.
+
+```sh
+probe=$PWD/build/port-tests/webengine-filc-wasm-default
+out=$probe/review-fixes
+stage=$out/stage
+FILC_ROOT="$probe/toolchain" QT_FILC_DESKTOP_INSTALL_PREFIX="$stage" \
+    build/qt-filc-0624-reviewed test-addon qtwebengine --wasm
+FILC_ROOT="$probe/toolchain" QT_FILC_DESKTOP_INSTALL_PREFIX="$stage" \
+    build/qt-filc-0624-reviewed test-addon qtwebengine --network
+
+libs="$probe/toolchain/lib:$stage/lib:$PWD/build/qt-addons/webengine-deps/lib"
+libs="$libs:$PWD/build/qt-addons/webengine-tool-sources/nss-3.134/dist/Release/lib"
+libs="$libs:$PWD/build/desktop-deps/lib:/opt/fil/lib"
+export QT_QPA_PLATFORM=offscreen QT_PLUGIN_PATH="$stage/plugins"
+export QTWEBENGINEPROCESS_PATH="$stage/libexec/QtWebEngineProcess"
+export QTWEBENGINE_RESOURCES_PATH="$stage/resources"
+export QTWEBENGINE_LOCALES_PATH="$stage/translations/qtwebengine_locales"
+unset QTWEBENGINE_DISABLE_SANDBOX
+flags="--disable-gpu --enable-logging=stderr"
+
+(
+    set -e
+    for extra in '' '--js-flags=--jitless' '--js-flags=--jitless,--wasm-jitless' \
+        '--js-flags=--no-jitless,--no-wasm-jitless' '--js-flags=--wasm-code-coverage' \
+        '--enable-features=V8Flag_wasm_code_coverage'; do
+        timeout 35s env LD_LIBRARY_PATH="$libs" QTWEBENGINE_CHROMIUM_FLAGS="$flags $extra" \
+            "$out/wasm-smoke"
+    done
+)
+
+# Expected exit 5 with a renderer sandbox FAIL diagnostic.
+timeout 35s env LD_LIBRARY_PATH="$libs" QTWEBENGINE_DISABLE_SANDBOX=1 \
+    QTWEBENGINE_CHROMIUM_FLAGS="$flags" "$out/wasm-smoke"
+
+timeout 50s env LD_LIBRARY_PATH="$libs" QTWEBENGINE_CHROMIUM_FLAGS="$flags" \
+    "$out/page-smoke" --require-sandbox
+
+iris=$PWD/build/mesa-intel-24.3.4/iris-support/stage
+timeout 40s env LD_LIBRARY_PATH="$iris/lib:$libs" QT_QPA_PLATFORM=xcb \
+    LIBGL_DRIVERS_PATH="$iris/lib/dri" MESA_LOADER_DRIVER_OVERRIDE=iris \
+    QTWEBENGINE_CHROMIUM_FLAGS=--enable-logging=stderr \
+    build/port-tests/webengine-sandbox-sigsys/tests/webgl-smoke
+```
+
+The GN profiles preserve their complete arguments in each output directory. Check the Gin define and replay the patch against the archived originals with these commands.
+
+```sh
+chromium=$PWD/build/qt-webengine-6.12/src/3rdparty/chromium
+(
+    set -e
+    for profile in gn gn-without-drumbrake gn-without-wasm; do
+        "$probe/gn-host/Release/gn" --root="$chromium" \
+            --ignore-asserts=enable_extensions_core,enable_extensions \
+            --script-executable=/usr/bin/false gen "$out/$profile"
+    done
+)
+rg -l GIN_FILC_USE_DRUMBRAKE "$out"/gn*/obj/gin/gin.ninja
+
+build/qt-filc prepare-webengine --check
+patch_file=$PWD/patches/qtwebengine/0624-start-filc-webengine-in-interpreter-mode.patch
+replay=$(mktemp -d "$out/patch-replay.XXXXXX")
+mkdir -p "$replay/src/3rdparty/chromium"
+cp -a "$probe/chromium/gin" "$replay/src/3rdparty/chromium/"
+patch -d "$replay" -p1 --fuzz=0 < "$patch_file"
+cmp "$replay/src/3rdparty/chromium/gin/BUILD.gn" "$chromium/gin/BUILD.gn"
+cmp "$replay/src/3rdparty/chromium/gin/v8_initializer.cc" "$chromium/gin/v8_initializer.cc"
+patch -d "$replay" -p1 --fuzz=0 -R < "$patch_file"
+diff -r "$replay/src/3rdparty/chromium/gin" "$probe/chromium/gin"
+```
+
 ## Milestone 2B-2B Part 1 — production build and link
 
 Fresh source preparation exited 0 with patch `0606` in the series. The isolated production source copy applied `0606` with zero fuzz and matched the reviewed change byte for byte. The full preparation still reports the single fuzz match on patch `0072` seen at 0605. Fresh GN output enables `v8_enable_filc_cppgc_stack_roots`, indirect handles, and shared-cage pointer compression. All 3,646 manifest commands retain their GN optimization settings and emit Fil-C stack-root addresses.

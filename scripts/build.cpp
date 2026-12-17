@@ -943,9 +943,17 @@ void Build::testAddon(const std::string &module, const Args &options) const
 {
     const bool useSpeechDispatcher = module == "qtspeech" && options == Args{"--speech-dispatcher"};
     const bool useNetwork = module == "qtwebengine" && options == Args{"--network"};
-    if (!options.empty() && !useSpeechDispatcher && !useNetwork)
-        throw std::runtime_error("Only test-addon qtspeech accepts --speech-dispatcher, and only "
-                                 "test-addon qtwebengine accepts --network");
+    const bool useWasm = module == "qtwebengine" && options == Args{"--wasm"};
+    const bool useExtensions = module == "qtwebengine" && options == Args{"--extensions"};
+    const bool useWebRtcMdns = module == "qtwebengine" && options == Args{"--webrtc-mdns"};
+    const bool useWebRtc = useWebRtcMdns || (module == "qtwebengine" && options == Args{"--webrtc"});
+    const bool useWebGpu = module == "qtwebengine" && options == Args{"--webgpu"};
+    const bool useRealtimeGraphics = useWebRtc || useWebGpu;
+    if (!options.empty() && !useSpeechDispatcher && !useNetwork && !useWasm && !useExtensions &&
+        !useRealtimeGraphics)
+        throw std::runtime_error("test-addon qtspeech accepts --speech-dispatcher, and "
+                                 "test-addon qtwebengine accepts --network, --wasm, --extensions, "
+                                 "--webrtc, --webrtc-mdns or --webgpu");
     if (useSpeechDispatcher && env("SPEECHD_ADDRESS").empty())
         throw std::runtime_error("Set SPEECHD_ADDRESS to the running Speech Dispatcher instance");
 
@@ -963,6 +971,10 @@ void Build::testAddon(const std::string &module, const Args &options) const
         const fs::path nss = build / "qt-addons/webengine-tool-sources/nss-3.134/dist/Release";
         const bool systemToolchain = fil == "/opt/fil";
         std::vector<fs::path> runtimeRoots{stage, webEngineDeps, nss, desktop, prefix, deps, fil};
+        if (useWebGpu) {
+            const fs::path vulkan = env("QT_FILC_VULKAN_PREFIX", build / "vulkan-deps");
+            runtimeRoots.insert(std::next(runtimeRoots.begin()), vulkan);
+        }
         if (!systemToolchain)
             std::rotate(runtimeRoots.begin(), std::prev(runtimeRoots.end()), runtimeRoots.end());
         Args flags{"-fPIC", "-Wl,-rpath-link," + runtimePath(runtimeRoots)};
@@ -970,6 +982,16 @@ void Build::testAddon(const std::string &module, const Args &options) const
             runtimeRoots.insert(runtimeRoots.begin(), signalRuntime);
         if (webView)
             flags.push_back("-DQT_FILC_TEST_WEBVIEW");
+        std::string chromiumFlags = "--no-sandbox --disable-gpu --js-flags=--jitless "
+                                    "--enable-logging=stderr";
+        if (useWasm || useWebRtc || useExtensions)
+            chromiumFlags = "--disable-gpu --enable-logging=stderr";
+        // The local data-channel fixture uses numeric host candidates so it
+        // can run independently of multicast DNS on the test host.
+        if (useWebRtc && !useWebRtcMdns)
+            chromiumFlags += " --disable-features=WebRtcHideLocalIpsWithMdns";
+        if (useWebGpu)
+            chromiumFlags = "--enable-features=WebGPUService --enable-logging=stderr";
         const Args browserEnv{
             "LD_LIBRARY_PATH=" + runtimePath(runtimeRoots),
             "QT_PLUGIN_PATH=" + (stage / "plugins").string() + ":" + (qt / "plugins").string(),
@@ -977,19 +999,36 @@ void Build::testAddon(const std::string &module, const Args &options) const
             "QTWEBENGINEPROCESS_PATH=" + (stage / "libexec/QtWebEngineProcess").string(),
             "QTWEBENGINE_RESOURCES_PATH=" + (stage / "resources").string(),
             "QTWEBENGINE_LOCALES_PATH=" + (stage / "translations/qtwebengine_locales").string(),
-            "QTWEBENGINE_CHROMIUM_FLAGS=--no-sandbox --disable-gpu --js-flags=--jitless "
-            "--enable-logging=stderr"};
-        if (useNetwork) {
-            // Loads public HTTPS sites: TLS, certificate checks, HTTP/2, fetch and WebCrypto.
+            "QTWEBENGINE_CHROMIUM_FLAGS=" + chromiumFlags};
+        if (useWasm || useNetwork || useExtensions || useRealtimeGraphics) {
+            std::string fixture = "realtime-graphics-smoke";
+            if (useWasm)
+                fixture = "wasm-smoke";
+            if (useNetwork)
+                fixture = "https-smoke";
+            if (useExtensions)
+                fixture = "extension-smoke";
+            Args libraries{"QtWebEngineCore", "QtWidgets", "QtGui", "QtCore"};
+            if (useNetwork || useExtensions)
+                libraries.push_back("QtNetwork");
+            if (useWasm)
+                libraries.push_back("QtWebEngineWidgets");
             const auto executable = compileExample(
-                build / "port-tests/webengine-runtime-smoke/https-smoke",
-                {root / "tests/webengine/https-smoke.cpp"}, {stage, qt},
-                {"QtWebEngineCore", "QtWidgets", "QtGui", "QtNetwork", "QtCore"}, flags);
-            Args command{"timeout", "1200s", "env", "QT_QPA_PLATFORM=offscreen"};
+                build / "port-tests/webengine-runtime-smoke" / fixture,
+                {root / "tests/webengine" / (fixture + ".cpp")}, {stage, qt}, libraries, flags);
+            Args command{"timeout", useNetwork ? "1200s" : "60s"};
+            if (useWebRtcMdns)
+                command.insert(command.end(), {"/bin/sh", root / "tests/webengine/run-webrtc-mdns.sh"});
+            command.insert(command.end(), {"env", "QT_QPA_PLATFORM=offscreen"});
             command.insert(command.end(), browserEnv.begin(), browserEnv.end());
             command.push_back(executable);
+            if (useRealtimeGraphics)
+                command.push_back(useWebRtcMdns ? "webrtc-mdns" : useWebRtc ? "webrtc" : "webgpu");
             execute(command);
-            std::cout << "qtwebengine HTTPS sites passed\n";
+            const std::string_view feature = useNetwork ? "HTTPS sites" : useWasm ? "WebAssembly"
+                : useExtensions ? "extension content script" : useWebRtcMdns ? "WebRTC mDNS data channel"
+                : useWebRtc ? "WebRTC data channel" : "WebGPU compute";
+            std::cout << "qtwebengine " << feature << " passed\n";
             return;
         }
         const auto executable = compileExample(
@@ -2019,7 +2058,7 @@ int main(int argc, char *argv[])
                          "          test-declarative [--quick] [--aot] [--modules], test-glx [--qt], test-vulkan,\n"
                          "          build-addon <module> [--tools] [configure options], prepare-webengine [--check],\n"
                          "          test-addon <module> [--speech-dispatcher for qtspeech]\n"
-                         "            [--network for qtwebengine: loads public HTTPS sites],\n"
+                         "            [--network, --wasm, --extensions, --webrtc, --webrtc-mdns or --webgpu for qtwebengine],\n"
                          "          test-qt3d-render [--iris], test-quick3d-render [--iris],\n"
                          "          test-virtualkeyboard-panel, test-virtualkeyboard-handwriting, test-wayland-gl [--iris],\n"
                          "          test-opcua-loopback, test-grpc-codegen,\n"

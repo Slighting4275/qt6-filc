@@ -7500,6 +7500,7 @@ void mojomUnionVariants(const TestRun &test, const fs::path &gn, const fs::path 
         };
         union Counter { uint32 left@0; uint32 right@4; };
         struct Options { Choice? choice; Counter counter; };
+        struct VersionedOptions { bool marker; [MinVersion=1] Choice? choice; };
         [Stable, Extensible]
         union VersionedChoice {
           uint32 number@0;
@@ -7533,6 +7534,11 @@ void mojomUnionVariants(const TestRun &test, const fs::path &gn, const fs::path 
                                 std::string(endpoint) + ">>()"),
                 "A result union must use its fully qualified local endpoint outside the interface namespace");
     }
+    const auto sharedView = readFile(generated / "choice.mojom-data-view.h");
+    const std::string nullableChoice = "(data_->choice.is_null() ? nullptr : &data_->choice)";
+    require(sharedView.contains(nullableChoice + ", output, message_);") &&
+            sharedView.contains("data_->header_.version >= 1 ? " + nullableChoice + " : nullptr"),
+            "Inline union readers must pass nullptr for absent values and older struct versions");
     const auto shared = readFile(generated / "choice.mojom-shared.cc");
     const auto versionedValidation = shared.find("bool VersionedChoice_Data::Validate");
     require(versionedValidation != std::string::npos &&

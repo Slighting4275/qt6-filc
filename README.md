@@ -8,7 +8,7 @@ The target Qt libraries, their linked dependencies, and the application use the 
 
 The port is in **alpha**. The x86-64 Linux inventory has smoke coverage for all 43 runtime repositories, **38 of 38 (100%) upstream Qt 6.12.1 autotests passing cleanly (`25,875` assertions, `0` failures, `0` Fil-C traps)** across `qtbase` and 6 addon modules (`qtwebsockets`, `qtwebchannel`, `qthttpserver`, `qtpositioning`, `qt5compat`, `qtscxml`), and **4,971 upstream V8 14.0.365 tests** passing with **zero production V8 capability traps**. The installed QDoc generated the upstream C++ friend-declaration fixture in HTML and WebXML. Fil-C Qt WebEngine runs inside the full Chromium Linux process sandbox (`NSpid=3/1`, `NoNewPrivs=1`, `Seccomp=2`) with hardware GPU & WebGL 2.0 acceleration (verified with `gl.readPixels` into `Uint8Array` on Intel Lunar Lake Iris + Mesa 24.3.4 and Mesa shader disk cache enabled), live JIT-less WebAssembly via V8's pure-C++ DrumBrake interpreter (`qtwebengine/0622`–`0623`, verified with `wasm-smoke` in a sandboxed `QWebEngineView` and `181/272` `test/mjsunit/wasm` passes with zero DrumBrake/WasmGC capability traps), and the Widgets, Quick, and Qt WebView browser views render cleanly. Both the native QV4 JIT and V8 JIT stay disabled by design (`--jitless`), because Fil-C rejects executable mappings and generated machine code would bypass its checks; QML runs in the QV4 interpreter or as `qmlcachegen` C++ compiled with Fil-C. Expect bugs in configurations that have not been exercised yet. [Module status](docs/qt-module-status.md) · [Development checkpoint](docs/qt-port-resume.md)
 
-The changelog records the December 15 checkpoint through Fil-C patch `0037`, `qtbase/0011`, and WebEngine patch `0623` (sandboxed GPU/WebGL + DrumBrake WebAssembly WebEngine, 4,971-test V8 sweep, `QThread::terminate()`, and 38/38 upstream Qt autotests), as well as the December 10 checkpoints through `0580` and earlier milestones back to the initial import. [Changelog](CHANGELOG.md)
+The changelog records the December 15 checkpoint through Fil-C patch `0037`, `qtbase/0011`, and WebEngine patch `0624` (sandboxed GPU/WebGL + DrumBrake WebAssembly WebEngine, 4,971-test V8 sweep, `QThread::terminate()`, and 38/38 upstream Qt autotests), as well as the December 10 checkpoints through `0580` and earlier milestones back to the initial import. [Changelog](CHANGELOG.md)
 
 ## Contributing and support
 
@@ -264,6 +264,14 @@ The experimental Qt PDF build verified JPEG pixel readback, document loading thr
 
 Run `build/qt-filc prepare-webengine --check` to verify that the full patch series applies to fresh sources. The driver reuses `build/.qtwebengine-prepare`, runs one preparation at a time, and clears the extracted source when the check finishes. Redirect its output to a log outside the scratch directory to keep the patch transcript.
 
+With WebEngine patch `0624`, Fil-C Qt WebEngine selects the JavaScript interpreter at startup. Builds with WebAssembly and DrumBrake enabled also select the Wasm interpreter and disable V8's compiler-based Wasm coverage. Run `build/qt-filc test-addon qtwebengine --wasm` against those builds to check exports, imports, and linear memory with the default V8 flags and require the Linux renderer sandbox.
+
+The experimental Linux Fil-C WebEngine configure accepts `-DFEATURE_webengine_webrtc=ON` and `-DQT_FILC_WEBENGINE_WEBGPU=ON`. The native WebRTC loopback passed ICE, DTLS, and SCTP payload transfer. With a WebRTC-enabled stage, `test-addon qtwebengine --webrtc` checks the browser echo with numeric ICE candidates. `--webrtc-mdns` checks the echo with `.local` candidates in a private Linux network namespace and uses `ip` from iproute2 plus `unshare` and `setpriv` from util-linux. Both checks require the renderer sandbox. The combined build graph generates Dawn's 15 native metadata files with Fil-C and has no Python interpreter actions for WebEngine Core or its resources.
+
+The combined build passed `test-addon qtwebengine --webgpu` on Intel Lunar Lake with the Fil-C Vulkan loader, Mesa ANV, and Iris EGL. The smoke dispatches a WGSL compute shader, reads back `42`, and checks the renderer sandbox. Set `VK_DRIVER_FILES` to the Fil-C driver's ICD manifest and use `QT_FILC_VULKAN_PREFIX` if the Fil-C loader is installed outside `build/vulkan-deps`. The checkpoint records the EGL setup and exact test command. [Development checkpoint](docs/qt-port-resume.md#sandboxed-webgpu-compute-readback-through-patch-0638)
+
+Run `test-addon qtwebengine --extensions` to check that an enabled Manifest V3 extension changes a local page and that disabling it removes the change on the next navigation. This smoke also requires the Linux renderer sandbox.
+
 On Linux, the patched `src/gn` build compiles GN directly with Fil-C. Run these commands after preparing the WebEngine source.
 
 ```bash
@@ -274,7 +282,7 @@ cmake -S build/qtwebengine-source/src/gn -B build/qt-webengine-gn -G Ninja \
 cmake --build build/qt-webengine-gn --target Gn
 ```
 
-Pass the absolute path to `build/qt-webengine-gn/Release/gn` as `-DGn_EXECUTABLE` when configuring WebEngine or Qt PDF. The Fil-C profiles build the Chromium, PartitionAlloc, and Perfetto header generators with Fil-C. During GN configuration, Fil-C tools discover WebEngine Core's `moc` inputs, read Chromium's version, calculate its build timestamp, size Ninja's action and link pools, and run `pkg-config` queries. Ninja uses a Fil-C wrapper for Linux executable and shared-library links, including optional linker maps and DWP debug packaging. Map compression uses the Fil-C toolchain's `gzip`. Point `-DQT_FILC_MOC_EXECUTABLE=/path/to/libexec/moc` at a Fil-C build of QtBase's `moc` to use it in the WebEngine GN actions. Chromium still uses upstream Python tools for other build steps, and WebEngine configuration checks for Python's `html5lib` module. [Build tool verification](docs/qt-module-status.md#webengine-build-tools)
+Pass the absolute path to `build/qt-webengine-gn/Release/gn` as `-DGn_EXECUTABLE` when configuring WebEngine or Qt PDF. The Fil-C profiles build the Chromium, PartitionAlloc, and Perfetto header generators with Fil-C. During GN configuration, Fil-C tools discover WebEngine Core's `moc` inputs, read Chromium's version, calculate its build timestamp, size Ninja's action and link pools, and run `pkg-config` queries. Ninja uses a Fil-C wrapper for Linux executable and shared-library links, including optional linker maps and DWP debug packaging. Map compression uses the Fil-C toolchain's `gzip`. Point `-DQT_FILC_MOC_EXECUTABLE=/path/to/libexec/moc` at a Fil-C build of QtBase's `moc` to use it in the WebEngine GN actions. Linux Fil-C configuration skips Python discovery and rejects GN actions that still require the script interpreter. [Build tool verification](docs/qt-module-status.md#webengine-build-tools)
 
 GN uses the Fil-C toolchain's `pkg-config` when it can load the system pkgconf search and filtering defaults. Target queries include the staged package search paths from CMake, including the Fil-C JPEG, NSS, and NSPR prefixes. Custom host and target `pkg-config` executables take priority.
 
@@ -371,7 +379,7 @@ The `build-deps` command adjusts linker version scripts and libtool export filte
 ## Known limits
 
 - The default shared desktop profile uses Mesa software rendering over EGL. X11 software GLX and Intel hardware OpenGL (Iris) / Vulkan (ANV) have separate build profiles. Intel Vulkan hardware verification covers device enumeration and buffer readback on Lunar Lake.
-- Native JITs (QV4 JIT and V8 JIT/Wasm Liftoff) are disabled by design under Fil-C (`--jitless`); QML runs via QV4 interpreter or `qmlcachegen` C++, and WebEngine V8 runs via Fil-C-compiled C++ builtins and Ignition.
+- Fil-C runs QML through the QV4 interpreter or `qmlcachegen` C++. WebEngine runs JavaScript through Ignition. Builds with WebAssembly and DrumBrake enabled run Wasm through the Fil-C-compiled DrumBrake interpreter.
 - Fil-C runtime checks add overhead. The default static QtBase build includes full debug information, which increases binary size.
 
 ## License

@@ -12,6 +12,8 @@
 // asynchronous checks finish. The test polls that object and compares every
 // key with the expected value. Exit code 0 means every check passed.
 
+#include "renderer-sandbox-check.h"
+
 #include <QApplication>
 #include <QBuffer>
 #include <QTimer>
@@ -23,10 +25,8 @@
 #include <QWebEngineUrlSchemeHandler>
 
 #include <cstdio>
-#include <fstream>
 #include <functional>
 #include <map>
-#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -299,59 +299,6 @@ bool Compare(const char* stage, const QVariantMap& got, const Expected& want) {
   return ok;
 }
 
-struct SandboxStatus {
-  int no_new_privs = -1;
-  int seccomp = -1;
-  int seccomp_filters = -1;
-  int pid_namespace_levels = 0;
-};
-
-SandboxStatus ReadSandboxStatus(const std::string& process) {
-  std::ifstream status("/proc/" + process + "/status");
-  SandboxStatus result;
-  std::string line;
-  while (std::getline(status, line)) {
-    std::istringstream fields(line);
-    std::string key;
-    fields >> key;
-    if (key == "NoNewPrivs:") {
-      fields >> result.no_new_privs;
-    } else if (key == "Seccomp:") {
-      fields >> result.seccomp;
-    } else if (key == "Seccomp_filters:") {
-      fields >> result.seccomp_filters;
-    } else if (key == "NSpid:") {
-      int pid;
-      while (fields >> pid) ++result.pid_namespace_levels;
-    }
-  }
-  return result;
-}
-
-bool CheckRendererSandbox(qint64 renderer_pid) {
-  if (renderer_pid <= 0) {
-    std::fprintf(stderr, "[page-smoke] renderer sandbox FAIL missing renderer PID\n");
-    return false;
-  }
-  const SandboxStatus browser = ReadSandboxStatus("self");
-  const SandboxStatus renderer = ReadSandboxStatus(std::to_string(renderer_pid));
-  constexpr int kSeccompFilterMode = 2;
-  const bool isolated = browser.seccomp_filters >= 0 &&
-                        browser.pid_namespace_levels > 0 &&
-                        renderer.pid_namespace_levels > browser.pid_namespace_levels &&
-                        renderer.no_new_privs == 1 &&
-                        renderer.seccomp == kSeccompFilterMode &&
-                        renderer.seccomp_filters > browser.seccomp_filters;
-  std::fprintf(stderr,
-               "[page-smoke] renderer sandbox %s PID=%lld NSpid=%d/%d "
-               "NoNewPrivs=%d Seccomp=%d filters=%d/%d\n",
-               isolated ? "PASS" : "FAIL", static_cast<long long>(renderer_pid),
-               renderer.pid_namespace_levels, browser.pid_namespace_levels,
-               renderer.no_new_privs, renderer.seccomp, renderer.seccomp_filters,
-               browser.seccomp_filters);
-  return isolated;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -393,7 +340,8 @@ int main(int argc, char** argv) {
       app.exit(2);
       return;
     }
-    if (require_sandbox && !CheckRendererSandbox(page.renderProcessPid())) {
+    if (require_sandbox &&
+        !webengine_smoke::CheckRendererSandbox("page-smoke", page.renderProcessPid())) {
       app.exit(6);
       return;
     }
